@@ -5,19 +5,38 @@
 авторизации, структура ответа) сразу фиксируются здесь с датой — чтобы следующие сессии
 не искали их заново.
 
-Полнота записи: №, дата проверки, ресурс, URL/эндпоинт, метод доступа, что даёт, ограничения.
-Проверка: ресёрч-сабагент (agent-0, 2026-12-27) + личная curl-сверка главного агента (2026-12-27).
+Формат записи: №, дата проверки, ресурс, URL/эндпоинт, метод доступа, что даёт, ограничения.
+Проверка: ресёрч-сабагенты (agent-0/1/2/3, 2026-12-27) + личная curl-сверка главного агента (2026-12-27).
+Легенда статусов: ✅ лично проверено curl; ⚠️ проверено сабагентом, лично не повторено; ❌ недоступно/мертво.
+
+## A. Системы, станции, фракции
 
 | № | Дата | Ресурс | URL / эндпоинт | Метод доступа | Что даёт | Ограничения |
 |---|---|---|---|---|---|---|
-| 1 | 2026-12-27 | EDSM — звёздные системы | `https://www.edsm.net/api-v1/system?systemName=<имя>`; также `/api-v1/systems`, `/sphere-systems` (радиус ≤100 ly), `/cube-systems` (≤200 ly) | публичный JSON API, ключ не нужен (нужен для приватных данных) | системы, координаты, станции, фракции (allegiance/government/faction/factionState через showInformation) | **Проверено: 200, `{"name":"Sol"}`.** Rate-limit: серия быстрых запросов → 503; заголовок X-Rate-Limit; api-logs-v1 — 360 запросов/час. Веб-страница доков `/en/api-v1` — 403 из curl (бот-защита), API работает. Nightly JSON-дампы на edsm.net |
-| 2 | 2026-12-27 | Spansh | `https://spansh.co.uk/`; `/routes/api` | публичный сайт/API | маршруты, справочники (кандидат на замену eddb.io/SPAX) | **Проверено: 200.** `/routes/api` — 200 по отчёту эксперта; детали эндпоинтов не исследованы |
-| 3 | 2026-12-27 | Официальный журнал игры (Journal Manual) | http://hosting.zaonce.net/community/journal/v18/Journal_Manual_v18.pdf ; доки: https://elite-journal.readthedocs.io/ | PDF/HTML, без ключей | формат Journal*.log (JSON Lines), Status.json, Cargo.json | **Проверено: PDF 200.** Журнал лежит локально: `%USERPROFILE%\Saved Games\Frontier Developments\Elite Dangerous\` |
-| 4 | 2026-12-27 | eddb.io | https://eddb.io/ | — | (ранее: API кораблей/модулей/станций) | **Проверено: 410 Gone — сервис закрыт** (анонс закрытия, апрель 2023, forums.frontier.co.uk). НЕ использовать |
-| 5 | 2026-12-27 | EDDN | https://eddn.edcd.io/ | релей JSON-событий (EDMC/мосты) | market-события, статус станций (динамические данные) | Корень → 200 («EDDN Monitor»); `/schemas/` → 403, `POST /uploads/` → 404 из этого окружения. **Рабочие URL gateway/схем не подтверждены** (GAPS) |
-| 6 | 2026-12-27 | Frontier cAPI (официальный companion API) | api.frontier.co.uk / oauth.frontier.co.uk | OAuth-клиент (ключ Frontier) | данные командира (статус, ранги, кредиты) | **Из этого окружения DNS не резолвится** (curl 000). Факт существования подтверждён (FAQ INARA). Эндпоинты не проверены |
-| 7 | 2026-12-27 | Inara | https://inara.cz/ | веб/API сообщества | детализация BGS, данные командиров | **Проверено: 503 из curl** (бот-защита/недоступно из окружения); детали не исследованы |
-| 8 | 2026-12-27 | SPAX | spax.occam.su / spax-occam.su | — | — | **НЕ СУЩЕСТВУЕТ**: DNS не резолвится (exit 6), GitHub/веб-поиск — 0 результатов. Вероятно, nhầmчение названия (возможно, Spansh, №2) |
+| 1 | 2026-12-27 | EDSM | `https://www.edsm.net/api-v1/system?systemName=<имя>[&showInformation=1]`; также `/api-v1/systems`, `/sphere-systems` (≤100 ly), `/cube-systems` (≤200 ly) | публичный JSON API, ключ не нужен | ✅ системы, координаты, станции; с showInformation=1: allegiance/government/faction/factionState/population/security/**economy/secondEconomy** (типы экономики систем)/reserve — **лично проверено** (Sol: Refinery/Service/Common) | Rate-limit: серия быстрых запросов → 503; api-logs-v1 — 360 запросов/час. Веб-доки и nightly-дампы — 403 из curl (бот-защита; один сабагент получил 403 и на API — поведение нестабильно, соблюдать паузы). Это метаданные, НЕ цены рынков |
+| 2 | 2026-12-27 | Spansh API | доки `https://docs.spansh.co.uk/` (OpenAPI 3.1, v3.9.4); эндпоинты `/api/stations`, `/api/nearest`, `/api/search`, `/api/dump/{id64}`, торговое: `/api/trade/route` (POST), `/trade/loops`, `/trade/enroute`, `/riches/route`; асинхронные jobs `/api/results/{job}` | публичный JSON REST, без ключа | ✅ **цены рынков станций + готовые торговые маршруты** (основной источник экономики); данные агрегируются из EDSM/EDDN | ✅ доки и /api/stations — 200 лично. Rate-limit в спеке не заявлен — не проверен эмпирически (перед массовыми запросами — паузы); свежесть загрузок (лаг) не проверена |
+| 3 | 2026-12-27 | Inara | https://inara.cz/ ; API-доки inara.cz/elite/inara-api/ | JSON API, нужен API-ключ | заявлены рынки и детализация BGS | ❌ 503 из окружения (бот-защита, UA не помог); требуется playwright MCP/браузер пользователя; формат/свежесть не проверены |
+
+## B. Статика: корабли, модули, товары (справочники)
+
+| № | Дата | Ресурс | URL / эндпоинт | Метод доступа | Что даёт | Ограничения |
+|---|---|---|---|---|---|---|
+| 4 | 2026-12-27 | **EDCD/coriolis-data** (модули) | github.com/EDCD/coriolis-data; JSON: `modules/hardpoints/`, `modules/standard/`, `modules/internal/`, `ships/` (48 файлов) | git/raw GitHub | ✅ полная статика модулей: cost, mass, power, damage, range, integrity, rating, class, mount, symbol, edID; слоты кораблей. Экосистема coriolis.io v4.1.27 (данные 2026-12-21) | ⚠️ ветка develop свежее master (push 2026-10-25 лично / develop 2026-12-27 по отчёту); **лицензия NOASSERTION**: данные — собственность Frontier Developments, код MIT — права на перераспределение уточнить |
+| 5 | 2026-12-27 | **EDCD/FDevIDs** (реестры ID) | github.com/EDCD/FDevIDs (ветка **master**); `outfitting.csv`, `shipyard.csv`, `commodity.csv`, `economy.csv`, `engineers.csv` и др. | CSV raw GitHub | ✅ карта «id ↔ symbol ↔ категория ↔ ship ↔ class ↔ rating ↔ entitlement»; колонки outfitting.csv лично проверены (115 КБ, ~1260 строк); push 2026-12-12 | Без характеристик и цен — только справочник соответствий |
+| 6 | 2026-12-27 | EDCommons | github.com/uruskan/EDCommons; `facts/ships.json` (лично: 200, 68.5 КБ, **список из 49 кораблей**: id, journal_symbol, fdev_id, name, manufacturer, pad_size, hull_mass_t, base_armour, base_shield_mj, hardness, speed_ms, boost_ms, pitch/roll… + retail_cost_cr, слоты); также modules (939), commodities, engineers, blueprints | JSON + схема + CSV-зеркала + zstd-бандл | ✅ чистый JSON-датасет со всей структурой кораблей; evidence-поля (игра 4.5.x, наблюдение 2026-12-21) | ❌ **LICENSE отсутствует (404 лично)**; репозиторий создан 2026-12-21, 0 звёзд — юридические условия и зрелость не подтверждены; использовать с осторожностью/после уточнения у автора |
+| 7 | 2026-12-27 | Elite-Dangerous-Almanac/Almanac-Core | github.com/Elite-Dangerous-Almanac/Almanac-Core; `data/equipment/` (weapons, upgrades, modifications, suits, tools) + SOURCES.md | JSONC, курированные датасеты | provenance-подход с пинами SHA-256 и датами acquisition (образец для нашего db-rules); push 2026-12-26 | ⚠️ лицензия NOASSERTION — читать ATTRIBUTIONS.md перед заимствованием; состав не проверялся лично |
+| 8 | 2026-12-27 | EDSY (planer) | edsy.org | SPA; данные в JS-бандлах | Outfitting-планер (сборки, цены модулей/кораблей); last-modified 2026-08-29 | Чистого API/датасета нет; код CC BY-NC 4.0, игровые данные — Frontier |
+| 9 | 2026-12-27 | Elite Dangerous Wiki (Fandom) | **elite-dangerous.fandom.com** (с дефисом; слаг без дефиса мёртв); MediaWiki `api.php` | HTML/wikitext, нужен браузерный UA (голый curl → 403) | ✅ (сабагент) страницы Ships/Outfitting/Commodities: таблицы характеристик и цен — контрольный источник для кросс-валидации | Дата обновления контента не извлекалась; лицензия футера (предположительно CC BY-NC-SA) не подтверждена |
+
+## C. Динамика: события, рынки в реальном времени
+
+| № | Дата | Ресурс | URL / эндпоинт | Метод доступа | Что даёт | Ограничения |
+|---|---|---|---|---|---|---|
+| 10 | 2026-12-27 | **EDDN** (релей сообщений) | корень `https://eddn.edcd.io/` (✅ 200, «gateway running», ~960К сообщений/сутки); схемы: `https://eddn.edcd.io/schemas/commodity/3` (✅ 200 лично), `shipyard/2`, `outfitting/2`, `journal/1`; **gateway загрузки: `https://eddn.edcd.io:4430/upload/`** (порт 4430; путь /upload/ на 443 → 404) | JSON-события от EDMC/мостов; ключ не нужен | market-события (buy/sell цены, спрос/дефицит, stock), shipyard/outfitting-цены станций в реальном времени | **Историю НЕ хранит** (только релей) — нужен свой consumer для накопления; тестовый POST в `commodity/3/test` → 200 (сабагент); хостинг schemas.eddn.freedesktop.org — DNS не резолвится |
+| 11 | 2026-12-27 | Игровой журнал (локально) | `%USERPROFILE%\Saved Games\Frontier Developments\Elite Dangerous\` (Journal*.log JSON Lines, Status.json, Cargo.json); Manual: http://hosting.zaonce.net/community/journal/v18/Journal_Manual_v18.pdf (✅ 200 лично); доки: https://elite-journal.readthedocs.io/ | локальные файлы, без ключей | статус/груз/ранги игрока, события сессии | Только для своей игры; парсинг — отдельная задача |
+| 12 | 2026-12-27 | Frontier cAPI | api.frontier.co.uk / oauth.frontier.co.uk | OAuth-клиент (ключ Frontier) | данные командира | ❌ DNS не резолвится из окружения; эндпоинты/порядок ключа не проверены |
+| 13 | 2026-12-27 | eddb.io | https://eddb.io/ | — | (ранее API кораблей/модулей/станций) | ❌ **410 Gone — сервис закрыт** (апрель 2023). НЕ использовать |
+| 14 | 2026-12-27 | SPAX | spax.occam.su | — | — | ❌ **не существует** (DNS/GitHub/веб — 0 результатов); вероятно, nhầmчение Spansh (№2) |
 
 ## Состав издания Elite Dangerous: Deluxe Edition
 
@@ -25,18 +44,20 @@
   выданный всем бесплатно с 27.10.2020) + **Odyssey**.
   Источники: Epic Games Store («Includes Elite Dangerous: Odyssey», сниппет 2024-02-28,
   прямое подключение 403 bot-защита); Steam app 359320 (описание через Steam API — по отчёту
-  эксперта; **личная повторная проверка API dала `success:false`**, требуется повторная сверка
-  через страницу store.steampowered.com/app/359320 или browser MCP); анонс Horizons-free
-  (forums.frontier.co.uk, 555392).
+  агента-1; **личная проверка API dала `success:false`**, перепроверить через браузер);
+  анонс Horizons-free (forums.frontier.co.uk, 555392).
 - DLC Steam: 1336350 = Elite Dangerous: Odyssey; 1496130 = Odyssey Official Soundtrack.
-- Полный состав за пределами «база + Odyssey» (косметика и пр.) — **не подтверждён** (GAPS ED-1).
+- Полный состав за пределами «база + Odyssey» — не подтверждён (GAPS ED-1).
 
 ## Примечания к методам
 
-- EDSM: батчить запросы, соблюдать паузы (rate-limit 503 при серии); для массовых данных
-  предпочесть nightly-дампы вместо API-обходов.
-- Все curl-пробы 2026-12-27 выполнялись из Git Bash (Windows); для ресурсов с bot-защитой
-  (Epic, EDSM-доки, Inara) использовать playwright MCP или браузер пользователя.
-- Статика игры (корабли/модули/материалы): eddb.io мёртв; кандидаты — community-датасеты
-  (EDCommons github.com/uruskan/EDCommons — не проверялся детально), EDDN-сообщения
-  shipyard/outfitting (после подтверждения gateway), Inara (после проверки доступности).
+- EDSM: батчить запросы, соблюдать паузы (rate-limit 503); для массовых данных — nightly-дампы
+  (но 403 из curl — нужен браузер/playwright).
+- Ресурсы с bot-защитой (Epic, EDSM-доки/дампы, Inara, wiki.gg 401, Fandom без UA) —
+  использовать playwright MCP или браузер пользователя; Fandom — только с браузерным UA
+  и слаг **с дефисом** (elite-dangerous.fandom.com).
+- Статика: основной候选 — coriolis-data (модули, ⚠️ IP Frontier) + FDevIDs (реестры, ✅);
+  корабли — EDCommons (✅ структура, ❌ лицензия) с кросс-валидацией по Fandom.
+- Экономика: Spansh API (цены+маршруты, ✅) + EDDN (реалтайм-фид, ✅; историю копить самим);
+  EDSM — метаданные систем/фракций.
+- Базовые (статические) цены товаров: источник не найден (dat-файлы игры не извлечены) — GAPS ED-7.

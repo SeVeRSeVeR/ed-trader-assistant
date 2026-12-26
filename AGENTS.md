@@ -53,6 +53,8 @@ fail-fast; time-зависимые данные — снимками `knowledge/
 
 ## Журнал решений
 
+- 2026-12-27: найдены и проверены базы данных по кораблям, модулям и экономике (3 параллельных сабагента agent-1/2/3 + личная curl-сверка): статику закрывают EDCD/coriolis-data + FDevIDs (лично проверены) и EDCommons (49 кораблей, но без LICENSE); экономику — Spansh API (цены+маршруты) и EDDN (реалтайм-фид, gateway :4430 подтверждён); EDSM — метаданные систем/фракций. Реестр обновлён до 14 записей (`docs/sources.md`); пробелы ED-6…ED-10 — в `knowledge/GAPS.md`. eddb.io мёртв, SPAX не существует.
+
 - 2026-12-27: создан каркас проекта (git init, commit e4cff0a): `knowledge/GAPS.md`, `docs/sources.md`, `tools/README.md`, `.gitignore`.
 - 2026-12-27: ресёрч источников данных ED выполнен (сабагент agent-0, basalt/qwen4) + личная curl-сверка главного агента: EDSM работает (основной), eddb.io мёртв (410), SPAX не существует, Journal Manual PDF 200, Spansh 200. Реестр — `docs/sources.md`; пробелы ED-1/ED-3…ED-6 — в `knowledge/GAPS.md`. Состав Deluxe: база (с Horizons) + Odyssey (частично подтверждено).
 
