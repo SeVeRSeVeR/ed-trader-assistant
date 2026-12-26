@@ -323,3 +323,57 @@
 2026-12-26T22:01:33Z [INFO] [system_coords] ok: 1/1 систем -> data\economy\system_coords.json
 2026-12-26T22:15:15Z [INFO] [ed_commons_ships] start: download https://raw.githubusercontent.com/uruskan/EDCommons/main/facts/ships.json
 2026-12-26T22:15:16Z [INFO] [ed_commons_ships] ok: 49 кораблей -> data\ed_commons\ships.json
+2026-12-26T23:13:28Z [INFO] [spansh_economy] start: 1 систем, снимок 2026-12-26
+2026-12-26T23:13:32Z [INFO] [spansh_economy] Sol: станции=10 commodities=685 данные от 2026-12-26T23:12:54Z -> data\economy\snapshots\2026-12-26\sol_10477373803.json
+2026-12-26T23:13:32Z [INFO] [spansh_economy] ok: 1/1 систем, данные от 2026-12-26T23:12:54Z
+2026-12-26T23:13:54Z [INFO] [ed_db] start (skip_fetch=True)
+2026-12-26T23:13:54Z [WARN] [ed_db] модули: 61 дублей symbol (разные class/rating при одном symbol; естественный ключ — category+grp+id)
+2026-12-26T23:13:54Z [INFO] [ed_db] ships: 49 строк
+2026-12-26T23:13:54Z [INFO] [ed_db] modules: 1019 строк
+2026-12-26T23:13:54Z [INFO] [ed_db] ship_slots: 1388 строк
+2026-12-26T23:13:54Z [INFO] [ed_db] fdev_outfitting: 1260 строк
+2026-12-26T23:13:54Z [INFO] [ed_db] fdev_shipyard: 50 строк
+2026-12-26T23:13:54Z [INFO] [ed_db] fdev_commodity: 270 строк
+2026-12-26T23:13:54Z [INFO] [ed_db] fdev_economy: 17 строк
+2026-12-26T23:13:54Z [INFO] [ed_db] econ_systems: 1 строк
+2026-12-26T23:13:54Z [INFO] [ed_db] econ_factions: 6 строк
+2026-12-26T23:13:54Z [INFO] [ed_db] econ_markets: 10 строк
+2026-12-26T23:13:54Z [INFO] [ed_db] econ_commodities: 685 строк
+2026-12-26T23:13:54Z [ERROR] [ed_db] FAILED: acceptance провален:
+  - экономика Sol: 685 строк commodities, порог >= 900
+2026-12-26T23:13:55Z [INFO] [run_all] === ships ===
+2026-12-26T23:13:55Z [INFO] [ed_commons_ships] start: download https://raw.githubusercontent.com/uruskan/EDCommons/main/facts/ships.json
+2026-12-26T23:13:56Z [INFO] [ed_commons_ships] ok: 49 кораблей -> data\ed_commons\ships.json
+2026-12-26T23:13:56Z [INFO] [run_all] === modules ===
+2026-12-26T23:13:56Z [INFO] [coriolis_modules] start: download zip https://github.com/EDCD/coriolis-data/archive/refs/heads/develop.zip
+2026-12-26T23:13:58Z [INFO] [coriolis_modules] zip downloaded: 0.2 MiB
+2026-12-26T23:13:58Z [INFO] [coriolis_modules] ok: modules=96 ships=51 -> data\coriolis
+2026-12-26T23:13:58Z [INFO] [fdevids_csv] start: download CSV from https://raw.githubusercontent.com/EDCD/FDevIDs/master/
+2026-12-26T23:13:59Z [INFO] [fdevids_csv] outfitting.csv: 1260 строк
+2026-12-26T23:13:59Z [INFO] [fdevids_csv] shipyard.csv: 50 строк
+2026-12-26T23:14:00Z [INFO] [fdevids_csv] commodity.csv: 270 строк
+2026-12-26T23:14:00Z [INFO] [fdevids_csv] economy.csv: 17 строк
+2026-12-26T23:14:00Z [INFO] [fdevids_csv] ok: 4 файлов, 1597 строк
+2026-12-26T23:14:00Z [INFO] [run_all] === economy ===
+2026-12-26T23:14:00Z [INFO] [spansh_economy] start: 1 систем, снимок 2026-12-26
+2026-12-26T23:14:02Z [INFO] [spansh_economy] Sol: станции=10 commodities=685 данные от 2026-12-26T23:12:54Z -> data\economy\snapshots\2026-12-26\sol_10477373803.json
+2026-12-26T23:14:02Z [INFO] [spansh_economy] ok: 1/1 систем, данные от 2026-12-26T23:12:54Z
+2026-12-26T23:14:02Z [INFO] [run_all] итог sync: ships=0 modules=0 economy=0 -> rc=0
+2026-12-26T23:14:02Z [INFO] [run_all] === пересборка ed.db ===
+2026-12-26T23:14:02Z [INFO] [ed_db] start (skip_fetch=True)
+2026-12-26T23:14:02Z [WARN] [ed_db] модули: 61 дублей symbol (разные class/rating при одном symbol; естественный ключ — category+grp+id)
+2026-12-26T23:14:03Z [INFO] [ed_db] ships: 49 строк
+2026-12-26T23:14:03Z [INFO] [ed_db] modules: 1019 строк
+2026-12-26T23:14:03Z [INFO] [ed_db] ship_slots: 1388 строк
+2026-12-26T23:14:03Z [INFO] [ed_db] fdev_outfitting: 1260 строк
+2026-12-26T23:14:03Z [INFO] [ed_db] fdev_shipyard: 50 строк
+2026-12-26T23:14:03Z [INFO] [ed_db] fdev_commodity: 270 строк
+2026-12-26T23:14:03Z [INFO] [ed_db] fdev_economy: 17 строк
+2026-12-26T23:14:03Z [INFO] [ed_db] econ_systems: 1 строк
+2026-12-26T23:14:03Z [INFO] [ed_db] econ_factions: 6 строк
+2026-12-26T23:14:03Z [INFO] [ed_db] econ_markets: 10 строк
+2026-12-26T23:14:03Z [INFO] [ed_db] econ_commodities: 685 строк
+2026-12-26T23:14:03Z [ERROR] [run_all] ed_db FAILED: acceptance провален:
+  - экономика Sol: 685 строк commodities, порог >= 900
+2026-12-26T23:14:45Z [INFO] [ed_commons_ships] start: download https://raw.githubusercontent.com/uruskan/EDCommons/main/facts/ships.json
+2026-12-26T23:14:45Z [INFO] [ed_commons_ships] ok: 49 кораблей -> data\ed_commons\ships.json
