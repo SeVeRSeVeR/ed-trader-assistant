@@ -1,0 +1,194 @@
+"""app/tray.py — системный трей приложения-помощника (QSystemTrayIcon).
+
+Иконка генерируется программно (QPixmap + QPainter) — внешних файлов нет.
+Меню (app-spec §7): статусы sync-модулей (модуль | ok/partial/error |
+«N ч назад»), «Синхронизировать…» (диалог выбора модулей), «Поиск контрактов»
+(показать окно), «Открыть гайд» (guide/beginner-guide.html через
+QDesktopServices; если файла нет — пункт disabled), «Выход».
+
+Balloon-уведомления (S4, FEATURE_SPEC): по завершении sync (sync_finished)
+и при нахождении контракта выше порога notify_threshold_cr_per_h.
+
+Трей может быть недоступен (QSystemTrayIcon.isSystemTrayAvailable() == False —
+политика/RDP, 06a риск-5): решение о window-only режиме принимает main.py
+(запись в logs/app.log); TrayController создаётся только при доступном трее.
+"""
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timezone
+
+from PySide6.QtCore import QUrl, Slot
+from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtWidgets import QMenu, QApplication, QSystemTrayIcon
+
+from app.window import MODULE_LABELS, SyncDialog, _parse_iso, fmt_hours
+
+log = logging.getLogger("app.tray")
+
+GUIDE_RELPATH = "guide/beginner-guide.html"
+TRAY_TOOLTIP = "Помощник торговца — Elite Dangerous"
+
+
+def make_tray_icon() -> QIcon:
+    """Иконка 64×64, рисуется в runtime (внешних файлов нет): тёмно-синий
+    фон, золотая окантовка и стилизованная «монета» — намёк на торговлю."""
+    pm = QPixmap(64, 64)
+    pm.fill(QColor(0, 0, 0, 0))
+    painter = QPainter(pm)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    # Фон — круг тёмно-синий с золотой окантовкой.
+    painter.setBrush(QColor("#0e2a47"))
+    painter.setPen(QPen(QColor("#d4a017"), 4))
+    painter.drawEllipse(4, 4, 56, 56)
+    # Внутренний символ — «кредит» (кольцо + точка).
+    painter.setBrush(QColor(0, 0, 0, 0))
+    painter.setPen(QPen(QColor("#d4a017"), 5))
+    painter.drawEllipse(18, 18, 28, 28)
+    painter.setBrush(QColor("#d4a017"))
+    painter.setPen(QPen(QColor(), 0))
+    painter.drawEllipse(29, 29, 6, 6)
+    painter.end()
+    return QIcon(pm)
+
+
+def _status_age_text(last_sync: str | None) -> str:
+    dt = _parse_iso(last_sync)
+    if dt is None:
+        return "никогда"
+    age_h = max(0.0, (datetime.now(timezone.utc) - dt).total_seconds() / 3600.0)
+    return fmt_hours(age_h)
+
+
+class TrayController:
+    """Контроллер трея. Связывает bridge (sync_finished) и окно
+    (new_offers_found) с balloon-уведомлениями; меню перестраивается
+    при каждом открытии (статусы sync меняются)."""
+
+    def __init__(self, app: QApplication, window, bridge, settings) -> None:
+        self._app = app
+        self._window = window
+        self._bridge = bridge
+        self._settings = settings
+        self._sync_running = False
+
+        self.icon = make_tray_icon()
+        self.tray = QSystemTrayIcon(self.icon, app)
+        self.tray.setToolTip(TRAY_TOOLTIP)
+        self.menu = QMenu()
+        self._rebuild_menu()
+        self.menu.aboutToShow.connect(self._rebuild_menu)
+        self.tray.setContextMenu(self.menu)
+
+        if bridge is not None:
+            bridge.sync_started.connect(self._on_sync_started)
+            bridge.sync_finished.connect(self._on_sync_finished)
+        window.new_offers_found.connect(self._on_new_offers)
+        self.tray.show()
+        log.info("Трей создан (иконка сгенерирована в runtime)")
+
+    # ----------------------------------------------------------------- menu
+
+    def _rebuild_menu(self):
+        """Меню строится заново при каждом открытии: статусы sync актуальны."""
+        self.menu.clear()
+        from app import sync_service
+        state = sync_service.get_status()
+
+        header = self.menu.addAction("Синхронизация данных")
+        header.setEnabled(False)
+        status_order = ("ed_commons_ships", "coriolis_modules", "fdevids_csv",
+                        "spansh_economy", "system_coords", "ed_db")
+        for key in status_order:
+            entry = state.get(key) or {}
+            status = entry.get("status", "нет данных")
+            text = "%s: %s (%s)" % (
+                MODULE_LABELS.get(key, key), status,
+                _status_age_text(entry.get("last_sync")))
+            action = self.menu.addAction(text)
+            action.setEnabled(False)
+        self.menu.addSeparator()
+
+        sync_action = self.menu.addAction("Синхронизировать…")
+        sync_action.setEnabled(not self._sync_running)
+        sync_action.triggered.connect(self._open_sync_dialog)
+
+        search_action = self.menu.addAction("Поиск контрактов")
+        search_action.triggered.connect(self._show_window)
+
+        guide_action = self.menu.addAction("Открыть гайд")
+        from app.data_layer import ROOT
+        guide_path = ROOT / GUIDE_RELPATH
+        if guide_path.exists():
+            guide_action.triggered.connect(
+                lambda _=False: QDesktopServices.openUrl(
+                    QUrl.fromLocalFile(str(guide_path))))
+        else:
+            guide_action.setEnabled(False)
+            guide_action.setText("Открыть гайд (файл не найден)")
+        self.menu.addSeparator()
+
+        quit_action = self.menu.addAction("Выход")
+        quit_action.triggered.connect(self._quit)
+
+    def _open_sync_dialog(self):
+        dlg = SyncDialog(self._window)
+        if dlg.exec() == dlg.DialogCode.Accepted:
+            modules = dlg.selected()
+            if not modules:
+                return
+            self._sync_running = True
+            for module in modules:
+                if self._bridge is not None and hasattr(self._bridge, "sync"):
+                    self._bridge.sync(module)
+                else:
+                    self._window.sync_requested.emit(module)
+
+    def _show_window(self):
+        self._window.show()
+        self._window.raise_()
+        self._window.activateWindow()
+
+    def _quit(self):
+        log.info("Выход из трея")
+        self.tray.hide()
+        self._app.quit()
+
+    # ------------------------------------------------------------- balloons
+
+    @Slot(str)
+    def _on_sync_started(self, module: str):
+        self._sync_running = True
+        self.tray.showMessage(
+            "Синхронизация", "Запущена синхронизация: %s"
+            % MODULE_LABELS.get(module, module),
+            QSystemTrayIcon.MessageIcon.Information, 3000)
+
+    @Slot(object)
+    def _on_sync_finished(self, result):
+        self._sync_running = False
+        label = MODULE_LABELS.get(result.module, result.module)
+        self.tray.showMessage(
+            "Синхронизация завершена",
+            "Модуль «%s»: статус %s (%.0f с)" % (label, result.status,
+                                                 result.duration_s),
+            QSystemTrayIcon.MessageIcon.Information
+            if result.status == "ok" else QSystemTrayIcon.MessageIcon.Warning,
+            5000)
+
+    @Slot(list)
+    def _on_new_offers(self, offers: list):
+        """S4: balloon, если найден контракт выше порога пользователя."""
+        threshold = getattr(self._settings, "notify_threshold_cr_per_h", None)
+        if not threshold or not offers:
+            return
+        best = max(offers, key=lambda o: o.cr_per_h)
+        if best.cr_per_h > threshold:
+            self.tray.showMessage(
+                "Найден выгодный контракт",
+                "%s: %s — %s CR/час (порог %s)" % (
+                    best.commodity_name,
+                    "%s → %s" % (best.buy_station_name, best.sell_station_name),
+                    "{:,.0f}".format(best.cr_per_h).replace(",", " "),
+                    "{:,.0f}".format(threshold).replace(",", " ")),
+                QSystemTrayIcon.MessageIcon.Information, 8000)

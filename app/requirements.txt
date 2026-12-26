@@ -1,0 +1,7 @@
+# app/requirements.txt — внешние зависимости приложения-помощника (фиксация версий).
+# GUI (docs/app-spec.md §2): PySide6 — QSystemTrayIcon (трей) + QMainWindow (окно);
+# pystray НЕ требуется. Окружение проверено: Python 3.14.3, PySide6 6.12.1.
+# Модули данных/sync (data_layer, trade_engine, sync_service, settings, cli,
+# tools/sync) — только stdlib Python (sqlite3, urllib, json, subprocess):
+# в фиксацию не включаются.
+PySide6==6.12.1
