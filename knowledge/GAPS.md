@@ -37,7 +37,12 @@
   (а) цена Python Mk II — вики 59 255 259 CR (agent-C) vs EDCommons/БД 67 527 359 CR — не решено;
   (б) дата Operations — 30.06.2026 (agent-B/C) vs 01.07.2026 (agent-A) — вероятно ARX EA vs полный релиз, не решено;
   (в) «saga-миссии» — подтверждены agent-B, не найдены agent-C — требует проверки;
-  (г) Fleet Carrier — пады 16 (agent-B) vs 20 жёстких точек и 5 млрд CR (agent-C) — разные метрики/конфликт источников, не решено.
+  (г) Fleet Carrier — пады 16 (agent-B) vs 20 жёстких точек и 5 млрд CR (agent-C) — разные метрики/конфликт источников, не решено;
+  (д) suit-типы Odyssey — 3 типа (agent-A) vs 4 модели (agent-B/C);
+  (е) типы SRV — «SCorpion» (agent-C) vs тройка Horizons (agent-A);
+  (ж) категории рангов — «Soldier» (agent-A) vs «Mercenary+CQC» (agent-C);
+  (з) AX-контент после Второй войны Thargoid — «остаётся» (agent-B) vs «не подтверждено» (agent-A/C).
+  (д–ж зарегистрированы при сводке в knowledge/game_mechanics.md, agent-13, 2026-12-27.)
 - ED-11 Галактическая проверка торговых методов/цифр гайдов невозможна по одному Sol —
   нужны снимки нескольких Refinery/Extraction-систем (Spansh API; помнить ED-8 про rate-limit).
 - Заметка: ricardosgaming.com «Trading Guide 2026» проверен и **отклонён** как источник
