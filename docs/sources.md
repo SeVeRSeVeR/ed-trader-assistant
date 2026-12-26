@@ -75,13 +75,26 @@
 | 29 | 2026-12-27 | Frontier Forums: тик цен и BGS | threads 480409 (Ian Doncaster, 2019), 400292 (Jane Turner/FDev, 2018) | веб (forums.frontier.co.uk) | ~10-мин микро-тики supply/demand; суточный BGS-тик; риск деградации после патчей | источники 2018–2019 — [не проверено на 4.5.0.2] |
 | 30 | 2026-12-27 | EDDN Monitor — живая статистика потока | https://eddn.edcd.io/ | curl | ~1.05М сообщений/сутки, ~1955/мин; отправители EDMC/EDDiscovery | только текущий срез, без истории |
 
+## F. Майнинг-гайды и торговые инструменты (ночная сессия 2026-12-27, night-02a/05a)
+
+| № | Дата | Ресурс | URL / эндпоинт | Метод доступа | Что даёт | Ограничения |
+|---|---|---|---|---|---|---|
+| 31 | 2026-12-27 | Steam-гайд «Rhino Planetary Mining» (Dunn) | steamcommunity.com/workshop/workshoppublishedfiledetails.php?appid=359320&publishedfileid=3801926135 | веб | surface-майнинг: Rhino SRV, Mining Rig (12/6, chunks 12 после хотфик 4.4.1.1), PML, replenishment hotspot'ов | обн. 15.12.2026; гайд сообщества |
+| 32 | 2026-12-27 | Атласurface-депозитов | edrhinomining.pages.dev | веб | 1 355 deposits / 11 систем (координаты, типы) | фан-атлас; проверять свежесть |
+| 33 | 2026-12-27 | newp.io/mining | newp.io/mining | веб | правила майнинга (окт. 2026) | гайд сообщества |
+| 34 | 2026-12-27 | Inara Trade Routes (страницы) | inara.cz/elite/market-traderoutes/ | **FetchURL** (curl — 503) | формат выдачи маршрутов: возраст цен, profit/trip, % маржи, pad-фильтры, дисклеймер | market-commodities — пустое тело (не проверено); API-формат — CLIENT C-2 |
+| 35 | 2026-12-27 | edmining.com | edmining.com | веб | — | ❌ ОТКЛОНЁН (устарел, night-02a) |
+
 ## Примечания к методам
 
 - EDSM: батчить запросы, соблюдать паузы (rate-limit 503); для массовых данных — nightly-дампы
   (но 403 из curl — нужен браузер/playwright).
 - Ресурсы с bot-защитой (Epic, EDSM-доки/дампы, Inara, wiki.gg 401, Fandom без UA) —
   использовать playwright MCP или браузер пользователя; Fandom — только с браузерным UA
-  и слаг **с дефисом** (elite-dangerous.fandom.com).
+  и слаг **с дефисом** (elite-dangerous.fandom.com). MediaWiki API Fandom работает через
+  `/api.php` **БЕЗ `/w/`** (путь с `/w/` отдаёт 200 с пустым телом) — night-02a, 2026-12-27.
+  Inara: страницы (market-traderoutes и т.п.) читаются через **FetchURL** — блокировка
+  только на curl/egress (night-05a, 2026-12-27).
 - Статика: основной候选 — coriolis-data (модули, ⚠️ IP Frontier) + FDevIDs (реестры, ✅);
   корабли — EDCommons (✅ структура, ❌ лицензия) с кросс-валидацией по Fandom.
 - Экономика: Spansh API (цены+маршруты, ✅) + EDDN (реалтайм-фид, ✅; историю копить самим);

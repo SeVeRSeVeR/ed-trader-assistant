@@ -17,9 +17,13 @@
 - ED-4 Frontier cAPI: DNS-недоступен из окружения; эндпоинты и порядок получения
   OAuth-ключа не проверены. (Уточнение night-01c: api.frontier.co.uk теперь резолвится,
   но curl → 000 — статус недоступности сохраняется; CLIENT C-3.)
-- ED-5 Inara: 503 из окружения — доступность, формат API и свежесть не исследованы
-  (нужен playwright/браузер). Косвенно (night-03): коммодити Inara — near-real-time из EDDN;
-  API-лимит 2 запрос/мин (2022, [не проверено]).
+- ED-5 (частично закрыт 2026-12-27, night-05a) Inara: curl из окружения — 503 (bot-защита
+  на egress), НО страницы inara.cz отдаются через FetchURL — лично прочитана полная выдача
+  inara.cz/elite/market-traderoutes/ (2026-12-27): формат карточек маршрутов (возраст цен
+  «Updated X hours ago», profit per unit/trip/hour, % маржи, pad, «Max. price age: 3 days»,
+  дисклеймер). market-commodities вернул пустое тело — не проверено. Косвенно (night-03):
+  коммодити Inara — near-real-time из EDDN; API-лимит 2 запрос/мин (2022, [не проверено]).
+  Остаток: формат API/свежесть через браузер — уточнить при необходимости (CLIENT C-2).
 - ED-6 (частично закрыт 2026-12-27) Источники статики найдены и проверены: модули —
   EDCD/coriolis-data + FDevIDs; корабли — EDCommons (49 кораблей лично проверен);
   контрольный источник — Fandom-вики. Остаток: (а) EDCommons без LICENSE (404 лично) —
@@ -65,8 +69,56 @@
   (в) точный порядок отзыва District Permit и стартовые кредиты — не проверено;
   (г) лимит участников Private Group; патч введения «Report Crimes Against Me» — не проверено;
   (д) прямая проверка GalNet/форума Frontier из окружения невозможна (bot-защита) — цитаты приняты по вики, нужна браузерная сверка.
-- ED-14 Майнинг/ресурсы (аудит agent-18, `_expert_reports/mining-audit.md`): нет ни одного специализированного источника по майнингу в sources.md (fandom Miner — wiki-lag); буры/гидравлические буры не найдены нигде (возможно, в ED не существуют — нужен источник); типы ресурсных точек/колец (Resistant/Deep Core) не описаны; детали Rhino SRV + Mining Rig из mechanics-B не сведены в knowledge (12 rig-ов, 6 одновременно); Synthesis-расхождение B/C — РАЗРЕШЕНО night-04a 2026-12-27 (Synthesis = крафт боеприпасов/расходников из материалов; «обмен» — отдельная функция Material Traders; B прав, C смешал); Pulse Wave Analyser и Mining Rig отсутствуют в реестрах БД; параметры mining-модулей не сведены в сравнительную таблицу. ДОПОЛНИТЕЛЬНО (night-04b 2026-12-27): инженерия mining-модулей (Mining Laser, Abrasion Blaster) вики НЕ подтверждает (PWA `engineering=No`; у Mining Laser/Abrasion секции Engineering нет) — [не проверено]; CR/ч майнинга по данным проекта не посчитан (добытые commodities отсутствуют в снимке Sol — нужны Extraction/Mineral-системы, см. ED-11). Статус ресёрча night-02a — в `_expert_reports/night-02a-mining-tierlist.md` (когда будет готов).
-- ED-15 Корабли/тир-лист (аудит agent-20, `_expert_reports/ships-tierlist-audit.md`): тир-лист по направлениям НЕ зафиксирован нигде (есть только вики-рекомендации в mechanics-C: Miner/Explorer/Trader, без Combat); join-рассинхрон ship_slots.ship (fdev-символы vs ships.id — совпадений 21/49); coriolis-поля heatCapacity/fighterHangars/pipSpeed/minthrust не загружены в БД; покоробельных описаний в knowledge/ нет; rank-lock и fighter-слоты не моделируются.
+- ED-14 (частично закрыт 2026-12-27, night-02a) Майнинг/ресурсы — отчёт
+  `_expert_reports/night-02a-mining-tierlist.md` (46.8 КБ, источники+даты):
+  ЗАКРЫТО: (14.1) найдено 11 специализированных источников по майнингу (Steam 3801926135
+  «Rhino Planetary Mining» Dunn обн. 15.12.2026; edrhinomining.pages.dev — атлас
+  1 355 deposits/11 систем; newp.io/mining окт. 2026; вики Miner/Mining Rig/Rhino;
+  офиц. патчи 4.4.1.0/4.4.1.1; edmining.com ❌ отклонён — устарел); (14.2) буры/
+  гидравлические буры в ED НЕ СУЩЕСТВУЮТ (0 результатов вики-поиска и веб-поиска; SSDM
+  «drill on the end of a missile» — метафора); (14.3) типы точек закрыты — космос:
+  belts/rings/RES, качество Pristine→Depleted (5 ступеней), состав Rocky/Metal Rich/
+  Metallic/Icy × депозиты core/surface/sub-surface (матрица 34 commodities на вики),
+  RES-бонус 25–100% в 20 км; поверхность — PML (DSS с орбиты), 5 типов тел, Amount
+  High→Depleted, Density → эффективность rig'ов; «Resistant» НЕ найдено нигде
+  (вероятно, путаница); Deep Core подтверждён; (14.4) Rhino SRV: Vodel, 3 места, 45 м/с,
+  груз 72 т, 60 387 CR, ARX EA 02.09.2026 → кредиты 03.12.2026 (офиц. патч 4.4.1.0),
+  развёртывается из Large PVH — 13 кораблей (офиц. список); Mining Rig: 12 на Rhino,
+  6 одновременно (подтверждено mechanics-B), хранилище 12 chunks (хотфик 4.4.1.1 от
+  03.09.2026 поднял с 9); пополнение rig'а: Synthesis 3 Iron + 2 Nickel + 1 Mechanical
+  Equipment; (14.5) Pulse Wave Analyser ПРИСУТСТВУЕТ в ed.db (Hpt_MRAScanner_Size0_
+  Class1–5; сверка с вики: цены ±5 CR, mass/power совпадают) — утверждение аудита
+  agent-18 «отсутствует» было неверно (иск по %pulse%analyser% пропустил); Mining Rig/Rhino
+  в реестрах отсутствуют ОЖИДАЕМО (vehicles вне покрытия coriolis/FDevIDs).
+  ОСТАТОК: [не проверено] — инженерия mining-модулей вики не подтверждает (night-04b);
+  CR/ч майнинга не посчитан (нет данных вне Sol — ED-11); name NULL у PWA Class1–4
+  (дефект сборки — см. ED-18(в)); параметры mining-модулей не сведены в сравнительную
+  таблицу (кандидат в knowledge при интеграции 01).
+- ED-15 (частично закрыт 2026-12-27, night-02a) Корабли/тир-лист:
+  ЗАКРЫТО: (15.2) rank-lock — 7 кораблей с ранговыми ограничениями (Federal Navy:
+  Dropship 3.Midshipman, Assault Ship 5.CPO, Gunship 7.Ensign, Corvette 12.Rear Admiral;
+  Imperial: Courier 3.Master, Clipper 7.Baron, Cutter 12.Duke — вики Navy-страницы;
+  в FDevIDs RANK-энтайтлментов нет); (15.3) fighter-слоты — «Fighter Hangar» переименован
+  в **Vessel Hangar** (SLF+SLV); совместим 14 кораблей (вики-таблица 13 + Anaconda Mk II),
+  ровно совпадает с coriolis fighterHangars=true; FDL/Mamba/Krait Phantom — No.
+  ЧАСТИЧНО: (15.1) тир-листы — входы собраны (вики-рекомендации Miner/Explorer/Trader;
+  Steam-гайды; ricardosgaming ⚠️), сам тир-лист НЕ собран — решение главного агента:
+  сборка в задаче 08 (гайд) на данных ed.db + этих входах; (15.4) join-рассинхрон
+  ship_slots.ship — диагностика точная: 21 ключ совпадает с ships.id напрямую + 28 =
+  lower(fdev-символ); джойн через ships.fdev_id = fdev_shipyard.id покрывает 47/49;
+  off-by-one у Explorer_NX и Corsair (EDCommons/coriolis edID = FDevIDs id + 1); план
+  сверки: колонка slots_key/маппинг в build_db.py + джойн по name, не по числовому id.
+- ED-18 (открыт, night-02a 2026-12-27) Попутные расхождения (сверка wiki↔БД↔гайды,
+  отчёт `_expert_reports/night-02a-mining-tierlist.md` §«Побочные находки»):
+  (а) replenishment surface-hotspot'ов: «~2 недели» (вики Miner/Reddit 19.09.2026) vs
+  «таймер неизвестен, 169+ ч» (Dunn, 15.12.2026) — [спорно];
+  (б) цены Federal Gunship (вики +155 913 CR выше БД) и Kestrel Mk II (вики −1.75 млн CR
+  ниже БД) — сверка wiki Navy ↔ ed.db 9/11 совпало, 2 расхождения — [спорно];
+  (в) PWA integrity E: вики 32 vs БД 24; category: modules=hardpoint vs fdev_outfitting=
+  utility; name NULL у Class1–4 — дефект сборки build_db (заполнять из FDevIDs);
+  (г) off-by-one fdev id Explorer_NX/Corsair (см. ED-15(15.4));
+  (д) Rhino cargo: 72 т общий vs «24-ton cargo capacity» для refined ore (вики Miner) —
+  вероятно, разные сущности (SRV-трюм vs рафинированная руда в rig-контейнере) — уточнить.
 - ED-16 Скафандры/оружие персонажа (аудит agent-19, `_expert_reports/suits-weapons-audit.md`): ED-12(д) не снят (3 vs 4 suit-модели; имена расходятся: Trigger у A — вероятно ошибка); характеристик скафандров и моделей handheld-оружия нет нигде (цены ~50–175 тыс. CR только в mechanics-C); on-foot-контента в БД/датасетах нет; Almanac-Core data/equipment/ (suits/weapons/tools) не извлечён локально (лицензия NOASSERTION — читать ATTRIBUTIONS.md); даты правок wiki Suits/Handheld_Weapon/Pioneer Supplies не извлекались.
 - ED-11 Галактическая проверка торговых методов/цифр гайдов невозможна по одному Sol —
   нужны снимки нескольких Refinery/Extraction-систем (Spansh API; помнить ED-8 про rate-limit).
