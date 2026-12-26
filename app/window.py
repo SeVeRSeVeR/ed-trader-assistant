@@ -18,7 +18,7 @@ from __future__ import annotations
 import logging
 from datetime import datetime, timezone
 
-from PySide6.QtCore import QRunnable, Qt, QTimer, Signal, Slot
+from PySide6.QtCore import QObject, QRunnable, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFormLayout, QGridLayout,
@@ -111,7 +111,7 @@ def _age_of(data_date: str | None) -> tuple[str, float | None]:
     return "stale", age_h
 
 
-class SearchWorker(QRunnable):
+class SearchWorker(QObject, QRunnable):
     """Поиск контрактов в пуле потоков (UI не блокируется).
 
     pad_filter — доп. фильтр «класс палы станции» (M3): строка 'S'/'M'/'L'
@@ -202,10 +202,10 @@ class MainWindow(QMainWindow):
 
         tabs = QTabWidget(self)
         self.setCentralWidget(tabs)
+        self.tabs = tabs
         self._build_search_tab()
         self._build_sync_tab()
         self._build_settings_tab()
-        self.tabs = tabs
 
         if bridge is not None:
             bridge.sync_finished.connect(self._on_sync_finished)
@@ -243,7 +243,7 @@ class MainWindow(QMainWindow):
         self.age_edit.setSuffix(" ч")
         self.age_check = QCheckBox("не фильтровать по возрасту")
         self.min_profit_edit = QSpinBox()
-        self.min_profit_edit.setRange(0, 10_000_000_000)
+        self.min_profit_edit.setRange(0, 2_000_000_000)
         self.min_profit_edit.setSingleStep(10_000)
         self.min_margin_edit = QDoubleSpinBox()
         self.min_margin_edit.setRange(0.0, 1000.0)
@@ -338,6 +338,7 @@ class MainWindow(QMainWindow):
         root.addWidget(self.disclaimer)
         self._update_disclaimer()
         self.search_tab = page
+        self.tabs.addTab(page, "Поиск контрактов")
 
     def _update_disclaimer(self):
         """Дисклеймер M5: данные от <data_date>; цены могут отличаться;
@@ -608,6 +609,7 @@ class MainWindow(QMainWindow):
         root.addLayout(btns)
         self._refresh_sync_tab()
         self.sync_tab = page
+        self.tabs.addTab(page, "Синхронизация")
 
     def _start_sync(self, module: str):
         log.info("Запрошена синхронизация: %s", module)
@@ -660,6 +662,7 @@ class MainWindow(QMainWindow):
             rows.append((label, status,
                          fmt_hours(age_h) if last else "никогда",
                          "; ".join(detail_parts)))
+        self._update_disclaimer()
         self.sync_table.setRowCount(len(rows))
         status_colors = {"ok": "#1b7e2a", "partial": "#b07d00",
                          "error": "#b00020"}
@@ -678,7 +681,7 @@ class MainWindow(QMainWindow):
             self.economy_age_label.setText(
                 "Возраст данных экономики: нет данных (выполните синхронизацию "
                 "экономики).")
-            self.economy_age_label.setForeground(QColor("#b00020"))
+            self.economy_age_label.setStyleSheet("color: #b00020;")
         else:
             if age_h < 6.0:
                 color, note = "#1b7e2a", "свежие"
@@ -688,7 +691,7 @@ class MainWindow(QMainWindow):
                 color, note = "#b00020", "устарело (>24 ч)"
             self.economy_age_label.setText(
                 "Возраст данных экономики: %s — %s." % (fmt_hours(age_h), note))
-            self.economy_age_label.setForeground(QColor(color))
+            self.economy_age_label.setStyleSheet("color: %s;" % color)
         self._update_bg_status()
 
     def _update_bg_status(self):
@@ -735,7 +738,7 @@ class MainWindow(QMainWindow):
         self.set_t_dock.setSingleStep(0.5)
         self.set_t_dock.setSuffix(" мин")
         self.set_min_profit = QSpinBox()
-        self.set_min_profit.setRange(0, 10_000_000_000)
+        self.set_min_profit.setRange(0, 2_000_000_000)
         self.set_min_profit.setSingleStep(10_000)
         self.set_notify = QLineEdit()
         self.set_notify.setPlaceholderText("пусто = уведомления выключены")
@@ -758,6 +761,7 @@ class MainWindow(QMainWindow):
         note.setWordWrap(True)
         form.addRow(note)
         self.settings_tab = page
+        self.tabs.addTab(page, "Настройки")
 
     def _load_settings_tab(self):
         s = self._settings

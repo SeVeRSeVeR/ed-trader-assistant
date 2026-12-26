@@ -34,7 +34,7 @@ log = logging.getLogger("app.main")
 LOCK_PATH = ROOT / ".app.lock"
 
 
-class _SyncWorker(QRunnable):
+class _SyncWorker(QObject, QRunnable):
     """Один запуск sync-модуля в пуле потоков (UI не блокируется).
 
     Любое исключение -> SyncResult(status='error'): воркер не «умирает молча».
