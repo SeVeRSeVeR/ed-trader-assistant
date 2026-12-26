@@ -39,12 +39,22 @@ log = logging.getLogger("app.ui")
 
 # Подписи модулей синхронизации для UI (ключи — как в data/sync_state.json).
 MODULE_LABELS = {
-    "ed_commons_ships": "Корабли (EDCommons)",
-    "coriolis_modules": "Модули (coriolis-data)",
-    "fdevids_csv": "Реестры ID (FDevIDs)",
-    "spansh_economy": "Экономика (Spansh)",
-    "system_coords": "Координаты (EDSM)",
-    "ed_db": "База данных (ed.db)",
+    # U16: имена модулей — человеческие; источник — в тултипе строки
+    "ed_commons_ships": "Корабли",
+    "coriolis_modules": "Модули",
+    "fdevids_csv": "Реестры ID",
+    "spansh_economy": "Экономика",
+    "system_coords": "Координаты",
+    "ed_db": "База данных",
+}
+
+MODULE_SOURCES = {
+    "ed_commons_ships": "EDCommons",
+    "coriolis_modules": "coriolis-data",
+    "fdevids_csv": "FDevIDs",
+    "spansh_economy": "Spansh",
+    "system_coords": "EDSM",
+    "ed_db": "локальная БД проекта",
     "ships": "Корабли",
     "modules": "Модули",
     "economy": "Экономика",
@@ -60,7 +70,7 @@ RESULT_COLUMNS = ("Маршрут", "Товар", "Маржа/т, CR", "Марж
 # Ширины колонок (D2/U1/U14): «Маршрут» — приоритет (Stretch), «Товар» и
 # числовые — компактные, «Возраст данных» — сжатая; номера строк убраны
 # (vertical header скрыт).
-COL_WIDTHS = {1: 150, 2: 100, 3: 90, 4: 80, 5: 110, 6: 100, 7: 100, 8: 60,
+COL_WIDTHS = {1: 150, 2: 100, 3: 90, 4: 80, 5: 110, 6: 100, 7: 90, 8: 40,
               9: 120}
 
 # Тултипы заголовков колонок (U11/U2/U3).
@@ -243,10 +253,10 @@ class SyncDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.addWidget(QLabel("Выберите модули для синхронизации:"))
         self._checks: dict[str, QCheckBox] = {}
-        names = {"ships": "Корабли (EDCommons)",
-                 "modules": "Модули (coriolis-data + FDevIDs)",
-                 "economy": "Экономика (Spansh; системы из systems.json)",
-                 "coords": "Координаты систем (EDSM)"}
+        names = {"ships": "Корабли",
+                 "modules": "Модули",
+                 "economy": "Экономика",
+                 "coords": "Координаты систем"}
         for m in available:
             cb = QCheckBox(names.get(m, m))
             cb.setChecked(m == "economy")
@@ -372,7 +382,7 @@ class MainWindow(QMainWindow):
         grid.addWidget(self.ship_combo, 1, 1)
         grid.addWidget(QLabel("Капитал, CR"), 1, 2)
         grid.addWidget(self.capital_edit, 1, 3)
-        grid.addWidget(QLabel("Режим"), 2, 0)
+        grid.addWidget(QLabel("Схема поиска"), 2, 0)
         grid.addWidget(self.mode_combo, 2, 1)
         grid.addWidget(QLabel("Макс. возраст данных"), 2, 2)
         grid.addWidget(self.age_edit, 2, 3)
@@ -460,8 +470,11 @@ class MainWindow(QMainWindow):
         self.results_table.customContextMenuRequested.connect(
             self._on_results_context_menu)
         self.results_table.installEventFilter(self)
-        # U14: стрелка сортировки на активной колонке; дефолт — CR/час desc
-        hdr.setSortIndicatorShown(True)
+        # U14/D16: стрелка сортировки на активной колонке — текстовая
+        # (дефолтная Qt-стрелка у правого края широкой колонки выглядит
+        # как отдельный артефакт); дефолт — CR/час desc
+        hdr.setSortIndicatorShown(False)
+        self._refresh_sort_headers()
         hdr.sectionClicked.connect(self._on_header_clicked)
         self._results_page = self.results_table
 
@@ -519,8 +532,8 @@ class MainWindow(QMainWindow):
             "Расчёт времени — модель [ОЦЕНКА], настраивается в «Настройках». "
             # M3-пробел: данных о permits/репутации в проекте НЕТ — честно
             # говорим об этом вместо молчаливого «всё проверено».
-            "Permits и репутация фракций станций НЕ проверяются "
-            "(нет данных в проекте)."
+            "Разрешения (permits) и репутация фракций станций не проверяются "
+            "— нет данных в проекте."
             % (date_txt, plural(n_systems, "система", "системы", "систем")))
 
     def _load_filters(self):
@@ -603,7 +616,7 @@ class MainWindow(QMainWindow):
         mode = self.mode_combo.currentData()
         home_station_id = self.station_combo.currentData()
         if mode == "from_station" and home_station_id is None:
-            QMessageBox.warning(self, "Режим «от станции»",
+            QMessageBox.warning(self, "Схема «от станции»",
                                 "Выберите станцию игрока — режим «от станции» "
                                 "требует её указания.")
             return
@@ -672,8 +685,24 @@ class MainWindow(QMainWindow):
         self._sort_col, self._sort_order = col, order
         self._offers = sorted(self._offers, key=_sort_key(col),
                               reverse=(order == Qt.DescendingOrder))
-        self.results_table.horizontalHeader().setSortIndicator(col, order)
+        self._refresh_sort_headers()
         self._populate_results(self._offers)
+
+    def _refresh_sort_headers(self):
+        """D16: текстовая стрелка сортировки на заголовке активной
+        колонки; дефолт (колонка ещё не выбрана) — CR/час desc."""
+        col = 6 if self._sort_col is None else self._sort_col
+        order = (Qt.DescendingOrder if self._sort_col is None
+                 else self._sort_order)
+        for i, name in enumerate(RESULT_COLUMNS):
+            arrow = ""
+            if i == col:
+                arrow = " ▼" if order == Qt.DescendingOrder else " ▲"
+            item = QTableWidgetItem(name + arrow)
+            item.setTextAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+            if i in HEADER_HINTS:
+                item.setToolTip(HEADER_HINTS[i])
+            self.results_table.setHorizontalHeaderItem(i, item)
 
     def _populate_results(self, offers):
         self.results_table.setRowCount(len(offers))
@@ -714,11 +743,7 @@ class MainWindow(QMainWindow):
                     item.setToolTip(text)
                 self.results_table.setItem(row, col, item)
         if offers:
-            if self._sort_col is None:
-                # M1/U14: дефолтная сортировка CR/час desc — стрелка на
-                # заголовке колонки (порядок уже задал rank_offers).
-                self.results_table.horizontalHeader().setSortIndicator(
-                    6, Qt.DescendingOrder)
+            self._refresh_sort_headers()
             self.states.setCurrentWidget(self._results_page)
         else:
             self._show_empty_state()
@@ -797,10 +822,16 @@ class MainWindow(QMainWindow):
         text.setStyleSheet("QTextEdit { background-color: #2b2e33; "
                            "border: 1px solid #565c63; }")
         text.setMinimumWidth(640)
-        # D10: высота диалога — под содержимое, пустоты нет
+        # D10/D15/U15: высота — по содержимому С учётом переносов строк
+        # (детерминированный расчёт по ширине блока; document().size() до
+        # лейаута ненадёжен): последняя строка не обрезается
+        text.document().setDocumentMargin(6)
         fm = text.fontMetrics()
-        n_lines = text.toPlainText().count("\n") + 1
-        text.setFixedHeight(n_lines * fm.height() + 14)
+        per_line = max(20, int(620 / max(1, fm.averageCharWidth())))
+        n_visual = 0
+        for ln in text.toPlainText().split("\n"):
+            n_visual += max(1, -(-len(ln) // per_line))
+        text.setFixedHeight(n_visual * fm.height() + 20)
         layout.addWidget(text)
         close_btn = QPushButton("Закрыть")
         close_btn.setStyleSheet(
@@ -824,16 +855,18 @@ class MainWindow(QMainWindow):
             "Товар: %s (%s, символ %s)" % (o.commodity_name, o.category, o.symbol),
             "",
             "Формула расчёта (подстановка чисел):",
-            "  маржа/т   = цена продажи на станции B − цена покупки на станции "
+            # D14: метки выровнены по ширине — в моноширинном шрифте знаки
+            # «=» встают в одну колонку
+            "  маржа/т  = цена продажи на станции B − цена покупки на станции "
             "A = %d CR" % o.unit_margin_cr,
-            "  маржа, %%  = %.1f %% (спред к цене покупки)" % o.margin_pct,
-            "  объём     = минимум из: трюм, капитал/цена, предложение станции "
+            "  маржа, %% = %.1f %% (спред к цене покупки)" % o.margin_pct,
+            "  объём    = минимум из: трюм, капитал/цена, предложение станции "
             "A, спрос станции B = %d т" % o.volume_t,
-            "  прибыль   = объём × маржа/т = %d × %d = %d CR"
+            "  прибыль  = объём × маржа/т = %d × %d = %d CR"
             % (o.volume_t, o.unit_margin_cr, o.profit_cr),
-            "  время     = %.1f мин (ног: %d, [ОЦЕНКА] время перелёта и "
+            "  время    = %.1f мин (ног: %d, [ОЦЕНКА] время перелёта и "
             "посадки — см. «Настройки»)" % (o.time_min, o.legs),
-            "  CR/час    = %d CR / %.1f мин × 60 = %s CR/час"
+            "  CR/час   = %d CR / %.1f мин × 60 = %s CR/час"
             % (o.profit_cr, o.time_min,
                "{:,.0f}".format(o.cr_per_h).replace(",", " ")),
             "",
@@ -969,19 +1002,22 @@ class MainWindow(QMainWindow):
             elif key == "ed_db" and entry.get("rows"):
                 detail_parts.append(plural(len(entry["rows"]), "таблица",
                                            "таблицы", "таблиц"))
-            rows.append((label, status,
+            rows.append((key, label, status,
                          fmt_hours(age_h) if last else "никогда",
                          "; ".join(detail_parts)))
         self._update_disclaimer()
         self.sync_table.setRowCount(len(rows))
-        for r, (label, status, age_txt, detail) in enumerate(rows):
+        for r, (key, label, status, age_txt, detail) in enumerate(rows):
             # U10: статусы — «готово / частично / ошибка» (внутренние
             # ok/partial/error остаются в кодах и логах)
             for col, text in enumerate((label, sync_status_label(status),
                                         age_txt, detail)):
                 item = QTableWidgetItem(text)
-                # D1/U13: тултип на обрезанные значения
-                item.setToolTip(text)
+                # D1/U13: тултип на обрезанные значения; U16: источник
+                # модуля — в тултипе имени (имя без внутреннего жаргона)
+                item.setToolTip(
+                    "Источник: %s" % MODULE_SOURCES.get(key, key)
+                    if col == 0 else text)
                 if col == 1:
                     item.setForeground(QColor(SYNC_STATUS_COLORS.get(
                         status, "#607080")))

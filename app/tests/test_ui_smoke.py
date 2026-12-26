@@ -254,13 +254,16 @@ def main():
     check("спред к цене покупки" in win.results_table
           .horizontalHeaderItem(3).toolTip(),
           "U11: тултип «Маржа, %»")
-    hdr = win.results_table.horizontalHeader()
-    check(hdr.sortIndicatorSection() == 6
-          and hdr.sortIndicatorOrder() == Qt.DescendingOrder,
-          "U14: стрелка сортировки на CR/час desc (%s, %s)"
-          % (hdr.sortIndicatorSection(), hdr.sortIndicatorOrder()))
+    # U14/D16: стрелка сортировки — текстовая на заголовке активной колонки
+    hdr6 = win.results_table.horizontalHeaderItem(6).text()
+    check(hdr6 == "CR/час ▼",
+          "U14/D16: текстовая стрелка на CR/час desc: %r" % hdr6)
     # U14: клик по заголовку сортирует (обратно CR/час -> маржа/т desc)
     win._on_header_clicked(2)
+    hdr2 = win.results_table.horizontalHeaderItem(2).text()
+    hdr6b = win.results_table.horizontalHeaderItem(6).text()
+    check(hdr2 == "Маржа/т, CR ▼" and hdr6b == "CR/час",
+          "U14/D16: стрелка переехала на Маржа/т: %r / %r" % (hdr2, hdr6b))
     profits = [float(win.results_table.item(r, 2).text().replace(" ", ""))
                for r in range(win.results_table.rowCount())]
     check(profits == sorted(profits, reverse=True),
@@ -463,8 +466,8 @@ def main():
                      "Поиск контрактов", "Открыть гайд", "Выход"):
         check(any(expected in t for t in texts),
               "меню трея содержит «%s»: %s" % (expected, texts))
-    check(any("Экономика (Spansh)" in t for t in texts),
-          "статус sync-модуля экономики в меню: ok/partial/error + возраст")
+    check(any("Экономика" in t for t in texts),
+          "статус sync-модуля экономики в меню: готово/частично/ошибка + возраст")
     controller.tray.hide()
 
     # --- 11. CR-4/U6: max_price_age_h=None — фильтр выключен, без TypeError ---
@@ -532,9 +535,9 @@ def main():
         window_module.QMessageBox = orig_box
 
     # --- 13. M3-пробел: дисклеймер про permits + поле запрещённых товаров ---
-    check("Permits" in win.disclaimer.text()
-          and "НЕ проверяются" in win.disclaimer.text(),
-          "M3: дисклеймер «Permits и репутация фракций НЕ проверяются»")
+    check("permits" in win.disclaimer.text()
+          and "не проверяются" in win.disclaimer.text(),
+          "M3: дисклеймер «permits и репутация фракций не проверяются»")
     saved_forbidden = {}
     orig_save2 = window_module.save_settings
 
