@@ -131,12 +131,21 @@ def _offer_to_dict(o) -> dict:
     }
 
 
+def _fmt_data_date(ts: str | None) -> str:
+    """Человеческая дата данных (U4): '26.12.2026 20:56 UTC (2.4 ч назад)';
+    сырой ISO с T/Z в пользовательском тексте не показывается."""
+    dt = _parse_iso(ts)
+    if dt is None:
+        return ts or "неизвестно"
+    return "%s (%s)" % (dt.strftime("%d.%m.%Y %H:%M UTC"), _age_str(ts))
+
+
 def _disclaimer_lines(econ_date: str | None, system_names: list[str]) -> list[str]:
     """Дисклеймер M5 (FEATURE_SPEC M5, app-spec §5.4/§8): динамичность рынка +
     честная граница «вся вселенная = синхронизированные системы».
     (source отдельных строк — в --json у каждого offer'а.)"""
     lines = ["Данные от %s; цены в игре могут отличаться."
-             % (econ_date or "неизвестно")]
+             % _fmt_data_date(econ_date)]
     if system_names:
         names = ", ".join(system_names[:5])
         if len(system_names) > 5:
@@ -380,11 +389,10 @@ def cmd_status() -> int:
         print("  ".join(c.ljust(w) for c, w in zip(r, widths)))
     econ = state.get("spansh_economy") or {}
     econ_date = econ.get("data_date") if isinstance(econ, dict) else None
-    age_h = sync_service.economy_age_hours(state)
     print()
     if econ_date:
-        age_part = ", возраст %.1f ч" % age_h if age_h is not None else ""
-        print("Экономика: данные от %s%s" % (econ_date, age_part))
+        # U4: дата по-человечески, возраст уже внутри _fmt_data_date
+        print("Экономика: данные от %s" % _fmt_data_date(econ_date))
     db = state.get("ed_db") or {}
     if isinstance(db, dict) and db:
         sha = str(db.get("sha256", ""))[:8]
@@ -402,7 +410,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = _CliParser(
         prog="app.cli",
         description="CLI-помощник Elite Dangerous: поиск контрактов, "
-                    "синхронизация, статусы (fallback GUI, app-spec §2).")
+                    "синхронизация, статусы.")
     sub = p.add_subparsers(dest="command", required=True)
 
     s = sub.add_parser("search", help="поиск контрактов на перепродажу")
@@ -416,12 +424,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="режим поиска: station («от станции») или loop (петля)")
     s.add_argument("--station-id", metavar="ID", type=int, default=None,
                    help="id станции игрока для режима station")
-    # CR-17: точный текст — None в TradeConfig означает «НЕ фильтровать»,
-    # а 6 ч — просто default настроек (не порог по умолчанию для None).
+    # CR-17/U6: по умолчанию фильтр возраста ВЫКЛЮЧЕН (max_price_age_h=None
+    # в настройках); числовое значение включает фильтрацию.
     s.add_argument("--max-age-h", metavar="H", type=float, default=None,
-                   help="макс. возраст данных, ч (по умолчанию из настроек, "
-                        "default 6 ч; чтобы отключить фильтр — уберите "
-                        "или обнулите значение в settings.json)")
+                   help="макс. возраст данных, ч (по умолчанию из настроек; "
+                        "по умолчанию — без фильтра возраста; пример: 6)")
     s.add_argument("--min-profit-pct", metavar="PCT", type=float, default=None,
                    help="мин. маржа, %% (по умолчанию из настроек)")
     s.add_argument("--pad", choices=["S", "M", "L"], default=None,

@@ -22,7 +22,8 @@ from PySide6.QtCore import QUrl, QTimer, Slot
 from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QMenu, QApplication, QSystemTrayIcon
 
-from app.window import MODULE_LABELS, SyncDialog, _parse_iso, fmt_hours
+from app.window import (MODULE_LABELS, SyncDialog, _parse_iso, fmt_hours,
+                        sync_status_label)
 
 log = logging.getLogger("app.tray")
 
@@ -102,8 +103,10 @@ class TrayController:
         for key in status_order:
             entry = state.get(key) or {}
             status = entry.get("status", "нет данных")
+            # U10: статусы — «готово / частично / ошибка» (внутренние
+            # ok/partial/error — только в коде и логах)
             text = "%s: %s (%s)" % (
-                MODULE_LABELS.get(key, key), status,
+                MODULE_LABELS.get(key, key), sync_status_label(status),
                 _status_age_text(entry.get("last_sync")))
             action = self.menu.addAction(text)
             action.setEnabled(False)
@@ -199,8 +202,8 @@ class TrayController:
         label = MODULE_LABELS.get(result.module, result.module)
         self.tray.showMessage(
             "Синхронизация завершена",
-            "Модуль «%s»: статус %s (%.0f с)" % (label, result.status,
-                                                 result.duration_s),
+            "Модуль «%s»: статус %s (%.0f с)" % (
+                label, sync_status_label(result.status), result.duration_s),
             QSystemTrayIcon.MessageIcon.Information
             if result.status == "ok" else QSystemTrayIcon.MessageIcon.Warning,
             5000)

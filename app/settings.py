@@ -34,7 +34,10 @@ class AppSettings:
     # фильтры/поиск (M3)
     mode: str = "loops"                 # 'from_station' | 'loops'
     max_hops: int | None = None         # M3: макс. число хоpов (intra v1 — no-op)
-    max_price_age_h: float = 6.0        # M2: старше -> stale-пометка/фильтр
+    # M2/U6: None = без фильтра возраста — дефолт (данные обновляются ~раз
+    # в 12 ч; строки старше порога помечаются, а не скрываются). Число —
+    # фильтр включён.
+    max_price_age_h: float | None = None
     min_profit_cr: int = 0
     min_margin_pct: float = 0.0
     forbidden_commodities: list[str] = field(default_factory=list)

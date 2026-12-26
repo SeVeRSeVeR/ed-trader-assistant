@@ -18,13 +18,13 @@ from __future__ import annotations
 import logging
 from datetime import datetime, timezone
 
-from PySide6.QtCore import QObject, QRunnable, Qt, QTimer, Signal, Slot
+from PySide6.QtCore import QEvent, QObject, QRunnable, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QColor, QFont, QIntValidator
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFormLayout, QGridLayout,
     QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
-    QMessageBox, QPushButton, QSpinBox, QStackedWidget, QTabWidget, QTableWidget,
-    QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget,
+    QMenu, QMessageBox, QPushButton, QSpinBox, QStackedWidget, QTabWidget,
+    QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget,
 )
 
 from app import sync_service
@@ -53,13 +53,74 @@ MODULE_LABELS = {
 }
 
 # Колонки таблицы результатов (порядок фиксирован; сортировка — по CR/ч, M1).
+# «Хопов»/«Ly» — U2: абсолютное усилие поездки (в v1 петли внутри системы).
 RESULT_COLUMNS = ("Маршрут", "Товар", "Маржа/т, CR", "Маржа, %", "Объём, т",
-                  "Прибыль, CR", "CR/час", "Возраст данных")
+                  "Прибыль, CR", "CR/час", "Хопов", "Ly", "Возраст данных")
+
+# Ширины колонок (D2/U1/U14): «Маршрут» — приоритет (Stretch), «Товар» и
+# числовые — компактные, «Возраст данных» — сжатая; номера строк убраны
+# (vertical header скрыт).
+COL_WIDTHS = {1: 150, 2: 100, 3: 90, 4: 80, 5: 110, 6: 100, 7: 100, 8: 60,
+              9: 120}
+
+# Тултипы заголовков колонок (U11/U2/U3).
+HEADER_HINTS = {
+    2: "Маржа на 1 т: цена продажи минус цена покупки",
+    3: "Маржа в процентах: спред к цене покупки",
+    7: "v1: только петли внутри одной системы (0 переходов)",
+    8: "Дистанция между системами в световых годах; «—» — маршрут внутри одной системы",
+}
+
+# Ключи сортировки по колонкам таблицы (None — спец-кейс колонки «Ly»).
+SORT_COLUMNS = ("buy_station_name", "commodity_name", "unit_margin_cr",
+                "margin_pct", "volume_t", "profit_cr", "cr_per_h", "hops",
+                None, "data_age_h")
+
+# Статусы синхронизации — человеческий вид (U10); внутренние значения
+# (ok/partial/error) остаются в коде и логах.
+SYNC_STATUS_LABELS = {"ok": "готово", "partial": "частично", "error": "ошибка"}
+SYNC_STATUS_COLORS = {"ok": "#4caf50", "partial": "#b07d00", "error": "#b00020"}
+
+
+def sync_status_label(status: str) -> str:
+    """'ok' -> 'готово' и т.д.; неизвестный статус — как есть."""
+    return SYNC_STATUS_LABELS.get(status, status)
+
+
+def plural(n: int, one: str, few: str, many: str) -> str:
+    """Склонение счётных имён: '1 корабль', '2 корабля', '5 кораблей'."""
+    n = abs(int(n))
+    if n % 10 == 1 and n % 100 != 11:
+        return "%d %s" % (n, one)
+    if n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14):
+        return "%d %s" % (n, few)
+    return "%d %s" % (n, many)
+
+
+def _set_left_headers(table: QTableWidget, labels, hints: dict | None = None):
+    """Заголовки колонок — по левому краю (D5/U13); тултипы — на заголовках."""
+    for col, text in enumerate(labels):
+        item = QTableWidgetItem(text)
+        item.setTextAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        if hints and col in hints:
+            item.setToolTip(hints[col])
+        table.setHorizontalHeaderItem(col, item)
+
+
+def _sort_key(col: int):
+    """Ключ сортировки колонки таблицы результатов (U14)."""
+    attr = SORT_COLUMNS[col]
+    if attr is None:  # «Ly»: None (нет данных) — в конец списка
+        return lambda o: (o.distance_ly is None,
+                          o.distance_ly if o.distance_ly is not None else 0.0)
+    return lambda o: getattr(o, attr)
+
 
 # Цвета возрастной маркировки (M2): fresh <6 ч, aged 6–24 ч, stale >24 ч,
-# unknown — битый market_update_time станции.
+# unknown — битый market_update_time станции. Зелёный осветлён (D8) —
+# контраст на тёмном фоне; зелёный — ТОЛЬКО за статусами свежести/успеха.
 AGE_COLORS = {
-    "fresh": "#1b7e2a",
+    "fresh": "#4caf50",
     "aged": "#b07d00",
     "stale": "#b00020",
     "unknown": "#607080",
@@ -105,15 +166,37 @@ def _parse_iso(ts: str | None) -> datetime | None:
     return dt
 
 
+def fmt_data_date(iso: str | None) -> str:
+    """Человеческая дата данных (D11/U4): '26.12.2026 21:41 UTC (2.1 ч назад)'.
+    Сырой ISO с T/Z в пользовательском тексте не показывается."""
+    dt = _parse_iso(iso)
+    if dt is None:
+        return "нет данных" if not iso else str(iso)
+    age_h = max(0.0, (datetime.now(timezone.utc) - dt).total_seconds() / 3600.0)
+    return "%s (%s)" % (dt.strftime("%d.%m.%Y %H:%M UTC"), fmt_hours(age_h))
+
+
+def _hops_text(o) -> str:
+    """Ячейка «Хопов» (U2): intra-system -> '0 (в системе)'; если дистанция
+    известна — число переходов."""
+    if o.distance_ly is None:
+        return "0 (в системе)"
+    return str(o.hops)
+
+
 class SearchWorker(QRunnable, QObject):
     """Поиск контрактов в пуле потоков (UI не блокируется).
 
     pad_filter — доп. фильтр «класс палы станции» (M3): строка 'S'/'M'/'L'
     или None. Реализован как пост-фильтр по станциям (can_land из trade_engine),
     т.к. TradeConfig фильтрует по пале корабля, а не пале станции.
+
+    Третий элемент сигнала — stale_hint (U8): сколько контрактов нашлось бы
+    при ВЫКЛЮЧЕННОМ фильтре возраста (0 — если фильтр уже выключен или всё
+    равно пусто); нужно, чтобы пустое состояние явно называло причину.
     """
 
-    finished = Signal(list, str)   # (offers, error_message); error='' при успехе
+    finished = Signal(list, str, int)  # (offers, error_message, stale_hint)
 
     def __init__(self, rows, cfg: TradeConfig, stations, pad_filter: str | None):
         super().__init__()
@@ -123,19 +206,31 @@ class SearchWorker(QRunnable, QObject):
         self._stations = stations
         self._pad_filter = pad_filter
 
+    def _find(self, cfg: TradeConfig) -> list:
+        offers = find_trades(self._rows, cfg, self._stations)
+        if self._pad_filter is not None:
+            by_id = {st.station_id: st for st in self._stations}
+            from app.trade_engine import can_land
+            offers = [o for o in offers
+                      if can_land(self._pad_filter, by_id.get(o.buy_station_id))
+                      and can_land(self._pad_filter, by_id.get(o.sell_station_id))]
+        return offers
+
     def run(self):
         try:
-            offers = find_trades(self._rows, self._cfg, self._stations)
-            if self._pad_filter is not None:
-                by_id = {st.station_id: st for st in self._stations}
-                from app.trade_engine import can_land
-                offers = [o for o in offers
-                          if can_land(self._pad_filter, by_id.get(o.buy_station_id))
-                          and can_land(self._pad_filter, by_id.get(o.sell_station_id))]
-            self.finished.emit(offers, "")
+            offers = self._find(self._cfg)
+            stale_hint = 0
+            if not offers and self._cfg.max_price_age_h is not None:
+                try:
+                    from dataclasses import replace
+                    alt = replace(self._cfg, max_price_age_h=None)
+                    stale_hint = len(self._find(alt))
+                except Exception:  # noqa: BLE001 — подсказка не критична
+                    stale_hint = 0
+            self.finished.emit(offers, "", stale_hint)
         except Exception as exc:  # noqa: BLE001 — любая ошибка -> состояние error
             log.exception("SearchWorker: ошибка поиска")
-            self.finished.emit([], str(exc))
+            self.finished.emit([], str(exc), 0)
 
 
 class SyncDialog(QDialog):
@@ -192,6 +287,10 @@ class MainWindow(QMainWindow):
         self._initial_done = False
         self._search_running = False
         self._active_workers: list = []
+        self._sort_col: int | None = None      # активная колонка сортировки
+        self._sort_order = Qt.DescendingOrder
+        self._last_age_filter = (False, 0.0)   # (фильтр вкл?, значение spins)
+        self._last_stale_hint = 0              # U8: причина пустого результата
 
         self.setWindowTitle("Помощник торговца — Elite Dangerous")
         self.resize(1100, 720)
@@ -236,11 +335,15 @@ class MainWindow(QMainWindow):
         self.mode_combo = QComboBox()
         self.mode_combo.addItem("петли A→B→A", "loops")
         self.mode_combo.addItem("от станции", "from_station")
-        self.age_edit = QDoubleSpinBox()
-        self.age_edit.setRange(0.0, 168.0)
-        self.age_edit.setSingleStep(0.5)
+        # U12: шаг 1 ч, 0 знаков после запятой — «6 ч» вместо «6,00 ч»
+        self.age_edit = QSpinBox()
+        self.age_edit.setRange(0, 168)
+        self.age_edit.setSingleStep(1)
         self.age_edit.setSuffix(" ч")
-        self.age_check = QCheckBox("не фильтровать по возрасту")
+        # U6: чекбокс «фильтровать по возрасту» — ВЫКЛЮЧЕН по умолчанию;
+        # строки старше порога не скрываются, а помечаются «возможно
+        # устарело» (пороги — общие константы trade_engine).
+        self.age_check = QCheckBox("фильтровать по возрасту")
         self.min_profit_edit = QSpinBox()
         self.min_profit_edit.setRange(0, 2_000_000_000)
         self.min_profit_edit.setSingleStep(10_000)
@@ -255,7 +358,12 @@ class MainWindow(QMainWindow):
         self.pad_combo.addItem("Large (L)", "L")
         self.search_btn = QPushButton("Найти контракты")
         self.search_btn.clicked.connect(self.run_search)
+        # U9: настройки — дефолты; кнопка возвращает поля фильтров к ним
+        self.reset_btn = QPushButton("Сбросить к настройкам")
+        self.reset_btn.clicked.connect(self._reset_filters_to_settings)
 
+        # D4: сетка 2×N с ровными правыми краями ячеек; чекбокс возраста —
+        # отдельной строкой (row 5), выровнен по левому краю ячеек (col 1).
         grid.addWidget(QLabel("Система игрока"), 0, 0)
         grid.addWidget(self.system_combo, 0, 1)
         grid.addWidget(QLabel("Станция игрока"), 0, 2)
@@ -267,17 +375,19 @@ class MainWindow(QMainWindow):
         grid.addWidget(QLabel("Режим"), 2, 0)
         grid.addWidget(self.mode_combo, 2, 1)
         grid.addWidget(QLabel("Макс. возраст данных"), 2, 2)
-        age_row = QHBoxLayout()
-        age_row.addWidget(self.age_edit)
-        age_row.addWidget(self.age_check)
-        grid.addLayout(age_row, 2, 3)
+        grid.addWidget(self.age_edit, 2, 3)
         grid.addWidget(QLabel("Мин. прибыль, CR"), 3, 0)
         grid.addWidget(self.min_profit_edit, 3, 1)
         grid.addWidget(QLabel("Мин. маржа"), 3, 2)
         grid.addWidget(self.min_margin_edit, 3, 3)
         grid.addWidget(QLabel("Класс палы станций"), 4, 0)
         grid.addWidget(self.pad_combo, 4, 1)
-        grid.addWidget(self.search_btn, 4, 3)
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        btn_row.addWidget(self.reset_btn)
+        btn_row.addWidget(self.search_btn)
+        grid.addLayout(btn_row, 4, 3)
+        grid.addWidget(self.age_check, 5, 1)
         root.addWidget(filters)
 
         # Состояния: busy (loading) / error / empty / results.
@@ -311,19 +421,48 @@ class MainWindow(QMainWindow):
         self._empty_label.setAlignment(Qt.AlignCenter)
         self._empty_label.setWordWrap(True)
         empty_layout.addWidget(self._empty_label)
+        # U8: пустой результат — причина И действия рядом: синхронизация
+        # систем и снятие фильтра возраста (видимость — по ситуации).
+        empty_btns = QHBoxLayout()
+        empty_btns.addStretch()
+        self._empty_sync_btn = QPushButton("Синхронизировать экономику/системы")
+        self._empty_sync_btn.clicked.connect(
+            lambda: self._start_sync("economy"))
+        empty_btns.addWidget(self._empty_sync_btn)
+        self._empty_age_btn = QPushButton("Снять фильтр возраста")
+        self._empty_age_btn.clicked.connect(self._clear_age_filter_and_search)
+        empty_btns.addWidget(self._empty_age_btn)
+        empty_btns.addStretch()
+        empty_layout.addLayout(empty_btns)
         empty_layout.addStretch()
         self._empty_page = empty
 
         self.results_table = QTableWidget(0, len(RESULT_COLUMNS))
-        self.results_table.setHorizontalHeaderLabels(RESULT_COLUMNS)
-        self.results_table.horizontalHeader().setSectionResizeMode(
-            QHeaderView.ResizeMode.Interactive)
-        self.results_table.horizontalHeader().setStretchLastSection(True)
+        _set_left_headers(self.results_table, RESULT_COLUMNS, HEADER_HINTS)
+        hdr = self.results_table.horizontalHeader()
+        hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        hdr.setStretchLastSection(False)
+        # D2/U1: «Маршрут» — приоритет ширины (тянется вместе с окном)
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for col, width in COL_WIDTHS.items():
+            self.results_table.setColumnWidth(col, width)
+        # U14: номера строк убраны
+        self.results_table.verticalHeader().setVisible(False)
         self.results_table.setSelectionBehavior(
             QTableWidget.SelectionBehavior.SelectRows)
         self.results_table.setEditTriggers(
             QTableWidget.EditTrigger.NoEditTriggers)
-        self.results_table.doubleClicked.connect(self._on_row_double_clicked)
+        # U7: детали discoverable — двойной клик, Enter, контекстное меню
+        self.results_table.doubleClicked.connect(
+            lambda index: self._open_details(index.row()))
+        self.results_table.setContextMenuPolicy(
+            Qt.ContextMenuPolicy.CustomContextMenu)
+        self.results_table.customContextMenuRequested.connect(
+            self._on_results_context_menu)
+        self.results_table.installEventFilter(self)
+        # U14: стрелка сортировки на активной колонке; дефолт — CR/час desc
+        hdr.setSortIndicatorShown(True)
+        hdr.sectionClicked.connect(self._on_header_clicked)
         self._results_page = self.results_table
 
         self.states.addWidget(busy)
@@ -332,12 +471,30 @@ class MainWindow(QMainWindow):
         self.states.addWidget(self._results_page)
         root.addWidget(self.states, 1)
 
+        # U7: постоянная подсказка, как открыть детали расчёта
+        hint = QLabel("Двойной клик или Enter по строке — формула расчёта; "
+                      "правый клик — контекстное меню.")
+        hint.setStyleSheet("color: #b0b8bf;")
+        root.addWidget(hint)
         self.disclaimer = QLabel("")
         self.disclaimer.setWordWrap(True)
+        self.disclaimer.setStyleSheet("color: #b0b8bf;")  # D11: светлее серый
         root.addWidget(self.disclaimer)
         self._update_disclaimer()
         self.search_tab = page
         self.tabs.addTab(page, "Поиск контрактов")
+
+    @Slot()
+    def _reset_filters_to_settings(self):
+        """U9: поля фильтров вкладки поиска — к значениям из настроек."""
+        self.pad_combo.setCurrentIndex(0)
+        self._load_filters()
+
+    @Slot()
+    def _clear_age_filter_and_search(self):
+        """U8: действие из пустого состояния — снять фильтр возраста, найти."""
+        self.age_check.setChecked(False)
+        self.run_search()
 
     def _update_disclaimer(self):
         """Дисклеймер M5: данные от <data_date>; цены могут отличаться;
@@ -353,16 +510,18 @@ class MainWindow(QMainWindow):
                 n_systems = len(self._data.get_systems())
             except Exception:  # noqa: BLE001
                 n_systems = 0
-        date_txt = data_date if data_date else "нет данных"
+        # D11/U4: дата по-человечески («26.12.2026 21:41 UTC (N ч назад)»),
+        # без сырого ISO с T/Z.
+        date_txt = fmt_data_date(data_date) if data_date else "нет данных"
         self.disclaimer.setText(
             "Данные от %s. Цены в игре могут отличаться от показанных. "
-            "«Вся вселенная» = синхронизированные системы (%d). "
+            "«Вся вселенная» = синхронизированные системы (%s). "
             "Расчёт времени — модель [ОЦЕНКА], настраивается в «Настройках». "
             # M3-пробел: данных о permits/репутации в проекте НЕТ — честно
             # говорим об этом вместо молчаливого «всё проверено».
             "Permits и репутация фракций станций НЕ проверяются "
             "(нет данных в проекте)."
-            % (date_txt, n_systems))
+            % (date_txt, plural(n_systems, "система", "системы", "систем")))
 
     def _load_filters(self):
         """Заполнение комбо из DataLayer (или фейка). Данные могут быть
@@ -393,14 +552,16 @@ class MainWindow(QMainWindow):
         mode_idx = self.mode_combo.findData(s.mode)
         if mode_idx >= 0:
             self.mode_combo.setCurrentIndex(mode_idx)
-        # CR-4: max_price_age_h=None — легальное значение («не фильтровать»),
-        # но setValue(None) в PySide6 бросает TypeError — проверяем ДО setValue.
+        # U6/CR-4: max_price_age_h=None — легальное значение («без фильтра»):
+        # чекбокс «фильтровать по возрасту» ВЫКЛЮЧЕН; спинбокс держит разумное
+        # значение 6 ч на случай, если пользователь включит фильтр. Числовое
+        # значение настроек — фильтр включён (настройки = дефолты, U9).
         if s.max_price_age_h is None:
-            self.age_check.setChecked(True)
-            self.age_edit.setValue(0.0)
-        else:
-            self.age_edit.setValue(float(s.max_price_age_h))
             self.age_check.setChecked(False)
+            self.age_edit.setValue(6)
+        else:
+            self.age_check.setChecked(True)
+            self.age_edit.setValue(int(round(s.max_price_age_h)))
         self.min_profit_edit.setValue(s.min_profit_cr)
         self.min_margin_edit.setValue(s.min_margin_pct)
 
@@ -446,7 +607,10 @@ class MainWindow(QMainWindow):
                                 "Выберите станцию игрока — режим «от станции» "
                                 "требует её указания.")
             return
-        age_h = None if self.age_check.isChecked() else self.age_edit.value()
+        age_on = self.age_check.isChecked()
+        age_val = float(self.age_edit.value())
+        self._last_age_filter = (age_on, age_val)
+        age_h = age_val if age_on else None
         try:
             # Текущие настройки (запрещёнки, категории, временная модель) +
             # значения фильтров с формы — replace, чтобы не потерять поля.
@@ -477,25 +641,51 @@ class MainWindow(QMainWindow):
         from PySide6.QtCore import QThreadPool
         QThreadPool.globalInstance().start(worker)
 
-    @Slot(list, str)
-    def _on_search_finished(self, offers, error: str):
+    @Slot(list, str, int)
+    def _on_search_finished(self, offers, error: str, stale_hint: int):
         self._search_running = False
         self.search_btn.setEnabled(True)
         if error:
             self._set_error("Поиск завершился ошибкой: %s" % error)
             return
         ranked = rank_offers(offers)
+        if self._sort_col is not None:
+            # пользователь уже сортировал таблицу — применить его колонку
+            # к новому результату (иначе стрелка и порядок разойдутся)
+            ranked = sorted(ranked, key=_sort_key(self._sort_col),
+                            reverse=(self._sort_order == Qt.DescendingOrder))
         self._offers = ranked
+        self._last_stale_hint = stale_hint
         self._populate_results(ranked)
         self.new_offers_found.emit(ranked)
         log.info("Поиск: %d контрактов (ранжирование по CR/час)", len(ranked))
 
+    def _on_header_clicked(self, col: int):
+        """U14/D2: клик по заголовку колонки — сортировка по ней; повторный
+        клик той же колонки меняет направление."""
+        if col == self._sort_col:
+            order = (Qt.AscendingOrder if self._sort_order == Qt.DescendingOrder
+                     else Qt.DescendingOrder)
+        else:
+            order = (Qt.AscendingOrder if col in (0, 1)
+                     else Qt.DescendingOrder)
+        self._sort_col, self._sort_order = col, order
+        self._offers = sorted(self._offers, key=_sort_key(col),
+                              reverse=(order == Qt.DescendingOrder))
+        self.results_table.horizontalHeader().setSortIndicator(col, order)
+        self._populate_results(self._offers)
+
     def _populate_results(self, offers):
         self.results_table.setRowCount(len(offers))
         for row, o in enumerate(offers):
+            # U1/D12: полный текст маршрута («Daedalus → Abraham Lincoln →
+            # Daedalus») без усечения станций + тултип с полным значением;
+            # одинаковые по числам сделки РАЗНЫХ станций различимы шириной
+            # колонки «Маршрут» (не дедуплицируются — станции легитимны).
             route = "%s → %s" % (o.buy_station_name, o.sell_station_name)
             if o.legs == 2:
                 route += " → %s (петля)" % o.buy_station_name
+            age_txt = age_flag_label(o.data_age_h, o.age_flag)
             values = (route,
                       "%s (%s)" % (o.commodity_name, o.category),
                       "{:,}".format(o.unit_margin_cr).replace(",", " "),
@@ -503,57 +693,130 @@ class MainWindow(QMainWindow):
                       str(o.volume_t),
                       "{:,}".format(o.profit_cr).replace(",", " "),
                       "{:,.0f}".format(o.cr_per_h).replace(",", " "),
-                      age_flag_label(o.data_age_h, o.age_flag))
+                      _hops_text(o),
+                      "%.1f" % o.distance_ly if o.distance_ly is not None
+                      else "—",
+                      age_txt)
             for col, text in enumerate(values):
                 item = QTableWidgetItem(text)
                 if col == 0:
-                    item.setForeground(QColor(AGE_COLORS.get(o.age_flag, "#000000")))
-                    item.setData(Qt.UserRole, o)
+                    # D8: маршрут — нейтральный цвет (зелёный оставлен за
+                    # статусами свежести); U1: тултип полного значения.
+                    item.setToolTip(route)
+                elif col == 1:
+                    item.setToolTip(text)
                 elif col == 7:
-                    item.setForeground(QColor(AGE_COLORS.get(o.age_flag, "#000000")))
+                    item.setToolTip("v1: только петли внутри одной системы "
+                                    "(0 переходов)")
+                elif col == 9:
+                    item.setForeground(QColor(AGE_COLORS.get(o.age_flag,
+                                                              "#000000")))
+                    item.setToolTip(text)
                 self.results_table.setItem(row, col, item)
         if offers:
+            if self._sort_col is None:
+                # M1/U14: дефолтная сортировка CR/час desc — стрелка на
+                # заголовке колонки (порядок уже задал rank_offers).
+                self.results_table.horizontalHeader().setSortIndicator(
+                    6, Qt.DescendingOrder)
             self.states.setCurrentWidget(self._results_page)
         else:
-            n = 0
-            if self._data is not None:
-                try:
-                    n = len(self._data.get_systems())
-                except Exception:  # noqa: BLE001
-                    n = 0
-            self._empty_label.setText(
-                "Контракты не найдены.\nСинхронизировано систем: %d. "
-                "Расширьте список систем (data/economy/systems.json) и выполните "
-                "синхронизацию экономики, ослабьте фильтры (возраст данных, "
-                "мин. прибыль/маржа) или смените режим поиска." % n)
-            self.states.setCurrentWidget(self._empty_page)
+            self._show_empty_state()
+
+    def _show_empty_state(self):
+        """U8: пустой результат — сколько систем синхронизировано, явная
+        причина (если возраст) и действия кнопками под текстом."""
+        n = 0
+        if self._data is not None:
+            try:
+                n = len(self._data.get_systems())
+            except Exception:  # noqa: BLE001
+                n = 0
+        lines = ["Контракты не найдены.",
+                 "Синхронизировано систем: %s." % plural(n, "система",
+                                                         "системы", "систем")]
+        age_on, age_val = self._last_age_filter
+        if age_on:
+            if self._last_stale_hint:
+                lines.append(
+                    "Возможно, причина — фильтр возраста данных (≤ %g ч): "
+                    "без фильтра нашлось бы %s — данные старше %g ч не "
+                    "скрываются, а помечаются «возможно устарело»."
+                    % (age_val,
+                       plural(self._last_stale_hint, "контракт", "контракта",
+                              "контрактов"), age_val))
+            else:
+                lines.append(
+                    "Фильтр возраста данных включён (≤ %g ч) — попробуйте "
+                    "выключить." % age_val)
+            lines.append("Если нужных систем нет — синхронизируйте экономику "
+                         "и добавьте системы в список синхронизации.")
+        self._empty_label.setText("\n".join(lines))
+        self._empty_age_btn.setVisible(age_on)
+        self.states.setCurrentWidget(self._empty_page)
 
     def _set_error(self, message: str):
         self._error_label.setText("Ошибка.\n%s" % message)
         self.states.setCurrentWidget(self._error_page)
 
-    def _on_row_double_clicked(self, index):
+    def _on_results_context_menu(self, pos):
+        """U7: контекстное меню строки — «Детали расчёта…»."""
+        index = self.results_table.indexAt(pos)
+        if not index.isValid() or index.row() >= len(self._offers):
+            return
         row = index.row()
+        menu = QMenu(self)
+        act = menu.addAction("Детали расчёта…")
+        chosen = menu.exec(self.results_table.viewport().mapToGlobal(pos))
+        if chosen is act:
+            self._open_details(row)
+
+    def eventFilter(self, obj, event):
+        """U7: Enter на выбранной строке — то же, что двойной клик."""
+        if obj is self.results_table and event.type() == QEvent.Type.KeyPress \
+                and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            row = self.results_table.currentRow()
+            if 0 <= row < len(self._offers):
+                self._open_details(row)
+                return True
+        return super().eventFilter(obj, event)
+
+    def _open_details(self, row: int):
         if row < 0 or row >= len(self._offers):
             return
         o = self._offers[row]
         dlg = QDialog(self)
         dlg.setWindowTitle("Детали контракта")
-        dlg.resize(640, 480)
         layout = QVBoxLayout(dlg)
         text = QTextEdit(dlg)
         text.setReadOnly(True)
         text.setFont(QFont("Consolas"))
         text.setPlainText(self._offer_details_text(o))
+        # D3: рамка блока и фокус — в палитре приложения (серый + зелёный
+        # акцент), а не системный акцентный цвет
+        text.setStyleSheet("QTextEdit { background-color: #2b2e33; "
+                           "border: 1px solid #565c63; }")
+        text.setMinimumWidth(640)
+        # D10: высота диалога — под содержимое, пустоты нет
+        fm = text.fontMetrics()
+        n_lines = text.toPlainText().count("\n") + 1
+        text.setFixedHeight(n_lines * fm.height() + 14)
         layout.addWidget(text)
         close_btn = QPushButton("Закрыть")
+        close_btn.setStyleSheet(
+            "QPushButton { border: 1px solid #565c63; padding: 4px 18px; }"
+            " QPushButton:focus { border: 1px solid #4caf50; }")
         close_btn.clicked.connect(dlg.accept)
         layout.addWidget(close_btn, 0, Qt.AlignRight)
+        dlg.adjustSize()
         dlg.exec()
 
     @staticmethod
     def _offer_details_text(o) -> str:
-        """Формула расчёта с подстановкой чисел + provenance (app-spec §7)."""
+        """Формула расчёта с подстановкой чисел + источник данных (D9/U10:
+        без жаргона «Provenance»/«hop'ов»/sell_B/buy_A)."""
+        dist_txt = ("%.1f ly" % o.distance_ly if o.distance_ly is not None
+                    else "— (маршрут внутри одной системы)")
         lines = [
             "Маршрут: %s → %s%s" % (
                 o.buy_station_name, o.sell_station_name,
@@ -561,27 +824,25 @@ class MainWindow(QMainWindow):
             "Товар: %s (%s, символ %s)" % (o.commodity_name, o.category, o.symbol),
             "",
             "Формула расчёта (подстановка чисел):",
-            "  маржа/т   = sell_B − buy_A = %d CR" % o.unit_margin_cr,
-            "  маржа, %%  = %d CR/т" % o.unit_margin_cr,
-            "  объём     = min(трюм, капитал//цена, supply, demand) = %d т"
-            % o.volume_t,
+            "  маржа/т   = цена продажи на станции B − цена покупки на станции "
+            "A = %d CR" % o.unit_margin_cr,
+            "  маржа, %%  = %.1f %% (спред к цене покупки)" % o.margin_pct,
+            "  объём     = минимум из: трюм, капитал/цена, предложение станции "
+            "A, спрос станции B = %d т" % o.volume_t,
             "  прибыль   = объём × маржа/т = %d × %d = %d CR"
             % (o.volume_t, o.unit_margin_cr, o.profit_cr),
-            "  время     = %.1f мин (ног: %d, %s)"
-            % (o.time_min, o.legs,
-               "[ОЦЕНКА] t_intra/t_dock — см. «Настройки»"),
+            "  время     = %.1f мин (ног: %d, [ОЦЕНКА] время перелёта и "
+            "посадки — см. «Настройки»)" % (o.time_min, o.legs),
             "  CR/час    = %d CR / %.1f мин × 60 = %s CR/час"
             % (o.profit_cr, o.time_min,
                "{:,.0f}".format(o.cr_per_h).replace(",", " ")),
             "",
-            "Provenance:",
+            "Источник данных:",
             "  источник: %s" % o.source,
-            "  data_date: %s" % o.data_date,
+            "  дата данных: %s" % fmt_data_date(o.data_date),
             "  возраст данных: %.1f ч (%s)" % (o.data_age_h,
                                                AGE_LABELS.get(o.age_flag, o.age_flag)),
-            "  hop'ов: %d; дистанция: %s"
-            % (o.hops, "%.1f ly" % o.distance_ly if o.distance_ly is not None
-               else "нет данных (intra-system, координат нет)"),
+            "  переходов: %d; дистанция: %s" % (o.hops, dist_txt),
         ]
         return "\n".join(lines)
 
@@ -591,18 +852,21 @@ class MainWindow(QMainWindow):
         page = QWidget()
         root = QVBoxLayout(page)
         self.sync_table = QTableWidget(0, 4)
-        self.sync_table.setHorizontalHeaderLabels(
-            ("Модуль", "Статус", "Последняя синхронизация", "Детали"))
-        self.sync_table.horizontalHeader().setStretchLastSection(True)
+        _set_left_headers(self.sync_table,
+                          ("Модуль", "Статус", "Последняя синхронизация",
+                           "Детали"))
+        hdr = self.sync_table.horizontalHeader()
+        hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        # D1/U13: «Модуль» ~200 px, «Последняя синхронизация» ~180 px,
+        # «Детали» — stretch; заголовки по левому краю (D5).
+        self.sync_table.setColumnWidth(0, 200)
+        self.sync_table.setColumnWidth(2, 180)
+        hdr.setStretchLastSection(True)
         self.sync_table.setEditTriggers(
             QTableWidget.EditTrigger.NoEditTriggers)
-        root.addWidget(self.sync_table, 1)
-        self.economy_age_label = QLabel("")
-        self.economy_age_label.setWordWrap(True)
-        root.addWidget(self.economy_age_label)
-        self.bg_status_label = QLabel("")
-        self.bg_status_label.setWordWrap(True)
-        root.addWidget(self.bg_status_label)
+        # D5/U13: высота таблицы — по содержимому (без пустоты), кнопки —
+        # панелью сразу под таблицей.
+        root.addWidget(self.sync_table)
         btns = QHBoxLayout()
         for module, title in (("ships", "Синхронизировать корабли"),
                               ("modules", "Синхронизировать модули"),
@@ -616,6 +880,14 @@ class MainWindow(QMainWindow):
         refresh.clicked.connect(self._refresh_sync_tab)
         btns.addWidget(refresh)
         root.addLayout(btns)
+        self.economy_age_label = QLabel("")
+        self.economy_age_label.setWordWrap(True)
+        root.addWidget(self.economy_age_label)
+        self.bg_status_label = QLabel("")
+        self.bg_status_label.setWordWrap(True)
+        self.bg_status_label.setStyleSheet("color: #b0b8bf;")
+        root.addWidget(self.bg_status_label)
+        root.addStretch(1)
         self._refresh_sync_tab()
         self.sync_tab = page
         self.tabs.addTab(page, "Синхронизация")
@@ -667,35 +939,58 @@ class MainWindow(QMainWindow):
             if dt is not None:
                 age_h = max(0.0, (datetime.now(timezone.utc) - dt).total_seconds()
                             / 3600.0)
+            # U10/U13: «Детали» — человеческий список («49 кораблей»,
+            # «96 модулей», «1 система»), без сырого ISO и «систем ok».
             detail_parts = []
             if key == "spansh_economy":
                 if entry.get("data_date"):
-                    detail_parts.append("данные: %s" % entry["data_date"])
+                    detail_parts.append("данные от %s"
+                                        % fmt_data_date(entry["data_date"]))
                 if entry.get("systems_ok") is not None:
-                    detail_parts.append("систем ok: %s" % entry["systems_ok"])
+                    detail_parts.append(plural(entry["systems_ok"], "система",
+                                               "системы", "систем"))
                 failed = entry.get("systems_failed") or []
                 if failed:
-                    detail_parts.append("систем с ошибкой: %d" % len(failed))
+                    detail_parts.append(plural(len(failed), "система",
+                                               "системы", "систем")
+                                        + " с ошибкой")
             elif key == "ed_commons_ships" and entry.get("ships") is not None:
-                detail_parts.append("кораблей: %s" % entry["ships"])
-            elif key == "coriolis_modules":
-                detail_parts.append("модулей: %s" % entry.get("modules", "?"))
+                detail_parts.append(plural(entry["ships"], "корабль",
+                                           "корабля", "кораблей"))
+            elif key == "coriolis_modules" and entry.get("modules") is not None:
+                detail_parts.append(plural(entry["modules"], "модуль",
+                                           "модуля", "модулей"))
+            elif key == "fdevids_csv" and entry.get("rows") is not None:
+                detail_parts.append(plural(entry["rows"], "запись", "записи",
+                                           "записей"))
+            elif key == "system_coords" and entry.get("systems_ok") is not None:
+                detail_parts.append(plural(entry["systems_ok"], "система",
+                                           "системы", "систем"))
             elif key == "ed_db" and entry.get("rows"):
-                detail_parts.append("таблиц: %d" % len(entry["rows"]))
+                detail_parts.append(plural(len(entry["rows"]), "таблица",
+                                           "таблицы", "таблиц"))
             rows.append((label, status,
                          fmt_hours(age_h) if last else "никогда",
                          "; ".join(detail_parts)))
         self._update_disclaimer()
         self.sync_table.setRowCount(len(rows))
-        status_colors = {"ok": "#1b7e2a", "partial": "#b07d00",
-                         "error": "#b00020"}
         for r, (label, status, age_txt, detail) in enumerate(rows):
-            for col, text in enumerate((label, status, age_txt, detail)):
+            # U10: статусы — «готово / частично / ошибка» (внутренние
+            # ok/partial/error остаются в кодах и логах)
+            for col, text in enumerate((label, sync_status_label(status),
+                                        age_txt, detail)):
                 item = QTableWidgetItem(text)
+                # D1/U13: тултип на обрезанные значения
+                item.setToolTip(text)
                 if col == 1:
-                    item.setForeground(QColor(status_colors.get(status,
-                                                                "#607080")))
+                    item.setForeground(QColor(SYNC_STATUS_COLORS.get(
+                        status, "#607080")))
                 self.sync_table.setItem(r, col, item)
+        # D5: высота таблицы — по содержимому (строки статусов без пустоты)
+        row_h = max(self.sync_table.verticalHeader().defaultSectionSize(),
+                    self.sync_table.fontMetrics().height() + 8)
+        hdr_h = self.sync_table.horizontalHeader().sizeHint().height() or row_h
+        self.sync_table.setFixedHeight(hdr_h + row_h * len(rows) + 4)
         try:
             age_h = sync_service.economy_age_hours(state)
         except Exception:  # noqa: BLE001
@@ -708,7 +1003,7 @@ class MainWindow(QMainWindow):
         else:
             # CR-13/ж: пороги — из trade_engine (единый источник), не хардкод
             if age_h < FRESH_LIMIT_H:
-                color, note = "#1b7e2a", "свежие"
+                color, note = "#4caf50", "свежие"  # D8: зелёный осветлён
             elif age_h <= STALE_LIMIT_H:
                 color, note = "#b07d00", "возможно устарело (>%.0f ч)" % FRESH_LIMIT_H
             else:
@@ -729,12 +1024,13 @@ class MainWindow(QMainWindow):
             self.bg_status_label.setText("Фоновая синхронизация: ошибка "
                                          "проверки (%s)." % exc)
             return
-        due_txt = "требуется (интервал ~12 ч прошёл)" if info["due"] \
-            else "не требуется (следующая через <12 ч)"
-        running = " — ИДЁТ СИНХРОНИЗАЦИЯ" if info.get("running") else ""
+        # D6/U4: без ссылок на внутренние документы; пользовательская суть
+        due_txt = "требуется: скоро начнётся (интервал ~12 ч)" if info["due"] \
+            else "не требуется: следующая через <12 ч"
+        running = " — синхронизация выполняется сейчас" \
+            if info.get("running") else ""
         self.bg_status_label.setText(
-            "Фоновая синхронизация экономики (интервал ~12 ч, порог 6 ч — "
-            "economy_update_cadence §4): %s%s." % (due_txt, running))
+            "Фоновая синхронизация экономики %s%s." % (due_txt, running))
 
     @Slot()
     def _bg_tick(self):
@@ -748,17 +1044,36 @@ class MainWindow(QMainWindow):
 
     def _build_settings_tab(self):
         page = QWidget()
-        form = QFormLayout(page)
+        root = QVBoxLayout(page)
+        # D13: поля сгруппированы секциями с подзаголовками
+        grp_player = QGroupBox("Игрок")
+        form_player = QFormLayout(grp_player)
         self.set_system_edit = QLineEdit()
-        self.set_station_edit = QLineEdit()
+        self.set_system_edit.textEdited.connect(
+            lambda _t: self._refresh_station_combo(None))
+        # U5: станция игрока — дропдаун станций синхронизированной системы
+        # (раньше — ручной ввод внутреннего ID, которого у игрока нет)
+        self.set_station_combo = QComboBox()
+        self.set_station_hint = QLabel("")
+        self.set_station_hint.setWordWrap(True)
+        self.set_station_hint.setStyleSheet("color: #b0b8bf;")
+        form_player.addRow("Система игрока", self.set_system_edit)
+        form_player.addRow("Станция игрока", self.set_station_combo)
+        form_player.addRow(self.set_station_hint)
+        root.addWidget(grp_player)
+
+        grp_ship = QGroupBox("Корабль и капитал")
+        form_ship = QFormLayout(grp_ship)
         self.set_ship_edit = QLineEdit()
         self.set_capital_edit = QLineEdit()
         self.set_capital_edit.setValidator(QIntValidator(0, 2_000_000_000))  # CR-16/и
-        # M3-пробел: запрещённые товары есть в TradeConfig.forbidden_symbols и
-        # settings.json, но UI-контрола не было — добавляем (данные не парсятся).
-        self.set_forbidden_edit = QLineEdit()
-        self.set_forbidden_edit.setPlaceholderText(
-            "символы через запятую, напр. Silver, Gold")
+        form_ship.addRow("Корабль", self.set_ship_edit)
+        form_ship.addRow("Капитал, CR", self.set_capital_edit)
+        root.addWidget(grp_ship)
+
+        grp_time = QGroupBox("Временные модели [ОЦЕНКА]")
+        form_time = QFormLayout(grp_time)
+        # U10: подписи человеческие, без внутренних имён t_intra/t_dock
         self.set_t_intra = QDoubleSpinBox()
         self.set_t_intra.setRange(0.0, 600.0)
         self.set_t_intra.setSingleStep(0.5)
@@ -767,63 +1082,109 @@ class MainWindow(QMainWindow):
         self.set_t_dock.setRange(0.0, 600.0)
         self.set_t_dock.setSingleStep(0.5)
         self.set_t_dock.setSuffix(" мин")
-        self.set_min_profit = QSpinBox()
-        self.set_min_profit.setRange(0, 2_000_000_000)
-        self.set_min_profit.setSingleStep(10_000)
+        form_time.addRow("Время на перелёт между станциями [оценка]",
+                         self.set_t_intra)
+        form_time.addRow("Время на посадку и торговлю [оценка]",
+                         self.set_t_dock)
+        root.addWidget(grp_time)
+
+        grp_notify = QGroupBox("Уведомления")
+        form_notify = QFormLayout(grp_notify)
         self.set_notify = QLineEdit()
         self.set_notify.setPlaceholderText("пусто = уведомления выключены")
+        form_notify.addRow("Порог уведомления, CR/час", self.set_notify)
+        root.addWidget(grp_notify)
+
+        grp_forbidden = QGroupBox("Запрещённые товары")
+        form_forbidden = QFormLayout(grp_forbidden)
+        # M3-пробел: запрещённые товары есть в TradeConfig.forbidden_symbols и
+        # settings.json, но UI-контрола не было — добавляем (данные не парсятся).
+        self.set_forbidden_edit = QLineEdit()
+        self.set_forbidden_edit.setPlaceholderText(
+            "символы через запятую, напр. Silver, Gold")
+        form_forbidden.addRow(self.set_forbidden_edit)
+        root.addWidget(grp_forbidden)
+
+        # U9: «Мин. прибыль» — только на вкладке поиска (здесь дубля нет)
         self.save_btn = QPushButton("Сохранить")
         self.save_btn.clicked.connect(self._save_settings)
         self.settings_status = QLabel("")
-        form.addRow("Система игрока", self.set_system_edit)
-        form.addRow("ID станции игрока", self.set_station_edit)
-        form.addRow("Корабль", self.set_ship_edit)
-        form.addRow("Капитал, CR", self.set_capital_edit)
-        form.addRow("Запрещённые товары (символы, через запятую)",
-                    self.set_forbidden_edit)
-        form.addRow("t_intra (перелёт между станциями) [ОЦЕНКА]",
-                   self.set_t_intra)
-        form.addRow("t_dock (посадка/торговля) [ОЦЕНКА]", self.set_t_dock)
-        form.addRow("Мин. прибыль, CR", self.set_min_profit)
-        form.addRow("Порог уведомления, CR/час", self.set_notify)
-        form.addRow("", self.save_btn)
-        form.addRow("", self.settings_status)
-        note = QLabel("Временные параметры — оценки [ОЦЕНКА] (app-spec §5.3); "
-                      "изменение пересчитывает CR/час.")
+        root.addWidget(self.save_btn, 0, Qt.AlignLeft)
+        root.addWidget(self.settings_status)
+        # D7/U4: без ссылок на внутренние документы
+        note = QLabel("Временные параметры — оценки; изменение пересчитывает "
+                      "CR/час.")
         note.setWordWrap(True)
-        form.addRow(note)
+        note.setStyleSheet("color: #b0b8bf;")
+        root.addWidget(note)
+        root.addStretch(1)
         self.settings_tab = page
         self.tabs.addTab(page, "Настройки")
+
+    def _refresh_station_combo(self, select_id):
+        """U5: дропдаун «Станция игрока» — станции системы игрока (econ_markets
+        в ed.db). select_id — какую станцию выбрать (None — «не задана»).
+        Система не синхронизирована — дропдаун пуст + пояснение."""
+        combo = self.set_station_combo
+        combo.clear()
+        self.set_station_hint.setText("")
+        sys_name = self.set_system_edit.text().strip()
+        if self._data is None:
+            self.set_station_hint.setText(
+                "Данные недоступны — выполните синхронизацию "
+                "(вкладка «Синхронизация»).")
+            return
+        try:
+            systems = self._data.get_systems()
+        except DataLayerError:
+            systems = []
+        sys_id = None
+        if sys_name:
+            sys_id = next((s.id64 for s in systems
+                           if s.name.lower() == sys_name.lower()), None)
+        if sys_id is None:
+            self.set_station_hint.setText(
+                "Укажите систему игрока." if not sys_name else
+                "Система «%s» не синхронизирована — список станций "
+                "недоступен." % sys_name)
+            return
+        try:
+            stations = self._data.get_stations(sys_id)
+        except DataLayerError:
+            stations = []
+        combo.addItem("не задана", None)
+        for st in stations:
+            combo.addItem(st.station_name, st.station_id)
+        if not stations:
+            self.set_station_hint.setText(
+                "В базе нет станций для системы «%s»." % sys_name)
+            return
+        idx = combo.findData(select_id)
+        combo.setCurrentIndex(idx if idx >= 0 else 0)
+        if select_id is not None and idx < 0:
+            self.set_station_hint.setText(
+                "Прежняя станция не найдена в этой системе — выберите из "
+                "списка.")
 
     def _load_settings_tab(self):
         s = self._settings
         self.set_system_edit.setText(s.player_system or "")
-        self.set_station_edit.setText(
-            "" if s.player_station_id is None else str(s.player_station_id))
         self.set_ship_edit.setText(s.ship_name or "")
         self.set_capital_edit.setText(str(s.capital_cr))
         self.set_forbidden_edit.setText(", ".join(s.forbidden_commodities))
         self.set_t_intra.setValue(s.t_intra_min)
         self.set_t_dock.setValue(s.t_dock_min)
-        self.set_min_profit.setValue(s.min_profit_cr)
         self.set_notify.setText(
             "" if s.notify_threshold_cr_per_h is None
             else str(s.notify_threshold_cr_per_h))
+        self._refresh_station_combo(s.player_station_id)
 
     @Slot()
     def _save_settings(self):
         s = self._settings
         s.player_system = self.set_system_edit.text().strip() or s.player_system
-        station_txt = self.set_station_edit.text().strip()
-        if station_txt:
-            try:
-                s.player_station_id = int(station_txt)
-            except ValueError:
-                self.settings_status.setText(
-                    "ID станции — число (пусто = не задана).")
-                return
-        else:
-            s.player_station_id = None
+        # U5: станция — из дропдауна (currentData: station_id или None)
+        s.player_station_id = self.set_station_combo.currentData()
         s.ship_name = self.set_ship_edit.text().strip() or s.ship_name
         try:
             s.capital_cr = int(self.set_capital_edit.text().strip() or 0)
@@ -835,7 +1196,6 @@ class MainWindow(QMainWindow):
             t.strip() for t in self.set_forbidden_edit.text().split(",") if t.strip()]
         s.t_intra_min = self.set_t_intra.value()
         s.t_dock_min = self.set_t_dock.value()
-        s.min_profit_cr = self.set_min_profit.value()
         notify_txt = self.set_notify.text().strip()
         if notify_txt:
             try:
