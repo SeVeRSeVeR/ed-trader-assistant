@@ -11,7 +11,8 @@ python tools/sync/run_all.py
 ```
 
 Из корня проекта. `run_all.py` последовательно вызывает `fetch_ships` →
-`fetch_modules` → `fetch_economy`; каждый можно запустить отдельно:
+`fetch_modules` → `fetch_economy`, затем пересобирает БД (см. раздел 6);
+каждый синхронизатор можно запустить отдельно:
 `python tools/sync/fetch_ships.py`, `fetch_modules.py`, `fetch_economy.py`.
 
 Коды возврата: **0** — всё ok; **1** — есть ошибки (синхронизация упала; для economy —
@@ -69,8 +70,31 @@ python tools/sync/run_all.py
   `latest.txt` старше `STALE_DAYS=2` дней — WARN в лог; переснять экономику.
 - `logs/sync.log` — ERROR/WARN запуск.
 
-## 6. Ссылки
+## 6. Локальная БД `knowledge/ed.db`
+
+Пересборка БД встроена в конвейер — два эквивалентных способа полного запуска
+(из корня проекта):
+
+```
+python tools/knowledge/build_db.py     # sync источников + пересборка ed.db
+python tools/sync/run_all.py           # те же три синхронизации + пересборка ed.db
+```
+
+- `run_all.py` после успешных синхронизаций вызывает `build_db.build(skip_fetch=True)`
+  (данные только что обновлены, повторный sync не нужен). Если синхронизация упала (rc=1),
+  пересборка не запускается; economy partial (rc=2) — пересборка по текущим снимкам.
+- `build_db.py --skip-fetch` — пропустить sync и собрать БД из текущих `data/`
+  (например, после ручной правки датасета или офлайн).
+- БД лежит в `knowledge/ed.db` (производный кэш; правило «только полная пересборка» —
+  `docs/db-rules.md`). Сборка идемпотентна: при неизменных источниках sha256 файла
+  совпадает (пишется в `data/sync_state.json`, запись `ed_db`).
+- Acceptance внутри сборки (fail-fast): ships=49; модулей ≥90; outfitting ≥1200;
+  commodities Sol ≥900; spot-check 'adder'/'Hpt_BeamLaser_Fixed_Small'/'Gold' в Sol;
+  `foreign_key_check` пуст. Провал = exit 1, `ed.db` не тронут.
+- Схема, provenance и эталонные SQL — `tools/knowledge/README.md`.
+
+## 7. Ссылки
 
 - `docs/sources.md` — реестр источников, ограничения, проверка доступности.
 - `knowledge/GAPS.md` — ED-6 (лицензии), ED-8 (rate-limit Spansh).
-- `docs/db-rules.md` — правила снимков и БД.
+- `docs/db-rules.md` — правила снимков и БД; `tools/knowledge/README.md` — схема ed.db.

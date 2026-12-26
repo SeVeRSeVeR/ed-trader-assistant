@@ -62,6 +62,8 @@ fail-fast; time-зависимые данные — снимками `knowledge/
 
 ## Журнал решений
 
+- 2026-12-27: создана локальная БД `knowledge/ed.db` (11 таблиц: ships 49, modules 1019, ship_slots 1388, fdev_* 1597 строк, экономика Sol — systems/factions/markets/commodities 936) + скрипт `tools/knowledge/build_db.py` (конвейер sync→build, `--skip-fetch`, acceptance fail-fast). Реализация — сабагент agent-5 (basalt/qwen4); личная проверка главного агента: два подряд запуска — sha256 побитово идентичен (идемпотентность), foreign_key_check пуст, acceptance и spot-check прошли. Решение пользователя: синхронизация встроена в скрипт БД (run_all вызывает сборку). Проблемы данных зафиксированы сабагентом (дубли symbol модулей, битые updateTime у 2 станций Sol, ~60% модулей без name в coriolis — заполняются из FDevIDs).
+
 - 2026-12-27: решение пользователя — не использовать Windows Task Scheduler (и любые внешние планировщики) для обновлений данных; автообновление будет в будущем приложении. Из README `tools/sync/` убраны примеры планировщика; запуск — ручной.
 
 - 2026-12-27: созданы и проверены скрипты синхронизации `tools/sync/` (run_all: ships 49 кораблей; coriolis modules=96/ships=51 + FDevIDs 4 CSV/1597 строк; экономика Spansh — Sol: 10 станций, 936 commodities, данные 2026-12-26). API экономики подтверждён лично (dump → buyPrice/sellPrice/demand/supply). README — сабагент agent-4, проверен лично. Отступление от регламента: скрипты написаны главным агентом напрямую (контекст ресёрча), не сабагентами.

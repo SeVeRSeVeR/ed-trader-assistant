@@ -1,0 +1,594 @@
+"""Пересборка knowledge/ed.db: синхронизация источников + полная сборка БД (один конвейер).
+
+Запуск: python tools/knowledge/build_db.py [--skip-fetch]
+  SYNC (без --skip-fetch): переиспользование tools/sync — fetch_ships, fetch_modules,
+  fetch_economy (скачивание в data/).
+  BUILD: knowledge/ed.db.tmp -> схема -> вставки -> PRAGMA foreign_key_check
+  -> acceptance (fail-fast) -> VACUUM -> os.replace -> knowledge/ed.db.
+
+Правила: docs/db-rules.md — MD-источник истины, БД производный кэш; provenance
+(source/verified_at) в каждой строке; пересборка идемпотентна; проза в БД не тащится
+(правило 4: описательные поля ukDiscript/info из датасетов отбрасываются).
+verified_at: для статики — дата последней синхронизации источника (data/sync_state.json);
+для экономики — поле date дампа Spansh (не дата запуска).
+Stdlib only. Коды возврата: 0 — успех; 1 — сбой синхронизации или acceptance.
+"""
+import argparse
+import csv
+import hashlib
+import json
+import os
+import sqlite3
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools" / "sync"))
+import sync_common as sc
+
+SOURCE_TAG = "ed_db"
+KNOWLEDGE = ROOT / "knowledge"
+DB = KNOWLEDGE / "ed.db"
+DB_TMP = KNOWLEDGE / "ed.db.tmp"
+SNAPSHOTS = sc.DATA / "economy" / "snapshots"
+
+# Ключи варианта модуля coriolis, у которых есть собственные колонки;
+# остальные поля уходят в extra_json.
+MODULE_KEYS = {"symbol", "grp", "id", "class", "rating", "cost", "mass", "power",
+               "integrity", "damage", "range", "falloff", "mount", "edID", "eddbID",
+               "name", "ukName"}
+# Прозаические поля датасета — в БД не переносятся (правило 4 db-rules).
+MODULE_PROSE = {"ukDiscript", "info", "notes"}
+
+SCHEMA = """
+CREATE TABLE ships (
+    id                   TEXT PRIMARY KEY,          -- journal id, напр. 'adder'
+    journal_symbol       TEXT,
+    fdev_id              INTEGER,
+    name                 TEXT NOT NULL,
+    manufacturer         TEXT,
+    pad_size             TEXT,
+    hull_mass_t          REAL,
+    base_armour          REAL,
+    base_shield_mj       REAL,
+    hardness             REAL,
+    speed_ms             REAL,
+    boost_ms             REAL,
+    pitch_dps            REAL,
+    roll_dps             REAL,
+    yaw_dps              REAL,
+    crew                 INTEGER,
+    mass_lock            INTEGER,
+    retail_cost_cr       INTEGER,
+    fuel_tank_t          REAL,
+    cargo_max_t          INTEGER,
+    native_sco_optimised INTEGER,                   -- 0/1
+    release_era          TEXT,
+    certainty            TEXT,
+    slots_summary        TEXT,
+    core_slots_json      TEXT,
+    optional_slots_json  TEXT,
+    hardpoints_json      TEXT,
+    utilities            INTEGER,
+    quirks_json          TEXT,
+    game_version         TEXT,                      -- из evidence датасета, напр. '4.5.x'
+    source               TEXT NOT NULL,
+    verified_at          TEXT NOT NULL              -- ISO YYYY-MM-DD
+);
+
+CREATE TABLE modules (
+    category   TEXT NOT NULL CHECK (category IN ('hardpoint','standard','internal')),
+    grp        TEXT NOT NULL,                       -- группа coriolis, напр. 'bl'
+    id         TEXT NOT NULL,                       -- id варианта внутри группы
+    symbol     TEXT NOT NULL,                       -- symbol модуля (не уникален: 48 дублей)
+    name       TEXT,
+    class      INTEGER,
+    rating     TEXT,
+    mount      TEXT,                                -- hardpoints: 'F'=Fixed/'G'=Gimbal/'T'=Turret
+    cost       INTEGER,
+    mass       REAL,
+    power      REAL,
+    integrity  REAL,
+    damage     REAL,
+    rng        REAL,                                -- 'range' из датасета
+    falloff    REAL,
+    edid       INTEGER,
+    eddbid     INTEGER,
+    extra_json TEXT,                                -- прочие поля варианта (damagedist, clip, ammo...)
+    source     TEXT NOT NULL,
+    verified_at TEXT NOT NULL,
+    PRIMARY KEY (category, grp, id)
+);
+CREATE INDEX idx_modules_symbol ON modules (symbol);
+
+CREATE TABLE ship_slots (
+    ship          TEXT NOT NULL,                    -- symbol корабля coriolis, напр. 'adder'
+    slot_category TEXT NOT NULL,                    -- hardpoints/standard/internal
+    slot_index    INTEGER NOT NULL,
+    slot_name     TEXT,
+    slot_class    INTEGER,
+    eligible_json TEXT,                             -- ограничения совместимости, если есть
+    source        TEXT NOT NULL,
+    verified_at   TEXT NOT NULL,
+    PRIMARY KEY (ship, slot_category, slot_index)
+);
+
+CREATE TABLE fdev_outfitting (
+    id          INTEGER PRIMARY KEY,
+    symbol      TEXT,
+    category    TEXT,
+    name        TEXT,
+    mount       TEXT,
+    guidance    TEXT,
+    ship        TEXT,
+    class       INTEGER,
+    rating      TEXT,
+    entitlement TEXT,
+    source      TEXT NOT NULL,
+    verified_at TEXT NOT NULL
+);
+CREATE INDEX idx_outfitting_symbol ON fdev_outfitting (symbol);
+CREATE INDEX idx_outfitting_ship ON fdev_outfitting (ship);
+
+CREATE TABLE fdev_shipyard (
+    id          INTEGER PRIMARY KEY,
+    symbol      TEXT,
+    name        TEXT,
+    entitlement TEXT,
+    source      TEXT NOT NULL,
+    verified_at TEXT NOT NULL
+);
+
+CREATE TABLE fdev_commodity (
+    id          INTEGER PRIMARY KEY,
+    symbol      TEXT,
+    category    TEXT,
+    name        TEXT,
+    source      TEXT NOT NULL,
+    verified_at TEXT NOT NULL
+);
+
+CREATE TABLE fdev_economy (
+    id          TEXT PRIMARY KEY,                   -- напр. '$economy_Agri;'
+    name        TEXT,
+    source      TEXT NOT NULL,
+    verified_at TEXT NOT NULL
+);
+
+CREATE TABLE econ_systems (
+    id64               INTEGER PRIMARY KEY,
+    name               TEXT NOT NULL,
+    x                  REAL,
+    y                  REAL,
+    z                  REAL,
+    allegiance         TEXT,
+    government         TEXT,
+    primary_economy    TEXT,
+    secondary_economy  TEXT,
+    security           TEXT,
+    population         INTEGER,
+    controlling_faction TEXT,
+    controlling_power  TEXT,
+    body_count         INTEGER,
+    data_date          TEXT NOT NULL,              -- поле date дампа Spansh
+    source             TEXT NOT NULL,
+    verified_at        TEXT NOT NULL
+);
+
+CREATE TABLE econ_factions (
+    system_id64 INTEGER NOT NULL REFERENCES econ_systems (id64),
+    name        TEXT NOT NULL,
+    allegiance  TEXT,
+    government  TEXT,
+    influence   REAL,
+    state       TEXT,
+    source      TEXT NOT NULL,
+    verified_at TEXT NOT NULL,
+    PRIMARY KEY (system_id64, name)
+);
+
+CREATE TABLE econ_markets (
+    system_id64         INTEGER NOT NULL REFERENCES econ_systems (id64),
+    station_id          INTEGER NOT NULL,
+    station_name        TEXT,
+    station_type        TEXT,
+    station_allegiance  TEXT,
+    station_government  TEXT,
+    controlling_faction TEXT,
+    station_state       TEXT,
+    pads_large          INTEGER,
+    pads_medium         INTEGER,
+    pads_small          INTEGER,
+    economies_json      TEXT,
+    market_update_time  TEXT,
+    data_date           TEXT NOT NULL,
+    source              TEXT NOT NULL,
+    verified_at         TEXT NOT NULL,
+    PRIMARY KEY (system_id64, station_id)
+);
+
+CREATE TABLE econ_commodities (
+    system_id64 INTEGER NOT NULL,
+    station_id  INTEGER NOT NULL,
+    symbol      TEXT NOT NULL,
+    commodity_id INTEGER,
+    name        TEXT,
+    category    TEXT,
+    buy_price   INTEGER,
+    sell_price  INTEGER,
+    demand      INTEGER,
+    supply      INTEGER,
+    data_date   TEXT NOT NULL,
+    source      TEXT NOT NULL,
+    verified_at TEXT NOT NULL,
+    PRIMARY KEY (system_id64, station_id, symbol),
+    FOREIGN KEY (system_id64, station_id) REFERENCES econ_markets (system_id64, station_id)
+);
+CREATE INDEX idx_commodities_symbol ON econ_commodities (symbol);
+"""
+
+
+def _state_date(source):
+    """Дата последней синхронизации источника из sync_state (YYYY-MM-DD) или ''."""
+    ts = sc.read_state().get(source, {}).get("last_sync", "")
+    return ts[:10] if ts else ""
+
+
+def _file_date(path):
+    return datetime.fromtimestamp(Path(path).stat().st_mtime, tz=timezone.utc).strftime("%Y-%m-%d")
+
+
+def _rel(path):
+    return Path(path).relative_to(ROOT).as_posix()
+
+
+def _j(value):
+    """Детерминированный JSON для *_json-колонок (None -> None)."""
+    return json.dumps(value, ensure_ascii=False, sort_keys=True) if value is not None else None
+
+
+def _nz(value):
+    """Пустая строка из CSV -> None."""
+    return value if value not in ("", None) else None
+
+
+def run_sync():
+    """Этап SYNC: переиспользование модулей tools/sync. Бросает RuntimeError при сбое."""
+    import fetch_ships
+    import fetch_modules
+    import fetch_economy
+    results = {}
+    for name, mod in (("ships", fetch_ships), ("modules", fetch_modules), ("economy", fetch_economy)):
+        sc.log(SOURCE_TAG, "sync: %s" % name)
+        results[name] = mod.main()
+    if results["ships"] != 0 or results["modules"] != 0:
+        raise RuntimeError("синхронизация не удалась: ships=%d modules=%d"
+                           % (results["ships"], results["modules"]))
+    if results["economy"] == 2:
+        sc.log(SOURCE_TAG, "economy partial: продолжаем сборку по текущим снимкам", "WARN")
+    elif results["economy"] != 0:
+        raise RuntimeError("синхронизация экономики не удалась (rc=%d)" % results["economy"])
+
+
+def load_ships():
+    path = sc.DATA / "ed_commons" / "ships.json"
+    ships = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(ships, list) or not ships:
+        raise ValueError("data/ed_commons/ships.json: ожидался непустой список")
+    verified = _state_date("ed_commons_ships") or _file_date(path)
+    src = _rel(path)
+    rows = []
+    for s in ships:
+        evidence = s.get("evidence") or [{}]
+        ev = evidence[0] if isinstance(evidence[0], dict) else {}
+        rows.append((
+            s["id"], s.get("journal_symbol"), s.get("fdev_id"), s["name"],
+            s.get("manufacturer"), s.get("pad_size"), s.get("hull_mass_t"),
+            s.get("base_armour"), s.get("base_shield_mj"), s.get("hardness"),
+            s.get("speed_ms"), s.get("boost_ms"), s.get("pitch_dps"),
+            s.get("roll_dps"), s.get("yaw_dps"), s.get("crew"), s.get("mass_lock"),
+            s.get("retail_cost_cr"), s.get("fuel_tank_t"), s.get("cargo_max_t"),
+            1 if s.get("native_sco_optimised") else 0, s.get("release_era"),
+            s.get("certainty"), s.get("slots_summary"),
+            _j(s.get("core_slots")), _j(s.get("optional_slots")), _j(s.get("hardpoints")),
+            s.get("utilities"), _j(s.get("quirks")),
+            ev.get("game_version"), src, verified,
+        ))
+    return rows
+
+
+def _fdev_symbol_names():
+    """symbol -> name из outfitting.csv (для заполнения modules.name)."""
+    path = sc.DATA / "fdevids" / "outfitting.csv"
+    names = {}
+    if path.exists():
+        with open(path, encoding="utf-8-sig", newline="") as fh:
+            for r in csv.DictReader(fh):
+                if r.get("symbol") and r["symbol"] not in names:
+                    names[r["symbol"]] = _nz(r.get("name"))
+    return names
+
+
+def load_modules():
+    root = sc.DATA / "coriolis" / "modules"
+    name_map = _fdev_symbol_names()
+    verified = _state_date("coriolis_modules") or _file_date(root)
+    rows = []
+    seen_symbols = set()
+    dup_symbols = []
+    for cat_dir, category in (("hardpoints", "hardpoint"), ("standard", "standard"),
+                              ("internal", "internal")):
+        d = root / cat_dir
+        if not d.is_dir():
+            raise ValueError("нет каталога модулей: %s" % _rel(d))
+        for f in sorted(d.glob("*.json")):
+            data = json.loads(f.read_text(encoding="utf-8"))
+            src = _rel(f)
+            for grp in sorted(data):
+                variants = data[grp]
+                if not isinstance(variants, list):
+                    continue
+                for v in variants:
+                    sym = v.get("symbol")
+                    if sym in seen_symbols:
+                        dup_symbols.append(sym)
+                    else:
+                        seen_symbols.add(sym)
+                    extra = {k: val for k, val in v.items()
+                             if k not in MODULE_KEYS and k not in MODULE_PROSE}
+                    name = v.get("name") or name_map.get(sym) or v.get("ukName")
+                    rows.append((
+                        category, grp, v.get("id"), sym, name,
+                        v.get("class"), v.get("rating"), v.get("mount"),
+                        v.get("cost"), v.get("mass"), v.get("power"), v.get("integrity"),
+                        v.get("damage"), v.get("range"), v.get("falloff"),
+                        v.get("edID"), v.get("eddbID"), _j(extra) if extra else None,
+                        src, verified,
+                    ))
+    if not rows:
+        raise ValueError("модули не распознаны: %s" % _rel(root))
+    if dup_symbols:
+        sc.log(SOURCE_TAG, "модули: %d дублей symbol (разные class/rating при одном symbol; "
+               "естественный ключ — category+grp+id)" % len(dup_symbols), "WARN")
+    return rows
+
+
+def load_ship_slots():
+    path = sc.DATA / "coriolis" / "ships" / "ship-slots.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    verified = _state_date("coriolis_modules") or _file_date(path)
+    src = _rel(path)
+    rows = []
+    for ship in sorted(data):
+        if ship.startswith("_"):
+            continue
+        slots = (data[ship] or {}).get("slots") or {}
+        for cat in ("hardpoints", "standard", "internal"):
+            for i, slot in enumerate(slots.get(cat) or []):
+                rows.append((ship, cat, i, slot.get("name"), slot.get("class"),
+                             _j(slot.get("eligible")), src, verified))
+    if not rows:
+        raise ValueError("слоты не распознаны: %s" % src)
+    return rows
+
+
+def load_fdev_csv(filename, columns):
+    path = sc.DATA / "fdevids" / filename
+    verified = _state_date("fdevids_csv") or _file_date(path)
+    src = _rel(path)
+    rows = []
+    with open(path, encoding="utf-8-sig", newline="") as fh:
+        for r in csv.DictReader(fh):
+            rows.append(tuple(_nz(r.get(c)) for c in columns) + (src, verified))
+    return rows
+
+
+def load_economy_dumps():
+    """Самый свежий дамп на систему: name -> (data_date, path, system)."""
+    best = {}
+    if not SNAPSHOTS.is_dir():
+        return {}
+    for f in sorted(SNAPSHOTS.glob("*/*.json")):
+        try:
+            system = json.loads(f.read_text(encoding="utf-8")).get("system") or {}
+        except Exception as e:
+            sc.log(SOURCE_TAG, "дамп %s не разобран (%s), пропущен" % (_rel(f), e), "WARN")
+            continue
+        name = system.get("name")
+        if not name or system.get("id64") is None:
+            continue
+        date = system.get("date") or ""
+        if name not in best or date > best[name][0]:
+            best[name] = (date, f, system)
+    return best
+
+
+def load_economy(dumps):
+    systems, factions, markets, commodities = [], [], [], []
+    for name in sorted(dumps):
+        date, path, system = dumps[name]
+        src = _rel(path)
+        verified = date[:10] if date else _file_date(path)
+        data_date = date or verified
+        id64 = system["id64"]
+        coords = system.get("coords") or {}
+        cf = system.get("controllingFaction")
+        cf_name = cf.get("name") if isinstance(cf, dict) else cf
+        systems.append((
+            id64, system.get("name"), coords.get("x"), coords.get("y"), coords.get("z"),
+            system.get("allegiance"), system.get("government"),
+            system.get("primaryEconomy"), system.get("secondaryEconomy"),
+            system.get("security"), system.get("population"),
+            cf_name, system.get("controllingPower"), system.get("bodyCount"),
+            data_date, src, verified,
+        ))
+        for fac in system.get("factions") or []:
+            factions.append((id64, fac.get("name"), fac.get("allegiance"),
+                             fac.get("government"), fac.get("influence"),
+                             fac.get("state"), src, verified))
+        for st in system.get("stations") or []:
+            if st.get("id") is None:
+                raise ValueError("станция без id в дампе %s: %s" % (src, st.get("name")))
+            pads = st.get("landingPads") or {}
+            mkt = st.get("market") or {}
+            markets.append((
+                id64, st["id"], st.get("name"), st.get("type"),
+                st.get("allegiance"), st.get("government"),
+                st.get("controllingFaction"), st.get("state"),
+                pads.get("large"), pads.get("medium"), pads.get("small"),
+                _j(st.get("economies")), mkt.get("updateTime"),
+                data_date, src, verified,
+            ))
+            for c in mkt.get("commodities") or []:
+                commodities.append((
+                    id64, st["id"], c.get("symbol"), c.get("commodityId"),
+                    c.get("name"), c.get("category"),
+                    c.get("buyPrice"), c.get("sellPrice"),
+                    c.get("demand"), c.get("supply"),
+                    data_date, src, verified,
+                ))
+    return systems, factions, markets, commodities
+
+
+TABLES = ("ships", "modules", "ship_slots", "fdev_outfitting", "fdev_shipyard",
+          "fdev_commodity", "fdev_economy", "econ_systems", "econ_factions",
+          "econ_markets", "econ_commodities")
+
+
+def insert_all(conn, data):
+    for table, rows in zip(TABLES, data):
+        ncols = len(conn.execute("PRAGMA table_info(%s)" % table).fetchall())
+        for i, row in enumerate(rows):
+            if len(row) != ncols:
+                raise ValueError("%s: строка %d имеет %d полей, схема ждёт %d"
+                                 % (table, i, len(row), ncols))
+        if not rows:
+            sc.log(SOURCE_TAG, "таблица %s пуста (0 строк)" % table, "WARN")
+            continue
+        conn.executemany("INSERT INTO %s VALUES (%s)" % (table, ", ".join("?" * ncols)), rows)
+        sc.log(SOURCE_TAG, "%s: %d строк" % (table, len(rows)))
+
+
+def acceptance(conn):
+    """Acceptance-набор (правило 6 db-rules): fail-fast, расхождение = стоп."""
+    fails = []
+
+    def check(cond, msg):
+        if not cond:
+            fails.append(msg)
+
+    def count(table):
+        return conn.execute("SELECT COUNT(*) FROM %s" % table).fetchone()[0]
+
+    def scalar(sql):
+        row = conn.execute(sql).fetchone()
+        return row[0] if row else None
+
+    n_ships = count("ships")
+    check(n_ships == 49, "ships: %d строк, ожидается 49" % n_ships)
+    check(conn.execute("SELECT 1 FROM ships WHERE id='adder' AND retail_cost_cr > 0").fetchone()
+          is not None, "spot-check: корабль 'adder' с retail_cost_cr > 0 не найден")
+
+    n_mod = count("modules")
+    check(n_mod >= 90, "modules: %d строк, порог >= 90" % n_mod)
+    check(conn.execute("SELECT 1 FROM modules WHERE symbol='Hpt_BeamLaser_Fixed_Small' "
+                       "AND cost > 0").fetchone() is not None,
+          "spot-check: модуль 'Hpt_BeamLaser_Fixed_Small' с cost > 0 не найден")
+
+    n_slots = count("ship_slots")
+    check(n_slots >= 1000, "ship_slots: %d строк, порог >= 1000" % n_slots)
+    check(scalar("SELECT COUNT(*) FROM ship_slots WHERE ship='adder'") == 22,
+          "spot-check: у adder != 22 слотов")
+
+    n_outf = count("fdev_outfitting")
+    check(n_outf >= 1200, "fdev_outfitting: %d строк, порог >= 1200" % n_outf)
+    check(count("fdev_shipyard") >= 49, "fdev_shipyard: %d строк, порог >= 49" % count("fdev_shipyard"))
+    check(count("fdev_commodity") >= 250, "fdev_commodity: %d строк, порог >= 250" % count("fdev_commodity"))
+    check(count("fdev_economy") >= 17, "fdev_economy: %d строк, порог >= 17" % count("fdev_economy"))
+
+    check(count("econ_systems") >= 1, "econ_systems: пусто")
+    n_sol_com = scalar("SELECT COUNT(*) FROM econ_commodities c "
+                       "JOIN econ_systems s ON s.id64 = c.system_id64 WHERE s.name='Sol'") or 0
+    check(n_sol_com >= 900, "экономика Sol: %d строк commodities, порог >= 900" % n_sol_com)
+    check(conn.execute("SELECT 1 FROM econ_commodities c "
+                       "JOIN econ_systems s ON s.id64 = c.system_id64 "
+                       "WHERE s.name='Sol' AND c.symbol='Gold' "
+                       "AND c.buy_price > 0 AND c.sell_price > 0").fetchone() is not None,
+          "spot-check: 'Gold' в Sol без buy/sell цен не найден")
+
+    fk = conn.execute("PRAGMA foreign_key_check").fetchall()
+    check(not fk, "PRAGMA foreign_key_check не пуст: %s" % (fk[:5],))
+
+    if fails:
+        raise RuntimeError("acceptance провален:\n  - " + "\n  - ".join(fails))
+
+
+def build(skip_fetch=False):
+    """Полная пересборка БД. Бросает исключение при любом сбое; ed.db не трогается."""
+    sc.log(SOURCE_TAG, "start (skip_fetch=%s)" % skip_fetch)
+    if not skip_fetch:
+        run_sync()
+
+    KNOWLEDGE.mkdir(parents=True, exist_ok=True)
+    if DB_TMP.exists():
+        DB_TMP.unlink()
+
+    ships = load_ships()
+    modules = load_modules()
+    ship_slots = load_ship_slots()
+    fdev_outfitting = load_fdev_csv("outfitting.csv",
+                                    ["id", "symbol", "category", "name", "mount",
+                                     "guidance", "ship", "class", "rating", "entitlement"])
+    fdev_shipyard = load_fdev_csv("shipyard.csv", ["id", "symbol", "name", "entitlement"])
+    fdev_commodity = load_fdev_csv("commodity.csv", ["id", "symbol", "category", "name"])
+    fdev_economy = load_fdev_csv("economy.csv", ["id", "name"])
+    econ_systems, econ_factions, econ_markets, econ_commodities = load_economy(load_economy_dumps())
+
+    conn = sqlite3.connect(DB_TMP)
+    try:
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.executescript(SCHEMA)
+        insert_all(conn, [ships, modules, ship_slots,
+                          fdev_outfitting, fdev_shipyard, fdev_commodity, fdev_economy,
+                          econ_systems, econ_factions, econ_markets, econ_commodities])
+        conn.commit()
+        acceptance(conn)
+        conn.execute("VACUUM")
+        conn.commit()
+    finally:
+        conn.close()
+
+    os.replace(DB_TMP, DB)
+    sha = hashlib.sha256(DB.read_bytes()).hexdigest()
+    sc.mark(SOURCE_TAG, "ok", path=str(_rel(DB)), sha256=sha,
+            rows={"ships": len(ships), "modules": len(modules), "ship_slots": len(ship_slots),
+                  "fdev_outfitting": len(fdev_outfitting), "econ_systems": len(econ_systems),
+                  "econ_markets": len(econ_markets), "econ_commodities": len(econ_commodities)})
+    sc.log(SOURCE_TAG, "ok: %s пересобран, sha256=%s" % (_rel(DB), sha))
+    return sha
+
+
+def main(argv=None):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    ap = argparse.ArgumentParser(description="Пересборка knowledge/ed.db (sync + build).")
+    ap.add_argument("--skip-fetch", action="store_true",
+                    help="пропустить синхронизацию sources и собрать БД из текущих data/")
+    args = ap.parse_args(argv)
+    try:
+        build(skip_fetch=args.skip_fetch)
+        return 0
+    except Exception as e:
+        sc.mark(SOURCE_TAG, "error", error=str(e).splitlines()[0][:500])
+        sc.log(SOURCE_TAG, "FAILED: %s" % e, "ERROR")
+        if DB_TMP.exists():
+            DB_TMP.unlink()
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -35,3 +35,242 @@
 2026-12-26T20:07:37Z [INFO] [spansh_economy] Sol: станции=10 commodities=936 данные от 2026-12-26T19:47:38Z -> data\economy\snapshots\2026-12-26\sol_10477373803.json
 2026-12-26T20:07:37Z [INFO] [spansh_economy] ok: 1/1 систем, данные от 2026-12-26T19:47:38Z
 2026-12-26T20:07:37Z [INFO] [run_all] итог: ships=0 modules=0 economy=0 -> rc=0
+2026-12-26T20:11:04Z [INFO] [ed_db] start (skip_fetch=True)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Hpt_Mining_AbrBlstr_Fixed_Small' (data/coriolis/modules/hardpoints/abrasion_blaster.json и data/coriolis/modules/hardpoints/abrasion_blaster.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Hpt_Mining_AbrBlstr_Fixed_Small' (data/coriolis/modules/hardpoints/abrasion_blaster.json и data/coriolis/modules/hardpoints/abrasion_blaster.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Hpt_ATDumbfireMissile_Fixed_Medium' (data/coriolis/modules/hardpoints/ax_missile_rack.json и data/coriolis/modules/hardpoints/ax_missile_rack.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Hpt_ATDumbfireMissile_Fixed_Large' (data/coriolis/modules/hardpoints/ax_missile_rack.json и data/coriolis/modules/hardpoints/ax_missile_rack.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Hpt_ATMultiCannon_Gimbal_Medium' (data/coriolis/modules/hardpoints/ax_multi_cannon_enhanced.json и data/coriolis/modules/hardpoints/ax_multi_cannon_enhanced.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Hpt_ATMultiCannon_Gimbal_Large' (data/coriolis/modules/hardpoints/ax_multi_cannon_enhanced.json и data/coriolis/modules/hardpoints/ax_multi_cannon_enhanced.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Hpt_BeamLaser_Fixed_Huge' (data/coriolis/modules/hardpoints/beam_laser.json и data/coriolis/modules/hardpoints/beam_laser.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Hpt_PulseLaserBurst_Gimbal_Medium' (data/coriolis/modules/hardpoints/burst_laser.json и data/coriolis/modules/hardpoints/burst_laser.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Hpt_Cannon_Fixed_Huge' (data/coriolis/modules/hardpoints/cannon.json и data/coriolis/modules/hardpoints/cannon.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Hpt_CausticMissile_Fixed_Medium' (data/coriolis/modules/hardpoints/enzyme_missile_rack.json и data/coriolis/modules/hardpoints/enzyme_missile_rack.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Hpt_Slugshot_Gimbal_Small' (data/coriolis/modules/hardpoints/fragment_cannon.json и data/coriolis/modules/hardpoints/fragment_cannon.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Hpt_Slugshot_Gimbal_Large' (data/coriolis/modules/hardpoints/fragment_cannon.json и data/coriolis/modules/hardpoints/fragment_cannon.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Hpt_Guardian_GaussCannon_Fixed_Small' (data/coriolis/modules/hardpoints/guardian_gauss_cannon.json и data/coriolis/modules/hardpoints/guardian_gauss_cannon.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Hpt_Guardian_GaussCannon_Fixed_Medium' (data/coriolis/modules/hardpoints/guardian_gauss_cannon.json и data/coriolis/modules/hardpoints/guardian_gauss_cannon.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Hpt_Guardian_PlasmaLauncher_Fixed_Small' (data/coriolis/modules/hardpoints/guardian_plasma_charger.json и data/coriolis/modules/hardpoints/guardian_plasma_charger.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Hpt_Guardian_PlasmaLauncher_Fixed_Medium' (data/coriolis/modules/hardpoints/guardian_plasma_charger.json и data/coriolis/modules/hardpoints/guardian_plasma_charger.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Hpt_Guardian_ShardCannon_Fixed_Small' (data/coriolis/modules/hardpoints/guardian_shard_cannon.json и data/coriolis/modules/hardpoints/guardian_shard_cannon.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Hpt_Guardian_ShardCannon_Fixed_Medium' (data/coriolis/modules/hardpoints/guardian_shard_cannon.json и data/coriolis/modules/hardpoints/guardian_shard_cannon.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Hpt_Guardian_ShardCannon_Fixed_Medium' (data/coriolis/modules/hardpoints/guardian_shard_cannon.json и data/coriolis/modules/hardpoints/guardian_shard_cannon.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Hpt_HeatSinkLauncher_Turret_Tiny' (data/coriolis/modules/hardpoints/heat_sink_launcher.json и data/coriolis/modules/hardpoints/heat_sink_launcher.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Hpt_MiningLaser_Fixed_Small' (data/coriolis/modules/hardpoints/mining_laser.json и data/coriolis/modules/hardpoints/mining_laser.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Hpt_MiningLaser_Fixed_Small' (data/coriolis/modules/hardpoints/mining_laser.json и data/coriolis/modules/hardpoints/mining_laser.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Hpt_BasicMissileRack_Fixed_Medium' (data/coriolis/modules/hardpoints/missile_rack.json и data/coriolis/modules/hardpoints/missile_rack.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Hpt_BasicMissileRack_Fixed_Medium' (data/coriolis/modules/hardpoints/missile_rack.json и data/coriolis/modules/hardpoints/missile_rack.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Hpt_BasicMissileRack_Fixed_Medium' (data/coriolis/modules/hardpoints/missile_rack.json и data/coriolis/modules/hardpoints/missile_rack.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Hpt_BasicMissileRack_Fixed_Large' (data/coriolis/modules/hardpoints/missile_rack.json и data/coriolis/modules/hardpoints/missile_rack.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Hpt_BasicMissileRack_Fixed_Medium' (data/coriolis/modules/hardpoints/missile_rack.json и data/coriolis/modules/hardpoints/missile_rack.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Hpt_BasicMissileRack_Fixed_Medium' (data/coriolis/modules/hardpoints/missile_rack.json и data/coriolis/modules/hardpoints/missile_rack.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Hpt_BasicMissileRack_Fixed_Large' (data/coriolis/modules/hardpoints/missile_rack.json и data/coriolis/modules/hardpoints/missile_rack.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Hpt_MultiCannon_Fixed_Medium' (data/coriolis/modules/hardpoints/multi_cannon.json и data/coriolis/modules/hardpoints/multi_cannon.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Hpt_MultiCannon_Fixed_Medium' (data/coriolis/modules/hardpoints/multi_cannon.json и data/coriolis/modules/hardpoints/multi_cannon.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Hpt_Railgun_Fixed_Medium' (data/coriolis/modules/hardpoints/rail_gun.json и data/coriolis/modules/hardpoints/rail_gun.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Hpt_Railgun_Fixed_Medium' (data/coriolis/modules/hardpoints/rail_gun.json и data/coriolis/modules/hardpoints/rail_gun.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Int_Hyperdrive_Size5_Class5' (data/coriolis/modules/standard/frame_shift_drive.json и data/coriolis/modules/standard/frame_shift_drive.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Int_Hyperdrive_Overcharge_Size7_Class5' (data/coriolis/modules/standard/frame_shift_drive.json и data/coriolis/modules/standard/frame_shift_drive.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Int_Hyperdrive_Overcharge_Size6_Class5' (data/coriolis/modules/standard/frame_shift_drive.json и data/coriolis/modules/standard/frame_shift_drive.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Int_Hyperdrive_Overcharge_Size5_Class5' (data/coriolis/modules/standard/frame_shift_drive.json и data/coriolis/modules/standard/frame_shift_drive.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Int_Hyperdrive_Overcharge_Size4_Class5' (data/coriolis/modules/standard/frame_shift_drive.json и data/coriolis/modules/standard/frame_shift_drive.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Int_Hyperdrive_Overcharge_Size3_Class5' (data/coriolis/modules/standard/frame_shift_drive.json и data/coriolis/modules/standard/frame_shift_drive.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Int_Hyperdrive_Overcharge_Size2_Class5' (data/coriolis/modules/standard/frame_shift_drive.json и data/coriolis/modules/standard/frame_shift_drive.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Int_PowerDistributor_Size6_Class5' (data/coriolis/modules/standard/power_distributor.json и data/coriolis/modules/standard/power_distributor.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Int_PowerDistributor_Size5_Class5' (data/coriolis/modules/standard/power_distributor.json и data/coriolis/modules/standard/power_distributor.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Int_PowerDistributor_Size4_Class5' (data/coriolis/modules/standard/power_distributor.json и data/coriolis/modules/standard/power_distributor.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Int_PowerDistributor_Size4_Class2' (data/coriolis/modules/standard/power_distributor.json и data/coriolis/modules/standard/power_distributor.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Int_PowerDistributor_Size3_Class5' (data/coriolis/modules/standard/power_distributor.json и data/coriolis/modules/standard/power_distributor.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Int_PowerDistributor_Size3_Class2' (data/coriolis/modules/standard/power_distributor.json и data/coriolis/modules/standard/power_distributor.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Int_CargoRack_Size5_Class1' (data/coriolis/modules/internal/cargo_rack.json и data/coriolis/modules/internal/cargo_rack.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Int_CargoRack_Size6_Class1' (data/coriolis/modules/internal/cargo_rack.json и data/coriolis/modules/internal/cargo_rack.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Int_CargoRack_Size5_Class1' (data/coriolis/modules/internal/cargo_rack.json и data/coriolis/modules/internal/cargo_rack.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Int_CargoRack_Size6_Class1' (data/coriolis/modules/internal/cargo_rack.json и data/coriolis/modules/internal/cargo_rack.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Int_FuelTank_Size1_Class3' (data/coriolis/modules/standard/fuel_tank.json и data/coriolis/modules/internal/internal_fuel_tank.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Int_FuelTank_Size2_Class3' (data/coriolis/modules/standard/fuel_tank.json и data/coriolis/modules/internal/internal_fuel_tank.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Int_FuelTank_Size3_Class3' (data/coriolis/modules/standard/fuel_tank.json и data/coriolis/modules/internal/internal_fuel_tank.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Int_FuelTank_Size4_Class3' (data/coriolis/modules/standard/fuel_tank.json и data/coriolis/modules/internal/internal_fuel_tank.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Int_FuelTank_Size5_Class3' (data/coriolis/modules/standard/fuel_tank.json и data/coriolis/modules/internal/internal_fuel_tank.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Int_FuelTank_Size6_Class3' (data/coriolis/modules/standard/fuel_tank.json и data/coriolis/modules/internal/internal_fuel_tank.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Int_FuelTank_Size7_Class3' (data/coriolis/modules/standard/fuel_tank.json и data/coriolis/modules/internal/internal_fuel_tank.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Int_FuelTank_Size8_Class3' (data/coriolis/modules/standard/fuel_tank.json и data/coriolis/modules/internal/internal_fuel_tank.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Int_ModuleReinforcement_Size5_Class2' (data/coriolis/modules/internal/module_reinforcement_package.json и data/coriolis/modules/internal/module_reinforcement_package.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Int_DetailedSurfaceScanner_Tiny' (data/coriolis/modules/internal/surface_scanner.json и data/coriolis/modules/internal/surface_scanner.json)
+2026-12-26T20:11:04Z [WARN] [ed_db] модуль: дубль symbol 'Int_DetailedSurfaceScanner_Tiny' (data/coriolis/modules/internal/surface_scanner.json и data/coriolis/modules/internal/surface_scanner.json)
+2026-12-26T20:11:04Z [INFO] [ed_db] ships: 49 строк
+2026-12-26T20:11:04Z [INFO] [ed_db] modules: 1019 строк
+2026-12-26T20:11:04Z [INFO] [ed_db] ship_slots: 1388 строк
+2026-12-26T20:11:04Z [INFO] [ed_db] fdev_outfitting: 1260 строк
+2026-12-26T20:11:04Z [INFO] [ed_db] fdev_shipyard: 50 строк
+2026-12-26T20:11:04Z [INFO] [ed_db] fdev_commodity: 270 строк
+2026-12-26T20:11:04Z [INFO] [ed_db] fdev_economy: 17 строк
+2026-12-26T20:11:04Z [INFO] [ed_db] econ_systems: 1 строк
+2026-12-26T20:11:04Z [INFO] [ed_db] econ_factions: 6 строк
+2026-12-26T20:11:04Z [INFO] [ed_db] econ_markets: 10 строк
+2026-12-26T20:11:04Z [INFO] [ed_db] econ_commodities: 936 строк
+2026-12-26T20:11:04Z [INFO] [ed_db] ok: knowledge/ed.db пересобран, sha256=f5fb2321ec24cf0afea50f4eb3848f8b7a90e6fef3f3bc1b13c94c485d2b832f
+2026-12-26T20:11:11Z [INFO] [ed_db] start (skip_fetch=False)
+2026-12-26T20:11:11Z [INFO] [ed_db] sync: ships
+2026-12-26T20:11:11Z [INFO] [ed_commons_ships] start: download https://raw.githubusercontent.com/uruskan/EDCommons/main/facts/ships.json
+2026-12-26T20:11:12Z [INFO] [ed_commons_ships] ok: 49 кораблей -> data\ed_commons\ships.json
+2026-12-26T20:11:12Z [INFO] [ed_db] sync: modules
+2026-12-26T20:11:12Z [INFO] [coriolis_modules] start: download zip https://github.com/EDCD/coriolis-data/archive/refs/heads/develop.zip
+2026-12-26T20:11:14Z [INFO] [coriolis_modules] zip downloaded: 0.2 MiB
+2026-12-26T20:11:14Z [INFO] [coriolis_modules] ok: modules=96 ships=51 -> data\coriolis
+2026-12-26T20:11:14Z [INFO] [fdevids_csv] start: download CSV from https://raw.githubusercontent.com/EDCD/FDevIDs/master/
+2026-12-26T20:11:15Z [INFO] [fdevids_csv] outfitting.csv: 1260 строк
+2026-12-26T20:11:16Z [INFO] [fdevids_csv] shipyard.csv: 50 строк
+2026-12-26T20:11:17Z [INFO] [fdevids_csv] commodity.csv: 270 строк
+2026-12-26T20:11:18Z [INFO] [fdevids_csv] economy.csv: 17 строк
+2026-12-26T20:11:18Z [INFO] [fdevids_csv] ok: 4 файлов, 1597 строк
+2026-12-26T20:11:18Z [INFO] [ed_db] sync: economy
+2026-12-26T20:11:18Z [INFO] [spansh_economy] start: 1 систем, снимок 2026-12-26
+2026-12-26T20:11:20Z [INFO] [spansh_economy] Sol: станции=10 commodities=936 данные от 2026-12-26T19:47:38Z -> data\economy\snapshots\2026-12-26\sol_10477373803.json
+2026-12-26T20:11:20Z [INFO] [spansh_economy] ok: 1/1 систем, данные от 2026-12-26T19:47:38Z
+2026-12-26T20:11:20Z [WARN] [ed_db] модули: 61 дублей symbol (разные class/rating при одном symbol; естественный ключ — category+grp+id)
+2026-12-26T20:11:20Z [INFO] [ed_db] ships: 49 строк
+2026-12-26T20:11:20Z [INFO] [ed_db] modules: 1019 строк
+2026-12-26T20:11:20Z [INFO] [ed_db] ship_slots: 1388 строк
+2026-12-26T20:11:20Z [INFO] [ed_db] fdev_outfitting: 1260 строк
+2026-12-26T20:11:20Z [INFO] [ed_db] fdev_shipyard: 50 строк
+2026-12-26T20:11:20Z [INFO] [ed_db] fdev_commodity: 270 строк
+2026-12-26T20:11:20Z [INFO] [ed_db] fdev_economy: 17 строк
+2026-12-26T20:11:20Z [INFO] [ed_db] econ_systems: 1 строк
+2026-12-26T20:11:20Z [INFO] [ed_db] econ_factions: 6 строк
+2026-12-26T20:11:20Z [INFO] [ed_db] econ_markets: 10 строк
+2026-12-26T20:11:20Z [INFO] [ed_db] econ_commodities: 936 строк
+2026-12-26T20:11:20Z [INFO] [ed_db] ok: knowledge/ed.db пересобран, sha256=f5fb2321ec24cf0afea50f4eb3848f8b7a90e6fef3f3bc1b13c94c485d2b832f
+2026-12-26T20:11:20Z [INFO] [ed_db] start (skip_fetch=False)
+2026-12-26T20:11:20Z [INFO] [ed_db] sync: ships
+2026-12-26T20:11:20Z [INFO] [ed_commons_ships] start: download https://raw.githubusercontent.com/uruskan/EDCommons/main/facts/ships.json
+2026-12-26T20:11:21Z [INFO] [ed_commons_ships] ok: 49 кораблей -> data\ed_commons\ships.json
+2026-12-26T20:11:21Z [INFO] [ed_db] sync: modules
+2026-12-26T20:11:21Z [INFO] [coriolis_modules] start: download zip https://github.com/EDCD/coriolis-data/archive/refs/heads/develop.zip
+2026-12-26T20:11:23Z [INFO] [coriolis_modules] zip downloaded: 0.2 MiB
+2026-12-26T20:11:23Z [INFO] [coriolis_modules] ok: modules=96 ships=51 -> data\coriolis
+2026-12-26T20:11:23Z [INFO] [fdevids_csv] start: download CSV from https://raw.githubusercontent.com/EDCD/FDevIDs/master/
+2026-12-26T20:11:24Z [INFO] [fdevids_csv] outfitting.csv: 1260 строк
+2026-12-26T20:11:24Z [INFO] [fdevids_csv] shipyard.csv: 50 строк
+2026-12-26T20:11:24Z [INFO] [fdevids_csv] commodity.csv: 270 строк
+2026-12-26T20:11:25Z [INFO] [fdevids_csv] economy.csv: 17 строк
+2026-12-26T20:11:25Z [INFO] [fdevids_csv] ok: 4 файлов, 1597 строк
+2026-12-26T20:11:25Z [INFO] [ed_db] sync: economy
+2026-12-26T20:11:25Z [INFO] [spansh_economy] start: 1 систем, снимок 2026-12-26
+2026-12-26T20:11:27Z [INFO] [spansh_economy] Sol: станции=10 commodities=936 данные от 2026-12-26T19:47:38Z -> data\economy\snapshots\2026-12-26\sol_10477373803.json
+2026-12-26T20:11:27Z [INFO] [spansh_economy] ok: 1/1 систем, данные от 2026-12-26T19:47:38Z
+2026-12-26T20:11:27Z [WARN] [ed_db] модули: 61 дублей symbol (разные class/rating при одном symbol; естественный ключ — category+grp+id)
+2026-12-26T20:11:27Z [INFO] [ed_db] ships: 49 строк
+2026-12-26T20:11:27Z [INFO] [ed_db] modules: 1019 строк
+2026-12-26T20:11:27Z [INFO] [ed_db] ship_slots: 1388 строк
+2026-12-26T20:11:27Z [INFO] [ed_db] fdev_outfitting: 1260 строк
+2026-12-26T20:11:27Z [INFO] [ed_db] fdev_shipyard: 50 строк
+2026-12-26T20:11:27Z [INFO] [ed_db] fdev_commodity: 270 строк
+2026-12-26T20:11:27Z [INFO] [ed_db] fdev_economy: 17 строк
+2026-12-26T20:11:27Z [INFO] [ed_db] econ_systems: 1 строк
+2026-12-26T20:11:27Z [INFO] [ed_db] econ_factions: 6 строк
+2026-12-26T20:11:27Z [INFO] [ed_db] econ_markets: 10 строк
+2026-12-26T20:11:27Z [INFO] [ed_db] econ_commodities: 936 строк
+2026-12-26T20:11:27Z [INFO] [ed_db] ok: knowledge/ed.db пересобран, sha256=f5fb2321ec24cf0afea50f4eb3848f8b7a90e6fef3f3bc1b13c94c485d2b832f
+2026-12-26T20:11:34Z [INFO] [run_all] === ships ===
+2026-12-26T20:11:34Z [INFO] [ed_commons_ships] start: download https://raw.githubusercontent.com/uruskan/EDCommons/main/facts/ships.json
+2026-12-26T20:11:35Z [INFO] [ed_commons_ships] ok: 49 кораблей -> data\ed_commons\ships.json
+2026-12-26T20:11:35Z [INFO] [run_all] === modules ===
+2026-12-26T20:11:35Z [INFO] [coriolis_modules] start: download zip https://github.com/EDCD/coriolis-data/archive/refs/heads/develop.zip
+2026-12-26T20:11:36Z [INFO] [coriolis_modules] zip downloaded: 0.2 MiB
+2026-12-26T20:11:37Z [INFO] [coriolis_modules] ok: modules=96 ships=51 -> data\coriolis
+2026-12-26T20:11:37Z [INFO] [fdevids_csv] start: download CSV from https://raw.githubusercontent.com/EDCD/FDevIDs/master/
+2026-12-26T20:11:38Z [INFO] [fdevids_csv] outfitting.csv: 1260 строк
+2026-12-26T20:11:38Z [INFO] [fdevids_csv] shipyard.csv: 50 строк
+2026-12-26T20:11:39Z [INFO] [fdevids_csv] commodity.csv: 270 строк
+2026-12-26T20:11:39Z [INFO] [fdevids_csv] economy.csv: 17 строк
+2026-12-26T20:11:39Z [INFO] [fdevids_csv] ok: 4 файлов, 1597 строк
+2026-12-26T20:11:39Z [INFO] [run_all] === economy ===
+2026-12-26T20:11:39Z [INFO] [spansh_economy] start: 1 систем, снимок 2026-12-26
+2026-12-26T20:11:41Z [INFO] [spansh_economy] Sol: станции=10 commodities=936 данные от 2026-12-26T19:47:38Z -> data\economy\snapshots\2026-12-26\sol_10477373803.json
+2026-12-26T20:11:41Z [INFO] [spansh_economy] ok: 1/1 систем, данные от 2026-12-26T19:47:38Z
+2026-12-26T20:11:41Z [INFO] [run_all] итог sync: ships=0 modules=0 economy=0 -> rc=0
+2026-12-26T20:11:41Z [INFO] [run_all] === пересборка ed.db ===
+2026-12-26T20:11:41Z [INFO] [ed_db] start (skip_fetch=True)
+2026-12-26T20:11:41Z [WARN] [ed_db] модули: 61 дублей symbol (разные class/rating при одном symbol; естественный ключ — category+grp+id)
+2026-12-26T20:11:41Z [INFO] [ed_db] ships: 49 строк
+2026-12-26T20:11:41Z [INFO] [ed_db] modules: 1019 строк
+2026-12-26T20:11:41Z [INFO] [ed_db] ship_slots: 1388 строк
+2026-12-26T20:11:41Z [INFO] [ed_db] fdev_outfitting: 1260 строк
+2026-12-26T20:11:41Z [INFO] [ed_db] fdev_shipyard: 50 строк
+2026-12-26T20:11:41Z [INFO] [ed_db] fdev_commodity: 270 строк
+2026-12-26T20:11:41Z [INFO] [ed_db] fdev_economy: 17 строк
+2026-12-26T20:11:41Z [INFO] [ed_db] econ_systems: 1 строк
+2026-12-26T20:11:41Z [INFO] [ed_db] econ_factions: 6 строк
+2026-12-26T20:11:41Z [INFO] [ed_db] econ_markets: 10 строк
+2026-12-26T20:11:41Z [INFO] [ed_db] econ_commodities: 936 строк
+2026-12-26T20:11:41Z [INFO] [ed_db] ok: knowledge/ed.db пересобран, sha256=f5fb2321ec24cf0afea50f4eb3848f8b7a90e6fef3f3bc1b13c94c485d2b832f
+2026-12-26T20:12:06Z [INFO] [ed_db] start (skip_fetch=True)
+2026-12-26T20:12:06Z [WARN] [ed_db] модули: 61 дублей symbol (разные class/rating при одном symbol; естественный ключ — category+grp+id)
+2026-12-26T20:12:06Z [INFO] [ed_db] ships: 49 строк
+2026-12-26T20:12:06Z [INFO] [ed_db] modules: 1019 строк
+2026-12-26T20:12:06Z [INFO] [ed_db] ship_slots: 1388 строк
+2026-12-26T20:12:06Z [INFO] [ed_db] fdev_outfitting: 1260 строк
+2026-12-26T20:12:06Z [INFO] [ed_db] fdev_shipyard: 50 строк
+2026-12-26T20:12:06Z [INFO] [ed_db] fdev_commodity: 270 строк
+2026-12-26T20:12:06Z [INFO] [ed_db] fdev_economy: 17 строк
+2026-12-26T20:12:06Z [INFO] [ed_db] econ_systems: 1 строк
+2026-12-26T20:12:06Z [INFO] [ed_db] econ_factions: 6 строк
+2026-12-26T20:12:06Z [INFO] [ed_db] econ_markets: 10 строк
+2026-12-26T20:12:06Z [INFO] [ed_db] econ_commodities: 936 строк
+2026-12-26T20:12:06Z [INFO] [ed_db] ok: knowledge/ed.db пересобран, sha256=f5fb2321ec24cf0afea50f4eb3848f8b7a90e6fef3f3bc1b13c94c485d2b832f
+2026-12-26T20:12:11Z [INFO] [ed_db] start (skip_fetch=True)
+2026-12-26T20:12:11Z [WARN] [ed_db] модули: 61 дублей symbol (разные class/rating при одном symbol; естественный ключ — category+grp+id)
+2026-12-26T20:12:11Z [INFO] [ed_db] ships: 49 строк
+2026-12-26T20:12:11Z [INFO] [ed_db] modules: 1019 строк
+2026-12-26T20:12:11Z [INFO] [ed_db] ship_slots: 1388 строк
+2026-12-26T20:12:11Z [INFO] [ed_db] fdev_outfitting: 1260 строк
+2026-12-26T20:12:11Z [INFO] [ed_db] fdev_shipyard: 50 строк
+2026-12-26T20:12:11Z [INFO] [ed_db] fdev_commodity: 270 строк
+2026-12-26T20:12:11Z [INFO] [ed_db] fdev_economy: 17 строк
+2026-12-26T20:12:11Z [INFO] [ed_db] econ_systems: 1 строк
+2026-12-26T20:12:11Z [INFO] [ed_db] econ_factions: 6 строк
+2026-12-26T20:12:11Z [INFO] [ed_db] econ_markets: 10 строк
+2026-12-26T20:12:11Z [INFO] [ed_db] econ_commodities: 936 строк
+2026-12-26T20:12:11Z [INFO] [ed_db] ok: knowledge/ed.db пересобран, sha256=602fe92d77dd8add9f6aec5c5500490578487289ceb10a68a38c01b114670d45
+2026-12-26T20:12:14Z [INFO] [ed_db] start (skip_fetch=True)
+2026-12-26T20:12:14Z [WARN] [ed_db] модули: 61 дублей symbol (разные class/rating при одном symbol; естественный ключ — category+grp+id)
+2026-12-26T20:12:14Z [INFO] [ed_db] ships: 49 строк
+2026-12-26T20:12:14Z [INFO] [ed_db] modules: 1019 строк
+2026-12-26T20:12:14Z [INFO] [ed_db] ship_slots: 1388 строк
+2026-12-26T20:12:14Z [INFO] [ed_db] fdev_outfitting: 1260 строк
+2026-12-26T20:12:14Z [INFO] [ed_db] fdev_shipyard: 50 строк
+2026-12-26T20:12:14Z [INFO] [ed_db] fdev_commodity: 270 строк
+2026-12-26T20:12:14Z [INFO] [ed_db] fdev_economy: 17 строк
+2026-12-26T20:12:14Z [INFO] [ed_db] econ_systems: 1 строк
+2026-12-26T20:12:14Z [INFO] [ed_db] econ_factions: 6 строк
+2026-12-26T20:12:14Z [INFO] [ed_db] econ_markets: 10 строк
+2026-12-26T20:12:14Z [INFO] [ed_db] econ_commodities: 936 строк
+2026-12-26T20:12:14Z [INFO] [ed_db] ok: knowledge/ed.db пересобран, sha256=602fe92d77dd8add9f6aec5c5500490578487289ceb10a68a38c01b114670d45
+2026-12-26T20:12:28Z [INFO] [ed_db] start (skip_fetch=True)
+2026-12-26T20:12:28Z [WARN] [ed_db] модули: 61 дублей symbol (разные class/rating при одном symbol; естественный ключ — category+grp+id)
+2026-12-26T20:12:28Z [INFO] [ed_db] ships: 49 строк
+2026-12-26T20:12:28Z [INFO] [ed_db] modules: 1019 строк
+2026-12-26T20:12:28Z [INFO] [ed_db] ship_slots: 1388 строк
+2026-12-26T20:12:28Z [INFO] [ed_db] fdev_outfitting: 1260 строк
+2026-12-26T20:12:28Z [INFO] [ed_db] fdev_shipyard: 50 строк
+2026-12-26T20:12:28Z [INFO] [ed_db] fdev_commodity: 270 строк
+2026-12-26T20:12:28Z [INFO] [ed_db] fdev_economy: 17 строк
+2026-12-26T20:12:28Z [INFO] [ed_db] econ_systems: 1 строк
+2026-12-26T20:12:28Z [INFO] [ed_db] econ_factions: 6 строк
+2026-12-26T20:12:28Z [INFO] [ed_db] econ_markets: 10 строк
+2026-12-26T20:12:28Z [INFO] [ed_db] econ_commodities: 936 строк
+2026-12-26T20:12:28Z [INFO] [ed_db] ok: knowledge/ed.db пересобран, sha256=602fe92d77dd8add9f6aec5c5500490578487289ceb10a68a38c01b114670d45
+2026-12-26T20:12:28Z [INFO] [ed_db] start (skip_fetch=True)
+2026-12-26T20:12:28Z [WARN] [ed_db] модули: 61 дублей symbol (разные class/rating при одном symbol; естественный ключ — category+grp+id)
+2026-12-26T20:12:28Z [INFO] [ed_db] ships: 49 строк
+2026-12-26T20:12:28Z [INFO] [ed_db] modules: 1019 строк
+2026-12-26T20:12:28Z [INFO] [ed_db] ship_slots: 1388 строк
+2026-12-26T20:12:28Z [INFO] [ed_db] fdev_outfitting: 1260 строк
+2026-12-26T20:12:28Z [INFO] [ed_db] fdev_shipyard: 50 строк
+2026-12-26T20:12:28Z [INFO] [ed_db] fdev_commodity: 270 строк
+2026-12-26T20:12:28Z [INFO] [ed_db] fdev_economy: 17 строк
+2026-12-26T20:12:28Z [INFO] [ed_db] econ_systems: 1 строк
+2026-12-26T20:12:28Z [INFO] [ed_db] econ_factions: 6 строк
+2026-12-26T20:12:28Z [INFO] [ed_db] econ_markets: 10 строк
+2026-12-26T20:12:28Z [INFO] [ed_db] econ_commodities: 936 строк
+2026-12-26T20:12:28Z [INFO] [ed_db] ok: knowledge/ed.db пересобран, sha256=602fe92d77dd8add9f6aec5c5500490578487289ceb10a68a38c01b114670d45
