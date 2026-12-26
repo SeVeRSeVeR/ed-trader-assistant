@@ -1,4 +1,14 @@
 # Changelog проекта
 
 - 2026-12-27: ревизия пакета ночной сессии — удалён `00-timeplan.md` (почасовая сетка не нужна); в GOAL зафиксировано «качество, а не скорость»; ссылки на timeplan убраны (GOAL, 03).
-- 2026-12-27: создан пакет ночной сессии `instructions/2026-12-27/` (GOAL, задачи 01–09); создан `CLIENT_CHECKS.md`.
+- 2026-12-27: создан пакет ночной сессии `instructions/2026-12-27/` (GOAL, задачи 01–09); создан `CLIENT_CHECKS.md`.- 2026-12-27 (ночная сессия 2026-12-27, задачи 01–09): аудит и интеграция знаний (01): правки
+  knowledge/game_mechanics.md, starting_zone.md, game_modes.md; GAPS ED-13 обновлён, ED-17…ED-20
+  добавлены; триаж GAPS (02): ED-16/ED-12(б–з) закрыты, ED-1 частично (хвост C-5), ED-7→CLIENT C-6;
+  частота экономики (03): knowledge/economy_update_cadence.md + личный эксперимент снимков Spansh;
+  инженеры (04): knowledge/engineers.md; спецификация приложения (05): docs/app-spec.md +
+  docs/FEATURE_SPEC.md; реализация приложения (06): app/ (data_layer, trade_engine, sync_service,
+  settings, main, tray, window, cli) + tools/sync/fetch_coords.py; тесты 6 файлов; код-ревью
+  night-06f (CR-1 BLOCKER исправлен: протокол пересборки ed.db при живом приложении);
+  дизайн/UX-цикл (07): 3 раунда, снимки app-01…04 (+v2/v3), правки D1–D19/U1–U18;
+  HTML-гайд новичка (08): guide/beginner-guide.html (14 разделов, 15 снимков CC-BY-SA,
+  тир-лист «время vs выгода», расчёты дохода механик); гейт 09: reports/09-final-acceptance.md.
