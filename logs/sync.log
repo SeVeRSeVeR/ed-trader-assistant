@@ -1,0 +1,19 @@
+2026-12-26T20:05:53Z [INFO] [run_all] === ships ===
+2026-12-26T20:05:53Z [INFO] [ed_commons_ships] start: download https://raw.githubusercontent.com/uruskan/EDCommons/main/facts/ships.json
+2026-12-26T20:05:54Z [INFO] [ed_commons_ships] ok: 49 кораблей -> data\ed_commons\ships.json
+2026-12-26T20:05:54Z [INFO] [run_all] === modules ===
+2026-12-26T20:05:54Z [INFO] [coriolis_modules] start: download zip https://github.com/EDCD/coriolis-data/archive/refs/heads/develop.zip
+2026-12-26T20:05:56Z [INFO] [coriolis_modules] zip downloaded: 0.2 MiB
+2026-12-26T20:05:56Z [INFO] [coriolis_modules] ok: modules=96 ships=51 -> data\coriolis
+2026-12-26T20:05:56Z [INFO] [fdevids_csv] start: download CSV from https://raw.githubusercontent.com/EDCD/FDevIDs/master/
+2026-12-26T20:05:57Z [INFO] [fdevids_csv] outfitting.csv: 1260 строк
+2026-12-26T20:05:58Z [INFO] [fdevids_csv] shipyard.csv: 50 строк
+2026-12-26T20:05:58Z [INFO] [fdevids_csv] commodity.csv: 270 строк
+2026-12-26T20:05:59Z [INFO] [fdevids_csv] economy.csv: 17 строк
+2026-12-26T20:05:59Z [INFO] [fdevids_csv] ok: 4 файлов, 1597 строк
+2026-12-26T20:05:59Z [INFO] [run_all] === economy ===
+2026-12-26T20:05:59Z [INFO] [spansh_economy] создан список систем по умолчанию: data\economy\systems.json
+2026-12-26T20:05:59Z [INFO] [spansh_economy] start: 1 систем, снимок 2026-12-26
+2026-12-26T20:06:01Z [INFO] [spansh_economy] Sol: станции=10 commodities=936 данные от 2026-12-26T19:47:38Z -> data\economy\snapshots\2026-12-26\sol_10477373803.json
+2026-12-26T20:06:01Z [INFO] [spansh_economy] ok: 1/1 систем, данные от 2026-12-26T19:47:38Z
+2026-12-26T20:06:01Z [INFO] [run_all] итог: ships=0 modules=0 economy=0 -> rc=0

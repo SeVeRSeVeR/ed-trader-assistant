@@ -1,0 +1,77 @@
+# tools/sync — скрипты синхронизации данных (Elite Dangerous)
+
+Stdlib-only скрипты загрузки датасетов: статика кораблей и модулей, CSV-реестры ID,
+снимки рыночной экономики. Результаты — в `data/`, состояние — `data/sync_state.json`,
+журнал — `logs/sync.log`.
+
+## 1. Запуск
+
+```
+python tools/sync/run_all.py
+```
+
+Из корня проекта. `run_all.py` последовательно вызывает `fetch_ships` →
+`fetch_modules` → `fetch_economy`; каждый можно запустить отдельно:
+`python tools/sync/fetch_ships.py`, `fetch_modules.py`, `fetch_economy.py`.
+
+Коды возврата: **0** — всё ok; **1** — есть ошибки (синхронизация упала; для economy —
+не загружена ни одна система); **2** — economy partial (часть систем не грузилась).
+
+## 2. Источники
+
+| Источник | URL | Что качает | Куда | Лицензионная оговорка |
+|---|---|---|---|---|
+| EDCommons | `raw.githubusercontent.com/uruskan/EDCommons/main/facts/ships.json` | 49 кораблей | `data/ed_commons/ships.json` | **LICENSE отсутствует** (ED-6); использовать с осторожностью |
+| EDCD/coriolis-data | github.com/EDCD/coriolis-data (ветка develop, zip) | характеристики модулей, слоты кораблей | `data/coriolis/{modules,ships}/` | данные — собственность Frontier Developments (NOASSERTION), права на перераспределение не уточнены (ED-6) |
+| EDCD/FDevIDs | `raw.githubusercontent.com/EDCD/FDevIDs/master/` | CSV: outfitting, shipyard, commodity, economy | `data/fdevids/*.csv` | справочник ID↔symbol, без цен и характеристик |
+| Spansh API | `https://spansh.co.uk/api` (`/search/systems`, `/dump/{id64}`) | цены/спрос/предложение рынков, фракции, экономика систем | `data/economy/snapshots/<дата>/` | условия использования API не проверены; rate-limit не документирован (ED-8) |
+
+Подробности — `docs/sources.md` (разделы A–C, примечания).
+
+## 3. Артефакты
+
+- `data/ed_commons/ships.json` — перезаписывается целиком.
+- `data/coriolis/{modules,ships}/` — каталог `data/coriolis/` пересоздаётся при каждой
+  синхронизации (старое удаляется).
+- `data/fdevids/` — `outfitting.csv`, `shipyard.csv`, `commodity.csv`, `economy.csv`.
+- `data/economy/systems.json` — JSON-массив имён систем для экономики; создаётся с
+  `["Sol"]`. **Расширение:** дописать имена в массив (напр. `["Sol", "Alpha Centauri"]`);
+  при некорректном содержимом — fallback на `["Sol"]` с WARN в лог.
+- `data/economy/snapshots/<дата UTC>/` — дамп Spansh на систему: `<имя>_<id64>.json`
+  (станции, commodities, фракции; поле `date` — свежесть данных). Правила снимков —
+  `docs/db-rules.md` §2.
+- `data/economy/latest.txt` — макс. `data_date` по системам.
+- `data/sync_state.json` — последняя синхронизация каждого источника: `last_sync` (ISO UTC),
+  `status` (`ok`/`partial`/`error`) + детали (`ships`, `modules`/`ships`, `files`/`rows`,
+  `systems_ok`/`systems_failed`/`snapshot`/`data_date`). Пишется через `sync_common.mark()`.
+- `logs/sync.log` — `<timestamp> [уровень] [источник] сообщение`.
+
+## 4. Регулярность
+
+Статика меняется редко — достаточно запуска раз в неделю/по патчу игры. **Экономика
+требует частого обновления**: данные Spansh агрегируются из EDSM/EDDN, свежие ~1 сутки;
+снимок старше — устаревший.
+
+Паузы: rate-limit Spansh не документирован и не проверен эмпирически (ED-8); в скриптах —
+пауза 2 с между системами (`PAUSE_S`) и до 3 повторов с растущей паузой при сбоях
+(`sync_common.http_get`). Не уменьшайте паузу и не добавляйте параллелизм без проверки.
+
+По расписанию:
+
+- Windows Task Scheduler: `schtasks /Create /TN "ED-sync" /SC DAILY /ST 06:00 /TR "cmd /c cd /d C:\Users\sever\PyCharm\EliteDangerous && python tools\sync\run_all.py"`
+- cron: `0 6 * * * cd /mnt/c/Users/sever/PyCharm/EliteDangerous && python tools/sync/run_all.py`
+
+## 5. Проверка после запуска
+
+- `data/sync_state.json`: `status=ok` у всех источников; `last_sync` — свежий.
+- `spansh_economy`: `ok` — все системы; `partial` — смотреть `systems_failed`, перезапустить;
+  `error` — ни одна система не грузилась.
+- `data_date` / `data/economy/latest.txt` — свежесть данных. **Устаревание:** если
+  `latest.txt` старше `STALE_DAYS=2` дней — WARN в лог; переснять экономику.
+- `logs/sync.log` — ERROR/WARN запуск.
+
+## 6. Ссылки
+
+- `docs/sources.md` — реестр источников, ограничения, проверка доступности.
+- `knowledge/GAPS.md` — ED-6 (лицензии), ED-8 (rate-limit Spansh).
+- `docs/db-rules.md` — правила снимков и БД.
