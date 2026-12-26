@@ -50,22 +50,84 @@ def default_settings() -> AppSettings:
     return AppSettings()
 
 
+# Поля, легально принимающие null в settings.json (CR-4): None — осмысленное
+# значение (маппинг семантики: player_station_id/max_hops — «не задано»,
+# max_price_age_h — «не фильтровать», horizon/notify — «выключено»).
+# Значения — допустимые нет(None)-типы поля.
+_NULLABLE_FIELDS = {
+    "player_station_id": (int,),
+    "max_hops": (int,),
+    "max_price_age_h": (int, float),
+    "horizon_radius_ly": (int, float),
+    "notify_threshold_cr_per_h": (int, float),
+}
+
+
+def _type_ok(key: str, value, default) -> bool:
+    """Соответствует ли значение из settings.json типу поля (CR-3).
+
+    Правила: bool — только bool (bool НЕ считается int); int-поле — int
+    (float — только целочисленный); float-поле — int или float; str — str;
+    list — список str; dict — dict. None — только для _NULLABLE_FIELDS."""
+    if value is None:
+        return key in _NULLABLE_FIELDS
+    if isinstance(value, bool):
+        return isinstance(default, bool)
+    if isinstance(value, (int, float)):
+        if default is None:
+            return isinstance(value, _NULLABLE_FIELDS.get(key, ())) and not (
+                isinstance(value, float) and not float(value).is_integer())
+        if isinstance(default, bool):
+            return False
+        if isinstance(value, float):
+            return isinstance(default, float) or float(value).is_integer()
+        return not isinstance(default, (str, list, dict))
+    if isinstance(value, str):
+        return isinstance(default, str)
+    if isinstance(value, list):
+        return (isinstance(default, list)
+                and all(isinstance(v, str) for v in value))
+    if isinstance(value, dict):
+        return isinstance(default, dict)
+    return False
+
+
+def _normalize_value(key: str, value, default):
+    """Приведение типа принятого значения (CR-4): int -> float для float-полей,
+    целочисленный float -> int для int-полей. None проходит как есть."""
+    if value is None or isinstance(value, bool):
+        return value
+    float_field = (isinstance(default, float)
+                   or (default is None
+                       and key in _NULLABLE_FIELDS
+                       and float in _NULLABLE_FIELDS[key]
+                       and int not in _NULLABLE_FIELDS[key]))
+    if float_field and isinstance(value, int):
+        return float(value)
+    if isinstance(default, int) and not isinstance(default, bool) \
+            and isinstance(value, float):
+        return int(value)
+    return value
+
+
 def _coerce(data: dict, defaults: AppSettings, warnings: list[str]) -> AppSettings:
     """Сборка AppSettings из словаря: неизвестные ключи — warning+ignore;
-    некорректное значение поля — warning + default поля. Не бросаем."""
+    некорректное значение поля — warning + default поля. Не бросаем.
+    Типы проверяются явно (CR-3): setattr dataclass тип не валидирует, и
+    «миллион» в capital_cr уехал бы дальше до TypeErrors в расчётах."""
     s = AppSettings()
     known = {f.name for f in fields(AppSettings)}
     for key, value in data.items():
         if key not in known:
             warnings.append("settings.json: неизвестное поле '%s' — игнорируется" % key)
             continue
-        try:
-            setattr(s, key, value)
-        except Exception as e:
-            default = getattr(defaults, key)
-            warnings.append("settings.json: поле '%s' не разобрано (%s) — взят default %r"
-                            % (key, e, default))
-            setattr(s, key, default)
+        default = getattr(defaults, key)
+        if not _type_ok(key, value, default):
+            warnings.append(
+                "settings.json: поле '%s' — некорректный тип значения %r — "
+                "взят default %r" % (key, value, default))
+            continue
+        setattr(s, key, _normalize_value(key, value, default))
     return s
 
 

@@ -136,6 +136,11 @@ def main():
     run_cli("sync", expect=1)                      # без модуля
     run_cli("sync", "--module", "bogus", expect=1)  # неизвестный модуль
     run_cli("sync", "--help", expect=0)
+    # CR-17: help --max-age-h объясняет None-семантику точно
+    proc_help = run_cli("search", "--help", expect=0)
+    check("default 6 ч" in proc_help.stdout
+          and "отключить фильтр" in proc_help.stdout,
+          "CR-17: help --max-age-h: «default 6 ч» + «чтобы отключить фильтр»")
     for name in ("ships", "modules", "economy", "coords", "all"):
         check(cli.resolve_sync_module(name) == name,
               "resolve_sync_module(%r) != %r" % (name, name))

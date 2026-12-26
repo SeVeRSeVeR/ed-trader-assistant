@@ -19,7 +19,7 @@ import logging
 from datetime import datetime, timezone
 
 from PySide6.QtCore import QObject, QRunnable, Qt, QTimer, Signal, Slot
-from PySide6.QtGui import QColor, QFont
+from PySide6.QtGui import QColor, QFont, QIntValidator
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFormLayout, QGridLayout,
     QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
@@ -30,8 +30,10 @@ from PySide6.QtWidgets import (
 from app import sync_service
 from app.data_layer import DataLayerError
 from app.settings import AppSettings, save_settings, to_trade_config
-from app.trade_engine import (STALE_LIMIT_H, TradeConfig, find_trades,
-                              rank_offers)
+# CR-13/ж: пороги свежести — ЕДИНЫЙ источник (trade_engine); хардкод 6 ч в UI
+# рассинхронизировался бы при изменении порогов движка.
+from app.trade_engine import (FRESH_LIMIT_H, STALE_LIMIT_H, TradeConfig,
+                              find_trades, rank_offers)
 
 log = logging.getLogger("app.ui")
 
@@ -90,12 +92,17 @@ def age_flag_label(age_h: float, flag: str) -> str:
 
 
 def _parse_iso(ts: str | None) -> datetime | None:
+    """ISO-метка -> aware datetime; naive-метка (без Z) считается UTC (CR-10) —
+    иначе вычитание aware-now − naive бросает TypeError (третьё/tray/status)."""
     if not ts:
         return None
     try:
-        return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
     except ValueError:
         return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
 
 
 class SearchWorker(QRunnable, QObject):
@@ -223,6 +230,9 @@ class MainWindow(QMainWindow):
         self.station_combo = QComboBox()
         self.ship_combo = QComboBox()
         self.capital_edit = QLineEdit()
+        # CR-16/и: капитал — только цифры (иначе «-500000» дал бы пустую
+        # выдачу без объяснения, «1 000 000» — «настройки некорректны»)
+        self.capital_edit.setValidator(QIntValidator(0, 2_000_000_000))
         self.mode_combo = QComboBox()
         self.mode_combo.addItem("петли A→B→A", "loops")
         self.mode_combo.addItem("от станции", "from_station")
@@ -347,7 +357,11 @@ class MainWindow(QMainWindow):
         self.disclaimer.setText(
             "Данные от %s. Цены в игре могут отличаться от показанных. "
             "«Вся вселенная» = синхронизированные системы (%d). "
-            "Расчёт времени — модель [ОЦЕНКА], настраивается в «Настройках»."
+            "Расчёт времени — модель [ОЦЕНКА], настраивается в «Настройках». "
+            # M3-пробел: данных о permits/репутации в проекте НЕТ — честно
+            # говорим об этом вместо молчаливого «всё проверено».
+            "Permits и репутация фракций станций НЕ проверяются "
+            "(нет данных в проекте)."
             % (date_txt, n_systems))
 
     def _load_filters(self):
@@ -379,8 +393,14 @@ class MainWindow(QMainWindow):
         mode_idx = self.mode_combo.findData(s.mode)
         if mode_idx >= 0:
             self.mode_combo.setCurrentIndex(mode_idx)
-        self.age_edit.setValue(s.max_price_age_h)
-        self.age_check.setChecked(s.max_price_age_h is None)
+        # CR-4: max_price_age_h=None — легальное значение («не фильтровать»),
+        # но setValue(None) в PySide6 бросает TypeError — проверяем ДО setValue.
+        if s.max_price_age_h is None:
+            self.age_check.setChecked(True)
+            self.age_edit.setValue(0.0)
+        else:
+            self.age_edit.setValue(float(s.max_price_age_h))
+            self.age_check.setChecked(False)
         self.min_profit_edit.setValue(s.min_profit_cr)
         self.min_margin_edit.setValue(s.min_margin_pct)
 
@@ -611,10 +631,24 @@ class MainWindow(QMainWindow):
     def _on_sync_finished(self, result):
         self._refresh_sync_tab()
         label = MODULE_LABELS.get(result.module, result.module)
-        QMessageBox.information(
-            self, "Синхронизация завершена",
-            "Модуль «%s»: статус %s (%.0f с).\nПодробности — logs/app.log."
-            % (label, result.status, result.duration_s))
+        # CR-9/г: модальный диалог — ТОЛЬКО для ошибок синка, запущенного
+        # пользователем. Фоновый эконом-синк (~12 ч) — только лог (уведомление
+        # уже даёт трей-баллун, tray.py); успех пользовательского синка — лог.
+        background = bool(getattr(self._bridge, "last_sync_background", False))
+        if background:
+            log.info("Фоновая синхронизация '%s' завершена: статус %s "
+                     "(%.0f с) — уведомление через трей",
+                     label, result.status, result.duration_s)
+            return
+        if result.status == "error":
+            QMessageBox.warning(
+                self, "Ошибка синхронизации",
+                "Модуль «%s»: статус error (rc=%d).\n"
+                "Подробности — logs/app.log."
+                % (label, result.rc))
+        else:
+            log.info("Синхронизация '%s' завершена: статус %s (%.0f с)",
+                     label, result.status, result.duration_s)
 
     def _refresh_sync_tab(self):
         try:
@@ -672,12 +706,13 @@ class MainWindow(QMainWindow):
                 "экономики).")
             self.economy_age_label.setStyleSheet("color: #b00020;")
         else:
-            if age_h < 6.0:
+            # CR-13/ж: пороги — из trade_engine (единый источник), не хардкод
+            if age_h < FRESH_LIMIT_H:
                 color, note = "#1b7e2a", "свежие"
             elif age_h <= STALE_LIMIT_H:
-                color, note = "#b07d00", "возможно устарело (>6 ч)"
+                color, note = "#b07d00", "возможно устарело (>%.0f ч)" % FRESH_LIMIT_H
             else:
-                color, note = "#b00020", "устарело (>24 ч)"
+                color, note = "#b00020", "устарело (>%.0f ч)" % STALE_LIMIT_H
             self.economy_age_label.setText(
                 "Возраст данных экономики: %s — %s." % (fmt_hours(age_h), note))
             self.economy_age_label.setStyleSheet("color: %s;" % color)
@@ -718,6 +753,12 @@ class MainWindow(QMainWindow):
         self.set_station_edit = QLineEdit()
         self.set_ship_edit = QLineEdit()
         self.set_capital_edit = QLineEdit()
+        self.set_capital_edit.setValidator(QIntValidator(0, 2_000_000_000))  # CR-16/и
+        # M3-пробел: запрещённые товары есть в TradeConfig.forbidden_symbols и
+        # settings.json, но UI-контрола не было — добавляем (данные не парсятся).
+        self.set_forbidden_edit = QLineEdit()
+        self.set_forbidden_edit.setPlaceholderText(
+            "символы через запятую, напр. Silver, Gold")
         self.set_t_intra = QDoubleSpinBox()
         self.set_t_intra.setRange(0.0, 600.0)
         self.set_t_intra.setSingleStep(0.5)
@@ -738,6 +779,8 @@ class MainWindow(QMainWindow):
         form.addRow("ID станции игрока", self.set_station_edit)
         form.addRow("Корабль", self.set_ship_edit)
         form.addRow("Капитал, CR", self.set_capital_edit)
+        form.addRow("Запрещённые товары (символы, через запятую)",
+                    self.set_forbidden_edit)
         form.addRow("t_intra (перелёт между станциями) [ОЦЕНКА]",
                    self.set_t_intra)
         form.addRow("t_dock (посадка/торговля) [ОЦЕНКА]", self.set_t_dock)
@@ -759,6 +802,7 @@ class MainWindow(QMainWindow):
             "" if s.player_station_id is None else str(s.player_station_id))
         self.set_ship_edit.setText(s.ship_name or "")
         self.set_capital_edit.setText(str(s.capital_cr))
+        self.set_forbidden_edit.setText(", ".join(s.forbidden_commodities))
         self.set_t_intra.setValue(s.t_intra_min)
         self.set_t_dock.setValue(s.t_dock_min)
         self.set_min_profit.setValue(s.min_profit_cr)
@@ -786,6 +830,9 @@ class MainWindow(QMainWindow):
         except ValueError:
             self.settings_status.setText("Капитал — целое число CR.")
             return
+        # M3-пробел: проброс запрещёнок в settings -> cfg.forbidden_symbols
+        s.forbidden_commodities = [
+            t.strip() for t in self.set_forbidden_edit.text().split(",") if t.strip()]
         s.t_intra_min = self.set_t_intra.value()
         s.t_dock_min = self.set_t_dock.value()
         s.min_profit_cr = self.set_min_profit.value()

@@ -79,6 +79,68 @@ def test_unknown_and_empty_fields():
               "пустой player_system -> warning")
 
 
+def test_wrong_types():
+    """CR-3: некорректный тип поля -> warning + default (без TypeError дальше)."""
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "settings.json"
+        p.write_text(json.dumps({
+            "capital_cr": "миллион", "t_intra_min": "быстро", "mode": 123,
+            "scouting": "yes", "forbidden_commodities": "Silver",
+            "player_station_id": "abc", "saved_searches": "петля",
+        }), encoding="utf-8")
+        s, warnings = load_settings(p)
+        d = default_settings()
+        check(s.capital_cr == d.capital_cr, "CR-3: capital_cr 'миллион' -> default")
+        check(s.t_intra_min == d.t_intra_min, "CR-3: t_intra_min 'быстро' -> default")
+        check(s.mode == d.mode, "CR-3: mode 123 -> default")
+        check(s.scouting is d.scouting, "CR-3: scouting 'yes' -> default")
+        check(s.forbidden_commodities == [], "CR-3: строка вместо списка -> default")
+        check(s.player_station_id is None, "CR-3: 'abc' вместо int -> default None")
+        check(s.saved_searches == {}, "CR-3: строка вместо dict -> default")
+        check(sum(1 for w in warnings if "некорректный тип" in w) == 7,
+              "CR-3: по warning на каждое поле, получено: %s" % warnings)
+        # корректные значения проходят; float для int-поля — только целочисленный
+        p.write_text(json.dumps({"capital_cr": 500_000, "t_intra_min": 5,
+                                 "min_margin_pct": 1.5, "max_hops": 3}),
+                     encoding="utf-8")
+        s, warnings = load_settings(p)
+        check(s.capital_cr == 500_000 and s.t_intra_min == 5.0
+              and s.min_margin_pct == 1.5 and s.max_hops == 3,
+              "CR-3: корректные типы проходят (int->float нормализация)")
+        check(warnings == [], "CR-3: корректные значения без warnings")
+        p.write_text(json.dumps({"capital_cr": 1.5}), encoding="utf-8")
+        s, warnings = load_settings(p)
+        check(s.capital_cr == d.capital_cr and any("capital_cr" in w
+              for w in warnings),
+              "CR-3: нецелочисленный float в int-поле -> default + warning")
+
+
+def test_null_normalization():
+    """CR-4: null — легален только для nullable-полей; остальные -> default."""
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "settings.json"
+        # None — осмысленное значение (max_price_age_h=None = «не фильтровать»)
+        p.write_text(json.dumps({"max_price_age_h": None,
+                                 "player_station_id": None,
+                                 "horizon_radius_ly": None}), encoding="utf-8")
+        s, warnings = load_settings(p)
+        check(s.max_price_age_h is None, "CR-4: max_price_age_h=null разрешён")
+        check(s.player_station_id is None and s.horizon_radius_ly is None,
+              "CR-4: nullable-поля c null -> None")
+        check(not any("null" in w for w in warnings),
+              "CR-4: легальный null без warnings: %s" % warnings)
+        # null там, где он не допустим -> default (иначе UI/CLI упали бы)
+        p.write_text(json.dumps({"capital_cr": None, "ship_name": None,
+                                 "t_dock_min": None}), encoding="utf-8")
+        s, warnings = load_settings(p)
+        d = default_settings()
+        check(s.capital_cr == d.capital_cr and s.ship_name == d.ship_name
+              and s.t_dock_min == d.t_dock_min,
+              "CR-4: null в int/str/float-поле -> default")
+        check(sum(1 for w in warnings if "некорректный тип" in w) == 3,
+              "CR-4: по warning на каждое null-поле")
+
+
 def test_to_trade_config():
     try:
         from app.trade_engine import TradeConfig  # noqa: F401
@@ -113,6 +175,8 @@ def main():
     test_defaults_and_missing()
     test_broken_json()
     test_unknown_and_empty_fields()
+    test_wrong_types()
+    test_null_normalization()
     test_to_trade_config()
     n_fields = len(fields(AppSettings))
     print("OK test_settings: %d checks (%d полей AppSettings)" % (CHECKS, n_fields))

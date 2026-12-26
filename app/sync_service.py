@@ -119,12 +119,17 @@ def get_status() -> dict:
 
 
 def _parse_iso(ts: str | None) -> datetime | None:
+    """ISO-метка -> aware datetime; naive-метка (без Z) считается UTC (CR-10) —
+    иначе вычитание aware-now − naive бросает TypeError."""
     if not ts:
         return None
     try:
-        return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
     except ValueError:
         return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
 
 
 def economy_age_hours(state: dict | None = None) -> float | None:
@@ -142,7 +147,19 @@ def _tail(text: str, limit: int = DETAIL_LIMIT) -> str:
     return text[-limit:] if len(text) > limit else text
 
 
+_STATUS_SEVERITY = {"ok": 0, "partial": 1, "error": 2}
+
+
 def _status_from_state(module: str, state: dict, rc: int) -> str:
+    if module == "all":
+        # CR-2: статус 'all' — агрегат (худший из) статусов модулей, а не rc:
+        # ships ok + modules error при rc=1 -> 'error' с деталями в state.
+        statuses = [s for s in ((state.get(k) or {}).get("status")
+                                for k in MODULE_STATUS_KEYS.values())
+                    if s in _STATUS_SEVERITY]
+        if statuses:
+            return max(statuses, key=_STATUS_SEVERITY.get)
+        # состояний модулей в state нет — fallback по коду возврата
     key = MODULE_STATUS_KEYS.get(module)
     if key is not None:
         s = (state.get(key) or {}).get("status")
@@ -165,18 +182,49 @@ def _run_subprocess(script: Path, timeout_s: int) -> tuple[int, str, str]:
     return proc.returncode, proc.stdout or "", proc.stderr or ""
 
 
-def rebuild_db(timeout_s: int = REBUILD_TIMEOUT_S) -> SyncResult:
+def _reopen_data_layer(data_layer, log) -> None:
+    """CR-1: пересоздать соединение DataLayer после release (best effort:
+    при неудаче — только лог, приложение продолжает работу)."""
+    if data_layer is None or not hasattr(data_layer, "reopen"):
+        return
+    try:
+        data_layer.reopen()
+        log.info("DataLayer: соединение пересоздано, кэш очищен (CR-1)")
+    except Exception as exc:  # noqa: BLE001
+        log.error("DataLayer: не удалось пересоздать соединение: %s", exc)
+
+
+def rebuild_db(timeout_s: int = REBUILD_TIMEOUT_S, data_layer=None,
+               build_callable=None) -> SyncResult:
     """Пересборка knowledge/ed.db: tools/knowledge/build_db.py --skip-fetch.
 
-    Вызывается автоматически после успешного economy/all-синка (правило night-01c).
+    Вызывается автоматически после успешного economy-синка (правило night-01c;
+    'all' не пересобирает второй раз — run_all.py строит БД внутри себя, CR-2).
+
+    Протокол CR-1 (пересборка при работающем приложении): если передан
+    data_layer (DataLayer или duck-type с release/reopen) — ПЕРЕД запуском
+    соединение и кэш освобождаются (на Windows os.replace поверх открытого
+    файла падает с PermissionError), после завершения — соединение
+    пересоздаётся и кэш очищается (следующие запросы видят новые данные).
+    При ошибке пересборки старый файл БД цел — reopen() работает на нём,
+    приложение продолжает работу.
+
+    build_callable: () -> (rc, out, err) — инъекция запуска для тестов.
     """
     log = _logger("db")
     t0 = time.monotonic()
     log.info("rebuild_db: start (--skip-fetch, timeout=%ds)", timeout_s)
+    if data_layer is not None and hasattr(data_layer, "release"):
+        data_layer.release()
+        log.info("rebuild_db: соединение DataLayer освобождено (CR-1)")
     try:
-        rc, out, err = _run_build(timeout_s)
+        if build_callable is not None:
+            rc, out, err = build_callable()
+        else:
+            rc, out, err = _run_build(timeout_s)
     except subprocess.TimeoutExpired:
         rc, out, err = -1, "", "rebuild_db: таймаут %d с" % timeout_s
+    _reopen_data_layer(data_layer, log)
     duration = time.monotonic() - t0
     for line in (out or "").splitlines():
         log.info("[stdout] %s", line)
@@ -200,15 +248,20 @@ def _run_build(timeout_s: int) -> tuple[int, str, str]:
     return proc.returncode, proc.stdout or "", proc.stderr or ""
 
 
-def run_sync(module: str, timeout_s: int = DEFAULT_TIMEOUT_S) -> SyncResult:
+def run_sync(module: str, timeout_s: int = DEFAULT_TIMEOUT_S,
+             data_layer=None) -> SyncResult:
     """Запуск синхронизации модуля подпроцессом tools/sync/<script>.py.
 
     'ships'->fetch_ships.py, 'modules'->fetch_modules.py, 'economy'->fetch_economy.py,
     'coords'->fetch_coords.py, 'all'->run_all.py.
     stdout/stderr перехватываются и дописываются в logs/app.log; статус берётся из
-    data/sync_state.json после запуска (fallback — по коду возврата: 0 ok, 2 partial).
-    После успешного (ok/partial) 'economy'/'all' — АВТОПЕРЕСБОРКА БД (rebuild_db,
-    правило night-01c); результат пересборки — в логе, при сбое добавляется в detail.
+    data/sync_state.json после запуска (fallback — по коду возврата: 0 ok, 2 partial;
+    для 'all' — агрегат статусов модулей, CR-2).
+    После успешного (ok/partial) 'economy' — АВТОПЕРЕСБОРКА БД (rebuild_db,
+    правило night-01c); 'all' НЕ пересобирает второй раз — run_all.py строит
+    ed.db внутри себя (CR-2). Результат пересборки — в логе, при сбое
+    добавляется в detail. data_layer (опционально) — DataLayer для протокола
+    CR-1: соединение освобождается на время пересборки и пересоздаётся после.
     """
     if module not in MODULE_SCRIPTS:
         raise ValueError("неизвестный модуль '%s'; ожидается: %s"
@@ -217,13 +270,26 @@ def run_sync(module: str, timeout_s: int = DEFAULT_TIMEOUT_S) -> SyncResult:
     log = _logger(module)
     log.info("run_sync: start %s (%s, timeout=%ds)", module, script.name, timeout_s)
     t0 = time.monotonic()
+    # CR-1: run_all.py ('all') пересобирает ed.db внутри себя — на Windows
+    # открытое ro-соединение ломает os.replace, освобождаем его на время.
+    released = False
+    if module == "all" and data_layer is not None \
+            and hasattr(data_layer, "release"):
+        data_layer.release()
+        released = True
+        log.info("run_sync: all — соединение DataLayer освобождено (CR-1)")
     try:
-        rc, out, err = _run_subprocess(script, timeout_s)
-    except subprocess.TimeoutExpired:
-        duration = time.monotonic() - t0
-        log.error("run_sync: %s ТАЙМАУТ %d с", module, timeout_s)
-        return SyncResult(module=module, rc=-1, status="error",
-                          detail="таймаут %d с" % timeout_s, duration_s=duration)
+        try:
+            rc, out, err = _run_subprocess(script, timeout_s)
+        except subprocess.TimeoutExpired:
+            duration = time.monotonic() - t0
+            log.error("run_sync: %s ТАЙМАУТ %d с", module, timeout_s)
+            return SyncResult(module=module, rc=-1, status="error",
+                              detail="таймаут %d с" % timeout_s,
+                              duration_s=duration)
+    finally:
+        if released:
+            _reopen_data_layer(data_layer, log)
     duration = time.monotonic() - t0
     for line in (out or "").splitlines():
         log.info("[stdout:%s] %s", module, line)
@@ -235,9 +301,10 @@ def run_sync(module: str, timeout_s: int = DEFAULT_TIMEOUT_S) -> SyncResult:
     detail = _tail((out or "") + "\n" + (err or ""))
     log.info("run_sync: %s rc=%d status=%s (%.1f с)", module, rc, status, duration)
 
-    if module in ("economy", "all") and status in ("ok", "partial"):
+    if module == "economy" and status in ("ok", "partial"):
+        # CR-2: только 'economy' — run_all.py ('all') уже пересобирает БД внутри
         log.info("run_sync: %s -> автопересборка ed.db", module)
-        rebuild = rebuild_db()
+        rebuild = rebuild_db(data_layer=data_layer)
         if rebuild.status != "ok":
             detail += "\n[rebuild_db %s: rc=%d]" % (rebuild.status, rebuild.rc)
             log.error("run_sync: %s — ed.db НЕ пересобран (rc=%d)", module, rebuild.rc)
@@ -258,25 +325,40 @@ class BackgroundEconomySync:
     rate-limit (ED-8). Числа — компромисс-рекомендация, не измеренный оптимум.
 
     due(): True, если (а) с spansh_economy.last_sync прошло >= interval_hours
-    (или синка ещё не было) И (б) с момента ПОСЛЕДНЕГО фонового запуска
-    прошло >= min_interval_hours (защита от дублей, пока предыдущий синк
-    не завершён/только что стартовал).
+    (или синка ещё не было, ИЛИ последний синк завершился ошибкой — CR-6:
+    повтор разрешается раньше, на следующем тике в пределах min_interval)
+    И (б) с момента ПОСЛЕДНЕГО фонового запуска прошло >= min_interval_hours
+    (защита от дублей, пока предыдущий синк не завершён/только что стартовал).
     """
 
     def __init__(self, interval_hours: float = BG_INTERVAL_H,
                  min_interval_hours: float = BG_MIN_INTERVAL_H,
-                 clock=None) -> None:
-        """clock: () -> datetime (UTC, tz-aware) — инъекция для тестов."""
+                 clock=None, data_layer=None) -> None:
+        """clock: () -> datetime (UTC, tz-aware) — инъекция для тестов.
+        data_layer: DataLayer для протокола CR-1 (освободить/пересоздать
+        соединение на время пересборки ed.db после синка)."""
         self.interval_hours = float(interval_hours)
         self.min_interval_hours = float(min_interval_hours)
         self._clock = clock or _utcnow
         self._last_bg_run: datetime | None = None
+        self._data_layer = data_layer
+
+    def note_launch(self) -> None:
+        """Фиксация момента фонового запуска (min_interval_hours отсчитывается
+        от него). CR-11: метод в БАЗОВОМ классе — любой прикреплённый
+        планировщик (включая переиспользование вне main.py) его имеет."""
+        self._last_bg_run = self._clock()
 
     def due(self, state: dict | None = None) -> bool:
         now = self._clock()
         st = get_status() if state is None else state
-        last_sync = _parse_iso((st.get("spansh_economy") or {}).get("last_sync"))
-        if last_sync is None:
+        entry = st.get("spansh_economy") or {}
+        last_sync = _parse_iso(entry.get("last_sync"))
+        if entry.get("status") == "error":
+            # CR-6: синк упал (сеть/503) — данные остались старыми; повтор
+            # разрешаем раньше полного интервала (но не чаще min_interval).
+            data_due = True
+        elif last_sync is None:
             data_due = True  # синка никогда не было — фоновый запуск уместен
         else:
             data_due = (now - last_sync).total_seconds() >= self.interval_hours * 3600.0
@@ -294,6 +376,6 @@ class BackgroundEconomySync:
         """
         if not self.due():
             return None
-        self._last_bg_run = self._clock()
+        self.note_launch()
         _logger("bg").info("BackgroundEconomySync: due -> run_sync('economy')")
-        return run_sync("economy")
+        return run_sync("economy", data_layer=self._data_layer)

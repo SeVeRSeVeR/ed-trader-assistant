@@ -105,6 +105,137 @@ def test_due_injected_clock():
     check(bg.due(state) is True, "0.5 ч >= 0.5 ч порога и 2 ч >= 1 ч: True")
 
 
+def test_due_error_retry():
+    """CR-6: неудачный синк (status=error) — повтор разрешается раньше
+    полного интервала, но не чаще min_interval_hours."""
+    state_error = {"spansh_economy": {
+        "last_sync": T0.strftime("%Y-%m-%dT%H:%M:%SZ"), "status": "error"}}
+    bg = BackgroundEconomySync(clock=FakeClock(T0))
+    check(bg.due(state_error) is True,
+          "CR-6: последний синк с error -> due (повтор через min_interval)")
+    bg._last_bg_run = T0
+    check(bg.due(state_error) is False,
+          "CR-6: min_interval (6 ч) всё ещё защищает от дублей")
+    clock = FakeClock(T0)
+    clock.advance(7)
+    bg2 = BackgroundEconomySync(clock=clock)
+    bg2._last_bg_run = T0
+    check(bg2.due(state_error) is True,
+          "CR-6: после min_interval — повтор разрешён")
+    # контроль: status=ok и свежий last_sync -> не due (прежее поведение)
+    bg3 = BackgroundEconomySync(clock=FakeClock(T0))
+    state_ok = {"spansh_economy": {
+        "last_sync": T0.strftime("%Y-%m-%dT%H:%M:%SZ"), "status": "ok"}}
+    check(bg3.due(state_ok) is False, "CR-6 контроль: ok + свежий синк -> не due")
+
+
+def test_note_launch_base():
+    """CR-11: note_launch() определён в БАЗОВОМ BackgroundEconomySync."""
+    bg = BackgroundEconomySync(clock=FakeClock(T0))
+    check(hasattr(bg, "note_launch"), "CR-11: note_launch() есть в базе")
+    bg.note_launch()
+    check(bg._last_bg_run == T0, "CR-11: note_launch() фиксирует момент запуска")
+
+
+def test_naive_timestamps():
+    """CR-10: naive-метка (без Z) считается UTC — без TypeError."""
+    dt = sync_service._parse_iso("2026-12-27T12:00:00")
+    check(dt is not None and dt.tzinfo is not None,
+          "CR-10: _parse_iso naive -> tz-aware UTC")
+    age = economy_age_hours({"spansh_economy": {"data_date": "2026-12-26T11:00:00"}})
+    check(age is not None, "CR-10: economy_age_hours на naive data_date не падает")
+
+
+def test_module_all_status_and_rebuild():
+    """CR-2: 'all' не пересобирает БД второй раз; статус 'all' — агрегат
+    статусов модулей (худший), а не rc подпроцесса."""
+    orig = (sync_service._run_subprocess, sync_service._run_build,
+            sync_service.get_status)
+    try:
+        sync_service._run_subprocess = lambda script, timeout_s: (1, "ok", "")
+        build_calls = []
+        sync_service._run_build = lambda timeout_s: (
+            build_calls.append(timeout_s), (0, "", ""))[1]
+        state = {"ed_commons_ships": {"status": "ok"},
+                 "coriolis_modules": {"status": "error"},
+                 "spansh_economy": {"status": "ok"}}
+        sync_service.get_status = lambda: state
+        res = sync_service.run_sync("all")
+        check(res.status == "error",
+              "CR-2: 'all' = худший статус модулей (error при ok+error), не rc")
+        check(not build_calls, "CR-2: 'all' НЕ вызывает rebuild_db повторно")
+        # 'economy' при ok — пересборка ровно один раз
+        sync_service.get_status = lambda: {"spansh_economy": {"status": "ok"}}
+        res = sync_service.run_sync("economy")
+        check(len(build_calls) == 1, "CR-2: 'economy' -> rebuild_db ровно 1 раз")
+        check(res.status == "ok", "CR-2: 'economy' ok")
+        # агрегат: partial + ok -> partial; все ok -> ok
+        sync_service.get_status = lambda: {
+            "ed_commons_ships": {"status": "partial"},
+            "spansh_economy": {"status": "ok"}}
+        check(sync_service._status_from_state("all", sync_service.get_status(),
+                                              0) == "partial",
+              "CR-2: агрегат partial+ok -> partial")
+    finally:
+        (sync_service._run_subprocess, sync_service._run_build,
+         sync_service.get_status) = orig
+
+
+def test_rebuild_protocol_cr1():
+    """CR-1: с фейковым build-колбэком — до/после пересборки соединение
+    пересоздано и кэш пуст; при ошибке пересборки приложение работает
+    на старой БД."""
+    from app.data_layer import DataLayer
+    dl = DataLayer()
+    ships_before = dl.get_ships()          # прогрев кэша
+    check(dl._cache, "кэш прогрет до теста")
+    orig = (sync_service._run_subprocess, sync_service._run_build,
+            sync_service.get_status)
+    try:
+        sync_service._run_subprocess = lambda script, timeout_s: (0, "", "")
+        sync_service.get_status = lambda: {"spansh_economy": {"status": "ok"}}
+        seen = {}
+
+        def fake_build_ok(timeout_s):
+            # в момент сборки соединение освобождено, кэш пуст
+            seen["conn_during_build"] = dl._conn
+            seen["cache_during_build"] = dict(dl._cache)
+            return (0, "ok", "")
+
+        sync_service._run_build = fake_build_ok
+        res = sync_service.run_sync("economy", data_layer=dl)
+        check(res.status == "ok", "CR-1: economy ok при успешной сборке")
+        check(seen["conn_during_build"] is None,
+              "CR-1: во время пересборки соединение закрыто (release)")
+        check(seen["cache_during_build"] == {},
+              "CR-1: во время пересборки кэш пуст")
+        check(dl._conn is not None, "CR-1: после пересборки соединение пересоздано")
+        check(dl._cache == {}, "CR-1: после пересборки кэш пуст")
+        check(dl.get_ships() == ships_before,
+              "CR-1: следующие запросы видят данные (старую БД до пересборки)")
+        # ошибка пересборки -> приложение продолжает работать на старой БД
+        def fake_build_fail(timeout_s):
+            return (1, "", "сборка упала")
+
+        sync_service._run_build = fake_build_fail
+        res = sync_service.run_sync("economy", data_layer=dl)
+        # статус результата — статус модуля economy (ok); сбой пересборки
+        # виден в detail-маркере rebuild_db (run_sync его добавляет)
+        check("[rebuild_db error" in res.detail,
+              "CR-1: сбой пересборки добавлен в detail, получено: %r"
+              % res.detail[-200:])
+        check(dl._conn is not None and dl.get_ships() == ships_before,
+              "CR-1: при ошибке пересборки приложение работает на старой БД")
+        # data_layer=None — прежний путь (CLI), без падений
+        res = sync_service.run_sync("economy")
+        check("[rebuild_db error" in res.detail,
+              "CR-1: data_layer=None не мешает статусу и маркеру rebuild_db")
+    finally:
+        (sync_service._run_subprocess, sync_service._run_build,
+         sync_service.get_status) = orig
+    dl.close()
+
+
 def test_run_if_due_offline():
     # due()=False -> run_if_due() возвращает None БЕЗ подпроцесса (safe offline)
     clock = FakeClock(T0)
@@ -162,6 +293,11 @@ def main():
     test_get_status_real()
     test_economy_age()
     test_due_injected_clock()
+    test_due_error_retry()
+    test_note_launch_base()
+    test_naive_timestamps()
+    test_module_all_status_and_rebuild()
+    test_rebuild_protocol_cr1()
     test_run_if_due_offline()
     if live:
         live_ships()

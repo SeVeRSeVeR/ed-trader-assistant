@@ -53,7 +53,8 @@ DATA_DATE = (datetime.now(timezone.utc) - timedelta(hours=2)).strftime(
 def _station(station_id, name):
     from app.data_layer import StationInfo
     return StationInfo(
-        station_id=station_id, station_name=name, station_type="Orbis",
+        station_id=station_id, system_id64=100, station_name=name,
+        station_type="Orbis",
         pads_large=True, pads_medium=True, pads_small=True,
         market_update_time=DATA_DATE, update_time_valid=True,
         data_date=DATA_DATE, source="test", verified_at=DATA_DATE)
@@ -297,7 +298,133 @@ def main():
           "статус sync-модуля экономики в меню: ok/partial/error + возраст")
     controller.tray.hide()
 
-    # --- 11. offline-first: в UI-файлах нет сетевых импортов ---
+    # --- 11. CR-4: max_price_age_h=None в настройках не роняет MainWindow ---
+    settings_null_age = default_settings()
+    settings_null_age.max_price_age_h = None
+    win_null = MainWindow(FakeDataLayer(), settings_null_age, bridge)
+    check(win_null.age_check.isChecked() is True
+          and win_null.age_edit.value() == 0.0,
+          "CR-4: max_price_age_h=None -> чекбокс «не фильтровать», без TypeError")
+    win_null.close()
+
+    # --- 12. CR-9: модальный диалог — только ошибки пользовательского синка ---
+    import app.window as window_module
+    from app.sync_service import SyncResult
+    box_calls = []
+
+    class FakeBox:
+        @staticmethod
+        def information(*a, **k):
+            box_calls.append(("information", a))
+
+        @staticmethod
+        def warning(*a, **k):
+            box_calls.append(("warning", a))
+
+        @staticmethod
+        def critical(*a, **k):
+            box_calls.append(("critical", a))
+
+    orig_box = window_module.QMessageBox
+    window_module.QMessageBox = FakeBox
+    try:
+        res_ok = SyncResult(module="economy", rc=0, status="ok",
+                            detail="", duration_s=1.0)
+        res_err = SyncResult(module="economy", rc=1, status="error",
+                             detail="", duration_s=1.0)
+        bridge.last_sync_background = True
+        win._on_sync_finished(res_ok)
+        win._on_sync_finished(res_err)
+        check(not box_calls,
+              "CR-9: фоновый синк (успех и ошибка) — БЕЗ модального диалога")
+        bridge.last_sync_background = False
+        win._on_sync_finished(res_ok)
+        check(not box_calls, "CR-9: успех пользовательского синка — без модалки")
+        win._on_sync_finished(res_err)
+        check(len(box_calls) == 1 and box_calls[0][0] == "warning",
+              "CR-9: ошибка пользовательского синка — модальный warning")
+    finally:
+        window_module.QMessageBox = orig_box
+
+    # --- 13. M3-пробел: дисклеймер про permits + поле запрещённых товаров ---
+    check("Permits" in win.disclaimer.text()
+          and "НЕ проверяются" in win.disclaimer.text(),
+          "M3: дисклеймер «Permits и репутация фракций НЕ проверяются»")
+    saved_forbidden = {}
+    orig_save2 = window_module.save_settings
+
+    def _capture_save(s, path=None):
+        saved_forbidden["forbidden"] = list(s.forbidden_commodities)
+
+    window_module.save_settings = _capture_save
+    try:
+        win.set_forbidden_edit.setText("Silver, Gold")
+        win._save_settings()
+    finally:
+        window_module.save_settings = orig_save2
+    check(saved_forbidden.get("forbidden") == ["Silver", "Gold"],
+          "M3: поле «Запрещённые товары» -> cfg.forbidden_symbols, получено: %s"
+          % saved_forbidden.get("forbidden"))
+
+    # --- 14. CR-8: занятый bridge — очередь модулей не теряется молча ---
+    from PySide6.QtCore import QObject, Signal as _Signal
+    import app.tray as tray_module
+
+    class FakeBusyBridge(QObject):
+        sync_started = _Signal(str)
+        sync_finished = _Signal(object)
+
+        def __init__(self):
+            super().__init__()
+            self.calls = []
+
+        def sync(self, module, background=False):
+            self.calls.append(module)
+            return False  # bridge занят (идёт фоновый синк)
+
+    scheduled = []
+
+    class FakeTimer:
+        @staticmethod
+        def singleShot(ms, cb):
+            scheduled.append((ms, cb))
+
+    balloons = []
+    orig_timer = tray_module.QTimer
+    tray_module.QTimer = FakeTimer
+    busy_bridge = FakeBusyBridge()
+    win_busy = MainWindow(FakeDataLayer(), default_settings(), busy_bridge)
+    controller = TrayController(app, win_busy, busy_bridge, default_settings())
+    orig_show = controller.tray.showMessage
+    controller.tray.showMessage = lambda *a, **k: balloons.append(a)
+    try:
+        controller._launch_modules(["economy", "modules"])
+    finally:
+        tray_module.QTimer = orig_timer
+        controller.tray.showMessage = orig_show
+    check(busy_bridge.calls == ["economy"],
+          "CR-8: при занятом bridge очередь не запускается молча: %s"
+          % busy_bridge.calls)
+    check(balloons, "CR-8: пользователь уведомлён баллуном")
+    check(len(scheduled) == 1 and scheduled[0][0] == 30_000,
+          "CR-8: повтор очереди запланирован (30 с), получено: %s" % scheduled)
+    # повтор тоже при занятом bridge — баллун, БЕЗ бесконечного перепланирования
+    scheduled.clear()
+    balloons.clear()
+    controller.tray.showMessage = lambda *a, **k: balloons.append(a)
+    controller._launch_modules(["economy"], _retried=True)
+    check(not scheduled and balloons,
+          "CR-8: повтор без ._retried — только баллун, без нового повтора")
+    controller.tray.hide()
+    win_busy.close()
+
+    # --- 15. CR-10: naive-метка в _parse_iso считается UTC ---
+    from app.window import _parse_iso as win_parse_iso
+    dt_naive = win_parse_iso("2026-12-27T12:00:00")
+    check(dt_naive is not None and dt_naive.tzinfo is not None,
+          "CR-10: window._parse_iso naive -> tz-aware UTC")
+
+    # --- 16. offline-first: в UI-файлах нет сетевых импортов ---
     for name in ("main.py", "window.py", "tray.py"):
         src = (ROOT / "app" / name).read_text(encoding="utf-8")
         for banned in ("import urllib", "import requests", "import socket",

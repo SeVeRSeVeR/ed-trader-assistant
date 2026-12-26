@@ -89,6 +89,10 @@ def main() -> int:
        "station_name подтянут из JOIN econ_markets у всех строк")
     sol_rows = dl.get_market_rows(system_id64=10477373803)
     ok(len(sol_rows) == len(rows), "фильтр по system_id64 работает")
+    # CR-5: StationInfo.system_id64 прокинут из БД и согласован с system_id64
+    # рыночных строк (иначе find_trades не отфильтрует межсистемные пары)
+    ok(all(st.system_id64 == rows[0].system_id64 for st in stations),
+       "CR-5: у всех станций system_id64 == system_id64 рыночных строк")
     silver_galileo = next(r for r in rows
                           if r.symbol == "Silver" and r.station_id == GALILEO_ID)
     ok(silver_galileo.buy_price == 34476 and silver_galileo.supply == 104611,
@@ -132,8 +136,48 @@ def main() -> int:
             ok(False, "БД без таблиц должна давать DataLayerError")
         except DataLayerError:
             ok(True, "БД без таблиц -> DataLayerError")
+        # CR-15: путь с пробелом и '#' — URI должен экранироваться (as_uri)
+        special_db = Path(tmp) / "spaced name#1.db"
+        con = sqlite3.connect(special_db)
+        con.execute("CREATE TABLE ships (name TEXT, pad_size TEXT, "
+                    "cargo_max_t INTEGER, retail_cost_cr INTEGER, "
+                    "source TEXT, verified_at TEXT)")
+        for t in ("econ_systems", "econ_markets", "econ_commodities",
+                  "fdev_commodity"):
+            con.execute("CREATE TABLE %s (i INTEGER)" % t)
+        con.close()
+        dl_special = DataLayer(db_path=special_db)
+        ok(dl_special.get_ships() == [],
+           "CR-15: БД с '#'/пробелом в пути открывается (URI экранирован)")
+        dl_special.close()
+
+    # --- CR-1: протокол release/reopen (пересборка ed.db при живом приложении) ---
+    ships_before = dl.get_ships()          # прогрев кэша
+    dl.release()
+    try:
+        dl.get_ships()
+        ok(False, "запрос после release() должен падать")
+    except DataLayerError:
+        ok(True, "CR-1: запрос после release() -> DataLayerError (соединение закрыто)")
+    try:
+        dl.connection
+        ok(False, "connection после release() должен бросать")
+    except DataLayerError:
+        ok(True, "CR-1: connection после release() -> DataLayerError")
+    dl.reopen()
+    ok(dl._cache == {}, "CR-1: кэш ПУСТ после reopen (видны новые данные)")
+    ships_after = dl.get_ships()
+    ok(ships_after == ships_before and len(ships_after) == 49,
+       "CR-1: после reopen() данные снова доступны, кэш перенаполняется")
+    ok(len(dl._cache) >= 1, "CR-1: кэш после запросов непустой")
+    dl.release()
+    dl.release()  # идемпотентность
+    ok(True, "CR-1: повторный release() не падает (идемпотентен)")
+    dl.reopen()
 
     dl.close()
+    dl.close()  # идемпотентность close
+    ok(True, "CR-1: повторный close() не падает (идемпотентен)")
     print(f"OK test_data_layer: {checks} checks")
     return 0
 

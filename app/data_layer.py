@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -63,6 +64,7 @@ class ShipInfo:
 @dataclass(frozen=True)
 class StationInfo:
     station_id: int
+    system_id64: int          # система станции (CR-5: пары только внутри одной)
     station_name: str
     station_type: str | None
     pads_large: bool | None   # None = нет данных (NULL в БД)
@@ -106,12 +108,17 @@ class MarketRow:
 
 
 def _parse_ts(value: str | None) -> datetime | None:
+    """ISO-метка -> aware datetime. Naive-метка (без Z/суффикса) считается UTC
+    (CR-10): иначе вычитание aware-now − naive даёт TypeError."""
     if not value:
         return None
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
         return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
 
 
 def _is_update_time_valid(raw: str | None, data_date_raw: str | None,
@@ -141,38 +148,79 @@ def _pads_bool(value: object) -> bool | None:
 
 class DataLayer:
     """Read-only доступ к ed.db + data/. Кэш в памяти: ed.db статична до
-    пересборки build_db.py, перечитывать незачем (контракт 06a §1.1)."""
+    пересборки build_db.py, перечитывать незачем (контракт 06a §1.1).
+
+    Протокол пересборки при работающем приложении (CR-1): перед запуском
+    build_db — release() (закрыть соединение и очистить кэш; на Windows
+    os.replace поверх открытого файла падает с PermissionError), после
+    завершения — reopen() (пересоздать соединение, кэш пуст). При ошибке
+    пересборки старый файл БД цел — reopen() работает на нём, приложение
+    продолжает работу. Соединение/кэш защищены threading.Lock (пересборка
+    идёт в воркере, запросы UI — из UI-потока)."""
 
     def __init__(self, db_path: Path | str | None = None,
                  state_path: Path | str | None = None) -> None:
         self.db_path = Path(db_path) if db_path else ROOT / "knowledge" / "ed.db"
         self.state_path = (Path(state_path) if state_path
                            else ROOT / "data" / "sync_state.json")
+        self._lock = threading.RLock()
+        self._cache: dict = {}
+        self._conn: sqlite3.Connection | None = None
+        self._open()
+
+    def _uri(self) -> str:
+        """file: URI с percent-экранированием (CR-15): символы '#', '%',
+        пробелы в пути ломают наивную склейку URI."""
+        return Path(self.db_path).resolve().as_uri() + "?mode=ro"
+
+    def _open(self) -> None:
+        """(Пере)открыть ro-соединение. Вызывающий владеет self._lock."""
         if not self.db_path.exists():
             raise DataLayerError(
                 f"База данных не найдена: {self.db_path}. "
                 "Выполните синхронизацию: python tools/sync/run_all.py")
         try:
-            self._conn = sqlite3.connect(
-                f"file:{self.db_path.as_posix()}?mode=ro", uri=True)
-        except sqlite3.Error as exc:
-            raise DataLayerError(
-                f"Не удалось открыть {self.db_path} (mode=ro): {exc}") from exc
-        try:
+            self._conn = sqlite3.connect(self._uri(), uri=True)
             self._check_tables()
-        except DataLayerError:
-            self._conn.close()  # иначе на Windows дескриптор держит файл
+        except (sqlite3.Error, DataLayerError) as exc:
+            if self._conn is not None:
+                # иначе на Windows дескриптор держит файл
+                try:
+                    self._conn.close()
+                except sqlite3.Error:
+                    pass
+                self._conn = None
             raise
-        self._cache: dict = {}
 
     @property
     def connection(self) -> sqlite3.Connection:
         """Прямое соединение — для диагностики и тестов ro-режима.
         Записью пользоваться НЕЛЬЗЯ (URI mode=ro её запретит)."""
+        if self._conn is None:
+            raise DataLayerError(
+                "Соединение с ed.db закрыто (идёт пересборки или close())")
         return self._conn
 
+    def release(self) -> None:
+        """CR-1: закрыть соединение и очистить кэш ПЕРЕД пересборкой ed.db.
+        Идемпотентна; после — reopen()."""
+        with self._lock:
+            if self._conn is not None:
+                self._conn.close()
+            self._conn = None
+            self._cache = {}
+
+    def reopen(self) -> None:
+        """CR-1: пересоздать соединение после пересборки (успешной или
+        нет — при ошибке старый файл БД цел). Кэш пуст: следующие запросы
+        видят новые данные. Бросает DataLayerError при недоступности БД."""
+        with self._lock:
+            self._cache = {}
+            self._open()
+
     def close(self) -> None:
-        self._conn.close()
+        """Закрыть соединение (выход приложения). Идемпотентна."""
+        self.release()
 
     # --- internals ---
 
@@ -187,9 +235,18 @@ class DataLayer:
                 "python tools/knowledge/build_db.py")
 
     def _query(self, sql: str) -> list:
-        if sql not in self._cache:
-            self._cache[sql] = self._conn.execute(sql).fetchall()
-        return self._cache[sql]
+        with self._lock:
+            if self._conn is None:
+                raise DataLayerError(
+                    "Соединение с ed.db закрыто (идёт пересборки)")
+            if sql not in self._cache:
+                try:
+                    self._cache[sql] = self._conn.execute(sql).fetchall()
+                except sqlite3.Error as exc:
+                    # контракт модуля: ошибки БД наружу — DataLayerError
+                    raise DataLayerError(
+                        f"Ошибка запроса к {self.db_path}: {exc}") from exc
+            return self._cache[sql]
 
     # --- справочники ---
 
@@ -232,22 +289,24 @@ class DataLayer:
     def get_stations(self, system_id64: int | None = None) -> list[StationInfo]:
         if system_id64 is None:
             rows = self._query(
-                "SELECT station_id, station_name, station_type, pads_large, "
-                "pads_medium, pads_small, market_update_time, data_date, "
-                "source, verified_at FROM econ_markets ORDER BY station_name")
+                "SELECT station_id, system_id64, station_name, station_type, "
+                "pads_large, pads_medium, pads_small, market_update_time, "
+                "data_date, source, verified_at FROM econ_markets "
+                "ORDER BY station_name")
         else:
             rows = self._query(
-                "SELECT station_id, station_name, station_type, pads_large, "
-                "pads_medium, pads_small, market_update_time, data_date, "
-                "source, verified_at FROM econ_markets "
+                "SELECT station_id, system_id64, station_name, station_type, "
+                "pads_large, pads_medium, pads_small, market_update_time, "
+                "data_date, source, verified_at FROM econ_markets "
                 f"WHERE system_id64 = {int(system_id64)} ORDER BY station_name")
         return [
             StationInfo(
-                station_id=r[0], station_name=r[1], station_type=r[2],
-                pads_large=_pads_bool(r[3]), pads_medium=_pads_bool(r[4]),
-                pads_small=_pads_bool(r[5]), market_update_time=r[6],
-                update_time_valid=_is_update_time_valid(r[6], r[7]),
-                data_date=r[7], source=r[8], verified_at=r[9])
+                station_id=r[0], system_id64=r[1], station_name=r[2],
+                station_type=r[3],
+                pads_large=_pads_bool(r[4]), pads_medium=_pads_bool(r[5]),
+                pads_small=_pads_bool(r[6]), market_update_time=r[7],
+                update_time_valid=_is_update_time_valid(r[7], r[8]),
+                data_date=r[8], source=r[9], verified_at=r[10])
             for r in rows
         ]
 

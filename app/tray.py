@@ -18,7 +18,7 @@ from __future__ import annotations
 import logging
 from datetime import datetime, timezone
 
-from PySide6.QtCore import QUrl, Slot
+from PySide6.QtCore import QUrl, QTimer, Slot
 from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QMenu, QApplication, QSystemTrayIcon
 
@@ -136,21 +136,40 @@ class TrayController:
         if dlg.exec() == dlg.DialogCode.Accepted:
             self._launch_modules(dlg.selected())
 
-    def _launch_modules(self, modules: list[str]):
+    RETRY_DELAY_MS = 30_000  # CR-8: пауза до единого повтора очереди
+
+    def _launch_modules(self, modules: list[str], _retried: bool = False):
         """Запуск выбранных модулей ПОСЛЕДОВАТЕЛЬНО: bridge не допускает
-        параллельных синков, следующий модуль ставится на sync_finished."""
+        параллельных синков, следующий модуль ставится на sync_finished.
+
+        CR-8: если bridge занят (идёт фоновый синк) — очередь НЕ теряется молча:
+        лог + баллун «синхронизация уже идёт» + ОДИН повтор через 30 с; если
+        повтор тоже застал занятый bridge — только баллун (без зацикливания)."""
         if not modules:
             return
         module, rest = modules[0], modules[1:]
         if self._bridge is not None and hasattr(self._bridge, "sync"):
-            if self._bridge.sync(module) and rest:
-                def _next(_result, _rest=rest):
-                    try:
-                        self._bridge.sync_finished.disconnect(_next)
-                    except (RuntimeError, TypeError):
-                        pass
-                    self._launch_modules(_rest)
-                self._bridge.sync_finished.connect(_next)
+            if self._bridge.sync(module):
+                if rest:
+                    def _next(_result, _rest=rest):
+                        try:
+                            self._bridge.sync_finished.disconnect(_next)
+                        except (RuntimeError, TypeError):
+                            pass
+                        self._launch_modules(_rest)
+                    self._bridge.sync_finished.connect(_next)
+            else:
+                log.warning("Трей: синхронизация '%s' не запущена — "
+                            "синхронизация уже идёт", module)
+                self.tray.showMessage(
+                    "Синхронизация",
+                    "Синхронизация уже идёт — очередь не потеряна, повтор "
+                    "через 30 с (или повторите позже).",
+                    QSystemTrayIcon.MessageIcon.Warning, 5000)
+                if not _retried:
+                    QTimer.singleShot(
+                        self.RETRY_DELAY_MS,
+                        lambda: self._launch_modules(modules, _retried=True))
         else:
             self._window.sync_requested.emit(module)
 

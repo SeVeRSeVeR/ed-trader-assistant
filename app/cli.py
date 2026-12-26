@@ -62,12 +62,17 @@ def _fmt_int(value: int | float) -> str:
 
 
 def _parse_iso(ts: str | None) -> datetime | None:
+    """ISO-метка -> aware datetime; naive-метка (без Z) считается UTC (CR-10)
+    — иначе вычитание aware-now − naive бросает TypeError."""
     if not ts:
         return None
     try:
-        return datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+        dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
     except ValueError:
         return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
 
 
 def _age_str(ts: str | None, now: datetime | None = None) -> str:
@@ -411,9 +416,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="режим поиска: station («от станции») или loop (петля)")
     s.add_argument("--station-id", metavar="ID", type=int, default=None,
                    help="id станции игрока для режима station")
+    # CR-17: точный текст — None в TradeConfig означает «НЕ фильтровать»,
+    # а 6 ч — просто default настроек (не порог по умолчанию для None).
     s.add_argument("--max-age-h", metavar="H", type=float, default=None,
-                   help="макс. возраст данных, ч (по умолчанию из настроек; "
-                        "None-поведение: порог 6 ч)")
+                   help="макс. возраст данных, ч (по умолчанию из настроек, "
+                        "default 6 ч; чтобы отключить фильтр — уберите "
+                        "или обнулите значение в settings.json)")
     s.add_argument("--min-profit-pct", metavar="PCT", type=float, default=None,
                    help="мин. маржа, %% (по умолчанию из настроек)")
     s.add_argument("--pad", choices=["S", "M", "L"], default=None,

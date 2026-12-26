@@ -49,9 +49,11 @@ def _base_cfg(**kw) -> TradeConfig:
 
 
 def _mk_station(station_id: int, name: str, pads=(True, True, True),
-                update="2026-12-26T00:00:00Z") -> StationInfo:
+                update="2026-12-26T00:00:00Z",
+                system_id64: int = 1) -> StationInfo:
     return StationInfo(
-        station_id=station_id, station_name=name, station_type="Orbis",
+        station_id=station_id, system_id64=system_id64, station_name=name,
+        station_type="Orbis",
         pads_large=pads[0], pads_medium=pads[1], pads_small=pads[2],
         market_update_time=update, update_time_valid=True,
         data_date=DATA_DATE, source="synthetic", verified_at="2026-12-27")
@@ -59,12 +61,15 @@ def _mk_station(station_id: int, name: str, pads=(True, True, True),
 
 def _mk_row(station_id: int, symbol: str, buy: int, sell: int,
             supply: int = 0, demand: int = 0,
-            name: str | None = None, category: str = "Metals") -> MarketRow:
+            name: str | None = None, category: str = "Metals",
+            system_id64: int = 1, data_date: str | None = None) -> MarketRow:
     return MarketRow(
-        system_id64=1, station_id=station_id, station_name=f"st{station_id}",
+        system_id64=system_id64, station_id=station_id,
+        station_name=f"st{station_id}",
         symbol=symbol, commodity_name=name or symbol, category=category,
         buy_price=buy, sell_price=sell, supply=supply, demand=demand,
-        data_date=(NOW - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        data_date=data_date or (NOW - timedelta(hours=1)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"),
         source="synthetic", verified_at="2026-12-27")
 
 
@@ -145,6 +150,58 @@ def main() -> int:
     rows = [_mk_row(1, "X", buy=100, sell=150, supply=1000, demand=1000)]
     ok(find_trades(rows, _base_cfg(mode="loops"), [st_a], now=NOW) == [],
        "петля станции с самой собой -> []")
+
+    # CR-5: межсистемная пара игнорируется + warning (v1 только intra-system;
+    # иначе intra-модель времени посчитала бы перелёт как intra-ногу)
+    st_x, st_y = _mk_station(10, "X-sys", system_id64=2), \
+        _mk_station(11, "Y-sys", system_id64=3)
+    rows = [_mk_row(10, "Z", buy=100, sell=0, system_id64=2),
+            _mk_row(11, "Z", buy=0, sell=150, demand=1000, system_id64=3)]
+    warns_cross: list[str] = []
+    offers_cross = find_trades(rows, _base_cfg(mode="loops"), [st_x, st_y],
+                               now=NOW, on_warning=warns_cross.append)
+    ok(offers_cross == [], "CR-5: межсистемная пара -> offers нет")
+    ok(any("не поддерживается в v1" in w for w in warns_cross),
+       "CR-5: межсистемная пара -> warning, получено: %s" % warns_cross)
+    # контроль: станции ОДНОЙ системы -> offer найден
+    st_y2 = _mk_station(11, "Y-sys2", system_id64=2)
+    rows_same = [_mk_row(10, "Z", buy=100, sell=0, system_id64=2),
+                 _mk_row(11, "Z", buy=0, sell=150, demand=1000, system_id64=2)]
+    ok(len(find_trades(rows_same, _base_cfg(mode="loops"), [st_x, st_y2],
+                       now=NOW)) == 1,
+       "CR-5 контроль: одна система -> offer найден")
+
+    # CR-7(a): возраст пары — по САМОЙ СТАРОЙ дате (консервативно, min)
+    st_c, st_d = _mk_station(12, "C-old"), _mk_station(13, "D-new")
+    rows_mix = [
+        _mk_row(12, "Q", buy=100, sell=0),   # data_date = NOW - 1 ч
+        _mk_row(13, "Q", buy=0, sell=150, demand=1000,
+                data_date=(NOW - timedelta(hours=48)).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ")),
+    ]
+    offers_mix = find_trades(rows_mix, _base_cfg(), [st_c, st_d], now=NOW)
+    ok(len(offers_mix) == 1 and abs(offers_mix[0].data_age_h - 48.0) < 0.01,
+       "CR-7(a): возраст пары по min-дате ~48 ч (получено %s)"
+       % (offers_mix[0].data_age_h if offers_mix else "нет offer'а"))
+
+    # CR-7(б): годовой рынок станции -> пара НЕ «свежая» (даже при свежем data_date)
+    st_old_mkt = _mk_station(14, "OldMarket", update="2025-06-01T00:00:00Z")
+    st_fresh = _mk_station(15, "FreshData", update="2026-12-26T12:00:00Z")
+    rows_old = [_mk_row(14, "Q", buy=100, sell=0),
+                _mk_row(15, "Q", buy=0, sell=150, demand=1000)]
+    offers_old = find_trades(rows_old, _base_cfg(), [st_old_mkt, st_fresh],
+                             now=NOW)
+    ok(offers_old and all(o.age_flag == "aged" for o in offers_old),
+       "CR-7(б): рынок станции 1.5 года -> не 'fresh', получено: %s"
+       % [o.age_flag for o in offers_old])
+    # контроль: свежий рынок обеих станций -> 'fresh' (data_age 1 ч < 6 ч)
+    st_fresh2 = _mk_station(16, "FreshData2", update="2026-12-26T12:00:00Z")
+    offers_fresh2 = find_trades(
+        [_mk_row(15, "Q", buy=100, sell=0),
+         _mk_row(16, "Q", buy=0, sell=150, demand=1000)],
+        _base_cfg(), [st_fresh, st_fresh2], now=NOW)
+    ok(offers_fresh2 and all(o.age_flag == "fresh" for o in offers_fresh2),
+       "CR-7 контроль: свежий рынок + свежие данные -> 'fresh'")
 
     # ================= estimate_time_min (hand-computed) =================
     cfg = _base_cfg()

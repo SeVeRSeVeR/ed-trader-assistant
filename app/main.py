@@ -38,18 +38,22 @@ class _SyncWorker(QRunnable, QObject):
     """Один запуск sync-модуля в пуле потоков (UI не блокируется).
 
     Любое исключение -> SyncResult(status='error'): воркер не «умирает молча».
+    data_layer пробрасывается в run_sync — протокол CR-1 (освободить
+    соединение ed.db на время пересборки и пересоздать после).
     """
 
     finished = Signal(object)
 
-    def __init__(self, module: str):
+    def __init__(self, module: str, data_layer=None):
         super().__init__()
         QObject.__init__(self)  # PySide6 6.12: база QObject инициализировать явно
         self.module = module
+        self._data_layer = data_layer
 
     def run(self):
         try:
-            result = sync_service.run_sync(self.module)
+            result = sync_service.run_sync(self.module,
+                                           data_layer=self._data_layer)
         except Exception as exc:  # noqa: BLE001
             log.exception("SyncWorker: модуль '%s' упал", self.module)
             result = SyncResult(module=self.module, rc=-1, status="error",
@@ -73,6 +77,8 @@ class SyncBridge(QObject):
         super().__init__(parent)
         self._busy = False
         self._bg: BackgroundEconomySync | None = None
+        self._data_layer = None
+        self.last_sync_background = False   # CR-9: путь последнего синка
         self._workers: list = []  # ссылки держат воркеры живыми до завершения
 
     @property
@@ -81,6 +87,11 @@ class SyncBridge(QObject):
 
     def attach_background(self, scheduler: BackgroundEconomySync) -> None:
         self._bg = scheduler
+
+    def attach_data_layer(self, data_layer) -> None:
+        """CR-1: мост пробрасывает DataLayer в run_sync — соединение ed.db
+        освобождается на время пересборки и пересоздаётся после."""
+        self._data_layer = data_layer
 
     def sync(self, module: str, background: bool = False) -> bool:
         """Запуск модуля в пуле потоков. False если предыдущий синк ещё идёт
@@ -91,9 +102,10 @@ class SyncBridge(QObject):
             return False
         if background and self._bg is not None:
             self._bg.note_launch()
+        self.last_sync_background = background  # CR-9: окно различает фон/пользователя
         self._busy = True
         self.sync_started.emit(module)
-        worker = _SyncWorker(module)
+        worker = _SyncWorker(module, self._data_layer)
         self._workers.append(worker)
         worker.finished.connect(self._on_done)
         worker.finished.connect(lambda _: self._discard(worker))
@@ -124,16 +136,6 @@ class SyncBridge(QObject):
         if self._bg is None or not self._bg.due() or self._busy:
             return False
         return self.sync("economy", background=True)
-
-
-class BackgroundScheduler(BackgroundEconomySync):
-    """Планировщик фоновой экономики без блокировки UI: тяжёлый запуск
-    навешивает SyncBridge (контракт 06a §1.3: sync_service потоков не
-    создаёт). note_launch() — фиксация момента фонового запуска для
-    min_interval_hours (та же bookkeeping, что у run_if_due)."""
-
-    def note_launch(self) -> None:
-        self._last_bg_run = self._clock()
 
 
 def acquire_singleton() -> QLockFile | None:
@@ -172,8 +174,12 @@ def main(argv: list[str] | None = None) -> int:
         log.error("DataLayer недоступен: %s", exc)
 
     bridge = SyncBridge(app)
-    scheduler = BackgroundScheduler()
-    bridge.attach_background(scheduler)
+    # CR-11: планировщик — базовый BackgroundEconomySync (note_launch в базе);
+    # CR-1: мост получает DataLayer — соединение ed.db освобождается на время
+    # пересборки и пересоздаётся после (при ошибке — работа на старой БД).
+    bridge.attach_background(BackgroundEconomySync())
+    if data is not None:
+        bridge.attach_data_layer(data)
 
     from app.window import MainWindow
     window = MainWindow(data, settings, bridge)
