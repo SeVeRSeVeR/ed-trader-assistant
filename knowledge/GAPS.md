@@ -63,12 +63,31 @@
   grade не найдена ни в вики, ни в EDCommons (путь: in-game/Almanac-Core); (б) кто выполняет
   on-foot upgrades (NPC/игрок) — не найдено; (в) даты патчей 2.1/3.0/3.2/Odyssey U8 (rolls
  -история) — не найдены. Источник механик: `_expert_reports/night-04a-engineers-mechanics.md`.
-- ED-13 Режимы и стартовая зона (сборка 2026-12-27, `_expert_reports/game-modes.md` + `starting-zone.md`):
-  (а) доступность Operations/multicrew/wing/carrier/колонизации по режимам — не проверено;
-  (б) распределение игроков по режимам — конфликт источников (Sammarco 2018 «Open большинство» vs wiki 11.2026 «Solo/Group большинство»);
-  (в) точный порядок отзыва District Permit и стартовые кредиты — не проверено;
-  (г) лимит участников Private Group; патч введения «Report Crimes Against Me» — не проверено;
-  (д) прямая проверка GalNet/форума Frontier из окружения невозможна (bot-защита) — цитаты приняты по вики, нужна браузерная сверка.
+- ED-19 (открыт, night-01b 2026-12-27) Новые пробелы аудита game_mechanics (детали —
+  `_expert_reports/night-01b-audit-part2.md` §7):
+  G-N1 Operations: явное требование Odyssey в заметках не найдено (проверить June Dev Log);
+  G-N2 Claim-sniping lock: длительности «30 мин / +23.5 ч» не подтверждены (вики — «short
+  period», 4.2.1.2 = 16.10.2025); G-N3 Деконструкция facilities: дата «29.09.2025» не
+  подтверждена (механика — вики Demolition + офиц. фиксы 4.4.x); G-N4 «Mining Optimised
+  Hardpoints» и «Mk II Vessel Bay» как модули Mk II не найдены (офиц. список Mk II-модулей:
+  Ablative Armour, Mining Volley Repeater, Cargo Racks, Biological Scanner); G-N5 Платформа:
+  «миграция Epic Games Store-аккаунтов, март 2026» — подтверждений нет; Game Pass/консоли
+  Legacy — только вторичные источники (форумы 06.05.2026); G-N6 Beacon-таймер «24 ч»
+  (§2.13) — в источниках не найден; G-N7 «Dodec — крупнейший колонизационный starport» —
+  прямого подтверждения нет (GalNet-заголовок цитируется вики); G-N8 «materials since
+  07.05.2026» (Dodec) — не найдено ни в заметках, ни в вики.
+- ED-13 Режимы и стартовая зона (сборка 2026-12-27; частично закрыт night-01b 2026-12-27):
+  (а) доступность Operations/multicrew/wing/carrier/колонизации по режимам — не проверено (ОТКРЫТ);
+  (б) распределение игроков по режимам — ЧАСТИЧНО: цитата вики Pilots Guide «The majority of
+  players are in Solo or Private Groups» подтверждена и свежа (ред. 2026-11-28, night-01b);
+  Sammarco 2018 — устарел (исторический контекст); количественных данных нет ни у кого;
+  (в) точный порядок отзыва District Permit — ЗАКРЫТ (вики Permits/Region: «permanently
+  revoked after gaining any PF rank and docking outside the District»; graduation-миссия при
+  первом ранге Combat/Trade/Exploration — PFD-страница); остаток: стартовые кредиты — ОТКРЫТ;
+  (г) лимит участников Private Group; патч введения «Report Crimes Against Me» — не проверено
+  (механика описана в L&D-заметках; ОТКРЫТ);
+  (д) прямая проверка GalNet/форума Frontier из окружения невозможна (bot-защита) — цитаты
+  приняты по вики, нужна браузерная сверка (CLIENT C-4).
 - ED-14 (частично закрыт 2026-12-27, night-02a) Майнинг/ресурсы — отчёт
   `_expert_reports/night-02a-mining-tierlist.md` (46.8 КБ, источники+даты):
   ЗАКРЫТО: (14.1) найдено 11 специализированных источников по майнингу (Steam 3801926135

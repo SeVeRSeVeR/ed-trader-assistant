@@ -84,6 +84,7 @@
 | 33 | 2026-12-27 | newp.io/mining | newp.io/mining | веб | правила майнинга (окт. 2026) | гайд сообщества |
 | 34 | 2026-12-27 | Inara Trade Routes (страницы) | inara.cz/elite/market-traderoutes/ | **FetchURL** (curl — 503) | формат выдачи маршрутов: возраст цен, profit/trip, % маржи, pad-фильтры, дисклеймер | market-commodities — пустое тело (не проверено); API-формат — CLIENT C-2 |
 | 35 | 2026-12-27 | edmining.com | edmining.com | веб | — | ❌ ОТКЛОНЁН (устарел, night-02a) |
+| 36 | 2026-12-27 | **CMS JSON:API Frontier** — официальный таймлайн патчей с телами заметок | `https://cms.zaonce.net/en-GB/jsonapi/node/game_update` (фильтр field_game.id ED = `59e8f3e9-69a6-4b00-863c-da4bbb3667ac`) | curl/JSON | полный официальный история патчей: даты published, тела заметок — самый чистый способ сверки таймлайна/механик (night-01b лично проверил) | JSON-drilldown по links; дублирует elitedangerous.com/news/updates |
 
 ## Примечания к методам
 
@@ -95,7 +96,7 @@
   `/api.php` **БЕЗ `/w/`** (путь с `/w/` отдаёт 200 с пустым телом) — night-02a, 2026-12-27.
   Inara: страницы (market-traderoutes и т.п.) читаются через **FetchURL** — блокировка
   только на curl/egress (night-05a, 2026-12-27).
-- Статика: основной候选 — coriolis-data (модули, ⚠️ IP Frontier) + FDevIDs (реестры, ✅);
+- Статика: основной кандидат — coriolis-data (модули, ⚠️ IP Frontier) + FDevIDs (реестры, ✅);
   корабли — EDCommons (✅ структура, ❌ лицензия) с кросс-валидацией по Fandom.
 - Экономика: Spansh API (цены+маршруты, ✅) + EDDN (реалтайм-фид, ✅; историю копить самим);
   EDSM — метаданные систем/фракций.
