@@ -13,7 +13,7 @@ QTimer(60_000) -> SyncBridge.check_background() -> BackgroundEconomySync.due()
 — window-only режим + запись в logs/app.log.
 
 Headless-safe: запуск с QT_QPA_PLATFORM=offscreen (smoke-тесты); реальный GUI
-в тестax не поднимается. Сетевых вызовов в UI-слое НЕТ — вся сеть только в
+в тестах не поднимается. Сетевых вызовов в UI-слое НЕТ — вся сеть только в
 подпроцессах tools/sync (offline-first, app-spec §1.2).
 """
 from __future__ import annotations
@@ -21,7 +21,7 @@ from __future__ import annotations
 import logging
 import sys
 
-from PySide6.QtCore import QObject, QRunnable, QLockFile, Signal, Slot
+from PySide6.QtCore import QObject, QRunnable, QLockFile, QTimer, Signal, Slot
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 
 from app import sync_service
@@ -34,7 +34,7 @@ log = logging.getLogger("app.main")
 LOCK_PATH = ROOT / ".app.lock"
 
 
-class _SyncWorker(QObject, QRunnable):
+class _SyncWorker(QRunnable, QObject):
     """Один запуск sync-модуля в пуле потоков (UI не блокируется).
 
     Любое исключение -> SyncResult(status='error'): воркер не «умирает молча».
@@ -44,6 +44,7 @@ class _SyncWorker(QObject, QRunnable):
 
     def __init__(self, module: str):
         super().__init__()
+        QObject.__init__(self)  # PySide6 6.12: база QObject инициализировать явно
         self.module = module
 
     def run(self):
@@ -72,6 +73,7 @@ class SyncBridge(QObject):
         super().__init__(parent)
         self._busy = False
         self._bg: BackgroundEconomySync | None = None
+        self._workers: list = []  # ссылки держат воркеры живыми до завершения
 
     @property
     def is_busy(self) -> bool:
@@ -92,9 +94,17 @@ class SyncBridge(QObject):
         self._busy = True
         self.sync_started.emit(module)
         worker = _SyncWorker(module)
+        self._workers.append(worker)
         worker.finished.connect(self._on_done)
+        worker.finished.connect(lambda _: self._discard(worker))
         QThreadPool.globalInstance().start(worker)
         return True
+
+    def _discard(self, worker):
+        try:
+            self._workers.remove(worker)
+        except ValueError:
+            pass
 
     @Slot(object)
     def _on_done(self, result):
@@ -109,8 +119,8 @@ class SyncBridge(QObject):
 
     def check_background(self) -> bool:
         """QTimer(60_000): due() -> запуск 'economy' через SyncBridge.
-        Bookkeeping момента запуска — note_launch() планировщика
-        (мин. интервал 6 ч защищает от дублей при неудачном синке)."""
+        Учёт момента запуска — note_launch() планировщика (мин. интервал 6 ч
+        защищает от дублей при неудачном синке)."""
         if self._bg is None or not self._bg.due() or self._busy:
             return False
         return self.sync("economy", background=True)
@@ -177,7 +187,6 @@ def main(argv: list[str] | None = None) -> int:
                     "(06a риск-5: политика/RDP-сессия)")
 
     # Фоновая экономика: QTimer ~раз в минуту -> check_background (due ~12 ч).
-    from PySide6.QtCore import QTimer
     bg_timer = QTimer(app)
     bg_timer.setInterval(60_000)
     bg_timer.timeout.connect(bridge.check_background)

@@ -24,3 +24,11 @@
 2026-12-26T22:00:05Z [INFO] [app.db] [stdout] 2026-12-26T22:00:05Z [INFO] [ed_db] econ_commodities: 934 строк
 2026-12-26T22:00:05Z [INFO] [app.db] [stdout] 2026-12-26T22:00:05Z [INFO] [ed_db] ok: knowledge/ed.db пересобран, sha256=671fef9eb7bd2fa08306a9809dbd474cb176c7c123b0e876cc68dfebd0883954
 2026-12-26T22:00:05Z [INFO] [app.db] rebuild_db: rc=0 status=ok (0.4 с)
+2026-12-26T22:15:06Z [INFO] [app.main] Приложение запускается
+2026-12-26T22:15:06Z [WARNING] [app.main] settings: settings.json не найден (C:\Users\sever\PyCharm\EliteDangerous\app\settings.json) — применены настройки по умолчанию
+2026-12-26T22:15:06Z [INFO] [app.tray] Трей создан (иконка сгенерирована в runtime)
+2026-12-26T22:15:07Z [INFO] [app.ui] Поиск: 179 контрактов (ранжирование по CR/час)
+2026-12-26T22:15:15Z [INFO] [app.ships] run_sync: start ships (fetch_ships.py, timeout=900s)
+2026-12-26T22:15:16Z [INFO] [app.ships] [stdout:ships] 2026-12-26T22:15:15Z [INFO] [ed_commons_ships] start: download https://raw.githubusercontent.com/uruskan/EDCommons/main/facts/ships.json
+2026-12-26T22:15:16Z [INFO] [app.ships] [stdout:ships] 2026-12-26T22:15:16Z [INFO] [ed_commons_ships] ok: 49 �������� -> data\ed_commons\ships.json
+2026-12-26T22:15:16Z [INFO] [app.ships] run_sync: ships rc=0 status=ok (1.1 с)

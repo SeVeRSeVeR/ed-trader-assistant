@@ -98,20 +98,7 @@ def _parse_iso(ts: str | None) -> datetime | None:
         return None
 
 
-def _age_of(data_date: str | None) -> tuple[str, float | None]:
-    """Возраст по data_date -> (flag, часы). Без даты -> 'unknown'."""
-    dt = _parse_iso(data_date)
-    if dt is None:
-        return "unknown", None
-    age_h = max(0.0, (datetime.now(timezone.utc) - dt).total_seconds() / 3600.0)
-    if age_h < 6.0:
-        return "fresh", age_h
-    if age_h <= STALE_LIMIT_H:
-        return "aged", age_h
-    return "stale", age_h
-
-
-class SearchWorker(QObject, QRunnable):
+class SearchWorker(QRunnable, QObject):
     """Поиск контрактов в пуле потоков (UI не блокируется).
 
     pad_filter — доп. фильтр «класс палы станции» (M3): строка 'S'/'M'/'L'
@@ -123,6 +110,7 @@ class SearchWorker(QObject, QRunnable):
 
     def __init__(self, rows, cfg: TradeConfig, stations, pad_filter: str | None):
         super().__init__()
+        QObject.__init__(self)  # PySide6 6.12: база QObject инициализировать явно
         self._rows = rows
         self._cfg = cfg
         self._stations = stations
@@ -196,6 +184,7 @@ class MainWindow(QMainWindow):
         self._offers: list = []
         self._initial_done = False
         self._search_running = False
+        self._active_workers: list = []
 
         self.setWindowTitle("Помощник торговца — Elite Dangerous")
         self.resize(1100, 720)
@@ -300,7 +289,7 @@ class MainWindow(QMainWindow):
         self._error_label.setWordWrap(True)
         err_layout.addWidget(self._error_label)
         err_btn = QPushButton("Синхронизировать данные")
-        err_btn.clicked.connect(lambda: self.sync_requested.emit("all"))
+        err_btn.clicked.connect(lambda: self._start_sync("all"))
         err_layout.addWidget(err_btn, 0, Qt.AlignCenter)
         err_layout.addStretch()
         self._error_page = err
@@ -461,6 +450,10 @@ class MainWindow(QMainWindow):
         self.states.setCurrentWidget(self._busy_page)
         worker = SearchWorker(rows, cfg, stations, self.pad_combo.currentData())
         worker.finished.connect(self._on_search_finished)
+        # Ссылка держит воркер живым до завершения (иначе GC удалит QObject
+        # и сигнал исчезнет — PySide6 ownership).
+        self._active_workers.append(worker)
+        worker.finished.connect(lambda *a: self._active_workers.remove(worker))
         from PySide6.QtCore import QThreadPool
         QThreadPool.globalInstance().start(worker)
 
@@ -518,10 +511,6 @@ class MainWindow(QMainWindow):
     def _set_error(self, message: str):
         self._error_label.setText("Ошибка.\n%s" % message)
         self.states.setCurrentWidget(self._error_page)
-
-    def _set_empty(self, message: str):
-        self._empty_label.setText(message)
-        self.states.setCurrentWidget(self._empty_page)
 
     def _on_row_double_clicked(self, index):
         row = index.row()
@@ -716,7 +705,7 @@ class MainWindow(QMainWindow):
     def _bg_tick(self):
         """QTimer ~раз в минуту: только обновление статуса фонового потока.
         Решение о запуске принимает main.py (QTimer -> SyncBridge.
-        check_background), чтобы Bookkeeping BackgroundEconomySync жил в одном
+        check_background), чтобы учёт состояний BackgroundEconomySync жил в
         месте (контракт 06a §1.3: планировщик — sync_service, потоки — UI)."""
         self._update_bg_status()
 

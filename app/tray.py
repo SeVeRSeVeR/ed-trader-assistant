@@ -134,15 +134,25 @@ class TrayController:
     def _open_sync_dialog(self):
         dlg = SyncDialog(self._window)
         if dlg.exec() == dlg.DialogCode.Accepted:
-            modules = dlg.selected()
-            if not modules:
-                return
-            self._sync_running = True
-            for module in modules:
-                if self._bridge is not None and hasattr(self._bridge, "sync"):
-                    self._bridge.sync(module)
-                else:
-                    self._window.sync_requested.emit(module)
+            self._launch_modules(dlg.selected())
+
+    def _launch_modules(self, modules: list[str]):
+        """Запуск выбранных модулей ПОСЛЕДОВАТЕЛЬНО: bridge не допускает
+        параллельных синков, следующий модуль ставится на sync_finished."""
+        if not modules:
+            return
+        module, rest = modules[0], modules[1:]
+        if self._bridge is not None and hasattr(self._bridge, "sync"):
+            if self._bridge.sync(module) and rest:
+                def _next(_result, _rest=rest):
+                    try:
+                        self._bridge.sync_finished.disconnect(_next)
+                    except (RuntimeError, TypeError):
+                        pass
+                    self._launch_modules(_rest)
+                self._bridge.sync_finished.connect(_next)
+        else:
+            self._window.sync_requested.emit(module)
 
     def _show_window(self):
         self._window.show()

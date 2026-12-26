@@ -321,3 +321,5 @@
 2026-12-26T22:01:33Z [INFO] [system_coords] start: 1 систем -> data\economy\system_coords.json
 2026-12-26T22:01:33Z [INFO] [system_coords] Sol: id64=10477373803 coords=(0.0, 0.0, 0.0)
 2026-12-26T22:01:33Z [INFO] [system_coords] ok: 1/1 систем -> data\economy\system_coords.json
+2026-12-26T22:15:15Z [INFO] [ed_commons_ships] start: download https://raw.githubusercontent.com/uruskan/EDCommons/main/facts/ships.json
+2026-12-26T22:15:16Z [INFO] [ed_commons_ships] ok: 49 кораблей -> data\ed_commons\ships.json
