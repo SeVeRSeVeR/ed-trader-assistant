@@ -384,4 +384,83 @@ footer.page{border-top:1px solid var(--line);margin-top:3rem;padding:1.2rem;colo
 </table></div>
 <p>Вывод из фактов <span class="src">(knowledge/game_modes.md)</span>: Solo — максимальная безопасность (нет rebuy-катастроф от игроков); Open — максимум риска и PvP-контента. Цитата вики Pilots Guide (ред. 2026-11-28): «The majority of players are in Solo or Private Groups». <strong>Для новичка <span class="badge b-rec">[рекомендация]</span>: Solo или Private Group</strong> — весь PvE-доход сохраняется, PvP-риск исключён.</p>
 <p><strong>Платформа</strong>: активно обновляется только PC (4.5.x); Odyssey — PC-эксклюзив; консоли — «Legacy Horizons 3.8» (разработка остановлена в 2022) <span class="badge b-unv">[Game Pass — спорно/вторичные источники]</span> <span class="src">(game_mechanics.md §2.22, ED-19/G-N5)</span>.</p>
+</section><section id="sec-8">
+<h2>8. Инженерия и заработок</h2>
+<p>Выжимка из <span class="src">knowledge/engineers.md</span> (создан по отчётам night-04a/04b, сверено главным агентом). Инженерия — множитель эффективности корабля: дальность прыжка → частота ходок; урон → скорость цикла убийства; ёмкость → объём за ходку.</p>
+
+<h3>Как устроена инженерия</h3>
+<ul>
+<li><strong>38 инженеров</strong>: 25 ship + 13 on-foot (pilot equipment). Список подтверждён тремя источниками (вики Engineers ред. 2026-10-09 + FDevIDs engineers.csv + EDCommons in-game verified) <span class="badge b-ok">[консенсус]</span>.</li>
+<li><strong>Доступ</strong>: корабль с Planetary Approach Suite → Workshop на поверхности планеты → приглашение (ранг/фракция/репутация; без приглашения — trespassing, атака обороны базы) → unlock-задача (сдать предмет/кредиты/ваучеры) → Grade 1. Дальше — репутация инженера открывает Grade 2–5. Referral-цепочки: один инженер «рекомендует» следующий <span class="badge b-ok">[консенсус]</span>.</li>
+<li><strong>5 инженеров в permit-системах</strong>: Marco Qwent (Sirius), Bris Dekker (Sol), Bill Turner (Alioth), Lori Jameson (Shinrarta Dezhra), Tiana Fortune (Achenar).</li>
+<li><strong>Grades 1–5, один мод на модуль</strong>: новый мод перезаписывает старый безвозвратно. Rolls (прогресс модификации) — точная таблица access(1–5)×grade(1–5) от 20% до 100% (ребаланс патча 4.0.18.08 от 06.08.2024) <span class="badge b-ok">[консенсус]</span> — таблица в knowledge/engineers.md §3.2.</li>
+<li><strong>Материалы</strong>: Raw (элементы — добыча/SRV-проспектинг), Manufactured (искусственные компоненты — salvage/утилизация), Encoded (данные/сканы). Источники: уничтоженные корабли, награды миссий, сканы, signal sources, майнинг, поверхностные ресурсы. Обмен — у Material Traders; спецпредметы (Guardian) — Technology Broker. <strong>Synthesis</strong> — крафт/восполнение боеприпасов и расходников из материалов (30 рецептов) <span class="badge b-ok">[консенсус]</span>.</li>
+<li><strong>Стоимость</strong>: входные unlock'ы — The Dweller 500 тыс. CR; Bris Dekker — combat bonds на 1 млн CR; McQuinn/Hicks/Brandon — ваучеры на 100 тыс. CR. On-foot моды — 500 тыс./750 тыс./1 млн CR. CR-цены ship-модов по grade в источниках НЕ найдены — GAPS ED-17, CLIENT C-7 <span class="badge b-unv">[не проверено]</span>.</li>
+</ul>
+
+<h3>Ключевые инженеры для заработков</h3>
+<div class="tablewrap"><table>
+<tr><th>Инженер</th><th>Специализация (макс. Grade)</th><th>Зачем заработку</th></tr>
+<tr><td>Felicity Farseer (Deciat 6a)</td><td>FSD G5; DSS/Sensors/Thrusters G3</td><td>дальность прыжка — галактическая торговля/экспедиции</td></tr>
+<tr><td>Elvira Martuuk (Khun 5)</td><td>FSD G5; Shield G3; Thrusters G2</td><td>альтернатива Farseer по FSD</td></tr>
+<tr><td>Selene Jean (Kuk B 3)</td><td>Armour G5, HRP G5</td><td>бой/байнти — живучесть</td></tr>
+<tr><td>The Dweller (Wyrd A 2)</td><td>Power Distributor G5; Pulse Laser G4</td><td>энергоменеджмент, laser-бой</td></tr>
+<tr><td>Lei Cheung (Laksak A 1)</td><td>Shield Generator/DSS/Sensors G5</td><td>щиты — выживаемость в боях</td></tr>
+<tr><td>Professor Palin (Arque 4e)</td><td>Thrusters G5; FSD G3</td><td>манёвренность, ускорение</td></tr>
+<tr><td>Mel Brandon (Luchtaine A 1c, Colonia)</td><td>Thrusters/Beam/Burst/Pulse/Shield/FSD G5</td><td>массовый G5-пакет для торговых/боевых кораблей</td></tr>
+<tr><td>Marsha Hicks (Tir A 2, Colonia)</td><td>Multi-cannon/Cannon/Fragment/Fuel Scoop/Refinery/LC G5</td><td><strong>майнинг</strong> (refinery, collector limpets), топливо</td></tr>
+<tr><td>Tiana Fortune (Achenar 4a, PERMIT)</td><td>сканеры + все Limpet Controllers G5</td><td>миссии/контрабанда (limpets)</td></tr>
+</table></div>
+<p class="src">(knowledge/engineers.md §2; полная таблица 38 инженеров — в отчёте _expert_reports/night-04a-engineers-mechanics.md)</p>
+
+<h3>Как инженерия меняет CR/час</h3>
+<ul>
+<li><strong>FSD-инженерия: +60%+ дальности прыжка</strong> (вики FSD, правка 2026-02-25; Increased Range G5: Optimal Mass +45–55%). [ОЦЕНКА] при фиксированном времени прыжка: число прыжков ÷1.6 ⇒ время экспедиции ÷1.6.</li>
+<li><strong>SCO (не инженерный, но критичный)</strong>: суперкруиз до ~100c; короткие перелёты ≤1/10 времени; грав-колодец 1–3 мин → ~3 с — бьёт прямо в «время ÷ ходка» формулы CR/ч (вики SCO, 2026-12-24).</li>
+<li><strong>Ёмкость</strong>: pre-engineered трюмы (Expanded Capacity G5 / Extended MercCoin — 550 т; в ed.db), MkII racks 96/192/384 т.</li>
+<li><strong>Бой, Grade 5</strong>: Overcharged Weapon — до +70% урона; High Capacity — +50–100% боезапаса; Reinforced Shield — +30%; Heavy Duty Armour — +30%; Dirty Thrusters — +40% скорости. [ОЦЕНКА] если убийство ограничено DPS: +70% урона ⇒ TTK ÷1.7 ⇒ до ×1.7 ваучеров/час (реально меньше: спавн целей, время полёта, сдача ваучеров).</li>
+<li><strong>Майнинг</strong>: инженерия mining-модулей вики НЕ подтверждает (Pulse Wave Analyser engineering=No) — <span class="badge b-unv">[не проверено]</span>, GAPS ED-14. Рычаг эффективности — класс/число модулей (ed.db: Mining Laser C1→C2 damage 2.0→4.0).</li>
+<li>Прямых численных «CR/ч с инженерией vs без» в источниках нет — все ориентиры ниже только [ОЦЕНКА] (knowledge/engineers.md §5.6).</li>
+</ul>
+</section>
+
+<section id="sec-9">
+<h2>9. Какой корабль для какого заработка + оборудование</h2>
+<p>Все цены/трюмы/пад-сайзы — из ed.db (ships, 49 кораблей); цены модулей — ed.db (modules). Фиты — <span class="badge b-rec">[рекомендация]</span> с основаниями (класс пада, трюм, роль корабля); конкретные раскладки проверяйте в outfitting — реестры отстают от live (GAPS ED-10).</p>
+
+<h3>Начальный уровень (до ~1 млн CR)</h3>
+<ul>
+<li><strong>Sidewinder</strong> (32 000 CR, 16 т, S-пад, 220 м/с) — стартовый/арендный. Только обучение и мелкие миссии.</li>
+<li><strong>Adder</strong> (87 808 CR, 30 т, S-пад) — первая «рабочая лошадка» мелких петель: дешёвые комодити (HydrogenFuel 85→161 CR/т, SyntheticFabrics 138→178, Explosives 261→330 — данные Sol 2026-12-26, ed.db). [ОЦЕНКА] потолок platinum-петли: 17 861 CR/т × 30 т × 6 = ~3.2 млн CR/ч (формула engineers.md §5.1).</li>
+<li><strong>Hauler</strong> (52 720 CR, 26 т) — дешёвый грузовой вариант для обучения.</li>
+</ul>
+
+<h3>Старт торговли (~0.3–2 млн CR)</h3>
+<ul>
+<li><strong>Cobra Mk III</strong> (349 718 CR, 64 т, S-пад, 280 м/с) — универсал «всё понемногу»: торговля + бой + разведка.</li>
+<li><strong>Type-6 Transporter</strong> (1 045 945 CR, 178 т, M-пад) — первый настоящий торговый корабль. Фит [рекомендация]: FSD класс 5–6 (ed.db: 5E — 63 012 CR; 6E — 199 747), грузовые люки под M-слоты, щиты.</li>
+</ul>
+
+<h3>Средний уровень (~3–20 млн CR)</h3>
+<ul>
+<li><strong>Keelback</strong> (3 126 154 CR, 98 т, M-пад) — торговля + боевая живучесть. [ОЦЕНКА] platinum-петля: 17 861 × 98 × 6 ≈ 10.5 млн CR/ч потолок.</li>
+<li><strong>Type-7 Transporter</strong> (17 472 252 CR, 502 т, L-пад) — крупный грузовой пароход. Оговорка night-04b: часть станций петли (M-пады) ему не подходит — проверяйте пады (для Abraham Lincoln в ed.db есть 5 L-падов).</li>
+<li><strong>Diamondback Explorer</strong> (1 894 760 CR, 60 т) / <strong>Asp Explorer</strong> (6 661 154 CR, 130 т, M-пад) — стандарты экспедиций и майнинга (лазерный). Фит майнинга [рекомендация]: Mining Laser C1–C2 (6 800–22 576 CR), Refinery, Collector Limpet Controller, Fuel Scoop.</li>
+</ul>
+
+<h3>Продвинутый уровень (~50–80 млн CR)</h3>
+<ul>
+<li><strong>Python</strong> (56 978 179 CR, 294 т, M-пад, 230 м/с) — «золотой стандарт» мультироля: торговые петли, миссии, бой. Фит торговли [рекомендация]: грузовые люки под максимальный трюм, FSD 6A (ed.db: 16 179 531 CR) или SCO (от 623 816 CR), инженерия FSD G5 (Farseer/Martuuk).</li>
+<li><strong>Type-9 Heavy</strong> (76 555 842 CR, 790 т, L-пад, 130 м/с) — максимальные петли на L-падах. [ОЦЕНКА] потолок platinum: ~84.7 млн CR/ч (разделы 6, 12).</li>
+<li><strong>Type-11 Prospector</strong> (67 861 850 CR, 288 т, 8 hardpoints: 3×Small + 1×Medium + 4 restricted mining; Vessel Hangar под Rhino SRV) — специализированный майнинг + поверхностный майнинг через Rhino (60 387 CR, Mining Rig: 12 rig'ов/6 одновременно, хранилище 12 chunks).</li>
+<li><strong>Vulture</strong> (4 925 615 CR) / <strong>Fer-de-Lance</strong> (51 567 040 CR, 260 м/с) — бой/байнти. Фит [рекомендация]: канноны/мультиканноны + инженеры Selene Jean (armor/HRP G5), The Dweller (power G5), Lei Cheung (shields G5).</li>
+</ul>
+
+<h3>Эндшпиль (100 млн+ CR)</h3>
+<ul>
+<li><strong>Anaconda</strong> (146 969 451 CR, 470 т) / <strong>Imperial Cutter</strong> (208 969 451 CR, 794 т) / <strong>Type-10 Defender</strong> (124 755 342 CR, 534 т) — галактические торговые маршруты, охота на крупных целях, carrier-логистика.</li>
+<li><strong>Panther Clipper Mk II</strong> (301 348 586 CR, 1046 т) — супер-грузовой «автобус» галактических петель.</li>
+<li><strong>Лайнеры</strong>: Orca (48 539 887), Beluga Liner (84 532 764, 370 т), Lynx Highliner (69 289 468, до 225 пассажиров) — пассажирские перевозки (детали кают — [не проверено], GAPS P-6).</li>
+<li><strong>Fleet Carrier</strong> — 5 млрд CR (вики Drake-Class; wiki-lag помечен) — личный мега-корабль-база (раздел 7.13).</li>
+</ul>
 </section>
