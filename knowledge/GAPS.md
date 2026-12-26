@@ -43,6 +43,12 @@
   (ж) категории рангов — «Soldier» (agent-A) vs «Mercenary+CQC» (agent-C);
   (з) AX-контент после Второй войны Thargoid — «остаётся» (agent-B) vs «не подтверждено» (agent-A/C).
   (д–ж зарегистрированы при сводке в knowledge/game_mechanics.md, agent-13, 2026-12-27.)
+- ED-13 Режимы и стартовая зона (сборка 2026-12-27, `_expert_reports/game-modes.md` + `starting-zone.md`):
+  (а) доступность Operations/multicrew/wing/carrier/колонизации по режимам — не проверено;
+  (б) распределение игроков по режимам — конфликт источников (Sammarco 2018 «Open большинство» vs wiki 11.2026 «Solo/Group большинство»);
+  (в) точный порядок отзыва District Permit и стартовые кредиты — не проверено;
+  (г) лимит участников Private Group; патч введения «Report Crimes Against Me» — не проверено;
+  (д) прямая проверка GalNet/форума Frontier из окружения невозможна (bot-защита) — цитаты приняты по вики, нужна браузерная сверка.
 - ED-11 Галактическая проверка торговых методов/цифр гайдов невозможна по одному Sol —
   нужны снимки нескольких Refinery/Extraction-систем (Spansh API; помнить ED-8 про rate-limit).
 - Заметка: ricardosgaming.com «Trading Guide 2026» проверен и **отклонён** как источник
