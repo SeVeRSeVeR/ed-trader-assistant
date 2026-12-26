@@ -56,10 +56,9 @@ python tools/sync/run_all.py
 пауза 2 с между системами (`PAUSE_S`) и до 3 повторов с растущей паузой при сбоях
 (`sync_common.http_get`). Не уменьшайте паузу и не добавляйте параллелизм без проверки.
 
-По расписанию:
-
-- Windows Task Scheduler: `schtasks /Create /TN "ED-sync" /SC DAILY /ST 06:00 /TR "cmd /c cd /d C:\Users\sever\PyCharm\EliteDangerous && python tools\sync\run_all.py"`
-- cron: `0 6 * * * cd /mnt/c/Users/sever/PyCharm/EliteDangerous && python tools/sync/run_all.py`
+Автосохранение/расписание (Windows Task Scheduler и т.п.) НЕ настраивать — по решению
+пользователя (2026-12-27, журнал AGENTS.md): автообновление будет реализовано в
+будущем приложении. Сейчас запуск — ручной: `python tools/sync/run_all.py`.
 
 ## 5. Проверка после запуска
 
