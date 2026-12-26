@@ -29,10 +29,12 @@
 - ED-8 Spansh: rate-limit не документирован и не проверен эмпирически; свежесть
   агрегируемых данных (лаг загрузок) не проверена.
 - ED-9 (частично закрыт 2026-12-27) Fandom-вики: даты правок установлены лично (RU «Экономика» — 2025-03-02; EN «Market Economy» — 2025-09-28, содержательная 2023-05-31); лицензия страницы не подтверждена (футер предполагает CC BY-NC-SA).
-- ED-10 (частично закрыт 2026-12-27) «Python Mk II»: корабль **существует в игре** — есть в БД
+- ED-10 (частично закрыт 2026-12-27, уточнён аудитом agent-20) «Python Mk II»: корабль **существует в игре** — есть в БД
   (id `python_nx`, 67 527 359 CR, Odyssey/Trailblazers; сверено лично agent-12 + БД). Реестры
-  coriolis-data/FDevIDs отстают от игры. Аналогично в БД/реестрах НЕТ новых кораблей 2026:
-  Copperhead, Nomad, Dodec (сверено лично по ed.db) — реестры полны с лагом.
+  coriolis-data/FDevIDs отстают от игры. Уточнение: **Copperhead есть в реестре FDevIDs**
+  (fdev_shipyard, id 129051870, MediumSmuggler01 — лично сверено), но без статистики в
+  датасетах; **Nomad — SLV** (ship-launched vessel), в shipyard-реестре отсутствовать обязан.
+  В БД ships нет: Copperhead (статистики), Nomad (SLV), Rhino SRV (техника), Dodec (станция).
 - ED-12 Расхождения между отчётами сабагентов (сверка 2026-12-27, `_expert_reports/mechanics-A/B/C.md`):
   (а) цена Python Mk II — вики 59 255 259 CR (agent-C) vs EDCommons/БД 67 527 359 CR — не решено;
   (б) дата Operations — 30.06.2026 (agent-B/C) vs 01.07.2026 (agent-A) — вероятно ARX EA vs полный релиз, не решено;
@@ -49,6 +51,9 @@
   (в) точный порядок отзыва District Permit и стартовые кредиты — не проверено;
   (г) лимит участников Private Group; патч введения «Report Crimes Against Me» — не проверено;
   (д) прямая проверка GalNet/форума Frontier из окружения невозможна (bot-защита) — цитаты приняты по вики, нужна браузерная сверка.
+- ED-14 Майнинг/ресурсы (аудит agent-18, `_expert_reports/mining-audit.md`): нет ни одного специализированного источника по майнингу в sources.md (fandom Miner — wiki-lag); буры/гидравлические буры не найдены нигде (возможно, в ED не существуют — нужен источник); типы ресурсных точек/колец (Resistant/Deep Core) не описаны; детали Rhino SRV + Mining Rig из mechanics-B не сведены в knowledge (12 rig-ов, 6 одновременно); Synthesis-расхождение B/C без GAPS-ID; Pulse Wave Analyser и Mining Rig отсутствуют в реестрах БД; параметры mining-модулей не сведены в сравнительную таблицу.
+- ED-15 Корабли/тир-лист (аудит agent-20, `_expert_reports/ships-tierlist-audit.md`): тир-лист по направлениям НЕ зафиксирован нигде (есть только вики-рекомендации в mechanics-C: Miner/Explorer/Trader, без Combat); join-рассинхрон ship_slots.ship (fdev-символы vs ships.id — совпадений 21/49); coriolis-поля heatCapacity/fighterHangars/pipSpeed/minthrust не загружены в БД; покоробельных описаний в knowledge/ нет; rank-lock и fighter-слоты не моделируются.
+- ED-16 Скафандры/оружие персонажа (аудит agent-19, `_expert_reports/suits-weapons-audit.md`): ED-12(д) не снят (3 vs 4 suit-модели; имена расходятся: Trigger у A — вероятно ошибка); характеристик скафандров и моделей handheld-оружия нет нигде (цены ~50–175 тыс. CR только в mechanics-C); on-foot-контента в БД/датасетах нет; Almanac-Core data/equipment/ (suits/weapons/tools) не извлечён локально (лицензия NOASSERTION — читать ATTRIBUTIONS.md); даты правок wiki Suits/Handheld_Weapon/Pioneer Supplies не извлекались.
 - ED-11 Галактическая проверка торговых методов/цифр гайдов невозможна по одному Sol —
   нужны снимки нескольких Refinery/Extraction-систем (Spansh API; помнить ED-8 про rate-limit).
 - Заметка: ricardosgaming.com «Trading Guide 2026» проверен и **отклонён** как источник
