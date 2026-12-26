@@ -1,0 +1,307 @@
+"""app/data_layer.py — чтение knowledge/ed.db (read-only) и data/ (статусы синка).
+
+БЕЗ сетевых вызовов, БЕЗ Qt (контракт night-06a §1.1). Подключение к БД
+строго read-only: sqlite3 URI `mode=ro` — запись на уровне URI запрещена,
+попытка CREATE/INSERT/UPDATE raising'ит sqlite3.OperationalError.
+
+Источник истины — MD-файлы knowledge/ и сырые датасеты data/; ed.db —
+производный кэш (правила docs/db-rules.md). Все возвращаемые датаклассы
+несут provenance-поля (source, verified_at / data_date) наружу (app-spec §3).
+
+Валидация market_update_time (контракт 06a §1.1 + разрешение расхождения,
+отчёт night-06b):
+  1) синтаксическое окно [2015-01-01, now+1д] — как в контракте;
+  2) ДОПОЛНИТЕЛЬНО: значение не должно быть старее data_date строки более
+     чем MAX_UPDATE_STALENESS_DAYS. Окно из п.1 само по себе НЕ помечает
+     битый «Rescue Ship - Li Qing Jao» (2021-03-25 ∈ [2015, now]), но
+     golden-кейсы 06a требуют update_time_valid=False для него и
+     update_time_valid=True для «Burnell Station» (2025-12-25, ~1 год,
+     06a риск-3: «валидная, но старая»). Порог 730 дней разделяет оба
+     кейса с большим запасом; [ОЦЕНКА]-эвристика качества данных.
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+ROOT: Path = Path(__file__).resolve().parents[1]
+
+# --- валидация market_update_time ---
+UPDATE_TIME_MIN = datetime(2015, 1, 1, tzinfo=timezone.utc)
+UPDATE_TIME_MAX_OFFSET = timedelta(days=1)  # верхняя граница: now + 1 день
+# [ОЦЕНКА] freshness-эвристика (см. docstring модуля): update старее data_date
+# строки более чем на столько дней -> update_time_valid=False.
+MAX_UPDATE_STALENESS_DAYS = 730
+
+_REQUIRED_TABLES = (
+    "ships",
+    "econ_systems",
+    "econ_markets",
+    "econ_commodities",
+    "fdev_commodity",
+)
+
+
+class DataLayerError(RuntimeError):
+    """ed.db / data/ недоступны или повреждены. Текст сообщения — для UI
+    («выполните синхронизацию», команда: python tools/sync/run_all.py)."""
+
+
+@dataclass(frozen=True)
+class ShipInfo:
+    name: str
+    pad_size: str            # 'S' | 'M' | 'L'
+    cargo_max_t: int
+    retail_cost_cr: int
+    source: str
+    verified_at: str
+
+
+@dataclass(frozen=True)
+class StationInfo:
+    station_id: int
+    station_name: str
+    station_type: str | None
+    pads_large: bool | None   # None = нет данных (NULL в БД)
+    pads_medium: bool | None
+    pads_small: bool | None
+    market_update_time: str | None  # сырое значение (может быть битым)
+    update_time_valid: bool         # False если значение не в окне / слишком старое
+    data_date: str
+    source: str
+    verified_at: str
+
+
+@dataclass(frozen=True)
+class SystemInfo:
+    id64: int
+    name: str
+    x: float | None    # None = координат нет (в БД 0.0/0.0/0.0 = фикция-заглушка)
+    y: float | None
+    z: float | None
+    security: str | None
+    data_date: str
+    source: str
+    verified_at: str
+
+
+@dataclass(frozen=True)
+class MarketRow:
+    system_id64: int
+    station_id: int
+    station_name: str
+    symbol: str
+    commodity_name: str
+    category: str
+    buy_price: int   # 0 = товар НЕ продаётся станцией (семантика Spansh)
+    sell_price: int  # цена, по которой станция ПОКУПАЕТ у игрока; 0 = не покупает
+    supply: int      # 0 при buy_price>0 = «неизвестно/∞», НЕ «нет товара»
+    demand: int      # 0 = «∞» (ограничения нет)
+    data_date: str
+    source: str
+    verified_at: str
+
+
+def _parse_ts(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _is_update_time_valid(raw: str | None, data_date_raw: str | None,
+                           now: datetime | None = None) -> bool:
+    ts = _parse_ts(raw)
+    if ts is None:
+        return False
+    if now is None:
+        now = datetime.now(timezone.utc)
+    if ts < UPDATE_TIME_MIN or ts > now + UPDATE_TIME_MAX_OFFSET:
+        return False
+    dd = _parse_ts(data_date_raw)
+    if dd is not None and (dd - ts).days > MAX_UPDATE_STALENESS_DAYS:
+        return False
+    return True
+
+
+def _pads_bool(value: object) -> bool | None:
+    """Колонки pads_* в БД — счётчик палов (int) или NULL; наружу — bool/None."""
+    if value is None:
+        return None
+    try:
+        return int(value) > 0
+    except (TypeError, ValueError):
+        return None
+
+
+class DataLayer:
+    """Read-only доступ к ed.db + data/. Кэш в памяти: ed.db статична до
+    пересборки build_db.py, перечитывать незачем (контракт 06a §1.1)."""
+
+    def __init__(self, db_path: Path | str | None = None,
+                 state_path: Path | str | None = None) -> None:
+        self.db_path = Path(db_path) if db_path else ROOT / "knowledge" / "ed.db"
+        self.state_path = (Path(state_path) if state_path
+                           else ROOT / "data" / "sync_state.json")
+        if not self.db_path.exists():
+            raise DataLayerError(
+                f"База данных не найдена: {self.db_path}. "
+                "Выполните синхронизацию: python tools/sync/run_all.py")
+        try:
+            self._conn = sqlite3.connect(
+                f"file:{self.db_path.as_posix()}?mode=ro", uri=True)
+        except sqlite3.Error as exc:
+            raise DataLayerError(
+                f"Не удалось открыть {self.db_path} (mode=ro): {exc}") from exc
+        try:
+            self._check_tables()
+        except DataLayerError:
+            self._conn.close()  # иначе на Windows дескриптор держит файл
+            raise
+        self._cache: dict = {}
+
+    @property
+    def connection(self) -> sqlite3.Connection:
+        """Прямое соединение — для диагностики и тестов ro-режима.
+        Записью пользоваться НЕЛЬЗЯ (URI mode=ro её запретит)."""
+        return self._conn
+
+    def close(self) -> None:
+        self._conn.close()
+
+    # --- internals ---
+
+    def _check_tables(self) -> None:
+        existing = {row[0] for row in self._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        missing = [t for t in _REQUIRED_TABLES if t not in existing]
+        if missing:
+            raise DataLayerError(
+                f"В {self.db_path} нет таблиц: {', '.join(missing)}. "
+                "База не собрана или собрана частично — выполните: "
+                "python tools/knowledge/build_db.py")
+
+    def _query(self, sql: str) -> list:
+        if sql not in self._cache:
+            self._cache[sql] = self._conn.execute(sql).fetchall()
+        return self._cache[sql]
+
+    # --- справочники ---
+
+    def get_ships(self) -> list[ShipInfo]:
+        return [
+            ShipInfo(name=r[0], pad_size=r[1], cargo_max_t=r[2],
+                     retail_cost_cr=r[3], source=r[4], verified_at=r[5])
+            for r in self._query(
+                "SELECT name, pad_size, cargo_max_t, retail_cost_cr, source, "
+                "verified_at FROM ships ORDER BY name")
+        ]
+
+    def get_ship(self, name: str) -> ShipInfo | None:
+        for ship in self.get_ships():
+            if ship.name == name:
+                return ship
+        return None
+
+    def get_commodity_categories(self) -> list[str]:
+        return [r[0] for r in self._query(
+            "SELECT DISTINCT category FROM fdev_commodity "
+            "ORDER BY category")]
+
+    # --- экономика ---
+
+    def get_systems(self) -> list[SystemInfo]:
+        out: list[SystemInfo] = []
+        for r in self._query(
+                "SELECT id64, name, x, y, z, security, data_date, source, "
+                "verified_at FROM econ_systems ORDER BY name"):
+            x, y, z = r[2], r[3], r[4]
+            # 0.0/0.0/0.0 — фикция-заглушка синка (06a §0): координат нет.
+            if x == 0.0 and y == 0.0 and z == 0.0:
+                x = y = z = None
+            out.append(SystemInfo(id64=r[0], name=r[1], x=x, y=y, z=z,
+                                  security=r[5], data_date=r[6],
+                                  source=r[7], verified_at=r[8]))
+        return out
+
+    def get_stations(self, system_id64: int | None = None) -> list[StationInfo]:
+        if system_id64 is None:
+            rows = self._query(
+                "SELECT station_id, station_name, station_type, pads_large, "
+                "pads_medium, pads_small, market_update_time, data_date, "
+                "source, verified_at FROM econ_markets ORDER BY station_name")
+        else:
+            rows = self._query(
+                "SELECT station_id, station_name, station_type, pads_large, "
+                "pads_medium, pads_small, market_update_time, data_date, "
+                "source, verified_at FROM econ_markets "
+                f"WHERE system_id64 = {int(system_id64)} ORDER BY station_name")
+        return [
+            StationInfo(
+                station_id=r[0], station_name=r[1], station_type=r[2],
+                pads_large=_pads_bool(r[3]), pads_medium=_pads_bool(r[4]),
+                pads_small=_pads_bool(r[5]), market_update_time=r[6],
+                update_time_valid=_is_update_time_valid(r[6], r[7]),
+                data_date=r[7], source=r[8], verified_at=r[9])
+            for r in rows
+        ]
+
+    def get_market_rows(self, system_id64: int | None = None) -> list[MarketRow]:
+        """JOIN econ_commodities × econ_markets (имя станции);
+        system_id64=None → все синхронизированные системы."""
+        where = "" if system_id64 is None else \
+            f"WHERE c.system_id64 = {int(system_id64)}"
+        return [
+            MarketRow(
+                system_id64=r[0], station_id=r[1], station_name=r[2] or "",
+                symbol=r[3], commodity_name=r[4], category=r[5],
+                buy_price=r[6], sell_price=r[7], demand=r[8], supply=r[9],
+                data_date=r[10], source=r[11], verified_at=r[12])
+            for r in self._query(
+                "SELECT c.system_id64, c.station_id, m.station_name, c.symbol, "
+                "c.name, c.category, c.buy_price, c.sell_price, c.demand, "
+                "c.supply, c.data_date, c.source, c.verified_at "
+                "FROM econ_commodities c "
+                "LEFT JOIN econ_markets m "
+                "  ON m.station_id = c.station_id "
+                " AND m.system_id64 = c.system_id64 "
+                f"{where} ORDER BY c.station_id, c.symbol")
+        ]
+
+    def get_stations_with_bad_update_time(self) -> list[StationInfo]:
+        return [st for st in self.get_stations() if not st.update_time_valid]
+
+    # --- meta / sync-состояние ---
+
+    def get_sync_state(self) -> dict:
+        """Распарсенный data/sync_state.json; {} при отсутствии/битом файле."""
+        try:
+            with open(self.state_path, encoding="utf-8") as fh:
+                data = json.load(fh)
+            return data if isinstance(data, dict) else {}
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    def get_economy_data_date(self) -> str | None:
+        """data/economy/latest.txt, напр. '2026-12-26T20:56:29Z'; None если нет."""
+        path = ROOT / "data" / "economy" / "latest.txt"
+        try:
+            text = path.read_text(encoding="utf-8").strip()
+            return text or None
+        except OSError:
+            return None
+
+    def get_system_names(self) -> list[str]:
+        """Список систем для экономики — data/economy/systems.json; [] если нет."""
+        path = ROOT / "data" / "economy" / "systems.json"
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+            return [str(s) for s in data] if isinstance(data, list) else []
+        except (OSError, json.JSONDecodeError):
+            return []

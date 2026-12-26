@@ -1,0 +1,347 @@
+"""Тесты app/trade_engine.py (пакет A, 06a §2 «золотые кейсы» + §3 карта тестов).
+
+Численные ожидания золотых кейсов взяты ДОСЛОВНО из 06a (раздел DoD пакета A)
+и пересчитаны вручную независимо:
+  серебро  30 x (40686-34476) = 186 300 CR; 9 мин -> 1 242 000 CR/ч;
+  платина  30 x (54548-36687) = 535 830 CR; 9 мин -> 3 572 200 CR/ч;
+  петля    2 ноги x 3 мин + 3 посадки x 3 мин = 15 мин -> 745 200 CR/ч;
+  капитал  500 000 // 36 687 = 13 т -> 232 193 CR.
+Запуск: из корня `python app/tests/test_trade_engine.py` или run_all.py.
+`--demo` — прогон find_trades на реальных данных Sol (топ-5 в stdout).
+"""
+from __future__ import annotations
+
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from app.data_layer import DataLayer, MarketRow, StationInfo  # noqa: E402
+from app.trade_engine import (TradeConfig, can_land, estimate_time_min,  # noqa: E402
+                              find_trades, rank_offers)
+
+# --- фиксированное время для детерминизма возраста данных (06a §3) ---
+NOW = datetime(2026, 12, 27, 12, 0, 0, tzinfo=timezone.utc)
+# data_date берётся из самой БД (параллельные пакеты могут пересинкать
+# экономику; golden-ЦЕНЫ стабильны, data_date — нет). Заполняется в main().
+DATA_DATE = ""
+DATA_DATE_TS = None
+AGE_AT_NOW_H = 0.0
+
+GALILEO = 128016640
+DAEDALUS = 128016384
+ABRAHAM_LINCOLN = 128016896
+BURNELL = 3228719104
+RESCUE = 128977009
+
+
+def _base_cfg(**kw) -> TradeConfig:
+    """Базовый cfg золотых кейсов: Adder (S, 30 т), капитал 10 млн (не
+    ограничивает), max_price_age_h=100 (иначе возраст golden-кейсов отфильтровался
+    бы дефолтным порогом 6 ч — см. отчёт night-06b)."""
+    defaults = dict(ship_name="Adder", cargo_max_t=30, pad_size="S",
+                    capital_cr=10_000_000, max_price_age_h=100.0)
+    defaults.update(kw)
+    return TradeConfig(**defaults)
+
+
+def _mk_station(station_id: int, name: str, pads=(True, True, True),
+                update="2026-12-26T00:00:00Z") -> StationInfo:
+    return StationInfo(
+        station_id=station_id, station_name=name, station_type="Orbis",
+        pads_large=pads[0], pads_medium=pads[1], pads_small=pads[2],
+        market_update_time=update, update_time_valid=True,
+        data_date=DATA_DATE, source="synthetic", verified_at="2026-12-27")
+
+
+def _mk_row(station_id: int, symbol: str, buy: int, sell: int,
+            supply: int = 0, demand: int = 0,
+            name: str | None = None, category: str = "Metals") -> MarketRow:
+    return MarketRow(
+        system_id64=1, station_id=station_id, station_name=f"st{station_id}",
+        symbol=symbol, commodity_name=name or symbol, category=category,
+        buy_price=buy, sell_price=sell, supply=supply, demand=demand,
+        data_date=(NOW - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        source="synthetic", verified_at="2026-12-27")
+
+
+def main() -> int:
+    checks = 0
+
+    def ok(cond: bool, msg: str) -> None:
+        nonlocal checks
+        assert cond, f"FAIL: {msg}"
+        checks += 1
+
+    global DATA_DATE, DATA_DATE_TS, AGE_AT_NOW_H
+    dl = DataLayer()
+    rows_sol = dl.get_market_rows()
+    # data_date берём из БД: параллельные пакеты могут пересинкать экономику,
+    # golden-ЦЕНЫ стабильны, data_date — нет (наблюдено в night-06b).
+    DATA_DATE = rows_sol[0].data_date
+    DATA_DATE_TS = datetime.fromisoformat(DATA_DATE.replace("Z", "+00:00"))
+    AGE_AT_NOW_H = (NOW - DATA_DATE_TS).total_seconds() / 3600.0
+
+    # ================= синтетические микротесты семантики =================
+    st_a, st_b = _mk_station(1, "A"), _mk_station(2, "B")
+    stations2 = [st_a, st_b]
+
+    # buy_price=0 -> товар НЕ продаётся станцией (фильтровать)
+    rows = [_mk_row(1, "X", buy=0, sell=0), _mk_row(2, "X", buy=0, sell=150,
+                                                    demand=1000)]
+    ok(find_trades(rows, _base_cfg(), stations2, now=NOW) == [],
+       "buy_price=0: станция не продаёт -> offers нет")
+    rows[0] = _mk_row(1, "X", buy=100, sell=0)
+    offers = find_trades(rows, _base_cfg(), stations2, now=NOW)
+    ok(len(offers) == 1 and offers[0].profit_cr == 30 * 50,
+       "buy_price>0 -> offer найден (контроль)")
+
+    # supply=0 при buy>0 -> «∞», НЕ «нет товара» (платиновый кейс)
+    rows = [_mk_row(1, "X", buy=100, sell=0, supply=0),
+            _mk_row(2, "X", buy=0, sell=150, demand=1000)]
+    offers = find_trades(rows, _base_cfg(), stations2, now=NOW)
+    ok(len(offers) == 1 and offers[0].volume_t == 30,
+       "supply=0 -> ∞ (volume = cargo_max = 30)")
+    # demand=0 -> «∞»
+    rows[1] = _mk_row(2, "X", buy=0, sell=150, demand=0)
+    offers = find_trades(rows, _base_cfg(), stations2, now=NOW)
+    ok(len(offers) == 1 and offers[0].volume_t == 30,
+       "demand=0 -> ∞")
+    # supply>0 / demand>0 ограничивают объём
+    rows = [_mk_row(1, "X", buy=100, sell=0, supply=10),
+            _mk_row(2, "X", buy=0, sell=150, demand=5)]
+    offers = find_trades(rows, _base_cfg(), stations2, now=NOW)
+    ok(len(offers) == 1 and offers[0].volume_t == 5,
+       "volume = min(cargo, supply, demand) = 5")
+    # капитал ограничивает объём
+    rows = [_mk_row(1, "X", buy=100, sell=0, supply=1000),
+            _mk_row(2, "X", buy=0, sell=150, demand=1000)]
+    cfg = _base_cfg(capital_cr=350)
+    offers = find_trades(rows, cfg, stations2, now=NOW)
+    ok(len(offers) == 1 and offers[0].volume_t == 3,
+       "volume = capital // buy_price = 3")
+    # капитал < цены покупки -> объём 0 -> offer'а нет
+    cfg = _base_cfg(capital_cr=50)
+    ok(find_trades(rows, cfg, stations2, now=NOW) == [],
+       "capital < buy_price -> volume 0 -> пусто")
+
+    # пустой вход / одна станция / всё запрещено
+    ok(find_trades([], _base_cfg(), stations2, now=NOW) == [], "пустой вход -> []")
+    ok(find_trades([_mk_row(1, "X", buy=100, sell=0)], _base_cfg(),
+                   [st_a], now=NOW) == [], "одна станция -> []")
+    rows = [_mk_row(1, "X", buy=100, sell=0),
+            _mk_row(2, "X", buy=0, sell=150, demand=1000)]
+    cfg = _base_cfg(forbidden_symbols=frozenset({"X"}))
+    ok(find_trades(rows, cfg, stations2, now=NOW) == [],
+       "forbidden_symbols -> []")
+    cfg = _base_cfg(categories=frozenset({"Foods"}))
+    ok(find_trades(rows, cfg, stations2, now=NOW) == [],
+       "категория не совпадает -> []")
+
+    # same-station buy/sell не считается (app-spec §5.4)
+    rows = [_mk_row(1, "X", buy=100, sell=150, supply=1000, demand=1000)]
+    ok(find_trades(rows, _base_cfg(mode="loops"), [st_a], now=NOW) == [],
+       "петля станции с самой собой -> []")
+
+    # ================= estimate_time_min (hand-computed) =================
+    cfg = _base_cfg()
+    # intra: [None]*2, n_stops=3 -> 2*3 + 3*3 = 15
+    ok(estimate_time_min([None, None], 3, cfg) == 15.0,
+       "intra [None]*2, n_stops=3 -> 15.0")
+    # межсистемная future-ветка: [100.0], jump_range=15 -> hops=7,
+    # dist>15 -> SCO не применяется -> 7*4=28 + n_stops*t_dock
+    ok(estimate_time_min([100.0], 2, cfg) == 28.0 + 6.0,
+       "inter [100.0], n_stops=2 -> 34.0 (hops=7)")
+    # SCO: плечо 10 ly <= 15 -> hops=1, 1*4*0.5=2 + 1*3 = 5
+    ok(estimate_time_min([10.0], 1, cfg) == 5.0, "SCO-нога 10 ly -> 5.0")
+    # скаутинг: +1 мин/станцию
+    cfg_sc = _base_cfg(scouting=True)
+    ok(estimate_time_min([None], 2, cfg_sc) == 3.0 + 6.0 + 2.0,
+       "scouting +1 мин/станцию -> 11.0")
+    # переопределение параметров из cfg
+    cfg_fast = _base_cfg(t_intra_min=1.0, t_dock_min=1.0)
+    ok(estimate_time_min([None, None], 3, cfg_fast) == 5.0,
+       "cfg-переопределение t_intra/t_dock -> 5.0")
+
+    # ================= can_land =================
+    ok(can_land("S", st_a), "S -> любая станция с известными палами")
+    ok(not can_land("L", _mk_station(3, "C", pads=(False, True, True))),
+       "L и pads_large=False -> нельзя")
+    ok(can_land("L", _mk_station(4, "D", pads=(True, False, False))),
+       "L и pads_large=True -> можно")
+    ok(not can_land("M", _mk_station(5, "E", pads=(False, False, True))),
+       "M и нет medium/large -> нельзя")
+    ok(not can_land("S", _mk_station(6, "F", pads=(None, None, None))),
+       "pads_*=None -> нельзя проверить -> False")
+
+    # ================= золотые кейсы на реальных данных Sol =================
+    stations_sol = dl.get_stations()
+    warnings: list[str] = []
+    cfg_fs = _base_cfg(mode="from_station", home_station_id=GALILEO)
+    offers = find_trades(rows_sol, cfg_fs, stations_sol, now=NOW,
+                         on_warning=warnings.append)
+    ok(any("Rescue Ship" in w for w in warnings),
+       "on_warning предупреждает о станции с NULL-палами")
+    silver = [o for o in offers if o.symbol == "Silver"
+              and o.buy_station_id == GALILEO
+              and o.sell_station_id == ABRAHAM_LINCOLN]
+    ok(len(silver) == 1, f"серебро Galileo->Abraham Lincoln найдено ({len(silver)})")
+    o = silver[0]
+    ok(o.unit_margin_cr == 6210, f"серебро unit_margin 6210 ({o.unit_margin_cr})")
+    ok(abs(o.margin_pct - 18.0) <= 0.1, f"серебро маржа 18.0% ({o.margin_pct:.4f})")
+    ok(o.volume_t == 30, f"серебро volume 30 ({o.volume_t})")
+    ok(o.profit_cr == 186_300, f"серебро profit 186 300 ({o.profit_cr})")
+    ok(o.legs == 1, f"серебро from_station legs=1 ({o.legs})")
+    ok(abs(o.time_min - 9.0) < 1e-9, f"серебро time 9.0 мин ({o.time_min})")
+    ok(abs(o.cr_per_h - 1_242_000) <= 1,
+       f"серебро CR/ч 1 242 000 ({o.cr_per_h:.1f})")
+    ok(abs(o.data_age_h - AGE_AT_NOW_H) < 0.001,
+       f"серебро data_age_h = {AGE_AT_NOW_H:.4f} ч ({o.data_age_h:.4f})")
+    ok(o.age_flag == "aged", f"серебро age_flag 'aged' при 15 ч ({o.age_flag})")
+    ok(o.data_date == DATA_DATE and o.source, "серебро provenance data_date/source")
+
+    # платина: supply buy-стороны = 0 -> ∞, НЕ фильтр
+    cfg_pt = _base_cfg(mode="from_station", home_station_id=DAEDALUS)
+    offers_pt = find_trades(rows_sol, cfg_pt, stations_sol, now=NOW)
+    platinum = [o for o in offers_pt if o.symbol == "Platinum"
+                and o.buy_station_id == DAEDALUS
+                and o.sell_station_id == ABRAHAM_LINCOLN]
+    ok(len(platinum) == 1, f"платина Daedalus->Abraham Lincoln найдена ({len(platinum)})")
+    o = platinum[0]
+    ok(o.unit_margin_cr == 17_861, f"платина unit_margin 17 861 ({o.unit_margin_cr})")
+    ok(abs(o.margin_pct - 48.68) <= 0.05,
+       f"платина маржа 48.68% ({o.margin_pct:.4f})")
+    ok(o.volume_t == 30, f"платина volume 30 (supply=0 -> ∞) ({o.volume_t})")
+    ok(o.profit_cr == 535_830, f"платина profit 535 830 ({o.profit_cr})")
+    ok(abs(o.cr_per_h - 3_572_200) <= 1,
+       f"платина CR/ч 3 572 200 ({o.cr_per_h:.1f})")
+
+    # петля (loops): серебро A->B->A
+    cfg_lp = _base_cfg(mode="loops")
+    offers_lp = find_trades(rows_sol, cfg_lp, stations_sol, now=NOW)
+    loop = [o for o in offers_lp if o.symbol == "Silver"
+            and o.buy_station_id == GALILEO
+            and o.sell_station_id == ABRAHAM_LINCOLN]
+    ok(len(loop) == 1, f"петля серебро Galileo->AL найдена ({len(loop)})")
+    o = loop[0]
+    ok(o.legs == 2, f"петля legs=2 ({o.legs})")
+    ok(abs(o.time_min - 15.0) < 1e-9, f"петля time 15.0 мин ({o.time_min})")
+    ok(o.profit_cr == 186_300,
+       f"петля profit 186 300 (обратная нога пустая) ({o.profit_cr})")
+    ok(abs(o.cr_per_h - 745_200) <= 1, f"петля CR/ч 745 200 ({o.cr_per_h:.1f})")
+
+    # Rescue Ship (pads=NULL) не участвует нигде
+    ok(all(o.buy_station_id != RESCUE and o.sell_station_id != RESCUE
+           for o in offers_lp), "Rescue Ship исключена из offers")
+
+    # Burnell (pads_large=0) не принимает L-корабль
+    cfg_l = _base_cfg(mode="loops", pad_size="L")
+    offers_l = find_trades(rows_sol, cfg_l, stations_sol, now=NOW)
+    ok(all(o.buy_station_id != BURNELL and o.sell_station_id != BURNELL
+           for o in offers_l), "Burnell (pads_large=0) исключён для L-класса")
+
+    # ранжирование: платина выше серебра по cr_per_h (equal volume/time)
+    silver_fs = silver[0]
+    ranked = rank_offers([silver_fs, platinum[0]])
+    ok(ranked[0].symbol == "Platinum" and ranked[1].symbol == "Silver",
+       "rank_offers: платина выше серебра по cr_per_h")
+
+    # фильтры M3
+    cfg_mm = _base_cfg(mode="from_station", home_station_id=GALILEO,
+                       min_margin_pct=40.0)
+    # ПРИМЕЧАНИЕ: 06a предлагает min_margin_pct=50 «отсеивает серебро,
+    # оставляет платину», но платина = 48.68% < 50 — с порогом 50 отсёкся бы
+    # ОБА. Корректный разделяющий порог — (18.01, 48.68], берём 40.
+    offers_mm = find_trades(rows_sol, cfg_mm, stations_sol, now=NOW)
+    ok(all(o.symbol != "Silver" for o in offers_mm),
+       "min_margin_pct=40 отсеивает серебро (18%)")
+    cfg_mm2 = _base_cfg(mode="from_station", home_station_id=DAEDALUS,
+                        min_margin_pct=40.0)
+    offers_mm2 = find_trades(rows_sol, cfg_mm2, stations_sol, now=NOW)
+    ok(any(o.symbol == "Platinum" for o in offers_mm2),
+       "min_margin_pct=40 оставляет платину (48.68%)")
+
+    cfg_forb = _base_cfg(mode="loops", forbidden_symbols=frozenset({"Silver"}))
+    offers_forb = find_trades(rows_sol, cfg_forb, stations_sol, now=NOW)
+    ok(all(o.symbol != "Silver" for o in offers_forb)
+       and any(o.symbol == "Platinum" for o in offers_forb),
+       "forbidden_symbols={'Silver'} убирает серебро, платина остаётся")
+
+    cfg_cat = _base_cfg(mode="loops", categories=frozenset({"Metals"}))
+    offers_cat = find_trades(rows_sol, cfg_cat, stations_sol, now=NOW)
+    ok(offers_cat and all(o.category == "Metals" for o in offers_cat),
+       "categories={'Metals'} — только металлы")
+
+    # возраст данных: fresh / фильтр max_price_age / stale
+    now_fresh = DATA_DATE_TS + timedelta(hours=1)
+    offers_fresh = find_trades(rows_sol, _base_cfg(mode="loops"),
+                               stations_sol, now=now_fresh)
+    ok(offers_fresh and all(o.age_flag == "fresh" for o in offers_fresh),
+       "now = data_date + 1 ч -> age_flag 'fresh'")
+    offers_stale = find_trades(rows_sol,
+                               _base_cfg(mode="loops", max_price_age_h=None),
+                               stations_sol, now=DATA_DATE_TS + timedelta(hours=30))
+    ok(offers_stale and all(o.age_flag == "stale" for o in offers_stale),
+       "now = data_date + 30 ч -> age_flag 'stale'")
+    offers_aged_filt = find_trades(rows_sol,
+                                   _base_cfg(mode="loops", max_price_age_h=6.0),
+                                   stations_sol, now=NOW)
+    ok(offers_aged_filt == [],
+       "max_price_age_h=6.0 при возрасте 15 ч -> всё отфильтровано")
+
+    # ошибки конфигурации
+    try:
+        find_trades(rows_sol, _base_cfg(mode="from_station", home_station_id=None),
+                    stations_sol, now=NOW)
+        ok(False, "from_station без home_station_id должен давать ValueError")
+    except ValueError:
+        ok(True, "from_station без home_station_id -> ValueError")
+    try:
+        find_trades(rows_sol, _base_cfg(mode="enroute"), stations_sol, now=NOW)
+        ok(False, "неизвестный режим должен давать ValueError")
+    except ValueError:
+        ok(True, "неизвестный режим -> ValueError")
+
+    # офлайн-принцип: grep-ассерт отсутствия сетевых вызовов
+    for mod_file in (ROOT / "app" / "data_layer.py",
+                     ROOT / "app" / "trade_engine.py"):
+        src = mod_file.read_text(encoding="utf-8")
+        for bad in ("urllib", "requests", "socket", "http"):
+            ok(bad not in src,
+               f"{mod_file.name}: нет '{bad}' (офлайн-принцип)")
+
+    dl.close()
+    print(f"OK test_trade_engine: {checks} checks")
+    return 0
+
+
+def demo() -> None:
+    """Прогон find_trades на реальных данных Sol: топ-5 по CR/час."""
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, OSError):
+        pass
+    dl = DataLayer()
+    rows = dl.get_market_rows()
+    stations = dl.get_stations()
+    cfg = _base_cfg(mode="loops")
+    offers = rank_offers(find_trades(rows, cfg, stations, now=NOW))
+    print(f"data_date={rows[0].data_date}, now(fixed)={NOW.isoformat()}, "
+          f"offers={len(offers)}")
+    for i, o in enumerate(offers[:5], 1):
+        print(f"{i}. {o.buy_station_name} -> {o.sell_station_name}: "
+              f"{o.commodity_name} x{o.volume_t}т, маржа {o.unit_margin_cr} "
+              f"CR/т ({o.margin_pct:.1f}%), profit {o.profit_cr:,} CR, "
+              f"{o.time_min:.0f} мин -> {o.cr_per_h:,.0f} CR/ч "
+              f"[{o.age_flag}]")
+    dl.close()
+
+
+if __name__ == "__main__":
+    if "--demo" in sys.argv:
+        demo()
+        sys.exit(0)
+    sys.exit(main())

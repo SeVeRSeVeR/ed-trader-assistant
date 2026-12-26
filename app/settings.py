@@ -1,0 +1,127 @@
+"""Настройки приложения-помощника: app/settings.json (датакласс + load/save).
+
+БЕЗ Qt. Мост в trade-engine — to_trade_config(s, ship) (контракт отчёта 06a §1.4);
+импорт trade_engine — ЛЕНИВЫЙ (внутри функции), чтобы модуль импортировался и
+тестировался даже до готовности пакета A.
+
+Временные параметры (t_intra_min/t_jump_min/t_dock_min, jump_range_ly,
+sco_multiplier) — [ОЦЕНКА] с default-значениями trade_engine; пользователь может
+переопределить их в настройках (app-spec §5.3: «честность выше псевдоточности»).
+Основания дефолтов — docstrings trade_engine.TradeConfig и app-spec §5.3.
+"""
+import json
+from dataclasses import asdict, dataclass, field, fields
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SETTINGS_PATH = ROOT / "app" / "settings.json"
+
+
+@dataclass
+class AppSettings:
+    player_system: str = "Sol"
+    player_station_id: int | None = None
+    ship_name: str = "Adder"
+    capital_cr: int = 1_000_000
+    # временная модель [ОЦЕНКА] — переопределение (app-spec §5.3; default'ы
+    # дублируют trade_engine.TradeConfig — основания там же)
+    t_intra_min: float = 3.0
+    t_jump_min: float = 4.0
+    t_dock_min: float = 3.0
+    jump_range_ly: float = 15.0
+    sco_multiplier: float = 0.5
+    scouting: bool = False
+    # фильтры/поиск (M3)
+    mode: str = "loops"                 # 'from_station' | 'loops'
+    max_hops: int | None = None         # M3: макс. число хоpов (intra v1 — no-op)
+    max_price_age_h: float = 6.0        # M2: старше -> stale-пометка/фильтр
+    min_profit_cr: int = 0
+    min_margin_pct: float = 0.0
+    forbidden_commodities: list[str] = field(default_factory=list)
+    categories: list[str] = field(default_factory=list)   # пусто = все
+    horizon_radius_ly: float | None = None
+    notify_threshold_cr_per_h: float | None = None   # S4, опц.
+    # templates (S3)
+    saved_searches: dict = field(default_factory=dict)
+    language: str = "ru"
+
+
+def default_settings() -> AppSettings:
+    return AppSettings()
+
+
+def _coerce(data: dict, defaults: AppSettings, warnings: list[str]) -> AppSettings:
+    """Сборка AppSettings из словаря: неизвестные ключи — warning+ignore;
+    некорректное значение поля — warning + default поля. Не бросаем."""
+    s = AppSettings()
+    known = {f.name for f in fields(AppSettings)}
+    for key, value in data.items():
+        if key not in known:
+            warnings.append("settings.json: неизвестное поле '%s' — игнорируется" % key)
+            continue
+        try:
+            setattr(s, key, value)
+        except Exception as e:
+            default = getattr(defaults, key)
+            warnings.append("settings.json: поле '%s' не разобрано (%s) — взят default %r"
+                            % (key, e, default))
+            setattr(s, key, default)
+    return s
+
+
+def load_settings(path: Path | None = None) -> tuple[AppSettings, list[str]]:
+    """(настройки, список предупреждений). Битый/отсутствующий файл -> defaults +
+    warning, НЕ raise. Первый запуск (файла нет) — warning о настройках по умолчанию."""
+    p = Path(path) if path is not None else SETTINGS_PATH
+    warnings: list[str] = []
+    defaults = default_settings()
+    if not p.exists():
+        warnings.append("settings.json не найден (%s) — применены настройки по умолчанию" % p)
+        return defaults, warnings
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("ожидался JSON-объект")
+    except Exception as e:
+        warnings.append("settings.json повреждён (%s) — применены настройки по умолчанию" % e)
+        return defaults, warnings
+    s = _coerce(data, defaults, warnings)
+    if not s.player_system:
+        warnings.append("система игрока не задана (player_system пуст) — укажите её в настройках")
+    return s, warnings
+
+
+def save_settings(s: AppSettings, path: Path | None = None) -> None:
+    p = Path(path) if path is not None else SETTINGS_PATH
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(asdict(s), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def to_trade_config(s: AppSettings, ship):
+    """Мост settings -> trade_engine.TradeConfig (контракт 06a §1.4).
+
+    ship — data_layer.ShipInfo (используются name-совместимые поля cargo_max_t,
+    pad_size); импорт TradeConfig ленивый, чтобы settings работал без пакета A.
+    """
+    from app.trade_engine import TradeConfig
+    return TradeConfig(
+        ship_name=s.ship_name,
+        cargo_max_t=ship.cargo_max_t,
+        pad_size=ship.pad_size,
+        capital_cr=s.capital_cr,
+        t_intra_min=s.t_intra_min,
+        t_jump_min=s.t_jump_min,
+        t_dock_min=s.t_dock_min,
+        jump_range_ly=s.jump_range_ly,
+        sco_multiplier=s.sco_multiplier,
+        scouting=s.scouting,
+        max_hops=s.max_hops,
+        forbidden_symbols=frozenset(s.forbidden_commodities),
+        min_profit_cr=s.min_profit_cr,
+        min_margin_pct=s.min_margin_pct,
+        max_price_age_h=s.max_price_age_h,
+        categories=frozenset(s.categories) if s.categories else None,
+        mode=s.mode,
+        home_station_id=s.player_station_id,
+        horizon_radius_ly=s.horizon_radius_ly,
+    )

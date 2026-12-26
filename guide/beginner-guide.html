@@ -1,0 +1,387 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Elite Dangerous — гайд новичка (Deluxe Edition)</title>
+<meta name="description" content="Self-contained HTML-гайд для новичка Elite Dangerous (Deluxe Edition): механики, управление, тир-лист заработков, вехи капитала, расчёты дохода. Данные — из зафиксированных материалов проекта (knowledge/, ed.db), оценки помечены [ОЦЕНКА].">
+<style>
+:root{
+  --bg:#14161c; --bg2:#1c1f28; --fg:#e8e6e1; --muted:#a5a8b3;
+  --accent:#e8a33d; --link:#8ab4e8; --line:#31353f;
+  --ok:#7fc97f; --warn:#e8c33d; --bad:#e87f7f;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--fg);font-family:Georgia,"Times New Roman",serif;line-height:1.55;font-size:17px}
+header.page{background:var(--bg2);border-bottom:2px solid var(--accent);padding:1.2rem 1rem;text-align:center}
+header.page h1{margin:.2rem 0;font-size:1.7rem;color:var(--accent)}
+header.page p{margin:.3rem 0;color:var(--muted);font-size:.95rem}
+main{max-width:1080px;margin:0 auto;padding:1rem}
+nav.toc{background:var(--bg2);border:1px solid var(--line);border-radius:8px;padding:.8rem 1.2rem;margin:1rem 0}
+nav.toc h2{margin:.2rem 0 .5rem;font-size:1.1rem;color:var(--accent)}
+nav.toc ol{margin:0;padding-left:1.4rem;columns:2;column-gap:2rem}
+nav.toc li{margin:.25rem 0;break-inside:avoid}
+section{margin:2.2rem 0;padding-top:.4rem}
+h2{color:var(--accent);border-bottom:1px solid var(--line);padding-bottom:.3rem;font-size:1.45rem}
+h3{color:var(--fg);font-size:1.15rem;margin-top:1.4rem}
+a{color:var(--link)}
+table{border-collapse:collapse;width:100%;margin:.8rem 0;font-size:.92rem;font-family:Verdana,Arial,sans-serif}
+ th,td{border:1px solid var(--line);padding:.4rem .55rem;text-align:left;vertical-align:top}
+th{background:var(--bg2);color:var(--accent)}
+tr:nth-child(even) td{background:#191c24}
+.tablewrap{overflow-x:auto}
+figure{margin:1rem 0;background:var(--bg2);border:1px solid var(--line);border-radius:8px;padding:.7rem}
+figure img{max-width:100%;height:auto;display:block;margin:0 auto;border-radius:4px}
+figcaption{color:var(--muted);font-size:.85rem;margin-top:.5rem;font-family:Verdana,Arial,sans-serif}
+.badge{display:inline-block;font-family:Verdana,Arial,sans-serif;font-size:.72rem;padding:.05rem .45rem;border-radius:10px;border:1px solid var(--line);vertical-align:middle;white-space:nowrap}
+.b-est{color:var(--warn);border-color:var(--warn)}
+.b-unv{color:var(--bad);border-color:var(--bad)}
+.b-ok{color:var(--ok);border-color:var(--ok)}
+.b-rec{color:var(--link);border-color:var(--link)}
+.placeholder{display:block;border:2px dashed var(--bad);border-radius:8px;padding:.8rem 1rem;margin:1rem 0;color:var(--bad);font-family:Verdana,Arial,sans-serif;font-size:.9rem;background:rgba(232,127,127,.06)}
+.note{border-left:4px solid var(--accent);background:var(--bg2);padding:.6rem .9rem;margin:.8rem 0;border-radius:0 6px 6px 0}
+.src{color:var(--muted);font-size:.82rem;font-family:Verdana,Arial,sans-serif}
+.formula{font-family:"Courier New",monospace;background:var(--bg2);border:1px solid var(--line);border-radius:6px;padding:.5rem .8rem;margin:.6rem 0;overflow-x:auto;font-size:.9rem}
+footer.page{border-top:1px solid var(--line);margin-top:3rem;padding:1.2rem;color:var(--muted);font-size:.85rem;text-align:center}
+@media (max-width:760px){nav.toc ol{columns:1}body{font-size:16px}}
+</style>
+</head>
+<body>
+<header class="page">
+<h1>Elite Dangerous — гайд новичка</h1>
+<p>Для тех, кто только зашёл в игру. Издание: <strong>Deluxe Edition</strong> — база (включая Horizons) + дополнения Odyssey/Dune-эпоха контента 2025–2026 по официальным материалам. Версия игры на момент подготовки: live 4.5.0.2 (17.12.2026).</p>
+<p class="src">Гайд подготовлен 27.12.2026 по зафиксированным данным проекта (файлы knowledge/, база ed.db, снимки guide/assets/). Все оценки помечены <span class="badge b-est">[ОЦЕНКА]</span>, непроверенное — <span class="badge b-unv">[не проверено]</span>. Раздел 14 — полный список оговорок.</p>
+</header>
+<main>
+
+<nav class="toc" id="toc">
+<h2>Содержание</h2>
+<ol>
+<li><a href="#sec-1">Для кого и как пользоваться гайдом</a></li>
+<li><a href="#sec-2">Первые шаги: стартовая зона</a></li>
+<li><a href="#sec-3">Интерфейс управления кораблём</a></li>
+<li><a href="#sec-4">Приборы и показатели</a></li>
+<li><a href="#sec-5">Секреты оптимального управления</a></li>
+<li><a href="#sec-6">Подпоры характеристик кораблей</a></li>
+<li><a href="#sec-7">Все механики игры доступным языком</a></li>
+<li><a href="#sec-8">Инженерия и заработок</a></li>
+<li><a href="#sec-9">Корабль и оборудование под каждый заработок</a></li>
+<li><a href="#sec-10">Тир-лист заработков</a></li>
+<li><a href="#sec-11">Стратегия по вехам капитала</a></li>
+<li><a href="#sec-12">Расчёт дохода каждой механики</a></li>
+<li><a href="#sec-13">Стратегия развития новичка: пошагово</a></li>
+<li><a href="#sec-14">Пробелы, оговорки и снимки</a></li>
+</ol>
+</nav>
+
+<section id="sec-1">
+<h2>1. Для кого и как пользоваться гайдом</h2>
+<p>Этот гайд — для вас, если вы только установили <strong>Elite Dangerous</strong> и не знаете, с чего начать. Космический симулятор от Frontier Developments: вы — пилот (в игре — «командир», commander), летаете между звёздами, торгуете, добываете, сражаетесь, исследуете. Галактика воссоздана 1:1 по Млечному Пути — около 400 миллиардов систем <span class="badge b-unv">[не проверено]</span> <span class="src">(knowledge/game_mechanics.md §2.14)</span>.</p>
+<p><strong>Издание Deluxe Edition</strong> — это базовая игра (уже включает дополнение Horizons: корабль на поверхности планет, внекорабельная активность) плюс Odyssey (высадка на планеты, пешие рейды, скафандры) — состав подтверждён снапшотом страницы Steam <span class="src">(knowledge/GAPS.md, ED-1; остатки — CLIENT C-5)</span>.</p>
+<h3>Как устроен гайд</h3>
+<ul>
+<li><strong>Разделы 2–6</strong> — старт и обучение: где вы оказываетесь в первый день, что нажимать, что означают приборы, как летать эффективно.</li>
+<li><strong>Раздел 7</strong> — словарь всех механик игры: прочитайте перед выбором, чем заниматься.</li>
+<li><strong>Разделы 8–12</strong> — деньги: как инженерия влияет на доход, какой корабль под какую задачу, тир-лист «время vs выгода», вехи капитала от 1 млн до 10 млрд+ CR и пошаговые расчёты.</li>
+<li><strong>Раздел 13</strong> — готовый план развития новичка. <strong>Раздел 14</strong> — честный список: что в гайде подтверждено, что — оценка, что — пробел.</li>
+</ul>
+<div class="note">Правила маркировки: факт со ссылкой на зафиксированный источник проекта — без пометки или с <span class="src">(knowledge/…)</span>; расчёт — <span class="badge b-est">[ОЦЕНКА]</span> с формулой и основаниями; неподтверждённое — <span class="badge b-unv">[не проверено]</span>; рекомендация — <span class="badge b-rec">[рекомендация]</span>. CR — кредиты, внутриигровая валюта.</div>
+<p class="src">Читайте дальше (внешние источники, не используются как факты гайда): официальная вики elite-dangerous.fandom.com; официальный сайт elitedangerous.com; карта-планировщик маршрутов Spansh (spansh.co.uk); Inara (inara.cz).</p>
+</section>
+
+<section id="sec-2">
+<h2>2. Первые шаги: стартовая зона</h2>
+<h3>Где вы оказываетесь</h3>
+<p>Новичок без рангов стартует в <strong>Pilots' Federation District</strong> — закрытом районе из <strong>10 систем</strong> в ядре галактики (радиус 8 св. лет, примерно в 57,9 св. лет от Sol) <span class="badge b-ok">[консенсус]</span> <span class="src">(knowledge/starting_zone.md)</span>. Район добавлен 23.04.2019 и расширен в 2025 году (+HIP 97950, Kongoloca, Ngunabozho, Arapahoma). Состав: Dromi (центр, станция Mawson Dock), Matet, Orna, Otegine, Sharur, Azoth, Lia Fail, Tarnkappe, Tyet, Wolfsegen (тюрьма-отдельная система).</p>
+<p>В District выдаётся <strong>District Permit</strong> — пропуск, действующий только внутри зоны. Он <strong>отзывается навсегда</strong>, как только вы получаете любой ранг Pilots Federation и стыкуетесь у порта вне зоны <span class="src">(вики Permits/Region, PFD; ED-13(в))</span>. PvP-агрессия внутри зоны тоже ведёт к потере permit и изгнанию <span class="badge b-unv">[не проверено]</span> <span class="src">(вики + форум — вторичный источник)</span>. Отдельной «лицензии на полёты» в игре нет — это лор, не механика <span class="src">(knowledge/starting_zone.md)</span>.</p>
+<h3>Три стартовые системы на выбор</h3>
+<div class="tablewrap"><table>
+<tr><th>Система</th><th>Станция</th><th>Что выдают</th></tr>
+<tr><td>Dromi</td><td>Mawson Dock</td><td>арендный Sidewinder MkI + District Permit (если выберите обучение в Dromi)</td></tr>
+<tr><td>LHS 3447</td><td>Trevithick Dock</td><td>арендный Sidewinder (единственная стартовая до 2019 года)</td></tr>
+<tr><td>Asellus Primus</td><td>Baker's Prospect</td><td>арендный Sidewinder + SRV Scarab (наземный багги)</td></tr>
+</table></div>
+<p class="src">(knowledge/starting_zone.md, сверено с вики Dromi rev 2026-02-16 и LHS 3447/Asellus Primus rev 2021-05-29)</p>
+<p><strong>Обучение («Basic skill training») есть не во всех системах зоны</strong> <span class="src">(вики PFD, rev 2026-09-15)</span>: Dromi/Matet — торговля, бой, миссии; Orna — бой + симулированный конфликт; Otegine — добыча астероидов; Sharur — бой, байнти, пиратство; Azoth/Lia Fail — исследование; у Tarnkappe/Tyet обучения нет; Wolfsegen — отбывание сроков. Стартовый кредит новичка — <span class="badge b-unv">[не проверено]</span> <span class="src">(ED-13)</span>.</p>
+<h3>Что делать в первые часы</h3>
+<ul>
+<li><span class="badge b-rec">[рекомендация]</span> Пройдите обучение той станции, где находитесь (или в Dromi): оно даёт стартовые кредиты и знакомит с управлением.</li>
+<li>Выполняйте миссии с доски портов (Mission Board) и охотьтесь на разыскиваемых (bounty hunting) — это первый доход без крупных вложений.</li>
+<li>Не выходите из District «случайно»: после отзыва permit вернуться обратно нельзя <span class="src">(вики)</span>. Выход из зоны не ограничивает доступ к остальной галактике — открытый bubble был доступен и раньше <span class="badge b-unv">[не проверено]</span> <span class="src">(knowledge/starting_zone.md)</span>.</li>
+<li>После выхода открываются <strong>ранги Pilots Federation</strong> (6 направлений: Combat, Trade, Exploration, Mercenary, Exobiology, CQC; лестница от Harmless до Elite V) и permit-системы по всей галактике <span class="badge b-ok">[консенсус]</span> <span class="src">(game_mechanics.md §2.19; knowledge/starting_zone.md)</span>.</li>
+</ul>
+</section><section id="sec-3">
+<h2>3. Интерфейс управления кораблём</h2>
+<p>Вы сидите в кабине (cockpit) — вид от первого лица с лобовым стеклом и голографическими индикаторами (HUD). На снимке ниже — общий вид кабины Sidewinder у станции Mawson Dock: справа индикаторы топлива, блокировки массы, посадочного шасси и грузового ковшей, по центру — круглый циферблат скорости и голо-экраны.</p>
+<figure>
+<img src="assets/cockpit-overview.jpg" alt="Кабина Sidewinder изнутри: лобовое стекло, станция Mawson Dock (Dromi), полный HUD с индикаторами">
+<figcaption>Кабина Sidewinder MkI: обзор из пилотского кресла, станция Mawson Dock (Dromi). Скриншот: elite-dangerous.fandom.com/wiki/Sidewinder (файл Sidewinder_Mk_I_Cockpit_View.jpg), дата обращения 2026-12-27, CC-BY-SA.</figcaption>
+</figure>
+
+<h3>Базовые движения</h3>
+<ul>
+<li><strong>Тяга / boost (ускорение)</strong> — основная тяга двигателей и краткое ускорение (boost) с увеличенным потреблением энергии. В обычном пространстве корабль слушается осей: <em>тангаж</em> (pitch — крен носа вверх/вниз), <em>крен</em> (roll — вращение вокруг оси взгляда), <em>рыскание</em> (yaw — поворот влево/вправо). Точная раскладка клавиш зависит от вашего устройства (клавиатура/геймпад/штурвал).
+<span class="placeholder">[ТРЕБУЕТСЯ СКРИНШОТ: индикатор тяги/boost в обычном пространстве — CLIENT C-1]</span></li>
+<li><strong>FSD-прыжки (варп)</strong> — межзвёздные перелёты выполняет прыжковый drives (FSD, Frame Shift Drive). Открываете галактическую карту (Galaxy Map), выбираете целевую систему — она должна быть в радиусе прыжка вашего FSD — и запускаете прыжок. Дальность прыжка зависит от массы корабля и класса FSD (см. раздел 6). Заряд FSD на приборах:
+<span class="placeholder">[ТРЕБУЕТСЯ СКРИНШОТ: индикатор заряда FSD — CLIENT C-1]</span></li>
+<li><strong>Суперкруиз (supercruise)</strong> — режим «крейсерского» полёта внутри системы между небесными телами: скорость в световых годах за секунду (например 22.5c), расход топлива виден на HUD. Чтобы переключиться, наводите курсор на цель и включаете суперкруиз; автополёт к цели даёт модуль Supercruise Assist <span class="badge b-ok">[консенсус]</span> <span class="src">(game_mechanics.md §2.2)</span>.</li>
+</ul>
+<figure>
+<img src="assets/supercruise.png" alt="HUD в суперкруизе: скорость 22.5c, расход топлива 1.1 т/ч, индикаторы mass locked, landing gear, cargo scoop, цель PRIMARY 1">
+<figcaption>Суперкруиз: скорость «22.5c», расход «FUEL 1.1t/h», PIPs, индикаторы mass locked / landing gear / cargo scoop, цель «PRIMARY 1». Скриншот: elite-dangerous.fandom.com (файл Supercruise.png), дата обращения 2026-12-27, CC-BY-SA.</figcaption>
+</figure>
+
+<h3>Стыковка и посадка</h3>
+<p>У станции в суперкруизе снижайтесь до выключения блокировки массы (mass lock) и переключайтесь в обычный полёт. Дальше — заход к причальному отсеку: запросите стыковку в меню контактов (contacts), дождитесь назначения пада (посадочной площадки) и следуйте по курсору. Размеры падов у станций разные — от 128×213 м (Large) до 55×66 м (Small): не каждый ваш корабль встанет на каждый пад.</p>
+<div class="tablewrap"><table>
+<tr><th>Кадр</th><th>Что происходит</th></tr>
+<tr><td><a href="assets/docking.jpg">docking.jpg</a></td><td>Заход на стыковку: корабль у причального отсека станции</td></tr>
+<tr><td><a href="assets/docking-request.png">docking-request.png</a></td><td>Меню contacts с пунктом «REQUEST DOCKING» (Bauman Port, Coriolis Starport)</td></tr>
+<tr><td><a href="assets/landing-pads.png">landing-pads.png</a></td><td>Размеры падов: 128×213 м / 90×150 м / 55×66 м</td></tr>
+</table></div>
+<figure>
+<img src="assets/docking.jpg" alt="Корабль у причального отсека станции, заход на стыковку">
+<figcaption>Заход на стыковку к станции. Скриншот: elite-dangerous.fandom.com/wiki/Docking (файл Docking.jpg), дата обращения 2026-12-27, CC-BY-SA.</figcaption>
+</figure>
+<figure>
+<img src="assets/docking-request.png" alt="Меню стыковки: панель contacts с пунктом REQUEST DOCKING">
+<figcaption>Запрос стыковки через меню контактов («REQUEST DOCKING», Bauman Port, Coriolis Starport). Скриншот: elite-dangerous.fandom.com/wiki/Docking (файл Elite-Dangerous-Request-Docking.png), дата обращения 2026-12-27, CC-BY-SA.</figcaption>
+</figure>
+<figure>
+<img src="assets/landing-pads.png" alt="Диаграмма размеров посадочных площадок станций">
+<figcaption>Размеры посадочных площадок (Large 128×213 м, Medium 90×150 м, Small 55×66 м). Скриншот: elite-dangerous.fandom.com (файл Landing_Pads.png), дата обращения 2026-12-27, CC-BY-SA.</figcaption>
+</figure>
+
+<h3>Грузовой ковш и контейнеры</h3>
+<p>Груз в космическом пространстве — контейнеры и обломки; собирать их помогает корабельный грузовой ковш (cargo scoop). В интерфейсе есть панель груза (что и сколько лежит в трюме):</p>
+<figure>
+<img src="assets/cargo.jpg" alt="Грузовые контейнеры и астероиды в космическом пространстве">
+<figcaption>Грузовые контейнеры и астероиды в пространстве (визуал темы «груз»; не прибор индикатора). Скриншот: elite-dangerous.fandom.com (файл Cargo.jpg), дата обращения 2026-12-27, CC-BY-SA.</figcaption>
+</figure>
+<span class="placeholder">[ТРЕБУЕТСЯ СКРИНШОТ: панель груза в интерфейсе корабля — CLIENT C-1]</span>
+
+<h3>Орудия и боковые секции</h3>
+<p>Оружие устанавливается на твёрдые точки (hardpoints) разных классов — от Tiny до Huge. Выбор орудийной точки и радар показаны на снимке ниже. Группы огня (fire groups) переключаются в настройках/интерфейсе:</p>
+<figure>
+<img src="assets/hud-hardpoints-radar.png" alt="Коллаж HUD: выбор орудийной точки HRO PT1 AUTO CANNON A, радар, компас-полоса, прицел">
+<figcaption>Элементы HUD: выбор орудийной точки («HRO PT1 AUTO CANNON A»), радар, компас-полоса, прицел. Скриншот: elite-dangerous.fandom.com (файл Cockpit_HUD.png), дата обращения 2026-12-27, CC-BY-SA.</figcaption>
+</figure>
+<span class="placeholder">[ТРЕБУЕТСЯ СКРИНШОТ: переключение fire groups — CLIENT C-1]</span>
+<span class="placeholder">[ТРЕБУЕТСЯ СКРИНШОТ: раскладка управления (клавиатура/геймпад) — CLIENT C-1]</span>
+
+<h3>Интердикция (перехват)</h3>
+<p>В суперкруизе другой корабль может «схватить» вас перехватчиком (interdictor): появляется трос «INTERDICTION TETHER ESTABLISHED», и вы сбрасываетесь в обычный полёт. Это используют и пираты, и охотники за наградами.</p>
+<figure>
+<img src="assets/interdiction.jpg" alt="Интердикция в суперкруизе: INTERDICTION TETHER ESTABLISHED, ретикл на цели Juliette Hardy, скорость 20.9c">
+<figcaption>Интердикция: сообщение «INTERDICTION TETHER ESTABLISHED», прицел на цели «Juliette Hardy», метка «FSD INTERDICTOR», скорость «20.9c», «SLOW DOWN». Скриншот: elite-dangerous.fandom.com (файл Interdiction01.jpg), дата обращения 2026-12-27, CC-BY-SA.</figcaption>
+</figure>
+</section>
+
+<section id="sec-4">
+<h2>4. Приборы и показатели</h2>
+<p>Центральный HUD содержит основную информацию о полёте и корабле. Аннотированная схема (сниже) показывает все элементы: Comms, Compass, Target, Target Info, Heat Indicator, Scanner, Speed Indicator, Power Distribution, Signature, Fuel и прочие индикаторы.</p>
+<figure>
+<img src="assets/hud-instruments-annotated.jpg" alt="Аннотированная схема центрального HUD с выносками всех элементов">
+<figcaption>Аннотированная схема HUD: Comms, Compass, Target, Target Info, Heat Indicator, Scanner, Speed Indicator, Power Distribution, Signature, Fuel, Misc Indicators. Скриншот: elite-dangerous.fandom.com/wiki/HUD/Center (файл CenterHUDLayout.jpg), дата обращения 2026-12-27, CC-BY-SA.</figcaption>
+</figure>
+
+<h3>Распределение энергии — PIPs</h3>
+<p>Энергия корабля распределяется между системами «пипами» (pips): <strong>SYS</strong> (щиты и корпус), <strong>ENG</strong> (двигатели, ускорение, FSD-заряд), <strong>WEP</strong> (оружие), <strong>RST</strong> (резерв). Больше пипов в WEP — мощнее оружие, но меньше энергии на щиты и манёвры; перераспределение — ключевой навык боя.</p>
+<figure>
+<img src="assets/hud-pips-energy.png" alt="PIP-система: три-четыре столбца SYS / ENG / RST / WEP">
+<figcaption>Распределение энергии (PIPs): SYS / ENG / RST / WEP. Скриншот: elite-dangerous.fandom.com (файл Cockpit_Pips.png), дата обращения 2026-12-27, CC-BY-SA.</figcaption>
+</figure>
+
+<h3>Скорость</h3>
+<p>Указатель скорости показывает текущую скорость в м/с (в обычном пространстве) или в «c» (в суперкруизе). У каждого корабля есть предельная скорость и скорость boost — см. раздел 6.</p>
+<figure>
+<img src="assets/hud-speed-gauge.png" alt="Указатель скорости: цифра 99 и дуга-шкала">
+<figcaption>Указатель скорости. Скриншот: elite-dangerous.fandom.com (файл Cockpit_Speed_Gauge.png), дата обращения 2026-12-27, CC-BY-SA.</figcaption>
+</figure>
+
+<h3>Температура (нагрев)</h3>
+<p>Полоса/циферблат температуры: корабль нагревается от манёвров, boost, стрельбы из оружия и прыжков. Перегрев отключает часть систем. Сбрасывают тепло модули-поглотители (heat sinks) и «chaff»-контрмеры <span class="src">(game_mechanics.md §2.3)</span>.</p>
+<figure>
+<img src="assets/hud-temperature-gauge.png" alt="Указатель температуры: 47% и шкала">
+<figcaption>Указатель температуры («47%»). Скриншот: elite-dangerous.fandom.com (файл Cockpit_Temperature_Gauge.png), дата обращения 2026-12-27, CC-BY-SA.</figcaption>
+</figure>
+
+<h3>Корпус и щиты</h3>
+<p>Голо-модель корабля с кольцом HULL показывает состояние корпуса и щитов: щиты поглощают урон первыми, потом — броня, потом корпус. Корпус разрушается — корабль взрывается; страховка (rebuy) покрывает лишь часть стоимости.</p>
+<figure>
+<img src="assets/hud-ship-status.png" alt="Статус корабля: голо-модель корпуса и кольцо HULL 45%">
+<figcaption>Статус корабля: голо-модель и кольцо HULL «45%» (щиты/корпус). Скриншот: elite-dangerous.fandom.com (файл Cockpit_Ship_Status.png), дата обращения 2026-12-27, CC-BY-SA.</figcaption>
+</figure>
+
+<h3>Цель и радар</h3>
+<p><strong>Target</strong> — захваченная цель: голо-проекция (красный силуэт) и её кольцо HULL (здоровье/щиты цели). <strong>Scanner</strong> — радар: концентрические круги, маркеры целей и курса; по дальности/высоте видно, кто рядом и куда летит. <strong>Compass</strong> — компас-полоса с курсом.</p>
+<figure>
+<img src="assets/hud-target-holo.png" alt="Голо-проекция захваченной цели: красный силуэт и кольцо HULL 100%">
+<figcaption>Голо-проекция цели в прицеле + кольцо HULL 100%. Скриншот: elite-dangerous.fandom.com (файл Cockpit_Target_Holo.png), дата обращения 2026-12-27, CC-BY-SA.</figcaption>
+</figure>
+<figure>
+<img src="assets/hud-scanner.png" alt="Радар/сканер: концентрические круги, маркеры целей и курса">
+<figcaption>Радар (сканер). Скриншот: elite-dangerous.fandom.com (файл Cockpit_Scanner.png), дата обращения 2026-12-27, CC-BY-SA.</figcaption>
+</figure>
+
+<h3>Прочие индикаторы</h3>
+<ul>
+<li><strong>Fuel (топливо)</strong> — запас топлива; тратится на прыжки FSD, boost и суперкруиз. Заправка у звёзд — модуль Fuel Scoop <span class="badge b-unv">[не проверено]</span> <span class="src">(game_mechanics.md §2.2)</span>.</li>
+<li><strong>Mass locked (блокировка массы)</strong> — рядом massive тело (планета/станция); FSD-прыжок недоступен, в суперкруизе нельзя выйти из «колодца» слишком рано.</li>
+<li><strong>Landing gear (посадочное шасси)</strong> — выпущено/убрано; для стыковки нужно убранным шасси в суперкруизе… и выпущенным при посадке.</li>
+<li><strong>Cargo scoop (грузовой ковш)</strong> — включён/выключен; для сборки контейнеров должен быть выпущен.</li>
+<li><strong>Signature (сигнатура)</strong> — заметность корабля для сканеров (важно для контрабанды и stealth).</li>
+<li><strong>Заряд FSD</strong> — готовность к следующему прыжку:
+<span class="placeholder">[ТРЕБУЕТСЯ СКРИНШОТ: индикатор заряда FSD — CLIENT C-1]</span></li>
+<li><strong>Индикаторы стыковки</strong> — назначенный пад, дистанция до станции, курс на стыковку (см. раздел 3).</li>
+</ul>
+<p class="src">Перечень индикаторов mass locked / landing gear / cargo scoop / fuel подтверждён подписями к снимкам guide/assets/MANIFEST.md (Supercruise.png, cockpit-overview.jpg).</p>
+</section><section id="sec-5">
+<h2>5. Секреты оптимального управления</h2>
+<p>Приёмы, которые экономят время и топливо. Каждый — с источником из зафиксированных материалов проекта.</p>
+
+<h3>Суперкруиз и SCO (Supercruise Overcharge)</h3>
+<ul>
+<li><strong>SCO — модуль FSD с ускорением суперкруиза</strong> ценой тепла (до ~100c). Ключевой рычаг для частоты ходок: короткие перелёты внутри системы занимают ≤1/10 обычного времени; выход из гравитационного колодца планеты — 1–3 минуты, а с SCO — около 3 секунд <span class="src">(knowledge/engineers.md §5.1; вики-страница SCO, правка 2026-12-24)</span>. Существование модуля — <span class="badge b-ok">[консенсус]</span> <span class="src">(game_mechanics.md §2.2)</span>; цены модулей SCO в ed.db — от 623 816 CR (класс 5E) до 19 415 437 CR (класс 6A).</li>
+<li><strong>Supercruise Assist</strong> — автополёт к цели в суперкруизе; существование подтверждено вики <span class="badge b-ok">[консенсус]</span> <span class="src">(game_mechanics.md §2.2)</span>. <span class="badge b-rec">[рекомендация]</span> Удобна для рутинных перелётов «станция — станция».</li>
+<li><strong>Нейтронные звёзды и конусы струй</strong> (neutron route / jet cone boost) — прыжки через нейтронные звёзды дают увеличенный радиус, буст в струе — ускорение FSD <span class="badge b-unv">[не проверено]</span> <span class="src">(game_mechanics.md §2.2)</span>. <span class="badge b-rec">[рекомендация]</span> Для дальних экспедиций планируйте маршрут через нейтронные звёзды (сторонние планировщики: Spansh/Inara/EDMC — <span class="badge b-ok">[консенсус]</span>).</li>
+</ul>
+
+<h3>Топливо и масса</h3>
+<ul>
+<li><strong>Fuel Scoop</strong> — заправка у звёзд; какие классы звёзд годятся — <span class="badge b-unv">[не проверено]</span>; сам модуль упомянут в game_mechanics.md §2.2 с тем же маркером. Инженерия Fuel Scoop есть у Marsha Hicks (Colonia, G5) <span class="src">(knowledge/engineers.md §2)</span>.</li>
+<li><strong>Mass lock</strong> — у крупных тел (планеты, станции) прыжок FSD заблокирован. <span class="badge b-rec">[рекомендация]</span> Стартуя из системы, удаляйтесь от планет; заходя в систему — сначала выходите из-под блокировки, потом садитесь на пада.</li>
+<li><strong>Маршрутизация</strong> — карта с фильтрами; сторонние инструменты Spansh/Inara/EDMC <span class="badge b-ok">[консенсус]</span> <span class="src">(game_mechanics.md §2.2)</span>. Помните про свежесть данных: рыночные цены старше ~6 часов уже «somewhat accurate» с оговорками <span class="src">(knowledge/economy_update_cadence.md §2.4)</span>.</li>
+</ul>
+
+<h3>Бой: энергия, тепло, контрмеры</h3>
+<ul>
+<li><strong>PIP-менеджмент</strong>: в бою перекидывайте пипы в WEP для залпа, в ENG для уклонения, в SYS для щитов (см. раздел 4) <span class="src">(game_mechanics.md §2.3)</span>.</li>
+<li><strong>Контрмеры</strong>: chaff (ловушки heat) и heat sinks сбрасывают наведение и тепло <span class="src">(game_mechanics.md §2.3)</span>; инженер Ram Tah апгрейдит Chaff/ECM/Heat Sink/Point Defence до G5 <span class="src">(knowledge/engineers.md §2)</span>.</li>
+<li><strong>Температура</strong>: не держите boost и оружие включёнными без нужды — перегрев отключает системы (см. раздел 4).</li>
+</ul>
+
+<h3>Посадка и стыковка</h3>
+<ul>
+<li><span class="badge b-rec">[рекомендация]</span> Запомните размеры падов своих портов (см. раздел 3): корабль встаёт не на каждый пад, и это ломает тайминги торговых петель (loops). Таблица размеров — на снимке landing-pads.png.</li>
+<li>В суперкруизе у станции посадочное шасси должно быть убрано; выпускайте его только на финальном заходе. Точные правила ATC — <span class="badge b-unv">[не проверено]</span>; после Law & Disorder наказания за случайные преступления смягчены: за столкновения и loitering у падов — предупреждения и штрафы, а не уничтожение <span class="src">(game_mechanics.md §2.9)</span>.</li>
+</ul>
+</section>
+
+<section id="sec-6">
+<h2>6. Подпоры характеристик кораблей</h2>
+<p>Почему один корабль быстрый, а другой грузовой: как конкретные ТТХ (тактико-технические характеристики) связаны между собой. Все цифры — из базы проекта ed.db (ships, modules, ship_slots; датасеты coriolis-data/FDevIDs/EDCommons, синхронизация tools/sync).</p>
+
+<h3>Масса → скорость и поведение</h3>
+<div class="tablewrap"><table>
+<tr><th>Корабль</th><th>Масса корпуса, т</th><th>Скорость, м/с</th><th>Трюм, т</th><th>Цена, CR</th></tr>
+<tr><td>Sidewinder (стартовый)</td><td>25</td><td>220</td><td>16</td><td>32 000</td></tr>
+<tr><td>Mamba (лёгкий истребитель)</td><td>250</td><td>310</td><td>66</td><td>55 867 040</td></tr>
+<tr><td>Python (универсал)</td><td>350</td><td>230</td><td>294</td><td>56 978 179</td></tr>
+<tr><td>Type-9 Heavy (тягач)</td><td>850</td><td>130</td><td>790</td><td>76 555 842</td></tr>
+<tr><td>Panther Clipper Mk II (супер-грузовой)</td><td>1200</td><td>181</td><td>1046</td><td>301 348 586</td></tr>
+</table></div>
+<p class="src">(ed.db, ships: hull_mass_t, speed_ms, cargo_max_t, retail_cost_cr)</p>
+<p>Вывод: масса и скорость обратно связаны — Type-9 в 6,5 раз тяжелее Mamba и в 2,4 раза медленнее. Тягачу не место в погоне; лёгкому истребителю — в возке руды. <strong>Следствие для выбора</strong>: под каждую задачу — свой класс корабля (раздел 9–10).</p>
+
+<h3>Масса → дальность прыжка и блокировка</h3>
+<p>Дальность FSD-прыжка зависит от массы корабля и класса FSD: чем тяжелее корабль и меньше FSD, короче прыжок <span class="src">(game_mechanics.md §2.2)</span>. Конкретные значения дальности по парам «корабль+FSD» в БД проекта не зафиксированы — <span class="badge b-unv">[не проверено]</span>; ориентир: FSD-инженерия даёт +60%+ дальности (wiki FSD, правка 2026-02-25; knowledge/engineers.md §5.1).</p>
+<div class="formula">[ОЦЕНКА] время экспедиции ≈ N_прыжков × t_прыжка; N ∝ 1/dальность → при +60% дальности число прыжков ÷1.6 ⇒ время ÷1.6 (формула и основания — knowledge/engineers.md §5.4, отчёт night-04b).</div>
+
+<h3>Классы модулей и слоты</h3>
+<ul>
+<li><strong>Твёрдые точки (hardpoints)</strong> идут по классам: Tiny → Small → Medium → Large → Huge. У Python, по данным ship_slots ed.db: 3×Large + 2×Medium + 4×Tiny… сверяйте с in-game окном outfitting — данные реестров отстают от live (GAPS ED-10).</li>
+<li><strong>Грузовые люки (Cargo Rack)</strong> — класс люка = ёмкость. Цены по ed.db (modules, рейтинг E): класс 1 — 1 000 CR; класс 2 — 3 250; класс 3 — 10 563; класс 4 — 34 328; класс 5 — 111 566; класс 6 — 362 591; класс 7 — 1 178 420; класс 8 — 3 829 866 CR. Трюм корабля ограничен его слотами: Python — слоты internal 1–6 + standard 1,4–7 (ship_slots ed.db).</li>
+<li><strong>FSD</strong>: класс 5E — 63 012 CR; класс 6E — 199 747; класс 6A — 16 179 531; SCO-вариант класса 5E — 623 816 CR (ed.db, modules).</li>
+<li><strong>Майнинг-модули</strong>: Mining Laser класса 1 — 6 800 CR (damage 2.0), класса 2 — 22 576 (damage 4.0); Abrasion Blaster класса 1 — 9 700 CR (damage 4.0) (ed.db). Инженерию майнинг-модулей вики НЕ подтверждает (knowledge/engineers.md §5.2; GAPS ED-14) <span class="badge b-unv">[не проверено]</span>.</li>
+</ul>
+
+<h3>Размер пада → доступ к станциям</h3>
+<p>Каждый корабль рассчитан на пад своего размера (S/M/L в ed.db, ships.pad_size). Пример из данных Sol: станция Abraham Lincoln — 5 падов Large / 9 Medium / 8 Small (ed.db, econ_markets) — то есть на неё могут встать и L-корабли (Type-9, Cutter), и M-, и S-классы. Напротив, многие outposts имеют только M/S пады — туда L-тягач не встанет. Диаграмма размеров падов — раздел 3 (landing-pads.png).</p>
+
+<h3>Распределение энергии (PIPs)</h3>
+<p>Щиты (SYS), двигатели (ENG), оружие (WEP) делят одну энергосеть корабля. Больше WEP — быстрее убиваете, но щиты тоньше; больше ENG — быстрее убегаете. Это не «баф», а компромисс: модули Power Distributor/Power Plant определяют, сколько энергии вообще есть <span class="src">(game_mechanics.md §2.3; снимок hud-pips-energy.png)</span>.</p>
+
+<h3>Пример связки «характеристика → следствие»</h3>
+<div class="formula">[ОЦЕНКА] Type-9 Heavy: 790 т трюм × маржа петли (см. раздел 12) = 14 110 190 CR за ходку на platinum-петле Sol; при 6 ходках/час — потолок ~84.7 млн CR/час. Следствие: медленный (130 м/с) L-падный корабль — лучший «автобус» петли, но бесполезен в бою и в тесных системах с M-падами. Основания: ed.db (ships, econ_commodities Sol 2026-12-26T20:56:29Z), формула knowledge/engineers.md §5.1.</div>
+</section><section id="sec-7">
+<h2>7. Все механики игры доступным языком</h2>
+<p>Обзор всех направлений из <span class="src">knowledge/game_mechanics.md</span> (сверено ночным аудитом 2026-12-27; версия live 4.5.0.2). Для каждой механики: что это, зачем нужно, что потребуется. Маркеры <span class="badge b-ok">[консенсус]</span>/<span class="badge b-unv">[не проверено]</span> — как в источнике.</p>
+
+<h3>7.1. Прогрессия и деньги</h3>
+<p><strong>Кредиты (CR)</strong> — основная валюта: торговля, миссии, bounty, exploration-данные, добыча, Operations, колонизация <span class="badge b-ok">[консенсус]</span>. <strong>ARX</strong> — премиум-валюта за реальные деньги: косметика, ship kits, paint jobs, именные переименования. <strong>Merc Coins</strong> — валюта наград Operations: тратится у вендоров на модули и blueprint-ы <span class="badge b-ok">[консенсус]</span>. <strong>Insurance/Rebuy</strong> — при уничтожении корабля вы платите процент от стоимости (rebuy); это главный «налог на ошибки» <span class="badge b-ok">[консенсус]</span>. <strong>Карьеры</strong> — более 18 профессий (Assassin, Trader, Miner, Explorer, Smuggler, Pirate…) для рангов и наград <span class="badge b-unv">[не проверено]</span>.</p>
+
+<h3>7.2. Навигация: FSD, суперкруиз, SCO</h3>
+<p><strong>FSD</strong> (Frame Shift Drive) — варп-двигатель для межзвёздных прыжков; дальность зависит от массы и класса FSD; у крупных тел действует mass lock. <strong>Суперкруиз</strong> — крейсерский полёт внутри системы. <strong>SCO</strong> (Supercruise Overcharge) — модуль FSD: быстрее суперкруиз ценой тепла <span class="badge b-ok">[консенсус]</span>. <strong>Neutron route / jet cone boost</strong>, <strong>Fuel Scoop</strong>, <strong>Supercruise Assist</strong>, маршрутизация через Spansh/Inara/EDMC, глубокий космос (Colonia, Orion Spur, центр галактики) — см. раздел 5 <span class="badge b-ok">[консенсус]</span>/<span class="badge b-unv">[не проверено]</span> по пунктам.</p>
+
+<h3>7.3. Космический бой</h3>
+<p><strong>Core-combat</strong>: у корабля — щиты, броня, корпус; есть heat, распределение энергии (PIPs), контрмеры (chaff). Оружие: лазеры, канноны, мультиканноны, рельсотроны (rail guns), плазма, фрагмент-канноны, ракетные установки, минные метатели; есть powerplay-модули <span class="badge b-ok">[консенсус]</span> ядро. <strong>Bounty hunting</strong> — охота на разыскиваемых NPC, сдача ваучеров; с обновлением Law & Disorder (09.12.2026) выкуп штрафов/bounties — через Administrative Contacts / Syndicate Administrators <span class="badge b-unv">[детали, не проверено]</span>. <strong>Conflict Zones (CZ)</strong> — бой двух минорных фракций за influence (тиры Low/Medium/High); сбитые в CZ не дропают материалы <span class="badge b-ok">[консенсус]</span>. <strong>Assassination-миссии</strong>, <strong>CQC</strong> (арена, свой ранг; живость в 2026 не подтверждена <span class="badge b-unv">[не проверено]</span>, P-12), <strong>Hazardous RES</strong> (зоны добычи под угрозой пиратов <span class="badge b-unv">[не проверено]</span>), <strong>MercGear</strong> (готовые модули за Merc Coins <span class="badge b-ok">[консенсус]</span>), <strong>Combat Bonds</strong> (награды за бой в CZ/миссиях, детали не извлечены <span class="badge b-unv">[не проверено]</span>).</p>
+
+<h3>7.4. Пешком на планетах (Odyssey)</h3>
+<p><strong>On-foot</strong> — управление аватаром от первого лица (с Odyssey от 19.05.2021); Atmospheric Landing — посадка в атмосферах tenuous/thin планет <span class="badge b-ok">[консенсус]</span>. <strong>Скафандры — 4 модели</strong>: Flight Suit (Remlok, базовый, бесплатно), Artemis (Supratech, исследование, Genetic Sampler, 150 000 CR), Dominator (Manticore, бой, 150 000 CR), Maverick (Remlok, scavenging, Arc Cutter, 150 000 CR) <span class="badge b-ok">[консенсус]</span> <span class="src">(вики Suits, ред. 2026-10-18; knowledge/game_mechanics.md §2.4)</span>. <strong>Handheld-оружие</strong>: 3 производителя — Kinematic Armaments (кинетика, эффективна против брони), Manticore (плазма), Takada (лазеры, эффективны против щитов); магазин Pioneer Supplies с недельным обновлением <span class="badge b-ok">[консенсус]</span>. <strong>On-foot инженерия</strong>: 13 инженеров pilot equipment; моды скафандров/оружия — единственного качества, до 4 слотов, снять нельзя; Grade 2–5 — для апгрейдов снаряжения по семьям <span class="badge b-ok">[консенсус]</span> <span class="src">(knowledge/engineers.md §4)</span>. <strong>Settlement activities</strong> — heist, rescue, data retrieval, supply runs <span class="badge b-unv">[не проверено]</span>. <strong>Synthesis</strong> — крафт/восполнение боеприпасов и ресурсов модулей из материалов (рецепты Basic/Standard/Premium, 30 рецептов) — НЕ обмен материалов (обмен — у Material Traders) <span class="badge b-ok">[консенсус]</span>.</p>
+
+<h3>7.5. Техника: SRV, SLF, Nomad</h3>
+<p><strong>SRV</strong> (наземный багги) — 3 модели, все Vodel: <strong>Rhino</strong> (майнинг, 3 места, 72 т, 60 387 CR), <strong>Scarab</strong> (исследование, 4 т, 5 270 CR), <strong>Scorpion</strong> (бой, 2 места, 24 863 CR) <span class="badge b-ok">[консенсус]</span> <span class="src">(вики Vehicles, ред. 2026-12-10)</span>. <strong>Rhino SRV</strong> (добавлен 02.09.2026) — майнинг-SRV с Mining Rig: 12 rig'ов, 6 одновременно, хранилище 12 chunks; разворачивается из Large PVH на 13 кораблях; пополнение — Synthesis (3 Iron + 2 Nickel + 1 Mechanical Equipment) <span class="badge b-ok">[консенсус]</span>. <strong>SLF</strong> (корабельные истребители) — 6 моделей: F63 Condor, Gu-97, Taipan, XG7 Trident, XG8 Javelin, XG9 Lance (три XG — Ram Tah/Guardian); управление пилотом/NPC/экипажем через телеприсутствие <span class="badge b-ok">[консенсус]</span>. <strong>Nomad</strong> (SLV, 30.06.2026) — ship-launched utility vessel с встроенным Discover Scanner (биосигналы exobiology из кабины, без высадки) <span class="badge b-ok">[консенсус]</span>.</p>
+
+<h3>7.6. Миссии</h3>
+<p><strong>Mission Board</strong> — контракты от представителей фракций в Starport Services: выбор из трёх наград (CR либо репутация/товары/материалы/influence); часть материалов и инженерных unlock'ов — только как награда за миссии <span class="badge b-ok">[консенсус]</span>. Полный список типов миссий не извлечён (GAPS GAP-M3/P-2, <span class="badge b-unv">[не проверено]</span>). <strong>Team Missions</strong> — до 4 игроков или соло <span class="badge b-unv">[не проверено]</span>. <strong>Trade Dividend</strong> — wing-бонус 5% от прибыли за тонну, сдаётся в любом starport <span class="badge b-ok">[консенсус]</span>. <strong>Search and Rescue</strong> — legal salvage (escape pods, black boxes) → SAR Agent; эвакуация жертв <span class="badge b-ok">[консенсус]</span> ядро. <strong>Burning stations</strong> — эвакуация с горящих станций; контент подтверждён в Operations 4.4.0.0 (Firestorm Rescue) <span class="src">(night-01a)</span>. «Saga-миссии» — термин НЕ подтверждён (ED-12(в) закрыт отрицательно).</p>
+
+<h3>7.7. Торговля</h3>
+<p><strong>Ядро</strong>: закупка/продажа commodities по спросу/предложению; спреды, эконом-типы систем, торговые петли (loops), rare goods; связь с BGS и колонизацией <span class="badge b-ok">[консенсус]</span>. Петля драгметаллов в Sol подтверждена данными проекта: серебро +18%, платина +48,7% (раздел 12). <strong>Пассажирские перевозки</strong> — карьера Passenger Liner; Lynx Highliner (апрель 2026) — до 225 пассажиров <span class="badge b-unv">[детали, P-6]</span>. <strong>Лут мегашипов</strong> (Salvager) <span class="badge b-unv">[не проверено]</span>. Колонизация и рынки: «Link-экономика» <span class="badge b-unv">[не проверено]</span>.</p>
+
+<h3>7.8. Добыча (майнинг)</h3>
+<p><strong>Космический майнинг</strong>: астероидные пояса и кольца; модули — Mining Laser, Abrasion Blaster, Pulse Wave Analyser, Seismic Charge Launcher, Sub-surface Displacement Missile, Collector/Prospector Limpets, Refinery <span class="badge b-ok">[консенсус]</span>. <strong>Поверхностный майнинг</strong> (Odyssey): hotspot-ы на планете + Mining Rig + SRV (Rhino) <span class="badge b-ok">[консенсус]</span>. <strong>Type-11 Prospector</strong> — специализированный майнинг-корабль (29.09.2025): 8 hardpoints (3×Small + 1×Medium combat + 4 restricted mining), Vessel Hangar для SRV, стоимость 67 861 850 CR <span class="badge b-ok">[консенсус]</span>. Материалы с астероидов (crystalline shards и пр.) идут в инженерию <span class="badge b-unv">[не проверено]</span>. CR/ч майнинга по данным проекта НЕ посчитан — нет цен добытых commodities в снимке Sol (GAPS ED-11/ED-14).</p>
+
+<h3>7.9. Пиратство, контрабанда, преступность (Law & Disorder, 09.12.2026)</h3>
+<p><strong>Cargo demand</strong> — требование груза у NPC-судна (пиратство); цель решает подчиниться или сопротивляться (исход зависит от сил, notoriety пирата и «honour») <span class="badge b-ok">[консенсус]</span>. <strong>UCB</strong> (Unconfirmed Bounties) — преступление должно быть засвидетельствовано властями; до подтверждения вы легальны; уход с места стирает UCB <span class="badge b-ok">[консенсус]</span>. <strong>Crime Tiers</strong> — эскалация fines → bounties → attack on sight <span class="badge b-ok">[консенсус]</span>. <strong>Notoriety</strong> теперь на корабле, а не на пилоте: notorious-корабль чаще сканируют, но выше шанс успеха пиратства; снятие — Record Cleaner (criminal-порты; заменил Interstellar Factors) <span class="badge b-ok">[консенсус]</span>. <strong>PvP</strong>: любое преступление игрока против игрока МГНОВЕННО создаёт Pilots' Federation Bounty galaxy-wide (исключения: opt-out жертвы, uninhabited-системы, война Powers) — см. game_modes.md <span class="badge b-ok">[консенсус]</span>. <strong>Контрабанда</strong>: покупка нелегала в Criminal Markets, продажа через Black Market-контакты в lawful-системах; risk растёт с прыжками и сканами <span class="badge b-ok">[консенсус]</span>; полный свод правил на 12.2026 — GAPS GAP-M8. <strong>Новые модули L&D</strong>: эксклюзивы Copperhead — Emissions Sink Stabiliser и Manifest Scan Neutraliser; общие — Scanner Scrambler и FSD Destabiliser <span class="badge b-ok">[консенсус]</span>. ATR переименована в Omnipol; «Pilots' Federation ATR» — силовой ответ на Commander'а с PFB.</p>
+
+<h3>7.10. Чёрный рынок</h3>
+<p><strong>Black Market</strong> — услуга некоторых станций: Stolen + Illegal Goods через Contacts; наличие непостоянно (зависит от правительства и BGS); проверка через Galaxy Map → Services; Lockdown отключает рынок <span class="badge b-ok">[консенсус]</span>. С L&D — Criminal Markets (покупка) и открытая продажа в criminal-системах; в 4.5.0.2 повышены цены нелегала на high-sec рынках <span class="badge b-unv">[не проверено]</span>. Оговорка: вики-страница Black Market датирована до L&D — формулировку «легален только при anarchy» проверить в live (night-01a).</p>
+
+<h3>7.11. Сканирование, исследование, exobiology</h3>
+<p><strong>Сканирование</strong>: FSS (поиск сигналов в системе), DSS (детальный скан планет), surface scanning, nav beacons <span class="badge b-ok">[консенсус]</span>. <strong>Exploration data</strong> — продажа через Universal Cartographics; first-discoveries (кредиты + репутация); ранг Explorer; <strong>First Footfall</strong> — первое касание поверхности новой планеты <span class="badge b-ok">[консенсус]</span>; точные бонусы не извлечены. <strong>Codex</strong> — трекер находок и лор. <strong>Exobiology</strong> (Odyssey) — Genetic Sampler собирает образцы видов, продажа в Vista Genomics, ранг Exobiologist; suit — Artemis <span class="badge b-ok">[консенсус]</span>. <strong>Экспедиции</strong> — community-походы на недели-месяцы (история: Distant Worlds, 1153 участника) <span class="badge b-unv">[не проверено]</span> по истории.</p>
+
+<h3>7.12. Инженерия</h3>
+<p>Подробно — раздел 8. Кратко: 38 инженеров (25 ship + 13 on-foot) в секретных Workshops на планетах; нужен Planetary Approach Suite; Grades 1–5; материалы Raw/Manufactured/Encoded; обмен у Material Traders; Technology Broker для спецпредметов (Guardian и пр.) <span class="badge b-ok">[консенсус]</span>.</p>
+
+<h3>7.13. Колонизация, строительство, carriers</h3>
+<p><strong>System Colonisation</strong> — захват (claim) uninhabited-систем (~15 св. лет от обжитых) у Colonisation Contact; Colonisation Beacon (25 млн CR, 24 ч); primary port строится 4 недели <span class="badge b-ok">[консенсус]</span> (параметры — fandom 2026-11-23). <strong>System Architect</strong> — размещение орбитальных/наземных объектов и доставка commodities/materials; еженедельные выплаты <span class="badge b-ok">[консенсус]</span> ядро. <strong>Dodec</strong> — колонизационный starport (11.11.2025). <strong>Деконструкция</strong> — сносы с возвратом construction points. <strong>Fleet Carrier (Drake-Class)</strong> — личный мега-корабль-база: shipyard, outfitting, bar-миссии, рынки; jump 500 св.; покупка за 5 млрд CR; запрещён прыжок в permit-системы <span class="badge b-ok">[консенсус]</span> (вики Drake-Class 2020 — старые метрики помечены wiki-lag). <strong>Squadron Carrier (Javelin-Class)</strong> — carrier сквада из Squadron Bank; цена (25 млрд, fandom) НЕ подтверждена офицером (GAPS GAP-M5). <strong>Megaships</strong> — нелетающие корабли-локации миссий/Operations <span class="badge b-unv">[не проверено]</span>.</p>
+
+<h3>7.14. BGS (Background Simulation)</h3>
+<p>Серверная симуляция политико-экономических состояний систем: реагирует на действия всех игроков во всех режимах. Трёхуровневая политика: Superpowers (Federation/Empire/Alliance) → Powers → Minor factions. Состояния систем: War/Civil War, Boom, Outbreak, Expansion, Retreat, Civil Unrest, Lockdown, Election и др.; влияние игроков — через торговлю/добычу/bounty/миссии/exploration/колонизацию <span class="badge b-ok">[консенсус]</span> ядро; веса состояний — GAPS GAP-M6. С L&D: Anarchy Government → Criminal Government <span class="badge b-ok">[консенсус]</span> (офиц. заметки 4.5.0.0).</p>
+
+<h3>7.15. Powerplay 2.0</h3>
+<p>Grand-strategy слой: pledge к одной из 12 Power трёх супердержав; накопление merits; недельный тик (четверг); версии: Preparation → Expansion → Control; активности — bounty/power kills, транспорт commodities, sell mined/rare, transfer power data и др.; версии 2.0 — Ascendancy 22.10.2024; cooldown смены power — 3 дня/1 неделя (офиц. 4.5.0.1) <span class="badge b-ok">[консенсус]</span> ядро; детали — P-4, <span class="badge b-unv">[не проверено]</span> по частям.</p>
+
+<h3>7.16. Operations (30.06.2026)</h3>
+<p>Инстанс-сценарии для сквада 1–4 (можно соло): матчмейкинг, мгновенный реджлой, изолированные инстансы; транспорт — Operation Runner. 6 типов (Terminal Prosecution, Tactical Takedown, Firestorm Rescue, Rapid Response, Reclamation Point, Biohazard Takedown) + Found Adrift (20.10.2026). Сложность Easy/Hard. Режимы Mercenary / Powerplay. Награды — Credits, Materials, Merc Coins (в PP-режиме — Merits), масштаб от сложности <span class="badge b-ok">[консенсус]</span>; точные суммы наград не извлечены.</p>
+
+<h3>7.17. Мультичлен, сквады, социальное</h3>
+<p><strong>Multicrew</strong> — drop-in телепрезенс: роли Gunner, Fighter Con <span class="badge b-ok">[консенсус]</span>. <strong>Wings</strong> — группы до ~4 для совместного боя/миссий; Trade Dividend. <strong>Squadrons</strong> — гильдии: иерархия, совместные цели, Squadron Bank, перки лидера, Squadron Carrier; rework — Vanguards 19.08.2025 <span class="badge b-ok">[консенсус]</span> existence. <strong>GalNet</strong> — внутриигровые новости. <strong>Сервисы</strong>: Concourse, Pioneer Supplies, Apex Interstellar Transport, Record Cleaner, Technology Broker, Material Trader, Universal Cartographics, Vista Genomics, Omnipol, SAR Agent <span class="badge b-unv">[не проверено]</span> по полному списку.</p>
+
+<h3>7.18. Корабли, модули, косметика</h3>
+<p>49 кораблей в БД проекта (ed.db, ships) — от Sidewinder (32 000 CR) до Anaconda Mk II (384 958 850 CR) и Panther Clipper Mk II (301 348 586 CR). Новые корабли 2025–2026: Type-11 Prospector, Caspian Explorer, Kestrel Mk II, Lynx Highliner, Nomad, Rhino SRV, Anaconda Mk II, Copperhead, Cobra Mk V, Python Mk II, Mandalay, Panther Clipper Mk II — даты в таймлайне game_mechanics.md §1. Цена Python Mk II: принята цифра EDCommons/БД 67 527 359 CR (in-game verified 2026-12-21; вики-значение сомнительно — ED-12(а), <span class="badge b-unv">[спорно]</span> сохранён частично). Модули Mk II: подтверждены Ablative Armour, Mining Volley Repeater, Cargo Racks, Biological Scanner (night-01b). Косметика — ship kits, paint jobs, decals (ARX/кредиты).</p>
+
+<h3>7.19. Ранги, разрешения, репутация</h3>
+<p><strong>6 категорий рангов Pilots Federation</strong>: Combat, Trade, Exploration, Mercenary, Exobiology, CQC; шкала Harmless → Elite V; Triple Elite = Elite в Combat+Trade+Exploration <span class="badge b-ok">[консенсус]</span> (вики Ranks, ред. 2026-09-21). «Soldier» НЕ существует. <strong>Ранги сверхдержав</strong> (Federal/Imperial Navy — по 14 рангов) — за миссии; открывают permit-зоны и уникальные корабли. <strong>Permits</strong> — вход в permit-locked системы/планеты; Fleet Carriers запрещены. <strong>Репутация с фракциями</strong> — от миссий/bounty-ваучеров; нужна для инвайтов инженеров <span class="badge b-ok">[консенсус]</span>; пороги рангов — GAPS GAP-M10.</p>
+
+<h3>7.20. Thargoid и Guardian-наследие</h3>
+<p>Вторая Thargoid-война завершена (титан Cocijo уничтожен, внутриигровая дата 3310); Maelstroms/титаны убраны <span class="badge b-unv">[не проверено]</span>. <strong>Guardian</strong> — древняя цивилизация: технологии (FSD Booster через Technology Brokers; оружие Plasma Charger/Shard Cannon/Hybrid PD; SLF XG7/XG8/XG9), инженер Ram Tah, обелиски = codex <span class="badge b-unv">[частично не проверено]</span>. <strong>AX-контент после войны остаётся</strong>: NHSS/hyperdictions, AX Conflict Zones в California Nebula, статичные точки, Titan wrecks <span class="badge b-ok">[консенсус]</span> (night-02b).</p>
+
+<h3>7.21. Сообщество и события</h3>
+<p><strong>Community Goals</strong> — глобальные кооперативные цели (доставка/бой/сбор) с наградами и нарративом <span class="badge b-ok">[консенсус]</span>; активные — elitedangerous.com/community/goals. <strong>Экспедиции</strong>, Trailblazers (megaship fleet выведена 11.11.2025), Dev Logs/GalNet как канал анонсов <span class="badge b-unv">[по частям]</span>.</p>
+
+<h3>7.22. Режимы игры: Solo / Private Group / Open</h3>
+<p>Три основных режима <span class="badge b-ok">[консенсус]</span> <span class="src">(knowledge/game_modes.md)</span>:</p>
+<div class="tablewrap"><table>
+<tr><th></th><th>Solo</th><th>Private Group</th><th>Open Play</th></tr>
+<tr><td>Другие игроки</td><td>никогда (но мир считает всех остальных)</td><td>только приглашённые</td><td>все</td></tr>
+<tr><td>BGS, миссии, торговля</td><td colspan="3">идентичны во всех режимах; BGS общий</td></tr>
+<tr><td>PvP / PFB</td><td>невозможен</td><td>только между участниками</td><td>любой игрок; с L&D — мгновенный galaxy-wide PFB</td></tr>
+<tr><td>Wing/multicrew</td><td>недоступны</td><td>доступны</td><td>доступны</td></tr>
+<tr><td>Заработок</td><td colspan="3">PvE-доход (торговля/добыча/миссии) одинаков во всех режимах</td></tr>
+</table></div>
+<p>Вывод из фактов <span class="src">(knowledge/game_modes.md)</span>: Solo — максимальная безопасность (нет rebuy-катастроф от игроков); Open — максимум риска и PvP-контента. Цитата вики Pilots Guide (ред. 2026-11-28): «The majority of players are in Solo or Private Groups». <strong>Для новичка <span class="badge b-rec">[рекомендация]</span>: Solo или Private Group</strong> — весь PvE-доход сохраняется, PvP-риск исключён.</p>
+<p><strong>Платформа</strong>: активно обновляется только PC (4.5.x); Odyssey — PC-эксклюзив; консоли — «Legacy Horizons 3.8» (разработка остановлена в 2022) <span class="badge b-unv">[Game Pass — спорно/вторичные источники]</span> <span class="src">(game_mechanics.md §2.22, ED-19/G-N5)</span>.</p>
+</section>

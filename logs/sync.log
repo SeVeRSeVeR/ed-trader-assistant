@@ -291,3 +291,33 @@
 2026-12-26T21:18:42Z [INFO] [ed_db] econ_markets: 10 строк
 2026-12-26T21:18:42Z [INFO] [ed_db] econ_commodities: 936 строк
 2026-12-26T21:18:42Z [INFO] [ed_db] ok: knowledge/ed.db пересобран, sha256=d4f032ae56770efd3a06b526468a442271391324b253e7e36545ed7c31ec1cbb
+2026-12-26T21:59:55Z [INFO] [ed_commons_ships] start: download https://raw.githubusercontent.com/uruskan/EDCommons/main/facts/ships.json
+2026-12-26T21:59:56Z [INFO] [ed_commons_ships] ok: 49 кораблей -> data\ed_commons\ships.json
+2026-12-26T22:00:01Z [INFO] [spansh_economy] start: 1 систем, снимок 2026-12-26
+2026-12-26T22:00:05Z [INFO] [spansh_economy] Sol: станции=10 commodities=934 данные от 2026-12-26T21:41:46Z -> data\economy\snapshots\2026-12-26\sol_10477373803.json
+2026-12-26T22:00:05Z [INFO] [spansh_economy] ok: 1/1 систем, данные от 2026-12-26T21:41:46Z
+2026-12-26T22:00:05Z [INFO] [ed_db] start (skip_fetch=True)
+2026-12-26T22:00:05Z [WARN] [ed_db] модули: 61 дублей symbol (разные class/rating при одном symbol; естественный ключ — category+grp+id)
+2026-12-26T22:00:05Z [INFO] [ed_db] ships: 49 строк
+2026-12-26T22:00:05Z [INFO] [ed_db] modules: 1019 строк
+2026-12-26T22:00:05Z [INFO] [ed_db] ship_slots: 1388 строк
+2026-12-26T22:00:05Z [INFO] [ed_db] fdev_outfitting: 1260 строк
+2026-12-26T22:00:05Z [INFO] [ed_db] fdev_shipyard: 50 строк
+2026-12-26T22:00:05Z [INFO] [ed_db] fdev_commodity: 270 строк
+2026-12-26T22:00:05Z [INFO] [ed_db] fdev_economy: 17 строк
+2026-12-26T22:00:05Z [INFO] [ed_db] econ_systems: 1 строк
+2026-12-26T22:00:05Z [INFO] [ed_db] econ_factions: 6 строк
+2026-12-26T22:00:05Z [INFO] [ed_db] econ_markets: 10 строк
+2026-12-26T22:00:05Z [INFO] [ed_db] econ_commodities: 934 строк
+2026-12-26T22:00:05Z [INFO] [ed_db] ok: knowledge/ed.db пересобран, sha256=671fef9eb7bd2fa08306a9809dbd474cb176c7c123b0e876cc68dfebd0883954
+2026-12-26T22:00:17Z [INFO] [system_coords] start: 1 систем -> data\economy\system_coords.json
+2026-12-26T22:00:18Z [WARN] [system_coords] Sol: ответ EDSM без id64: {'name': 'Sol'} — backoff 2 с
+2026-12-26T22:00:20Z [WARN] [system_coords] Sol: ответ EDSM без id64: {'name': 'Sol'} — backoff 4 с
+2026-12-26T22:00:24Z [ERROR] [system_coords] Sol: error ответ EDSM без id64: {'name': 'Sol'}
+2026-12-26T22:00:24Z [ERROR] [system_coords] error: не загружена ни одна система
+2026-12-26T22:01:18Z [INFO] [system_coords] start: 1 систем -> data\economy\system_coords.json
+2026-12-26T22:01:19Z [INFO] [system_coords] Sol: id64=10477373803 coords=(0.0, 0.0, 0.0)
+2026-12-26T22:01:19Z [INFO] [system_coords] ok: 1/1 систем -> data\economy\system_coords.json
+2026-12-26T22:01:33Z [INFO] [system_coords] start: 1 систем -> data\economy\system_coords.json
+2026-12-26T22:01:33Z [INFO] [system_coords] Sol: id64=10477373803 coords=(0.0, 0.0, 0.0)
+2026-12-26T22:01:33Z [INFO] [system_coords] ok: 1/1 систем -> data\economy\system_coords.json
