@@ -67,6 +67,7 @@ data/economy/region_<anchor>_<radius>.json.
             "stats": {"systems_total", "systems_ok", "systems_empty",
                       "systems_fetched", "systems_fresh_skipped",
                       "systems_spansh", "systems_edsm_fallback",
+                      "carriers_skipped",
                       "errors": [...], "requests", "elapsed_s"}},
    "anchor": {"name", "coords": {"x","y","z"}, "distance_ly": 0.0},
    "systems": [{"name", "id64": int|None (из EDSM /stations; None — нет),
@@ -408,7 +409,15 @@ def _dist_ls(raw):
     return float(v)
 
 
-def map_spansh_dump(payload):
+def _is_carrier(st):
+    """Carrier-станция (Drake-Class Carrier и пр.) — ИСКЛЮЧАЕТСЯ из кэша
+    (решение ГА 2026-12-27): перемещаемые, данные устаревают/аномальны
+    (live-прогон r=30: 125x спреды и возраст 10 000+ ч у carrier-рынков);
+    канон ed.db (Sol) содержит только стационарные станции."""
+    return "carrier" in str((st or {}).get("type") or "").lower()
+
+
+def map_spansh_dump(payload, carrier_skipped=None):
     """Список станций СХЕМЫ кэша из дампа Spansh /api/dump/{id64}.
 
     Формат дампа (снимок data/economy/snapshots/2026-12-27/sol_10477373803.json,
@@ -438,6 +447,10 @@ def map_spansh_dump(payload):
     for st in stations:
         if not isinstance(st, dict) or not st.get("name"):
             continue
+        if _is_carrier(st):
+            if carrier_skipped is not None:
+                carrier_skipped.append(st.get("name"))
+            continue  # carrier-станция исключается (решение ГА 2026-12-27)
         market = st.get("market")
         if not isinstance(market, dict):
             continue
@@ -590,6 +603,7 @@ def fetch_region(anchor, radius_ly, *, http=None, sleep=time.sleep,
     fresh_skipped = 0
     fetched_n = 0
     spansh_n = edsm_fb_n = 0
+    carrier_n = 0                          # исключённых carrier-станций (решение ГА 2026-12-27)
     now_str = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     for i, sysrec in enumerate(systems, 1):
         if monotonic() - t0 > timeout_s:
@@ -633,7 +647,9 @@ def fetch_region(anchor, radius_ly, *, http=None, sleep=time.sleep,
                         dump = _get_with_backoff(
                             counted, dump_url, "spansh-dump/%s" % name,
                             pacer, log)
-                        station_out = map_spansh_dump(dump)
+                        carriers_sys = []
+                        station_out = map_spansh_dump(dump, carriers_sys)
+                        carrier_n += len(carriers_sys)
                         dump_ok = True
                     except RegionFetchError as e:
                         log("%s: Spansh dump: %s — fallback EDSM per-station"
@@ -654,6 +670,9 @@ def fetch_region(anchor, radius_ly, *, http=None, sleep=time.sleep,
                     has_market_field = any("marketId" in st for st in stations)
                     station_out = []
                     for st in stations:
+                        if _is_carrier(st):
+                            carrier_n += 1
+                            continue  # carrier-станция исключается (решение ГА)
                         if has_market_field and not st.get("marketId"):
                             continue  # станция без рынка (поле присутствует и пусто)
                         sname = st["name"]
@@ -719,7 +738,8 @@ def fetch_region(anchor, radius_ly, *, http=None, sleep=time.sleep,
                               systems_fresh_skipped=fresh_skipped,
                               systems_fetched=fetched_n, errors=errors,
                               systems_spansh=spansh_n,
-                              systems_edsm_fallback=edsm_fb_n)}
+                              systems_edsm_fallback=edsm_fb_n,
+                              carriers_skipped=carrier_n)}
 
     status = "timeout" if timed_out else ("partial" if errors else "ok")
     cache = {
@@ -743,6 +763,7 @@ def fetch_region(anchor, radius_ly, *, http=None, sleep=time.sleep,
                       "systems_fresh_skipped": fresh_skipped,
                       "systems_spansh": spansh_n,
                       "systems_edsm_fallback": edsm_fb_n,
+                      "carriers_skipped": carrier_n,
                       "errors": errors,
                       "requests": stats["requests"],
                       "elapsed_s": round(monotonic() - t0, 1)},
@@ -757,12 +778,13 @@ def fetch_region(anchor, radius_ly, *, http=None, sleep=time.sleep,
     mark(status, anchor=anchor, radius_ly=radius_ly, systems_ok=ok_n,
          systems_empty=empty_n, systems_fetched=fetched_n,
          systems_fresh_skipped=fresh_skipped, systems_spansh=spansh_n,
-         systems_edsm_fallback=edsm_fb_n, errors=errors,
+         systems_edsm_fallback=edsm_fb_n, carriers_skipped=carrier_n,
+         errors=errors,
          path=str(path), ttl_h=cache["meta"]["ttl_h"])
     log("%s: %d/%d систем ok (empty=%d, errors=%d, skipped=%d, spansh=%d,"
-        " edsm=%d) -> %s"
+        " edsm=%d, carriers_skipped=%d) -> %s"
         % (status, ok_n, len(systems), empty_n, len(errors), fresh_skipped,
-           spansh_n, edsm_fb_n, path))
+           spansh_n, edsm_fb_n, carrier_n, path))
     return {"status": status, "cache": cache, "path": path,
             "stats": cache["meta"]["stats"]}
 

@@ -614,6 +614,60 @@ def main() -> int:
     except fr.RegionFetchError:
         ok(True, "map_spansh_dump: не-dict -> RegionFetchError")
 
+    # ===== исключение carrier-станций (решение ГА 2026-12-27) =====
+    # основание: live-прогон r=30 — carrier-рынки (Drake-Class Carrier) дали
+    # 125x спреды и возраст 10 000+ ч; канон ed.db (Sol) — только стационары
+    ok(fr._is_carrier({"type": "Drake-Class Carrier"}) is True,
+       "_is_carrier: Drake-Class Carrier -> True")
+    ok(fr._is_carrier({"type": "Orbis Starport"}) is False
+       and fr._is_carrier({}) is False and fr._is_carrier(None) is False,
+       "_is_carrier: стационарные/None -> False")
+    _c_skipped = []
+    _mapped_c = fr.map_spansh_dump(
+        {"system": {"date": "2026-12-27T00:00:00Z", "stations": [
+            _spansh_station("Normal", [_spansh_com("Gold", 1, 2)], sid=1),
+            _spansh_station("B4Z-LQY", [_spansh_com("Gold", 1, 999)],
+                            stype="Drake-Class Carrier", sid=2),
+        ]}}, _c_skipped)
+    ok(len(_mapped_c) == 1 and _mapped_c[0]["name"] == "Normal",
+       "map_spansh_dump: carrier исключён (%d)" % len(_mapped_c))
+    ok(_c_skipped == ["B4Z-LQY"],
+       "map_spansh_dump: счётчик исключённых carriers (%s)" % _c_skipped)
+    # e2e: carriers в SPANSH-дампе и в EDSM fallback исключаются; stats верен
+    http_car = MockHttp(
+        sphere=[_sphere_entry("Alpha", 0, 0, 0, 0.0),
+                _sphere_entry("Beta", 15, 0, 0, 15.0)],
+        stations={"Alpha": [{"id": 101, "name": "Alpha Station 1",
+                             "marketId": 555}],
+                  "Beta": [{"id": 202, "name": "Beta Station 1",
+                            "marketId": 556},
+                           {"id": 900, "name": "B4Z-LQY", "marketId": 901,
+                            "type": "Drake-Class Carrier"}]},
+        markets={("Beta", "Beta Station 1"):
+                     _market_payload(_com("Gold", 100, 160))},
+        id64_map={"Alpha": 111},   # Beta: id64 нет -> fallback EDSM per-station
+        spansh={111: _spansh_dump("Alpha", 111, [
+            _spansh_station("Alpha Station 1",
+                            [_spansh_com("Gold", 100, 160)], sid=101),
+            _spansh_station("CAR-1", [_spansh_com("Gold", 1, 2)],
+                            stype="Drake-Class Carrier", sid=901)])}
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        result_c, _, _, _ = _run(tmp, http=http_car)
+        stc = result_c["cache"]["meta"]["stats"]
+        alpha_c = next(s for s in result_c["cache"]["systems"]
+                       if s["name"] == "Alpha")
+        beta_c = next(s for s in result_c["cache"]["systems"]
+                      if s["name"] == "Beta")
+        ok([s["name"] for s in alpha_c["stations"]] == ["Alpha Station 1"],
+           "e2e: carrier в spansh-дампе исключён")
+        ok([s["name"] for s in beta_c["stations"]] == ["Beta Station 1"],
+           "e2e: carrier в EDSM fallback исключён")
+        ok(stc["carriers_skipped"] == 2,
+           "e2e: stats carriers_skipped=2 (%s)" % stc["carriers_skipped"])
+        ok(http_car.count("B4Z-LQY") == 0 and http_car.count("CAR-1") == 0,
+           "e2e: market-запросы для carrier-станций НЕ делались")
+
     # ===== (а)+(г) успешный Spansh-дамп + смешанный радиус =====
     dump_alpha = _spansh_dump(
         "Alpha", 111,

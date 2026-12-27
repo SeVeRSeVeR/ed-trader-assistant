@@ -643,8 +643,10 @@ def build_chains(region: dict, cfg: ChainConfig, now: datetime) -> list[ChainOff
     """Ядро: цепочки лег из регионального кэша (решения — в docstring модуля).
     n_legs = ОБЩЕЕ число лег, включая лега возврата при closed=True.
     now=None -> datetime.now(timezone.utc). Входной кэш НЕ мутируется.
-    [замер не выполнен] производительность на реальном кэше r=60–100 ly
-    (~700–2000 систем) — замер на первом region-sync."""
+    [замер 2026-12-27, реальный кэш r=30: 286 систем / 590 станций
+    (после исключения carrier): build_chains петля N=2 — 1.1–2.2 с,
+    v2-поиск — 0.75 с; r=60–100 ly (~700–2000 систем) — не замерялся]
+    """
     if now is None:
         now = datetime.now(timezone.utc)
     _validate(cfg)
