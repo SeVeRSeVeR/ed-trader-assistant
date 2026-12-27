@@ -17,8 +17,11 @@ DataLayer.get_equipment_catalog() (таблицы modules и ships в knowledge/
   берётся из extra_json.cargo БД (2, 4, 8, 16, 32, 64... т — по факту БД);
 - utility-модули в таблице modules имеют class == 0 и отдельные grp ('sb','kw','pwa' и др.).
 
-Шаблоны — БАЗОВЫЕ РЕКОМЕНДАЦИИ, а не «единственная мета» и не учёт инженерии,
-энергопотребления в бою и restricted-слотов отдельных кораблей (Type-11).
+Шаблоны — БАЗОВЫЕ РЕКОМЕНДАЦИИ, а не «единственная мета» и не учёт инженерии
+и энергопотребления в бою. Restricted-слоты кораблей (military, ship-specific
+mining-хардпоинты Type-11, limpets/fighter- отсеки) учитываются через
+slot_meta корабля в каталоге (FIX-1/FIX-2 вердикта аудита 2026-12-28): в
+restricted-слот ставится только группа модуля из eligible-набора слота.
 """
 from __future__ import annotations
 
@@ -56,7 +59,7 @@ PRESETS: dict = {
              "why": "Базовая защита при маневрировании между астероидами; рейтинг/класс можно поднять в игре."},
             {"key": "ml1", "label": "Шахтёрский лазер №1 (Mining Laser, Fixed)", "kind": "hardpoint",
              "grp": "ml", "min_mod_cls": 1, "max_mod_cls": 2, "pref_mod_cls": 2,
-             "pref_slot_size": 2, "rating_pref": "D", "default_on": True,
+             "pref_slot_size": 2, "rating_pref": "D", "pref_mount": "F", "default_on": True,
              "why": "Основной инструмент лазерной добычи (предпочтён Fixed перед турелью — дешевле и меньше тепла)."},
             {"key": "ml2", "label": "Шахтёрский лазер №2 (ускорение отбивки)", "kind": "hardpoint",
              "grp": "ml", "min_mod_cls": 1, "max_mod_cls": 2, "pref_mod_cls": 2,
@@ -127,10 +130,14 @@ PRESETS: dict = {
     "combat_pve": {
         "title": "Бой PvE (охота за головами / отбитие пиратов — не AX)",
         "fill_cargo_default": False,
+        "fill_hardpoints": True,
         "basis": ("Базовый PvE-шаблон по каталогу модулей ed.db: связка оружия Multi-Cannon + "
                   "Beam Laser (разные типы урона щитам/корпусу), щит и пакет усиления корпуса "
                   "в опциональных слотах, Kill Warrant Scanner (сбор взяток за головы) и "
-                  "усилитель щита в слотах Utility. Это учебно-базовый шаблон, а не мета-сборка: "
+                  "усилитель щита в слотах Utility; свободные хардпоинты добиваются оружием "
+                  "тех же групп со смешением ролей (кинетика+термика). Опции выживания "
+                  "(Chaff, Heat Sink, Shield Cell Bank) по умолчанию ВЫКЛЮЧЕНЫ — включите "
+                  "галочками при необходимости. Это учебно-базовый шаблон, а не мета-сборка: "
                   "без учёта инженерии, энергораспределения в бою и дистрибьютора класса A."),
         "items": [
             {"key": "sg1", "label": "Генератор щита (основная защита)", "kind": "internal",
@@ -143,7 +150,7 @@ PRESETS: dict = {
              "why": "Добавляет живучести корпусу, когда щит падает."},
             {"key": "mc1", "label": "Multi-Cannon №1 (урон по корпусу, Fixed)", "kind": "hardpoint",
              "grp": "mc", "min_mod_cls": 1, "max_mod_cls": 2, "pref_mod_cls": 2,
-             "pref_slot_size": None, "rating_pref": "C", "default_on": True,
+             "pref_slot_size": None, "rating_pref": "C", "pref_mount": "F", "default_on": True,
              "why": "Кинетический урон эффективнее добивает корпус."},
             {"key": "mc2", "label": "Multi-Cannon №2", "kind": "hardpoint",
              "grp": "mc", "min_mod_cls": 1, "max_mod_cls": 2, "pref_mod_cls": 1,
@@ -151,7 +158,7 @@ PRESETS: dict = {
              "why": "Второй кинетический ствол (если не хватает слотов — снимите галочку)."},
             {"key": "bl1", "label": "Beam Laser (сбивание щитов цели, Fixed)", "kind": "hardpoint",
              "grp": "bl", "min_mod_cls": 1, "max_mod_cls": 2, "pref_mod_cls": 1,
-             "pref_slot_size": None, "rating_pref": "C", "default_on": True,
+             "pref_slot_size": None, "rating_pref": "C", "pref_mount": "F", "default_on": True,
              "why": "Лучевой лазер снимает щиты цели перед кинетическим добиванием."},
             {"key": "kw1", "label": "Сканер взяток (Kill Warrant Scanner, Utility)", "kind": "utility",
              "grp": "kw", "min_mod_cls": 0, "max_mod_cls": 0, "pref_mod_cls": 0,
@@ -161,6 +168,24 @@ PRESETS: dict = {
              "grp": "sb", "min_mod_cls": 0, "max_mod_cls": 0, "pref_mod_cls": 0,
              "pref_slot_size": None, "rating_pref": "E", "default_on": True,
              "why": "Усиливает максимальный щит; занимает слот Utility."},
+            {"key": "ch1", "label": "Глушилка (Chaff Launcher — опция)", "kind": "utility",
+             "grp": "ch", "min_mod_cls": 0, "max_mod_cls": 0, "pref_mod_cls": 0,
+             "pref_slot_size": None, "rating_pref": "I", "default_on": False,
+             "why": ("Опция выживания (GAP-6 вердикта): глушилка срывает наводки ракет; занимает "
+                     "слот Utility (конкурирует с KWS/усилителем щита). В ed.db категория строки — "
+                     "артефакт coriolis, поэтому kind задан явно: utility (правило D22).")},
+            {"key": "hs1", "label": "Гранатница (Heat Sink Launcher — опция)", "kind": "utility",
+             "grp": "hs", "min_mod_cls": 0, "max_mod_cls": 0, "pref_mod_cls": 0,
+             "pref_slot_size": None, "rating_pref": "I", "default_on": False,
+             "why": ("Опция выживания (GAP-6 вердикта): активный сброс тепла при перегреве оружия; "
+                     "занимает слот Utility, боезапас ограничен (поля extra_json в ed.db). "
+                     "kind задан явно: utility (правило D22).")},
+            {"key": "scb1", "label": "Блок щитовых ячеек (Shield Cell Bank — опция)", "kind": "internal",
+             "grp": "scb", "min_mod_cls": 1, "max_mod_cls": 2, "pref_mod_cls": 1,
+             "pref_slot_size": 1, "rating_pref": "E", "default_on": False,
+             "why": ("Опция выживания (GAP-6 вердикта): активные циклы восстановления щита "
+                     "(extra_json.shieldreinforcement/ammo в ed.db); требует свободного внутреннего "
+                     "слота и пополнения ячеек.")},
         ],
     },
     "exploration": {
@@ -195,7 +220,12 @@ PRESETS: dict = {
     },
 }
 
-_RATING_ORDER = {"A": 1, "B": 2, "C": 3, "D": 4, "E": 5, "F": 6, "G": 7, "I": 0}
+# Шкала рейтингов (FIX-11/D15 вердикта): игровая лестница I/A–E, буквы монтажа
+# coriolis F/G, «H» — Guardian-рейтинг (напр. Guardian FSD Booster, реально есть
+# в ed.db), «Z» — явный last-resort плейсхолдеров; неизвестный рейтинг получает
+# тот же резервный ранг 9 (last-resort).
+_RATING_ORDER = {"I": 0, "A": 1, "B": 2, "C": 3, "D": 4, "E": 5,
+                 "F": 6, "G": 7, "H": 8, "Z": 9}
 
 
 def preset_choices_meta() -> list[tuple[str, str]]:
@@ -248,11 +278,16 @@ def _pick_module(cands: list, spec: dict, slot_size: int):
         target_cls = max(avail_cls)
     rows = [m for m in cands if int(m["cls"]) == target_cls]
     rating_pref = spec.get("rating_pref")
+    pref_mount = str(spec.get("pref_mount") or "")
 
     def _rank(m):
         r = str(m.get("rating") or "")
+        # FIX-17 (D23): если позиция обещает конкретный монтаж (pref_mount, напр.
+        # «Fixed» в label) — несовпадение mount штрафуется ДО цены (иначе Gimbal
+        # мог побеждать по случайному порядку/цене); T-турель по-прежнему в конце.
         rd = (0 if rating_pref and r == rating_pref else 1,
               abs(_RATING_ORDER.get(r, 9) - _RATING_ORDER.get(rating_pref or r, 9)) if rating_pref else 0,
+              0 if (not pref_mount or str(m.get("mount") or "") == pref_mount) else 1,
               0 if m.get("mount") != "T" else 1, int(m.get("cost") or 0))
         return rd
     rows.sort(key=_rank)
@@ -260,8 +295,13 @@ def _pick_module(cands: list, spec: dict, slot_size: int):
 
 
 # Порядок подтверждён реальным событием Loadout Hauler игрока (2026-12-27):
-# core_slots_json = [pp, thrusters, fsd, ls, pd, sensors, fueltank]
-# (у Hauler [2,2,2,1,1,1,2] совпало с размерами Item из Loadout 1 в 1).
+# ships.core_slots_json содержит 7 значений [pp, thrusters, fsd, ls, pd, sensors,
+# fueltank] (у Hauler [2,2,2,1,1,1,2] совпало с размерами Item из Loadout 1 в 1).
+# CORE_SLOT_ORDER намеренно содержит только 6 групп, участвующих в расчёте
+# мощности/массы: топливный бак (7-я запись) НЕ включён — в ed.db у Fuel Tank
+# power=None (0 MW), а масса в источнике отсутствует (coriolis internal_fuel_tank:
+# поля mass нет; сверка F2-r1 §2.8 вердикта), поэтому его исключение численно
+# безвредно для энергобаланса и mass_core (FIX-16/D21).
 CORE_SLOT_ORDER = (
     ("pp", "Power Plant"),
     ("t", "Thrusters"),
@@ -449,13 +489,36 @@ def build_fit(preset_key: str, ship: dict, catalog_modules: list,
         else:
             comp_note = "Loadout игрока в хвосте журнала не найден — показана стоимость полного комплекта."
 
-    opt_sizes = sorted([int(s) for s in ship.get("optional_slots") or []], reverse=True)
-    hp_sizes = sorted([int(s) for s in ship.get("hardpoints") or []], reverse=True)
+    opt_sizes = [int(s) for s in ship.get("optional_slots") or []]
+    hp_sizes = [int(s) for s in ship.get("hardpoints") or []]
     util_n = int(ship.get("utilities") or 0)
-    internal_slots = [{"kind": "internal", "size": sz, "label": "Opt %d (разм. %d)" % (i + 1, sz), "used": False}
-                      for i, sz in enumerate(opt_sizes)]
-    hp_slots = [{"kind": "hardpoint", "size": sz, "label": "HP %d (разм. %d)" % (i + 1, sz), "used": False}
-                for i, sz in enumerate(hp_sizes)]
+    # FIX-1/FIX-2 (D1/D2): метаданные restricted-слотов из каталога корабля
+    # (slot_meta: internal без PAS и hardpoints без класса 0, в порядке coriolis;
+    # размерности сверены 1:1 с ships.*_slots_json в data_layer). Если meta нет
+    # или не совпала — слоты без ограничений (старое поведение).
+    slot_meta = ship.get("slot_meta") if isinstance(ship.get("slot_meta"), dict) else {}
+    meta_int = slot_meta.get("internal") or []
+    meta_hp = slot_meta.get("hardpoints") or []
+    if len(meta_int) != len(opt_sizes):
+        meta_int = []
+    if len(meta_hp) != len(hp_sizes):
+        meta_hp = []
+
+    def _mk_slots(sizes, meta, kind, prefix):
+        order = sorted(range(len(sizes)), key=lambda i: -int(sizes[i]))
+        out = []
+        for i in order:
+            m = meta[i] if i < len(meta) else None
+            el = (m or {}).get("eligible")
+            out.append({"kind": kind, "size": int(sizes[i]),
+                        "label": "%s %d (разм. %d)" % (prefix, len(out) + 1, int(sizes[i])),
+                        "used": False,
+                        "eligible": set(el) if el else None,
+                        "slot_name": str((m or {}).get("name") or "")})
+        return out
+
+    internal_slots = _mk_slots(opt_sizes, meta_int, "internal", "Opt")
+    hp_slots = _mk_slots(hp_sizes, meta_hp, "hardpoint", "HP")
     utility_slots = [{"kind": "utility", "size": 0, "label": "Utility %d" % (i + 1), "used": False}
                      for i in range(util_n)]
 
@@ -472,18 +535,31 @@ def build_fit(preset_key: str, ship: dict, catalog_modules: list,
             return True
         return False
 
+    def _slot_ok(slot, grp):
+        """FIX-1/FIX-2: restricted-слот принимает только группы из eligible-набора."""
+        el = slot.get("eligible")
+        return (not el) or (grp in el)
+
     def _place_spec(sp, is_filler=False, custom_slot=None):
         kind = sp["kind"]
         pool = utility_slots if kind == "utility" else (hp_slots if kind == "hardpoint" else internal_slots)
         free = [s for s in pool if not s["used"]]
+        free_elig = [s for s in free if _slot_ok(s, sp["grp"])]
         min_sz = 0 if kind == "utility" else int(sp.get("min_mod_cls") or 1)
         cands_grp = [m for m in catalog_modules if m.get("grp") == sp["grp"] and m.get("name")]
         main_nm = main_names.get(sp["grp"])
         cands_main = [m for m in cands_grp if m["name"] == main_nm] or cands_grp
+        restricted_note = ""
         if custom_slot is not None:
-            chosen_slot = custom_slot
+            chosen_slot = custom_slot if _slot_ok(custom_slot, sp["grp"]) else None
+            if chosen_slot is None:
+                restricted_note = ("Слот %s ограничен для группы %s (eligible-набор из данных корабля)"
+                                   % (custom_slot.get("label"), sp["grp"]))
         else:
-            chosen_slot = _pick_slot(free, sp.get("pref_slot_size"), min_sz)
+            chosen_slot = _pick_slot(free_elig, sp.get("pref_slot_size"), min_sz)
+            if chosen_slot is None and free and not free_elig:
+                restricted_note = ("Все свободные слоты размера >= %s ограничены для группы %s "
+                                   "(restricted-слоты корабля)" % (min_sz, sp["grp"]))
         chosen_mod = _pick_module(cands_main, {**sp, "filler": is_filler or sp.get("filler", False)},
                                   chosen_slot["size"]) if chosen_slot is not None else None
         # В случае если модели main-имени нет нужного класса — берём из полного пула grp
@@ -498,6 +574,7 @@ def build_fit(preset_key: str, ship: dict, catalog_modules: list,
             positions.append({
                 "key": sp["key"], "label": label, "kind": kind, "grp": sp["grp"],
                 "fitted": True, "reason": "", "slot_label": chosen_slot["label"],
+                "slot_name": chosen_slot.get("slot_name") or "",
                 "slot_size": chosen_slot["size"], "module": chosen_mod,
                 "symbol": sym, "cls": chosen_mod["cls"], "rating": chosen_mod["rating"],
                 "cost": int(chosen_mod.get("cost") or 0), "mass": float(chosen_mod.get("mass") or 0.0),
@@ -517,11 +594,12 @@ def build_fit(preset_key: str, ship: dict, catalog_modules: list,
                 if alt_rows:
                     est_cost = int(alt_rows[0].get("cost") or 0)
                     est_mass = float(alt_rows[0].get("mass") or 0.0)
-            reason = ("В каталоге ed.db не найден подходящий модуль группы %s" % sp["grp"]
-                      if chosen_slot is not None
-                      else "Нет свободного слота %s размера >= %s под позицию"
-                      % ("Utility" if kind == "utility" else ("Hardpoint" if kind == "hardpoint" else "внутр."),
-                         min_sz))
+            reason = (restricted_note
+                      or ("В каталоге ed.db не найден подходящий модуль группы %s" % sp["grp"]
+                          if chosen_slot is not None
+                          else "Нет свободного слота %s размера >= %s под позицию"
+                          % ("Utility" if kind == "utility" else ("Hardpoint" if kind == "hardpoint" else "внутр."),
+                             min_sz)))
             positions.append({
                 "key": sp["key"], "label": label, "kind": kind, "grp": sp["grp"],
                 "fitted": False, "reason": reason, "slot_label": "—", "slot_size": None,
@@ -536,10 +614,49 @@ def build_fit(preset_key: str, ship: dict, catalog_modules: list,
         if want:
             _place_spec(sp, is_filler=False)
 
+    # FIX-7 (D8): добивка ВСЕХ свободных хардпоинтов оружием из пула пресета
+    # (combat_pve: fill_hardpoints=True). Правила вердикта §3 / F4 §2.5:
+    # (а) ранжирование по рейтингу/цене, сравнение урона между типами НЕ
+    # выполняется (damage у лучей = DPS, у кинетики = урон/выстрел — ловушка D7);
+    # (б) смешение ролей: группы оружия пресета чередуются (кинетика+термика),
+    # а не N одинаковых стволов; (в) класс модуля <= размера слота сохраняется
+    # (filler берёт наибольший доступный класс в пуле группы); общий _pick_slot
+    # не ломается (filler работает через _place_spec с явным слотом).
+    if spec_preset.get("fill_hardpoints"):
+        weapon_specs = [sp for sp in all_specs
+                        if sp["kind"] == "hardpoint" and sp.get("default_on", True)
+                        and (include_keys is None or sp["key"] in include_keys)]
+        w_grps = []
+        for sp in weapon_specs:
+            if sp["grp"] not in w_grps:
+                w_grps.append(sp["grp"])
+        w_rating = weapon_specs[0].get("rating_pref") if weapon_specs else None
+        wfill_n = 0
+        for n, slot in enumerate([s for s in hp_slots if not s["used"]]):
+            grp = None
+            if w_grps:
+                for k in range(len(w_grps)):
+                    cand = w_grps[(n + k) % len(w_grps)]
+                    if _slot_ok(slot, cand):
+                        grp = cand
+                        break
+            if grp is None:
+                continue  # restricted-слот не под оружие пресета — останется пустым (заметка ниже)
+            wfill_n += 1
+            sp = {"key": "wfill_%d" % wfill_n,
+                  "label": "Орудие (добивка хардпоинта)", "kind": "hardpoint", "grp": grp,
+                  "min_mod_cls": 1, "max_mod_cls": None,
+                  "pref_mod_cls": None, "pref_slot_size": None,
+                  "rating_pref": w_rating, "filler": True,
+                  "why": "Свободный хардпоинт добит оружием из пула пресета (группа %s); класс — наибольший, влезает в слот." % grp}
+            _place_spec(sp, is_filler=True, custom_slot=slot)
+
     fc = spec_preset.get("fill_cargo_default", False) if fill_cargo is None else bool(fill_cargo)
     if fc:
         cr_counter = [0]
-        for slot in sorted([s for s in internal_slots if not s["used"]], key=lambda s: s["size"]):
+        # FIX-1: restricted-слоты (military и т.п.) под Cargo Rack не отдаются
+        for slot in sorted([s for s in internal_slots if not s["used"] and not s.get("eligible")],
+                           key=lambda s: s["size"]):
             cr_counter[0] += 1
             sp = {"key": "cr_fill_%d" % cr_counter[0],
                   "label": "Грузовой трюм (заполнение слота)", "kind": "internal", "grp": "cr",
@@ -555,16 +672,33 @@ def build_fit(preset_key: str, ship: dict, catalog_modules: list,
         cost_to_buy = sum(p["cost"] for p in fitted_positions if not p["installed"]) + cost_unplaced_est
     else:
         cost_to_buy = cost_total + cost_unplaced_est
-    mass_total = sum(p["mass"] for p in fitted_positions)
+    mass_fit_modules = sum(p["mass"] for p in fitted_positions)
     cargo_added = sum(p["cargo_t"] for p in fitted_positions)
     notes = [
         "Порядок Opt N — по убыванию размера слота, это НЕ номер Slot01.. игры.",
-        "Раскладка учитывает размеры слотов из ed.db и правило «модуль <= слота»; инженерия, "
-        "питание/тепло в бою и особые restricted-слоты отдельных кораблей не моделируются.",
+        "Раскладка учитывает размеры слотов из ed.db, правило «модуль <= слота» и "
+        "restricted-слоты корабля (military/ship-specific) из slot_meta каталога, "
+        "когда они доступны (coriolis ships/*.json, маппинг edID <-> fdev_id). "
+        "Инженерия и питание/тепло в бою не моделируются.",
         "Стоимость — каталожная из modules (без скидок); в стоимость не входят покупные лимпеты (по 101 CR, 1 т трюма каждый).",
     ]
-    if "Type-11" in str(ship.get("name") or ""):
-        notes.append("Внимание: у Type-11 есть restricted mining hardpoints — проверьте допустимые типы пушек в игре (см. слоты в Outfitting).")
+    # FIX-1/FIX-2 (D1/D2): честный отчёт о пустых restricted-слотах и о позициях,
+    # где класс модуля заметно меньше размера слота (формально легально).
+    restricted_unused = [s for s in internal_slots + hp_slots if s.get("eligible") and not s["used"]]
+    if restricted_unused:
+        notes.append("У корабля %d ограниченных слот(ов) осталось пустыми: %s — в них ставятся только "
+                     "допустимые группы модулей (eligible-набор из данных корабля)."
+                     % (len(restricted_unused),
+                        "; ".join("%s «%s» разм. %d" % (s["label"], s["slot_name"] or "restricted", s["size"])
+                                  for s in restricted_unused)))
+    oversized = [p for p in positions if p["fitted"] and p["kind"] == "hardpoint"
+                 and p.get("slot_size") and p.get("cls") is not None
+                 and int(p["slot_size"]) > int(p["cls"]) + 1]
+    if oversized:
+        notes.append("Класс орудия заметно меньше размера слота (формально «модуль <= слота» соблюдено, "
+                     "но в игре в этот слот встал бы более крупный класс): "
+                     + "; ".join("%s — класс %s в слоте разм. %s" % (p["label"], p["cls"], p["slot_size"])
+                                 for p in oversized))
     if preset_key == "core_mining" and (not hp_sizes or max(hp_sizes) < 2):
         notes.append("Внимание: у этого корабля нет Hardpoint размера 2 — для ядерной добычи нужен корабль с хотя бы одним средним/крупным слотом (Adder, Cobra Mk III/V, Asp, Python, Krait и др.).")
 
@@ -582,7 +716,14 @@ def build_fit(preset_key: str, ship: dict, catalog_modules: list,
         "pad_size": ship.get("pad_size"), "positions": positions,
         "unplaced_count": sum(1 for p in positions if not p["fitted"]),
         "cost_total_cr": cost_total, "cost_unplaced_est_cr": cost_unplaced_est,
-        "cost_to_buy_cr": cost_to_buy, "mass_total_t": round(mass_total, 2),
+        "cost_to_buy_cr": cost_to_buy,
+        # FIX-10 (D14): имя поля однозначно семантично — масса ТОЛЬКО fitted-модулей
+        # шаблона (не hull+core+fit; это power_stats.mass_total_t).
+        "mass_fit_modules_t": round(mass_fit_modules, 2),
+        # ВРЕМЕННЫЙ АЛИАС (см. отчёт 04-implementation-A.md): window.py:6666 читает
+        # res["mass_total_t"]; после переключения 04-B на mass_fit_modules_t этот ключ
+        # удалить. Значение идентично mass_fit_modules_t.
+        "mass_total_t": round(mass_fit_modules, 2),
         "cargo_added_t": cargo_added, "comparison_active": comparison_active,
         "comparison_note": comp_note, "notes": notes,
     }

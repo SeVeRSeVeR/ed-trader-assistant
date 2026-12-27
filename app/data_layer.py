@@ -477,46 +477,167 @@ class DataLayer:
         except (OSError, json.JSONDecodeError):
             return []
 
+    # --- метаданные restricted-слотов (FIX-1/FIX-2, вердикт аудита 2026-12-28 §3) ---
+
+    def _coriolis_edid_map(self) -> dict:
+        """edID -> (coriolis-ключ корабля, путь к файлу) из data/coriolis/ships/*.json.
+        Локальные файлы без сети (контракт модуля); результат кэшируется на экземпляре."""
+        cache = getattr(self, "_coriolis_edid_cache", None)
+        if cache is None:
+            import glob
+            cache = {}
+            for path in sorted(glob.glob(str(ROOT / "data" / "coriolis" / "ships" / "*.json"))):
+                try:
+                    data = json.loads(Path(path).read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                for key, val in data.items():
+                    if isinstance(val, dict) and isinstance(val.get("edID"), int):
+                        cache[val["edID"]] = (key, path)
+            self._coriolis_edid_cache = cache
+        return cache
+
+    @staticmethod
+    def _slot_entries(raw, skip_zero: bool = False, skip_pas: bool = False) -> list:
+        """Записи coriolis slots.hardpoints/internal -> [{'size','name','eligible'}].
+        eligible — список grp-ключей или None (слот без ограничения).
+        skip_zero — отбросить записи класса 0 (tiny-хардпоинты = utility-слоты);
+        skip_pas — отбросить PlanetaryApproachSuite (в optional_slots_json не входит)."""
+        out = []
+        for e in raw or []:
+            if isinstance(e, dict):
+                if skip_pas and str(e.get("name") or "") == "PlanetaryApproachSuite":
+                    continue
+                size = int(e.get("class") or 0)
+                if skip_zero and size <= 0:
+                    continue
+                elig = e.get("eligible")
+                el = sorted(str(k) for k in elig) if isinstance(elig, dict) and elig else None
+                out.append({"size": size, "name": str(e.get("name") or ""), "eligible": el})
+            else:
+                size = int(e)
+                if skip_zero and size <= 0:
+                    continue
+                out.append({"size": size, "name": "", "eligible": None})
+        return out
+
+    def _coriolis_ship_entry(self, fdev_id):
+        """Запись корабля из data/coriolis/ships/<ключ>.json по ed.db ships.fdev_id
+        (маппинг edID <-> fdev_id, сверен 49/49 — F1-r2 C2 вердикта)."""
+        if fdev_id is None:
+            return None
+        cache = getattr(self, "_coriolis_file_cache", None)
+        if cache is None:
+            cache = {}
+            self._coriolis_file_cache = cache
+        ent = self._coriolis_edid_map().get(int(fdev_id))
+        if not ent:
+            return None
+        key, path = ent
+        if path not in cache:
+            try:
+                cache[path] = json.loads(Path(path).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                cache[path] = None
+        data = cache[path]
+        if not isinstance(data, dict):
+            return None
+        ship_ent = data.get(key)
+        return ship_ent if isinstance(ship_ent, dict) else None
+
+    def _ship_slot_meta(self, fdev_id, opt_sizes: list, hp_sizes: list):
+        """slot_meta корабля: internal (без PAS) и hardpoints (без класса 0) из
+        coriolis-файла, если размеры совпадают 1:1 с ships.optional_slots_json /
+        hardpoints_json. Иначе None — фит использует плоские списки размеров
+        (поведение без restricted-ограничений, как раньше)."""
+        ship_ent = self._coriolis_ship_entry(fdev_id)
+        if not ship_ent:
+            return None
+        slots = ship_ent.get("slots") or {}
+        internal = self._slot_entries(slots.get("internal"), skip_pas=True)
+        hardpoints = self._slot_entries(slots.get("hardpoints"), skip_zero=True)
+        opt_n = [int(s) for s in opt_sizes or []]
+        hp_n = [int(s) for s in hp_sizes or []]
+        if ([m["size"] for m in internal] != opt_n or [m["size"] for m in hardpoints] != hp_n):
+            return None
+        return {"internal": internal, "hardpoints": hardpoints}
+
     def get_equipment_catalog(self) -> dict:
         """Read-only каталог для «Где купить» и «Оснащение (фит)» из ed.db:
-        ships (слоты/пад/цена), modules (покупные позиции cost>0 с символом,
-        дедуплицированные по LOWER(symbol) — инженерные записи с cost=0 и
-        чужим именем отбрасываются), edid_map (FDev id -> запись модуля для
-        сопоставления Outfitting.json), systems_xyz (координаты из econ_systems).
+        ships (слоты/пад/цена + fuel_tank_t и slot_meta restricted-слотов из
+        coriolis-файлов), modules (покупные позиции cost>0 с символом,
+        дедуплицированные по LOWER(symbol) с приоритетом записей БЕЗ
+        extra_json.preEngineered — FIX-3; плейсхолдеры 'Unrecognised%' отсечены —
+        FIX-12; поля живучести damage/rng/falloff/integrity + разобранный
+        extra_json — FIX-6), edid_map (FDev id -> запись модуля для сопоставления
+        Outfitting.json), systems_xyz (координаты из econ_systems).
         """
         ship_rows = self._query(
             "SELECT id, journal_symbol, name, pad_size, retail_cost_cr, "
             "optional_slots_json, hardpoints_json, utilities, core_slots_json, "
-            "hull_mass_t, base_shield_mj, base_armour, speed_ms, pitch_dps FROM ships")
+            "hull_mass_t, base_shield_mj, base_armour, speed_ms, pitch_dps, "
+            "fdev_id, fuel_tank_t FROM ships")
         ships = []
-        for sid, jsym, name, pad, cost, opt_j, hp_j, util, core_j, hmass, bsh, bar, spd, pit in ship_rows:
+        for (sid, jsym, name, pad, cost, opt_j, hp_j, util, core_j, hmass, bsh,
+             bar, spd, pit, fdev_id, ftank) in ship_rows:
             def _lst(raw):
                 try:
                     v = json.loads(raw) if raw else []
                     return [int(x) for x in v] if isinstance(v, list) else []
                 except (ValueError, TypeError):
                     return []
+            opt_sizes = _lst(opt_j)
+            hp_sizes = _lst(hp_j)
             ships.append({
                 "id": sid, "journal_symbol": jsym, "name": name,
                 "pad_size": pad or "M", "retail_cost_cr": int(cost or 0),
-                "optional_slots": _lst(opt_j), "hardpoints": _lst(hp_j),
+                "optional_slots": opt_sizes, "hardpoints": hp_sizes,
                 "utilities": int(util or 0), "core_slots": _lst(core_j),
                 "hull_mass_t": float(hmass or 0.0),
                 "base_shield_mj": float(bsh or 0.0), "base_armour": float(bar or 0.0),
                 "speed_ms": float(spd or 0.0), "pitch_dps": float(pit or 0.0),
+                # GAP-4/GAP-8 (данные-часть): ёмкость топливного бака для UI дальности/топлива
+                "fuel_tank_t": float(ftank or 0.0),
+                # FIX-1/FIX-2: restricted-слоты (military/mining/limpets/fighter/PAS)
+                "slot_meta": self._ship_slot_meta(fdev_id, opt_sizes, hp_sizes),
             })
         ships.sort(key=lambda d: (d["name"] or ""))
 
         mod_rows = self._query(
             "SELECT category, grp, symbol, name, class, rating, mount, cost, "
-            "mass, power, edid, extra_json FROM modules WHERE symbol IS NOT NULL "
+            "mass, power, edid, extra_json, damage, rng, falloff, integrity "
+            "FROM modules WHERE symbol IS NOT NULL "
             "AND name IS NOT NULL AND cost > 0 "
             "AND category IN ('hardpoint', 'internal')")
+        # FIX-6 (D7): поля живучести/тепла из extra_json (данные в ed.db есть —
+        # вердикт аудита 2026-12-28, предусловие GAP-2/FIX-7).
+        # Примечание GAP-4: FSD-поля fuelmul/fuelpower/maxfuel/optmass уже несутся
+        # в core_modules/core_by_symbol (grp='fsd', category='standard' — в список
+        # покупных modules не входит); ёмкость бака — ships[].fuel_tank_t.
+        _EXTRA_KEYS = ("damagedist", "fireint", "thermload", "shieldboost",
+                       "hullreinforcement", "shieldreinforcement", "protection",
+                       "shieldaddition")
+
+        def _fnum(v):
+            try:
+                return float(v)
+            except (TypeError, ValueError):
+                return None
+
         by_sym = {}
-        for cat, grp, sym, name, cls, rating, mount, cost, mass, power, edid, ex_j in mod_rows:
+        for (cat, grp, sym, name, cls, rating, mount, cost, mass, power,
+             edid, ex_j, damage, rng, falloff, integrity) in mod_rows:
+            # FIX-12 (D17): плейсхолдеры каталога ('Unrecognised Weapon', grp 'mh')
+            # не должны попадать в «Где купить»
+            if grp == "mh" or str(name).strip().lower().startswith("unrecognised"):
+                continue
             key = str(sym).lower()
             cargo_t = None
             bins = None
+            extra = {}
+            preeng = False
             if ex_j:
                 try:
                     ex_d = json.loads(ex_j)
@@ -526,6 +647,10 @@ class DataLayer:
                     bv = ex_d.get("bins")
                     if isinstance(bv, (int, float)):
                         bins = int(bv)
+                    preeng = bool(ex_d.get("preEngineered"))
+                    for k in _EXTRA_KEYS:
+                        if k in ex_d:
+                            extra[k] = ex_d[k]
                 except (ValueError, TypeError, AttributeError):
                     cargo_t = None
             rec = {
@@ -534,9 +659,18 @@ class DataLayer:
                 "cost": int(cost or 0), "mass": float(mass or 0.0),
                 "power": float(power or 0.0), "edid": edid, "cargo_t": cargo_t,
                 "bins": bins,
+                # FIX-6: колонки живучести/урона + разобранные поля extra_json
+                "damage": _fnum(damage), "rng": _fnum(rng), "falloff": _fnum(falloff),
+                "integrity": (int(integrity) if _fnum(integrity) is not None else None),
+                "extra": extra,
+                "preengineered": preeng,
             }
             prev = by_sym.get(key)
-            if prev is None or (rec["cost"], -len(rec["name"])) > (prev["cost"], -len(prev["name"])):
+            # FIX-3 (D3): дедупликация НЕ должна выбирать преинженерный/CG-вариант —
+            # приоритет записям БЕЗ extra_json.preEngineered; внутри одного приоритета
+            # побеждает более дорогая; '-len(name)' как критерий исключён.
+            if prev is None or ((not rec["preengineered"], rec["cost"])
+                                > (not prev["preengineered"], prev["cost"])):
                 by_sym[key] = rec
         modules = sorted(by_sym.values(),
                          key=lambda m: (m["name"], m["cls"], m["rating"], m["mount"]))
