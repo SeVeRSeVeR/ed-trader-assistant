@@ -1,10 +1,13 @@
-"""Юнит-тест prune mining-таблиц при записи нового охвата (F-MI-5, этап 06B).
+"""Юнит-тест prune mining-таблиц при записи нового охвата (F-MI-5, этап 06B;
+семантика уточнена ревью R72-2, этап 07).
 
-Проверяется контракт cache_db.MINING_SCANS_KEEP_PER_ANCHOR = 3: на якорную
-систему остаётся N=3 ПОСЛЕДНИХ сканов (по fetched_at), а из mining_rings
-удаляются только кольца, которые покрывал вычищенный охват и не покрыт ни
-одним оставшимся охватом. Кольца без покрытия сканами (прямая запись
-объектов) и охваты/кольца других якорей не трогаются.
+Проверяется контракт cache_db.MINING_SCANS_KEEP_PER_ANCHOR = 3: НОВЫЙ скан
+ВЫЖИВАЕТ ВСЕГДА безусловно (защита от отката часов: fetched_at нового скана
+может быть старше имеющихся — R72-2), оставшиеся N-1=2 слота отводятся
+ПОСЛЕДНИМ сканам якоря по fetched_at; из mining_rings удаляются только
+кольца, которые покрывал вычищенный охват и не покрыт ни одним оставшимся
+охватом. Кольца без покрытия сканами (прямая запись объектов) и охваты/
+кольца других якорей не трогаются.
 
 Без сети; БД — временный файл (tmp). Запуск из корня проекта:
     python app/tests/test_cache_db_prune.py
@@ -105,6 +108,50 @@ def main() -> int:
         q = cache_db.query_mining_rings(dbp, "SysA", 0.0, 0.0, 0.0, 14.0)
         ok([s["ring_name"] for s in q] == ["Keep Ring"],
            "query_mining_rings после prune видит только Keep Ring в сфере r=14")
+
+    # ---- R72-2: новый скан с fetched_at СТАРШЕ трёх имеющихся выживает ----
+    # Сценарий — откат часов: новый скан записывается с меткой раньше всех.
+    # Семантика: новый скан всегда в «оставляемых», N-1=2 слота — последним
+    # старым сканам; старший старый скан вычищается (размер якоря ограничен).
+    with tempfile.TemporaryDirectory() as td:
+        dbp = Path(td) / "local_cache.db"
+        cache_db.upsert_mining_objects(dbp, [
+            _ring("CSys", 10, "C New Ring", 15.0),   # покрыт ТОЛЬКО новым r=20
+            _ring("CSys", 11, "C Old Ring", 5.0),    # покрыт всеми охватами
+        ], "2026-12-25T00:00:00Z")
+        # три «существующих» скана якоря SysC (центр 0,0,0), свежие метки
+        for rad, ts in ((10.0, "2026-12-25T00:00:00Z"),
+                        (12.0, "2026-12-26T00:00:00Z"),
+                        (14.0, "2026-12-27T00:00:00Z")):
+            cache_db.upsert_mining_scan(dbp, "SysC", {"x": 0, "y": 0, "z": 0},
+                                        rad, False, None, None, None, ts)
+        # новый скан r=20 со СТАРОЙ меткой (откат часов) — должен выжить
+        cache_db.upsert_mining_scan(dbp, "SysC", {"x": 0, "y": 0, "z": 0},
+                                    20.0, False, None, None, None,
+                                    "2026-12-24T00:00:00Z")
+        con = sqlite3.connect(str(dbp))
+        try:
+            scans_c = sorted((r[0], r[1]) for r in con.execute(
+                "SELECT radius_ly, fetched_at FROM mining_area_scans "
+                "WHERE lower(anchor_name)='sysc'"))
+            rings_c = sorted(r[0] for r in con.execute(
+                "SELECT ring_name FROM mining_rings"))
+        finally:
+            con.close()
+        ok(len(scans_c) == 3,
+           "якорь SysC после записи «старого» нового скана: всего 3 скана "
+           "(размер ограничен N=3): %s" % scans_c)
+        ok((20.0, "2026-12-24T00:00:00Z") in scans_c,
+           "R72-2: новозаписанный скан r=20 со старой меткой ВЫЖИЛ "
+           "(не удалён своим же prune)")
+        ok((12.0, "2026-12-26T00:00:00Z") in scans_c
+           and (14.0, "2026-12-27T00:00:00Z") in scans_c
+           and (10.0, "2026-12-25T00:00:00Z") not in scans_c,
+           "N-1=2 слота отдали два свежайших старых скана (r=12/14), "
+           "старший r=10 вычищен")
+        ok(rings_c == ["C New Ring", "C Old Ring"],
+           "кольца выжили: C New Ring покрыт только выжившим новым охватом "
+           "r=20, C Old Ring — всеми: %s" % rings_c)
 
     print("OK test_cache_db_prune: %d checks" % checks)
     return 0

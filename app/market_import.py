@@ -52,7 +52,9 @@ def load_market_json(path=None) -> dict | None:
     if p is None or not p.is_file():
         return None
     try:
-        data = json.loads(p.read_text(encoding="utf-8"))
+        # utf-8-sig (BOM-толерантно) — как чтение Status/Cargo.json в
+        # journal_tracker.read_json_file: игровые файлы могут прийти с BOM
+        data = json.loads(p.read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError):
         return None
     if not isinstance(data, dict) or not isinstance(data.get("Items"), list):

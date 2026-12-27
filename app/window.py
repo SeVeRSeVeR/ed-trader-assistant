@@ -414,14 +414,56 @@ def _sort_key(col: int):
 
 
 # Цвета возрастной маркировки (M2): fresh <6 ч, aged 6–24 ч, stale >24 ч,
-# unknown — битый market_update_time станции. Зелёный осветлён (D8) —
-# контраст на тёмном фоне; зелёный — ТОЛЬКО за статусами свежести/успеха.
-AGE_COLORS = {
-    "fresh": "#4caf50",
-    "aged": "#b07d00",
+# unknown — битый market_update_time станции. Зелёный — ТОЛЬКО за статусами
+# свежести/успеха. Палитра theme-aware (R73-2, ревью 07): WCAG-контраст >= 4.5
+# к фону Window/Base ОБОИХ тем (светлая — темнее/насыщеннее, тёмная — светлее);
+# разрешение по текущей теме при каждом обращении (AGE_COLORS["fresh"]/.get —
+# как раньше, вызовы и тесты не меняются).
+_AGE_COLORS_LIGHT = {
+    "fresh": "#1b5e20",
+    "aged": "#7a5200",
     "stale": "#b00020",
-    "unknown": "#607080",
+    "unknown": "#4b5560",
 }
+_AGE_COLORS_DARK = {
+    "fresh": "#4caf50",
+    "aged": "#d9a400",
+    "stale": "#f28b82",
+    "unknown": "#9aa7b1",
+}
+
+
+class _AgeColors(dict):
+    """Палитра возрастной маркировки с разрешением по ТЕКУЩЕЙ теме (_is_dark_ui)."""
+
+    def _table(self):
+        return _AGE_COLORS_DARK if _is_dark_ui() else _AGE_COLORS_LIGHT
+
+    def __getitem__(self, key):
+        return self._table()[key]
+
+    def get(self, key, default=None):
+        return self._table().get(key, default)
+
+
+AGE_COLORS = _AgeColors()
+
+# Янтарная ТЕКСТОВАЯ метка-подсказка (N4-2 chain_stale_label, F-MI-3
+# region_note_label): R73-1 — раньше hardcoded #d9b36c давал контраст 1.72:1
+# в светлой теме. Светлая тема — fg warn-пары _cell_contrast_colors("warn")
+# (#4d3800), тёмная — прежний #d9b36c (контраст 8.43:1 по замеру ревью);
+# оба >= 4.5. Парная цена темы оставлена в CSS-комментарии для визуальной
+# сверки тем и субстринг-гейта теста янтарной строки.
+def _amber_note_style() -> str:
+    dark = _is_dark_ui()
+    col = "#d9b36c" if dark else "#4d3800"
+    other = "#4d3800" if dark else "#d9b36c"
+    return "color: %s; /* другая тема: %s */" % (col, other)
+
+
+# R72-1: кап числа файлов журнала для синхронного разбора «Истории рейсов»
+# в UI-потоке (самые свежие по mtime); при M > N — честная пометка в диалоге.
+TRIP_HISTORY_MAX_FILES = 20
 AGE_LABELS = {
     "fresh": "свежие",
     "aged": "возможно устарело",
@@ -1714,7 +1756,7 @@ class MainWindow(QMainWindow):
         # полноценный расчёт по кораблю в блоке поиска отложен (объём/дебаунс)
         self.search_jump_label = QLabel(
             "Дальности прыжка (пустой корабль и полный трюм, [ОЦЕНКА]) — в "
-            "карточке «Энергия и масса» вкладки «Оснащение (фит)».")
+            "расчёте «Энергия и масса: расчёт» вкладки «Оснащение (фит)».")
         self.search_jump_label.setWordWrap(True)
         self.search_jump_label.setStyleSheet(_muted_style())
         cg.addWidget(self.search_jump_label, 4, 0, 1, 4)
@@ -2125,7 +2167,7 @@ class MainWindow(QMainWindow):
         _rp_l.addWidget(self.quick_plate)
         self.region_note_label = QLabel("")
         self.region_note_label.setWordWrap(True)
-        self.region_note_label.setStyleSheet("color: #d9b36c;")
+        self.region_note_label.setStyleSheet(_amber_note_style())
         self.region_note_label.setVisible(False)
         _rp_l.addWidget(self.region_note_label)
         # N4-3 (волна 3): индикатор покрытия выдачи — сколько систем выдачи
@@ -4702,7 +4744,7 @@ class MainWindow(QMainWindow):
         # ценах (подсказка-триггер кнопки обновления)
         self.chain_stale_label = QLabel("")
         self.chain_stale_label.setWordWrap(True)
-        self.chain_stale_label.setStyleSheet("color: #d9b36c;")
+        self.chain_stale_label.setStyleSheet(_amber_note_style())
         self.chain_stale_label.setVisible(False)
         rl.addWidget(self.chain_stale_label)
         self.chain_table = QTableWidget(0, len(CHAIN_COLUMNS))
@@ -5284,8 +5326,9 @@ class MainWindow(QMainWindow):
             return
         criterion_labels = {"cr_per_h": "CR/час", "profit": "прибыль",
                             "time_budget": "бюджет времени"}
-        base = "%s — %d лег, %s, %s" % (
-            params.get("anchor_station", "?"), int(params["n_legs"]),
+        base = "%s — %s, %s, %s" % (
+            params.get("anchor_station", "?"),
+            plural(int(params["n_legs"]), "лега", "леги", "лег"),
             "петля" if params.get("closed", True) else "открытая",
             criterion_labels.get(params.get("criterion"), "?"))
         name, i = base, 2
@@ -8043,9 +8086,13 @@ class MainWindow(QMainWindow):
 
     def _trip_history_clicked(self):
         """Пункт 10 (волна 6): «История рейсов из журнала» — сессии/рейсы по
-        ВСЕМ файлам Journal.*.log каталога журнала (те же пути, что у соседних
+        файлам Journal.*.log каталога журнала (те же пути, что у соседних
         кнопок; game_session.list_trip_history). Пустой журнал — честное
-        сообщение format_trip_history_text. CR/ч — модель, как есть (model_note)."""
+        сообщение format_trip_history_text. CR/ч — модель, как есть (model_note).
+        R72-1: кап числа файлов — не более TRIP_HISTORY_MAX_FILES самых
+        свежих по mtime (полный обход каталога за годы накопленных журналов
+        блокировал UI-поток: замер ревью 43 МБ/200 файлов → 3.74 с); при
+        M > N — честная пометка «показаны N последних файлов журнала из M»."""
         try:
             db_path = None
             try:
@@ -8054,8 +8101,21 @@ class MainWindow(QMainWindow):
                 db_path = _p if _p.is_file() else None
             except Exception:  # noqa: BLE001 — нет ed.db — имена товара из журнала
                 db_path = None
-            rows = game_session.list_trip_history(db_path=db_path)
+            rows = game_session.list_trip_history(
+                db_path=db_path, limit=TRIP_HISTORY_MAX_FILES)
             text = game_session.format_trip_history_text(rows)
+            total = None
+            try:
+                jdir = journal_tracker.default_journal_dir()
+                if jdir is not None:
+                    total = len(list(jdir.glob("Journal.*.log")))
+            except OSError:
+                total = None
+            if total is not None and total > TRIP_HISTORY_MAX_FILES:
+                text += ("\n\nПоказаны %d последних файлов журнала из %d "
+                         "(кап чтения UI-потока: самые свежие по времени "
+                         "изменения; остальные файлы не разбирались)."
+                         % (TRIP_HISTORY_MAX_FILES, total))
         except Exception as exc:  # noqa: BLE001 — сбой чтения не роняет блок
             QMessageBox.information(
                 self, "История рейсов из журнала",
@@ -9820,8 +9880,9 @@ class MainWindow(QMainWindow):
         # именами кнопок и честным поведением (без выдуманных механик).
         self._help_topics.append((
             "19. Вкладка «Добыча» — кнопка «Продать найденный минерал»",
-            "В карточке места вкладки «Добыча» (двойной клик по строке "
-            "«Лучшие места» или кнопка «Детали выбранного места») есть кнопка "
+            "В карточке места вкладки «Добыча» (двойной клик по строке таблицы "
+            "результатов кнопки «Найти места добычи» или кнопка «Детали "
+            "выбранного места») есть кнопка "
             "«Продать найденный минерал». Она переносит вас на вкладку «Поиск "
             "контрактов» в блок «От текущей точки»: точка отсчёта ("
             "«Система-якорь») становится система сбыта из вашего журнала "
@@ -9870,7 +9931,7 @@ class MainWindow(QMainWindow):
         ))
         self._help_topics.append((
             "22. Дальности прыжка: пустой корабль и полный трюм",
-            "Карточка «Энергия и масса» вкладки «Оснащение (фит)» показывает "
+            "Кнопка «Энергия и масса: расчёт» вкладки «Оснащение (фит)» показывает "
             "дальность прыжка [ОЦЕНКА] (формула EDCD/coriolis, app/"
             "jump_range.py) для пустого корабля и, если в журнале есть "
             "Cargo.json, — дальность С ПОЛНЫМ ТРЮМОМ (масса раскладки + груз) "
@@ -9988,7 +10049,7 @@ class MainWindow(QMainWindow):
         self._help_topics.append((
             "31. «Сырой DPS: агрегация» — урон по типам T/K/E без модели брони",
             "Кнопка «Сырой DPS: агрегация» (вкладка «Оснащение (фит)», строка "
-            "«Энергия и масса» рядом с «Живучесть: оценка») агрегирует DPS "
+            "«Энергия и масса: расчёт» рядом с «Живучесть: оценка») агрегирует DPS "
             "оружия ТЕКУЩЕГО фита по типам урона T/K/E из каталога ed.db "
             "(damagedist/fireint/clip/reload) — БЕЗ модели проникновения "
             "брони/резистов противника (полная боевая модель — будущее). "

@@ -238,9 +238,11 @@ def upsert_mining_objects(db_path: Path, sites: list, fetched_at: str | None = N
     return len(rows)
 
 
-# Сколько ПОСЛЕДНИХ сканов (охватов) якорной системы хранить в mining_area_scans
-# (F-MI-5, этап 06B): при записи нового охвата старые сканы этого якоря
-# вычиляются, а из mining_rings удаляются кольца, которые покрывал только
+# Сколько сканов (охватов) якорной системы хранить в mining_area_scans
+# (F-MI-5, этап 06B; семантику уточнило ревью R72-2, этап 07): новозаписанный
+# скан ВЫЖИВАЕТ ВСЕГДА (защита от отката часов — fetched_at нового скана может
+# быть старше имеющихся), оставшиеся N-1 слотов — последним сканам по
+# fetched_at; из mining_rings удаляются кольца, которые покрывал только
 # вычищенный охват. N=3 — компромисс: свежие варианты радиуса/фильтра остаются
 # для cache_hit, рост таблиц ограничен.
 MINING_SCANS_KEEP_PER_ANCHOR = 3
@@ -261,12 +263,16 @@ def _scan_covers(scan: tuple, ring: tuple) -> bool:
     return d2 <= (float(rad) + 1e-6) ** 2
 
 
-def _prune_mining_for_anchor(con: sqlite3.Connection,
-                             anchor_name: str) -> tuple[int, int]:
+def _prune_mining_for_anchor(con: sqlite3.Connection, anchor_name: str,
+                             new_scan_key: str) -> tuple[int, int]:
     """Prune старых mining-записей при записи нового охвата (F-MI-5).
 
-    Для якорной системы anchor_name оставляет MINING_SCANS_KEEP_PER_ANCHOR=3
-    последних скана (ORDER BY fetched_at DESC), остальные удаляет. Из
+    СЕМАНТИКА (ревью R72-2): НОВЫЙ скан (new_scan_key) ВЫЖИВАЕТ ВСЕГДА
+    безусловно — иначе новозаписанный скан с fetched_at старше трёх имеющихся
+    (сбой/откат часов на машине) удалялся бы своим же prune сразу после
+    записи. Остальные N-1 слотов отводятся ПОСЛЕДНИМ сканам якоря по
+    fetched_at DESC; старшие — удаляются. Так размер таблицы якоря ограничен
+    MINING_SCANS_KEEP_PER_ANCHOR даже при «старом» новом скане. Из
     mining_rings удаляет только кольца, которые покрывал ВЫЧИЩЕННЫЙ охват и не
     покрыт ни одним оставшимся охватом (любого якоря) — кольца без покрытия
     сканами (прямая запись объектов) не трогаются. Возвращает
@@ -277,7 +283,9 @@ def _prune_mining_for_anchor(con: sqlite3.Connection,
         "SELECT scan_key, x, y, z, radius_ly, only_system, anchor_name "
         "FROM mining_area_scans WHERE lower(anchor_name) = lower(?) "
         "ORDER BY fetched_at DESC, scan_key", (key,)).fetchall()
-    drop = rows[MINING_SCANS_KEEP_PER_ANCHOR:]
+    fresh = [r for r in rows if r[0] == new_scan_key]
+    others = [r for r in rows if r[0] != new_scan_key]
+    drop = others[MINING_SCANS_KEEP_PER_ANCHOR - 1:]
     if not drop:
         return 0, 0
     con.executemany("DELETE FROM mining_area_scans WHERE scan_key = ?",
@@ -301,9 +309,10 @@ def upsert_mining_scan(db_path: Path, anchor_name: str, coords: dict | None,
                       radius_ly: float, only_system: bool, mineral: str | None,
                       ring_type: str | None, reserves: list | None,
                       fetched_at: str | None = None) -> None:
-    """Учёт нового охвата сканов + prune старых (F-MI-5): на якорную систему
-    остаются MINING_SCANS_KEEP_PER_ANCHOR=3 последних скана, кольца, покрытые
-    только вычищенными охватами, удаляются из mining_rings."""
+    """Учёт нового охвата сканов + prune старых (F-MI-5): НОВЫЙ скан выживает
+    всегда (R72-2), остальные MINING_SCANS_KEEP_PER_ANCHOR-1=2 слота —
+    последним сканам якоря по fetched_at; кольца, покрытые только вычищенными
+    охватами, удаляются из mining_rings."""
     c = coords or {}
     ts = fetched_at or _now_iso()
     skey = _scan_key(anchor_name, radius_ly, only_system, mineral, ring_type, reserves)
@@ -322,7 +331,7 @@ def upsert_mining_scan(db_path: Path, anchor_name: str, coords: dict | None,
                  1 if only_system else 0, (mineral or "").strip(),
                  ring_type or "",
                  json.dumps(sorted(reserves or [])), ts))
-            _prune_mining_for_anchor(con, anchor_name)
+            _prune_mining_for_anchor(con, anchor_name, skey)
     finally:
         con.close()
 

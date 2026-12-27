@@ -755,7 +755,7 @@ def _trip_rows_from_file(path, commodity_names: dict) -> list[TripRow]:
     return rows
 
 
-def list_trip_history(journal_dir=None, db_path=None) -> list[TripRow]:
+def list_trip_history(journal_dir=None, db_path=None, limit=None) -> list[TripRow]:
     """История рейсов из ВСЕХ файлов Journal.*.log каталога журнала (те же пути,
     что и у существующих кнопок: journal_dir по умолчанию = ED_JOURNAL_DIR /
     папка игры). Сессия = файл; строки — по товару (группировка MarketSell).
@@ -764,7 +764,11 @@ def list_trip_history(journal_dir=None, db_path=None) -> list[TripRow]:
     не роняют разбор — честные пометки в warnings. db_path (ed.db, только
     чтение) — резервные имена товара из fdev_commodity, если в журнале нет
     Type_Localised. Пустой журнал/каталог — пустой список (сообщение даёт
-    format_trip_history_text)."""
+    format_trip_history_text).
+
+    limit (опционально, R72-1): максимум разбираемых файлов — самые свежие по
+    mtime (каталог журнала растёт годами; полный обход в UI-потоке блокировал
+    окно). По умолчанию None — разбираются ВСЕ файлы (прежнее поведение)."""
     from pathlib import Path
     d = journal_tracker.default_journal_dir() if journal_dir is None else Path(journal_dir)
     if d is None or not d.is_dir():
@@ -773,6 +777,12 @@ def list_trip_history(journal_dir=None, db_path=None) -> list[TripRow]:
         files = sorted(d.glob("Journal.*.log"), key=lambda p: p.name)
     except OSError:
         return []
+    if limit is not None and int(limit) > 0:
+        try:
+            files = sorted(files, key=lambda p: p.stat().st_mtime,
+                           reverse=True)[:int(limit)]
+        except OSError:
+            files = files[-int(limit):]
     names = _commodity_names_from_db(db_path)
     rows: list[TripRow] = []
     for p in files:
