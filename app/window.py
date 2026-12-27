@@ -32,9 +32,10 @@ from PySide6.QtWidgets import (
     QTextEdit, QVBoxLayout, QWidget,
 )
 
-from app import (cache_db, equipment_engine, fit_engine, game_session, i18n,
-                 journal_tracker, jump_range, market_import, quick_check,
-                 ship_guide, sync_service)
+from app import (age_scale, cache_db, equipment_engine, fit_engine,
+                 game_session, i18n, journal_tracker, jump_range,
+                 market_import, mining_trade_bridge, quick_check,
+                 refresh_service, ship_guide, sync_service)
 from app.chain_engine import ChainConfig, build_chains
 from app.data_layer import DataLayerError
 from app.mining_engine import (MiningConfig, evaluate_res_sites, evaluate_sites,
@@ -263,12 +264,24 @@ RESULT_COLUMNS = ("Маршрут", "Товар", "Маржа/т, CR", "Марж
 COL_WIDTHS = {0: 275, 1: 140, 2: 95, 3: 80, 4: 70, 5: 105, 6: 100, 7: 80,
               8: 48, 9: 115}
 
+# Единый язык возраста (06B волна 3, пункт 4/N4-1a): тултипы «какое время
+# какого источника показывает метка» — текст из age_scale (единый модуль),
+# формулировки порогов — как AGE_LABELS/trade_engine (6 ч / 24 ч).
+AGE_TIP_MARKET = age_scale.age_tooltip(age_scale.SOURCE_MARKET_PRICE)
+AGE_TIP_DOWNLOAD = age_scale.age_tooltip(age_scale.SOURCE_DOWNLOAD)
+AGE_TIP_REGION = age_scale.age_tooltip(age_scale.SOURCE_REGION_SYNC)
+AGE_TIP_FAST = age_scale.age_tooltip(age_scale.SOURCE_FAST_TTL)
+AGE_THRESHOLD_NOTE = ("Пороги: свежий <6 ч, возможно устарело 6–24 ч, "
+                      "устарело >24 ч.")
+
 # Тултипы заголовков колонок (U11/U2/U3).
 HEADER_HINTS = {
     2: "Маржа на 1 т: цена продажи минус цена покупки",
     3: "Маржа в процентах: спред к цене покупки",
     7: "v1: только петли внутри одной системы (0 переходов)",
     8: "Дистанция между системами в световых годах; «—» — маршрут внутри одной системы",
+    # N4-1a (06B): колонка «Возраст данных» — единый язык возраста
+    9: "%s %s" % (AGE_TIP_MARKET, AGE_THRESHOLD_NOTE),
 }
 
 # Ключи сортировки по колонкам таблицы (None — спец-кейс колонки «Ly»).
@@ -298,26 +311,39 @@ REGION_HEADER_HINTS = {
        "охвата области — на плече покупка → продажа (дистанция / дальность прыжка)",
     9: "Дистанция в световых годах (в режиме охвата области — плечо A→B)",
     12: "Возраст данных рынка: свежий <6 ч, возможно устарело 6–24 ч, "
-        "устарело >24 ч",
+        "устарело >24 ч. %s" % AGE_TIP_MARKET,
     13: "F-TR-1: где покупается товар — система и станция покупки. Колонки "
         "«Система»/«Станция» — точка ПРОДАЖИ; строки с одинаковой продажей "
         "различаются станцией покупки.",
 }
 
 # Колонки таблицы лег «Сложных маршрутов» (complex-routes-spec §3.4).
+# N1-4 (06B волна 3): колонка «Минерал» добавлена В КОНЕЦ (индекс 10) —
+# существующие индексы 0–9 не сдвинуты (тесты и сортировка не затрагиваются).
 MINING_COLUMNS = ("Система", "Планета / кольцо", "От точки, ly", "Запасы",
                   "Хотспотов", "Сбыт, CR/т", "Рынок сбыта",
-                  "Цикл, мин", "CR/ч [ОЦЕНКА]", "Дата сканов / цен")
+                  "Цикл, мин", "CR/ч [ОЦЕНКА]", "Дата сканов / цен",
+                  "Минерал")
 MINING_HEADER_HINTS = {
     2: "Расстояние кольца от выбранной точки отсчёта, световых лет",
     4: "Число хотспотов выбранного минерала в кольце (по базе сканов Spansh)",
     5: "Цена скупки минерала на выбранном рынке сбыта, CR/т (из локальной ed.db)",
     8: "Доходность цикла добычи и продажи, CR/час — модель [ОЦЕНКА]",
+    # N4-10 (06B волна 3): две подстроки — скан кольца и цена рынка сбыта,
+    # единый язык возраста (age_scale): у источника СКАН — время скачивания,
+    # у ЦЕНЫ — время рынка станции
+    9: ("Скан кольца: %s Цена рынка сбыта: %s"
+        % (AGE_TIP_DOWNLOAD, AGE_TIP_MARKET)),
+    # N1-4 (06B волна 3): assumed-имя минерала в режиме «Любой минерал»
+    10: ("Минерал, под который посчитан сбыт. В режиме «Любой минерал» — "
+         "имя выбрано автоматически: лучший CR/ч из сигналов этого кольца."),
 }
 # Ширины подобраны так, чтобы главный столбец CR/ч (индекс 8) попадал в видимую
 # область окна ~1100 px БЕЗ горизонтальной прокрутки (сумма 0..7 = 885 px).
+# N4-10/N1-4 (волна 3): «Дата сканов / цен» 140->150 (две подстроки читаемы
+# или эллипсис+тултип), «Минерал» — 130; сумма всех = 1280 px (окно 1366).
 MINING_COL_WIDTHS = {0: 100, 1: 175, 2: 80, 3: 80, 4: 85, 5: 100, 6: 190,
-                     7: 75, 8: 115, 9: 140}
+                     7: 75, 8: 115, 9: 150, 10: 130}
 # Названия минералов хотспотов — проверены в живых ответах сигналов Spansh
 # 2026-12-27 (остальные можно ввести вручную: список редактируемый)
 MINING_MINERALS = (
@@ -330,12 +356,14 @@ MINING_MINERALS = (
     ("Tritium (тритий)", "Tritium"),
 )
 
+# N4-2 (волна 3): колонка «Возраст» лега добавлена В КОНЕЦ (индекс 10) —
+# существующие индексы 0–9 не сдвинуты (тесты и сортировка не затрагиваются).
 CHAIN_COLUMNS = ("Шаг", "Система", "Станция", "Товар", "Купил по",
                  "Продал по", "Объём, т", "Прибыль за лег", "Перелёт",
-                 "Время, мин")
+                 "Время, мин", "Возраст")
 
 CHAIN_COL_WIDTHS = {0: 60, 1: 150, 2: 160, 3: 150, 4: 100, 5: 100, 6: 80,
-                    7: 110, 8: 140, 9: 90}
+                    7: 110, 8: 140, 9: 90, 10: 130}
 
 # Статусы синхронизации — человеческий вид (U10); внутренние значения
 # (ok/partial/error) остаются в коде и логах.
@@ -1135,6 +1163,61 @@ class ChainWorker(QRunnable, QObject):
             self._emit([], str(exc))
 
 
+class RouteRefreshWorker(QRunnable, QObject):
+    """Точечное обновление цен лег маршрута (refresh_service.perform_route_refresh,
+    карточка A4/N4-4 этапа 06B).
+
+    Сеть — только в подпроцессе (sync_service.fetch_route_prices); worker
+    держит UI-поток свободным. Check-and-discard выполняет сам сервис по
+    callable get_mode (снимок режима до запуска). Id якоря для пересчёта
+    цепочек резолвится по именам из текущего region-кэша. Сигнал — dict
+    результата сервиса (status/plate/chains/cache/detail)."""
+
+    finished = Signal(object)
+
+    def __init__(self, anchor: str, radius_ly: float, legs, cfg,
+                 anchor_system: str, anchor_station: str, get_mode):
+        super().__init__()
+        QObject.__init__(self)
+        self._anchor = anchor
+        self._radius = float(radius_ly)
+        self._legs = legs
+        self._cfg = cfg
+        self._anchor_system = anchor_system
+        self._anchor_station = anchor_station
+        self._get_mode = get_mode
+
+    def run(self):
+        try:
+            mode = str(self._get_mode() or "").strip().lower()
+            cfg = self._cfg
+            if cfg is not None:
+                try:
+                    cache = sync_service.load_region_cache_any(
+                        self._anchor, self._radius)
+                    if isinstance(cache, dict):
+                        aid = _resolve_anchor_station_id(
+                            cache, self._anchor_system, self._anchor_station)
+                        if aid:
+                            cfg = replace(cfg, anchor_station_id=aid)
+                        else:
+                            cfg = None  # якорь не найден — пересчёт отложен
+                    else:
+                        cfg = None
+                except Exception:  # noqa: BLE001 — пересчёт не обязателен
+                    cfg = None
+            res = refresh_service.perform_route_refresh(
+                self._anchor, self._radius, self._legs,
+                economy_mode=mode, cfg=cfg, get_mode=self._get_mode)
+            self.finished.emit(res)
+        except Exception as exc:  # noqa: BLE001
+            log.exception("RouteRefreshWorker: ошибка обновления цен")
+            self.finished.emit({"status": "error", "plate": None,
+                                "markets_ok": 0, "markets_total": 0,
+                                "chains": None, "cache": None,
+                                "detail": str(exc), "duration_s": 0.0})
+
+
 class ChainDialog(QDialog):
     """«Построить сложный маршрут» (complex-routes-spec §2 решения 1–10, §3.2).
 
@@ -1388,6 +1471,9 @@ class MainWindow(QMainWindow):
         self._chain_anchor: tuple | None = None  # (system, station)
         self._last_chain_params: dict | None = None
         self._pending_chain: dict | None = None  # params, ждущие синка региона
+        # A4 (волна 3): точечное обновление цен маршрута
+        self._last_chain_cfg = None            # ChainConfig последнего построения
+        self._route_refresh_running = False    # guard двойного запуска
         # «Свежесть экономики» (interstellar-spec §6, night-18)
         self._coverage_running = False       # зонд покрытия радиуса идёт
         self._coverage_for_search = False    # зонд запущен из кнопки поиска
@@ -1405,6 +1491,8 @@ class MainWindow(QMainWindow):
         self.tabs = tabs
         # Глобальный баннер возраста канон-экономики (спека §6.4): статус-бар
         self._age_banner = QLabel("")
+        # A2 (волна 3): единый язык возраста — источник баннера (канон-экономика)
+        self._age_banner.setToolTip(AGE_TIP_DOWNLOAD)
         self.statusBar().addWidget(self._age_banner)
         self._build_search_tab()
         self._build_sync_tab()
@@ -1610,6 +1698,14 @@ class MainWindow(QMainWindow):
         cg.addLayout(stock_row, 3, 0, 1, 2)
         cg.addWidget(self.search_pos_now_btn, 3, 2, Qt.AlignmentFlag.AlignLeft)
         cg.addWidget(self.cargo_sell_btn, 3, 3, Qt.AlignmentFlag.AlignLeft)
+        # A3 (волна 3, компромисс): указатель на карточку дальностей фита —
+        # полноценный расчёт по кораблю в блоке поиска отложен (объём/дебаунс)
+        self.search_jump_label = QLabel(
+            "Дальности прыжка (пустой корабль и полный трюм, [ОЦЕНКА]) — в "
+            "карточке «Энергия и масса» вкладки «Оснащение (фит)».")
+        self.search_jump_label.setWordWrap(True)
+        self.search_jump_label.setStyleSheet(_muted_style())
+        cg.addWidget(self.search_jump_label, 4, 0, 1, 4)
         root.addWidget(common_grp)
 
         # Строка переключения активного режима поиска
@@ -1634,7 +1730,15 @@ class MainWindow(QMainWindow):
         mb.addStretch()
         mb.addWidget(self.reset_btn)
         root.addWidget(mode_bar)
+        # F-TR-6 (волна 3): честная метка стартового режима — автопоиск при
+        # старте всегда обычный (v1, офлайн), даже если в UI выбран
+        # региональный режим (иначе результаты выглядят «не из того» места)
+        self.mode_note_label = QLabel("")
+        self.mode_note_label.setWordWrap(True)
+        self.mode_note_label.setStyleSheet(_muted_style())
+        root.addWidget(self.mode_note_label)
         self.search_mode_region_rb.toggled.connect(self._on_search_ui_mode_changed)
+        self._update_mode_note()
 
         # Панель режима «В текущей системе» — только поля v1 и её кнопка запуска
         filters.setTitle("Фильтры текущей системы (офлайн-поиск в базе ed.db)")
@@ -1737,6 +1841,8 @@ class MainWindow(QMainWindow):
         self.region_cache_label = QLabel("")
         self.region_cache_label.setWordWrap(True)
         self.region_cache_label.setStyleSheet(_muted_style())
+        # A2 (волна 3): метка кэша региона — тултип источника «синхронизация региона»
+        self.region_cache_label.setToolTip(AGE_TIP_REGION)
         # Инвариант 1 (§1.1): режим виден компактно в интерфейсе поиска
         self.economy_mode_label = QLabel("")
         self.economy_mode_label.setWordWrap(True)
@@ -1853,8 +1959,12 @@ class MainWindow(QMainWindow):
         empty_layout.addWidget(self._empty_label)
         # U8: пустой результат — причина И действия рядом: синхронизация
         # систем и снятие фильтра возраста (видимость — по ситуации).
-        empty_btns = QHBoxLayout()
-        empty_btns.addStretch()
+        # F-JT-9(в) (волна 3): сетка вместо одной строки — три длинные кнопки
+        # не обрезаются в узком окне (2 строки: синк+возраст, мост по центру)
+        empty_btns = QGridLayout()
+        empty_btns.setContentsMargins(0, 0, 0, 0)
+        empty_btns.setColumnStretch(0, 1)
+        empty_btns.setColumnStretch(1, 1)
         self._empty_sync_btn = QPushButton("Синхронизировать экономику/системы")
         self._empty_sync_btn.setToolTip(
             "Запустить загрузку актуальных рыночных данных: если пуст был "
@@ -1863,13 +1973,15 @@ class MainWindow(QMainWindow):
         # Диспетчер по режиму последнего поиска: v1 — синк экономики,
         # v2 «От текущей точки» — повторить региональный поиск.
         self._empty_sync_btn.clicked.connect(self._empty_sync_clicked)
-        empty_btns.addWidget(self._empty_sync_btn)
+        empty_btns.addWidget(self._empty_sync_btn, 0, 0,
+                             Qt.AlignmentFlag.AlignRight)
         self._empty_age_btn = QPushButton("Снять фильтр возраста")
         self._empty_age_btn.setToolTip(
             "Выключить галочку «фильтровать по возрасту» и сразу повторить "
             "поиск — строки старше порога вернутся в выдачу с пометкой возраста.")
         self._empty_age_btn.clicked.connect(self._clear_age_filter_and_search)
-        empty_btns.addWidget(self._empty_age_btn)
+        empty_btns.addWidget(self._empty_age_btn, 0, 1,
+                             Qt.AlignmentFlag.AlignLeft)
         # F-JT-1 (06B волна 1, вердикт 01 §1.5): мост к region-кэшу в пустом
         # состоянии hybrid. Показываем ТОЛЬКО когда на диске ЕСТЬ региональный
         # кэш того же якоря/радиуса; возраст кэша — в тултипе (ЧЕСТНЫЙ,
@@ -1884,8 +1996,8 @@ class MainWindow(QMainWindow):
             "режим экономики не меняется.")
         self._empty_bridge_btn.setVisible(False)
         self._empty_bridge_btn.clicked.connect(self._empty_region_bridge_clicked)
-        empty_btns.addWidget(self._empty_bridge_btn)
-        empty_btns.addStretch()
+        empty_btns.addWidget(self._empty_bridge_btn, 1, 0, 1, 2,
+                             Qt.AlignmentFlag.AlignCenter)
         empty_layout.addLayout(empty_btns)
         empty_layout.addStretch()
         self._empty_page = empty
@@ -1970,6 +2082,13 @@ class MainWindow(QMainWindow):
         self.region_note_label.setStyleSheet("color: #d9b36c;")
         self.region_note_label.setVisible(False)
         _rp_l.addWidget(self.region_note_label)
+        # N4-3 (волна 3): индикатор покрытия выдачи — сколько систем выдачи
+        # текущей строки имеют свежие цены (порог FRESH_LIMIT_H)
+        self.region_coverage_label = QLabel("")
+        self.region_coverage_label.setWordWrap(True)
+        self.region_coverage_label.setStyleSheet(_muted_style())
+        self.region_coverage_label.setVisible(False)
+        _rp_l.addWidget(self.region_coverage_label)
         _rp_l.addWidget(self.region_table)
         self._region_results_page = _rp
 
@@ -2906,6 +3025,9 @@ class MainWindow(QMainWindow):
         if self._loading_filters:
             return
         self._update_region_cache_label()
+        # F-JT-9(б) (волна 3): строка возраста региона на вкладке «Синхронизация»
+        # зависит от якоря — обновляем сразу, не дожидаясь перезахода на вкладку
+        self._update_sync_region_age_line()
         self._coverage_debounce.start()
 
     def _on_coverage_debounce(self):
@@ -3487,11 +3609,41 @@ class MainWindow(QMainWindow):
                     if cb_note:
                         tip += "\n%s" % cb_note
                     item.setToolTip(tip)
-                elif col == 11:
+                elif col == 12:
+                    # C-фикс (волна 3): AGE_COLORS красил колонку 11 (CR/час);
+                    # цвет возраста — колонка 12 «Возраст данных».
                     item.setForeground(QColor(AGE_COLORS.get(o.age_flag,
                                                               "#000000")))
-                    item.setToolTip(text)
+                    item.setToolTip("%s\n%s" % (text, AGE_TIP_MARKET))
                 self.region_table.setItem(row, col, item)
+        # N4-3 (волна 3): покрытие выдачи — уникальные системы продажи строк,
+        # свежие системы (<= FRESH_LIMIT_H) против устаревших.
+        cov = getattr(self, "region_coverage_label", None)
+        if cov is not None:
+            best: dict = {}
+            for r in rows:
+                name = r.offer.sell_system_name
+                age = getattr(r.offer, "data_age_h", None)
+                if name and age is not None:
+                    if name not in best or age < best[name]:
+                        best[name] = age
+            if best:
+                fresh = sum(1 for a in best.values() if a < FRESH_LIMIT_H)
+                total = len(best)
+                older = total - fresh
+                text = ("Покрытие текущей выдачи: %s из %s %s со свежими "
+                        "ценами (<%.0f ч)" % (fresh, total,
+                                              plural(total, "система",
+                                                     "системы", "систем"),
+                                              FRESH_LIMIT_H))
+                if older:
+                    text += "; %s старее" % plural(
+                        older, "система", "системы", "систем")
+                cov.setText(text)
+                cov.setVisible(True)
+            else:
+                cov.setText("")
+                cov.setVisible(False)
         if sort_headers:
             self._refresh_region_sort_headers()
 
@@ -3905,6 +4057,8 @@ class MainWindow(QMainWindow):
 
     def _on_search_ui_mode_changed(self, *_args):
         self._apply_search_ui_mode_visibility()
+        # F-TR-6 (волна 3): метка стартового режима следует за radio-кнопкой
+        self._update_mode_note()
         is_reg = self.search_mode_region_rb.isChecked()
         self._settings.search_ui_mode = "region" if is_reg else "system"
         if not getattr(self, "_loading_filters", False):
@@ -3912,6 +4066,20 @@ class MainWindow(QMainWindow):
                 save_settings(self._settings)
             except OSError as exc:
                 log.warning("search_ui_mode: настройки не сохранены: %s", exc)
+
+    def _update_mode_note(self):
+        """F-TR-6 (волна 3): пояснение под mode_bar — что автопоиск при
+        старте выполнил ОБЫЧНЫЙ поиск, региональный — по кнопке."""
+        lbl = getattr(self, "mode_note_label", None)
+        if lbl is None:
+            return
+        if self.search_mode_region_rb.isChecked():
+            lbl.setText(
+                "Автопоиск при старте выполнил ОБЫЧНЫЙ поиск (текущая "
+                "система, офлайн). Региональный поиск — кнопка «Лучшие "
+                "контракты отсюда».")
+        else:
+            lbl.setText("")
 
     def _apply_search_ui_mode_visibility(self):
         is_reg = self.search_mode_region_rb.isChecked()
@@ -4456,13 +4624,39 @@ class MainWindow(QMainWindow):
         rl.addWidget(self.chain_summary)
         self.chain_age_label = QLabel("")
         self.chain_age_label.setWordWrap(True)
+        # A2 (волна 3): единый язык возраста — тултип источника «цены рынка»
+        self.chain_age_label.setToolTip(AGE_TIP_MARKET)
         rl.addWidget(self.chain_age_label)
+        # A4 (волна 3): точечное обновление цен лег маршрута
+        # (refresh_service.perform_route_refresh; сеть — только подпроцесс).
+        self.chain_refresh_btn = QPushButton("Освежить цены этого маршрута")
+        self.chain_refresh_btn.setEnabled(False)
+        self.chain_refresh_btn.setToolTip(
+            "Запросить цены рынков лег лучшего маршрута (сети Spansh, до 10 "
+            "рынков) и слить их в кэш региона; цепочки пересчитаются по "
+            "новым ценам. Кнопка активна после построения маршрута.")
+        self.chain_refresh_btn.clicked.connect(self._route_refresh_clicked)
+        rl.addWidget(self.chain_refresh_btn, 0, Qt.AlignLeft)
+        self.chain_refresh_label = QLabel("")
+        self.chain_refresh_label.setWordWrap(True)
+        self.chain_refresh_label.setStyleSheet(_muted_style())
+        self.chain_refresh_label.setVisible(False)
+        rl.addWidget(self.chain_refresh_label)
+        # N4-2 (волна 3): янтарная строка — леги посчитаны на устаревших
+        # ценах (подсказка-триггер кнопки обновления)
+        self.chain_stale_label = QLabel("")
+        self.chain_stale_label.setWordWrap(True)
+        self.chain_stale_label.setStyleSheet("color: #d9b36c;")
+        self.chain_stale_label.setVisible(False)
+        rl.addWidget(self.chain_stale_label)
         self.chain_table = QTableWidget(0, len(CHAIN_COLUMNS))
         _set_left_headers(self.chain_table, CHAIN_COLUMNS, {
             8: "Переходы между системами и дистанция; лега внутри одной "
                "системы — «в системе»",
             7: "Прибыль леги; у убыточного обратного плеча петли минус "
                "показан как есть (убыток не скрывается)",
+            10: "Возраст данных лег: сколько времени прошло с обновления цен "
+                "рынка лег. %s" % AGE_TIP_MARKET,
         })
         chdr = self.chain_table.horizontalHeader()
         chdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
@@ -4607,6 +4801,9 @@ class MainWindow(QMainWindow):
             t_dock_min=float(s.t_dock_min),
             top_n=10,
         )
+        # A4 (волна 3): конфиг сохраняется для обновления цен маршрута
+        # (anchor_station_id резолвит RouteRefreshWorker по именам)
+        self._last_chain_cfg = cfg
         self._chain_running = True
         self.chain_states.setCurrentWidget(self._chain_busy_page)
         worker = ChainWorker(cache, cfg, params["anchor_system"],
@@ -4629,6 +4826,107 @@ class MainWindow(QMainWindow):
         from PySide6.QtWidgets import QApplication
         QApplication.clipboard().setText(_chain_clipboard_text(self._chains[0]))
 
+    # -------------------------------------------------- A4: обновление цен
+
+    def _update_chain_refresh_btn(self):
+        """Кнопка «Освежить цены этого маршрута» активна только при
+        построенной цепочке; режим offline — disabled с честным тултипом."""
+        btn = getattr(self, "chain_refresh_btn", None)
+        if btn is None:
+            return
+        offline = self._economy_mode() == "offline"
+        has = bool(self._chains) and not self._route_refresh_running
+        btn.setEnabled(has and not offline)
+        if offline:
+            btn.setToolTip("Режим без сети: обновление невозможно.")
+        elif not has:
+            btn.setToolTip(
+                "Кнопка становится активной после построения маршрута "
+                "(правый клик по контракту → «Построить сложный маршрут…»"
+                " или автостроение после синхронизации региона).")
+        else:
+            btn.setToolTip(
+                "Запросить цены рынков лег лучшего маршрута (сети Spansh, до "
+                "%d рынков, пауза ≥2 с между запросами) и слить их в кэш "
+                "региона; цепочки пересчитаются по новым ценам."
+                % refresh_service.MAX_ROUTE_MARKETS)
+
+    @Slot()
+    def _route_refresh_clicked(self):
+        if self._route_refresh_running:
+            return
+        if not self._chains or not self._last_chain_params:
+            return
+        if self._economy_mode() == "offline":
+            return
+        anchor_sys, anchor_station = (self._chain_anchor or ("?", "?"))
+        region_params = self._last_region_params
+        anchor = (region_params[0] if region_params else "") or anchor_sys
+        radius = float(region_params[1]) if region_params else 0.0
+        if not anchor or not radius:
+            self.chain_refresh_label.setText(
+                "Параметры региона неизвестны — сначала выполните поиск «От "
+                "текущей точки», затем постройте маршрут.")
+            self.chain_refresh_label.setVisible(True)
+            return
+        self._route_refresh_running = True
+        self.chain_refresh_btn.setEnabled(False)
+        self.chain_refresh_label.setText("Обновляем цены лег маршрута…")
+        self.chain_refresh_label.setVisible(True)
+        worker = RouteRefreshWorker(anchor, radius, self._chains[0].legs,
+                                    self._last_chain_cfg, anchor_sys,
+                                    anchor_station, self._economy_mode)
+        worker.finished.connect(self._on_route_refresh_finished)
+        self._active_workers.append(worker)
+        worker.finished.connect(
+            lambda *a: self._active_workers.remove(worker))
+        from PySide6.QtCore import QThreadPool
+        QThreadPool.globalInstance().start(worker)
+
+    @Slot(object)
+    def _on_route_refresh_finished(self, res):
+        self._route_refresh_running = False
+        try:
+            status = str(res.get("status") or "")
+            detail = str(res.get("detail") or "")
+            if status in ("ok", "partial"):
+                plate = res.get("plate") or ""
+                if plate:
+                    self.chain_refresh_label.setText(plate)
+                else:
+                    self.chain_refresh_label.setText(
+                        "Обновление выполнено: %s из %s рынков."
+                        % (res.get("markets_ok"), res.get("markets_total")))
+                self.chain_refresh_label.setVisible(True)
+                if detail:
+                    log.info("Обновление цен маршрута: %s (%s)", status,
+                             detail[:300])
+                cache = res.get("cache")
+                if cache and self._last_region_params:
+                    anchor, radius = self._last_region_params
+                    self._last_region = {"anchor": anchor, "radius": radius,
+                                         "cache": cache}
+                    self._update_region_cache_label()
+                chains = res.get("chains")
+                if chains:
+                    self._chains = chains
+                    self._populate_chains()
+                else:
+                    self._update_chain_refresh_btn()
+            elif status == "discarded":
+                self.chain_refresh_label.setText(
+                    "Режим экономики сменился во время обновления — "
+                    "результат отброшен (кэш не записан).%s"
+                    % ((" %s" % detail) if detail else ""))
+                self.chain_refresh_label.setVisible(True)
+            else:
+                # offline / no_markets / error — честный текст без перехода
+                self.chain_refresh_label.setText(
+                    "Обновление не выполнено: %s" % (detail or status))
+                self.chain_refresh_label.setVisible(True)
+        finally:
+            self._update_chain_refresh_btn()
+
     @Slot(object)
     def _on_chain_finished(self, result):
         self._chain_running = False
@@ -4639,6 +4937,7 @@ class MainWindow(QMainWindow):
             self._chain_error_label.setText("Ошибка построения цепочек:\n%s"
                                             % result["error"])
             self.chain_states.setCurrentWidget(self._chain_error_page)
+            self._update_chain_refresh_btn()
             return
         chains = result["chains"]
         self._chain_anchor = result["anchor"]
@@ -4651,9 +4950,14 @@ class MainWindow(QMainWindow):
                 "больший радиус региона или другой контракт."
                 % (anchor_station, anchor_system))
             self.chain_states.setCurrentWidget(self._chain_empty_page)
+            self._update_chain_refresh_btn()
             return
         self._chains = chains
         self.chain_copy_btn.setEnabled(True)
+        # A4: плашка старого обновления не относится к новой цепочке
+        self.chain_refresh_label.setText("")
+        self.chain_refresh_label.setVisible(False)
+        self._update_chain_refresh_btn()
         self._populate_chains()
         if recalc:
             # §1.8 п.3 (арбитраж E): честная метка автопересчёта цепочек
@@ -4731,7 +5035,7 @@ class MainWindow(QMainWindow):
         # Таблица лег: строка старта + леги
         dash = "—"
         rows = [("Старт", anchor_system, anchor_station, dash, dash, dash,
-                 dash, dash, dash, dash)]
+                 dash, dash, dash, dash, dash)]
         for idx, leg in enumerate(best.legs):
             is_return = (is_closed and idx == len(best.legs) - 1
                          and leg.station_name == anchor_station
@@ -4748,6 +5052,9 @@ class MainWindow(QMainWindow):
             commodity_txt = leg.commodity_name or dash
             if commodity_txt != dash and cmark:
                 commodity_txt += " — %s" % cmark
+            # N4-2 (волна 3): возраст данных лег — колонка «Возраст» (10)
+            leg_age = age_flag_label(getattr(leg, "data_age_h", 0.0),
+                                     getattr(leg, "age_flag", "unknown"))
             rows.append((step, leg.system_name, leg.station_name,
                          commodity_txt,
                          "{:,} CR".format(leg.buy_price).replace(",", " ")
@@ -4757,7 +5064,8 @@ class MainWindow(QMainWindow):
                          "{:g}".format(leg.volume_t),
                          _fmt_cr(leg.profit_cr),
                          transfer,
-                         "%.1f" % leg.time_min))
+                         "%.1f" % leg.time_min,
+                         leg_age))
         self.chain_table.setRowCount(len(rows))
         # F-JT-6 (06B волна 1): янтарная подсветка лега с аномальной маржой
         # (≥100 %) — пара warn из _cell_contrast_colors (контраст WCAG
@@ -4801,7 +5109,38 @@ class MainWindow(QMainWindow):
                     if col == 7 and leg.profit_cr < 0:
                         # Убыточное обратное плечо — видно как есть (решение 3)
                         item.setForeground(QColor(AGE_COLORS["stale"]))
+                    if col == 10:
+                        # N4-2 (волна 3): возраст лега — цвет AGE_COLORS +
+                        # тултип источника «цены рынка» (единый язык A2)
+                        item.setForeground(QColor(
+                            AGE_COLORS.get(getattr(leg, "age_flag", ""),
+                                           "#607080")))
+                        item.setToolTip("%s\n%s" % (text, AGE_TIP_MARKET))
                 self.chain_table.setItem(row, col, item)
+        # N4-2 (волна 3): янтарная строка — леги на устаревших ценах;
+        # подсказка-триггер кнопки «Освежить цены этого маршрута» (A4)
+        stale_legs = [l for l in best.legs
+                      if getattr(l, "age_flag", "fresh") in ("aged", "stale")]
+        if stale_legs:
+            worst = max(float(getattr(l, "data_age_h", 0.0) or 0.0)
+                        for l in stale_legs)
+            steps = ", ".join(str(l.step) for l in stale_legs[:3])
+            if len(stale_legs) == 1:
+                head = "Лега %s посчитана" % steps
+            else:
+                head = "Леги %s посчитаны" % steps
+            more = ""
+            if len(stale_legs) > 3:
+                more = " и ещё %s" % plural(len(stale_legs) - 3,
+                                            "лега", "леги", "легов")
+            self.chain_stale_label.setText(
+                "%s%s на ценах возрастом до %.0f ч — прибыль может "
+                "отличаться. Точечное обновление: «Освежить цены этого "
+                "маршрута»." % (head, more, worst))
+            self.chain_stale_label.setVisible(True)
+        else:
+            self.chain_stale_label.setText("")
+            self.chain_stale_label.setVisible(False)
 
     def _open_chain_leg_details(self, row: int):
         """Двойной клик по легу: детали с подстановкой чисел (образец
@@ -4958,7 +5297,12 @@ class MainWindow(QMainWindow):
         self.sync_table = QTableWidget(0, 4)
         _set_left_headers(self.sync_table,
                           ("Модуль", "Статус", "Последняя синхронизация",
-                           "Детали"))
+                           "Детали"),
+                          # A2 (волна 3): единый язык возраста — точный
+                          # источник в тултипе ячейки-age
+                          {2: "Время с последнего обновления модуля. Точный "
+                              "источник — в тултипе ячейки. %s"
+                              % AGE_THRESHOLD_NOTE})
         hdr = self.sync_table.horizontalHeader()
         hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         # D1/U13: «Модуль» ~200 px, «Последняя синхронизация» ~180 px,
@@ -5195,6 +5539,45 @@ class MainWindow(QMainWindow):
             self._start_region_sync_worker(ps, float(
                 self.region_radius_spin.value()), only_anchor=True)
 
+    def _update_sync_region_age_line(self):
+        """Строка возраста региона на вкладке «Синхронизация» (вынесена из
+        _refresh_sync_tab по F-JT-9(б), волна 3): обновляется также при смене
+        якорной системы на вкладке поиска, иначе строка отставала."""
+        lbl = getattr(self, "economy_age_label", None)
+        if lbl is None:
+            return
+        ra_anchor = (self.region_anchor_combo.currentText().strip()
+                     or self._settings.player_system or "").strip()
+        ra_rad = float(self.region_radius_spin.value())
+        ra_only = self.region_only_anchor_chk.isChecked()
+        try:
+            reg_age = (sync_service.region_cache_age_hours(ra_anchor, ra_rad, ra_only)
+                       if ra_anchor else None)
+        except Exception:  # noqa: BLE001
+            reg_age = None
+        if reg_age is not None:
+            if reg_age < sync_service.REGION_TTL_S / 3600.0:
+                color, note = "#2e7d32", "свежие (хранятся 6 ч)"
+            else:
+                color, note = "#b07d00", "старше 6 ч — нажмите синк региона/«Обновить принудительно»"
+            # F-JT-9(а) (волна 3): fmt_hours уже содержит «назад» — дубль убран
+            lbl.setText(
+                "Возраст данных экономики вашего региона «%s»: снимок обновлён %s — %s."
+                % (ra_anchor, fmt_hours(reg_age), note))
+            lbl.setStyleSheet("color: %s;" % color)
+        elif ra_anchor and self._region_cache_corrupt(ra_anchor, ra_rad, ra_only):
+            # F-JT-8 (06B волна 1): битый кэш — статус о повреждении,
+            # НЕ «ещё не синхронизирован»
+            lbl.setText(
+                "Возраст данных экономики вашего региона «%s»: кэш региона "
+                "повреждён — перезапустите синхронизацию." % ra_anchor)
+            lbl.setStyleSheet("color: %s;" % AGE_COLORS["stale"])
+        else:
+            lbl.setText(
+                "Возраст данных экономики вашего региона: регион «%s» ещё не синхронизирован — "
+                "нажмите «Экономика от текущей точки» (или «Синхронизировать регион»)." % (ra_anchor or "—"))
+            lbl.setStyleSheet(_muted_style())
+
     def _refresh_sync_tab(self):
         try:
             state = sync_service.get_status()
@@ -5286,6 +5669,12 @@ class MainWindow(QMainWindow):
                 if col == 1:
                     item.setForeground(QColor(SYNC_STATUS_COLORS.get(
                         status, "#607080")))
+                if col == 2:
+                    # A2 (волна 3): тултип возраста по источнику модуля
+                    age_tip = {"edsm_region": AGE_TIP_REGION,
+                               "fast_economy": AGE_TIP_FAST}.get(
+                        key, AGE_TIP_DOWNLOAD)
+                    item.setToolTip("%s\n%s" % (age_tip, AGE_THRESHOLD_NOTE))
                 self.sync_table.setItem(r, col, item)
         # D5: высота таблицы — по содержимому (строки статусов без пустоты)
         row_h = max(self.sync_table.verticalHeader().defaultSectionSize(),
@@ -5296,37 +5685,9 @@ class MainWindow(QMainWindow):
         # кнопка «Экономика от текущей точки»). Раньше здесь показывался возраст
         # канон-снимка Spansh Sol (8+ ч), и после синка региона казалось, что ничего
         # не обновилось. Канон вынесен в отдельную серую строку ниже.
-        ra_anchor = (self.region_anchor_combo.currentText().strip()
-                     or self._settings.player_system or "").strip()
-        ra_rad = float(self.region_radius_spin.value())
-        ra_only = self.region_only_anchor_chk.isChecked()
-        try:
-            reg_age = (sync_service.region_cache_age_hours(ra_anchor, ra_rad, ra_only)
-                       if ra_anchor else None)
-        except Exception:  # noqa: BLE001
-            reg_age = None
-        if reg_age is not None:
-            if reg_age < sync_service.REGION_TTL_S / 3600.0:
-                color, note = "#2e7d32", "свежие (хранятся 6 ч)"
-            else:
-                color, note = "#b07d00", "старше 6 ч — нажмите синк региона/«Обновить принудительно»"
-            self.economy_age_label.setText(
-                "Возраст данных экономики вашего региона «%s»: снимок обновлён %s назад — %s."
-                % (ra_anchor, fmt_hours(reg_age), note))
-            self.economy_age_label.setStyleSheet("color: %s;" % color)
-        elif ra_anchor and self._region_cache_corrupt(ra_anchor, ra_rad, ra_only):
-            # F-JT-8 (06B волна 1): битый кэш — статус о повреждении,
-            # НЕ «ещё не синхронизирован»
-            self.economy_age_label.setText(
-                "Возраст данных экономики вашего региона «%s»: кэш региона "
-                "повреждён — перезапустите синхронизацию." % ra_anchor)
-            self.economy_age_label.setStyleSheet(
-                "color: %s;" % AGE_COLORS["stale"])
-        else:
-            self.economy_age_label.setText(
-                "Возраст данных экономики вашего региона: регион «%s» ещё не синхронизирован — "
-                "нажмите «Экономика от текущей точки» (или «Синхронизировать регион»)." % (ra_anchor or "—"))
-            self.economy_age_label.setStyleSheet(_muted_style())
+        # F-JT-9(б) (волна 3): строка вынесена в метод — обновляется и при
+        # смене якорной системы на вкладке поиска.
+        self._update_sync_region_age_line()
         # §1.5 п.3: строка fast_economy — «Недавно обновлённые рынки (быстрый
         # режим): N станций, последняя проверка X мин назад»
         if hasattr(self, "fast_economy_label"):
@@ -5361,9 +5722,10 @@ class MainWindow(QMainWindow):
         except Exception:  # noqa: BLE001
             age_h = None
         if age_h is not None:
+            # F-JT-9(а) (волна 3): fmt_hours уже содержит «назад» — дубль убран
             self.canon_economy_age_label.setText(
                 "Отдельно базовый снимок Spansh (Sol и список systems.json): цены внутри снимка от %s "
-                "(%s назад) — это НЕ ваш региональный кэш; его обновляют «Синхронизировать всё» и фоновый "
+                "(%s) — это НЕ ваш региональный кэш; его обновляют «Синхронизировать всё» и фоновый "
                 "синк канон-экономики, а синк региона на него не влияет."
                 % (state.get("spansh_economy", {}).get("data_date", "—"),
                    fmt_hours(max(0.0, age_h))))
@@ -5715,6 +6077,8 @@ class MainWindow(QMainWindow):
                 "Не удалось сохранить режим экономики: %s" % exc)
             return
         self._update_economy_mode_label()
+        # A4 (волна 3): offline блокирует обновление цен маршрута
+        self._update_chain_refresh_btn()
         self.settings_status.setText(
             "Режим экономики сохранён: %s." % self._economy_mode_title())
         log.info("Режим экономики: %s", s.economy_mode)
@@ -5851,13 +6215,24 @@ class MainWindow(QMainWindow):
         return "Позиция игры (журнал): %s%s" % (
             loc.get("system"), (" — " + st) if st else " (вне станции)")
 
-    def _apply_game_location(self, loc: dict) -> None:
+    def _apply_game_location(self, loc: dict, manual: bool = False) -> None:
         """Применить прочитанное из журнала положение к настройкам в памяти,
-        дропдаунам игрока и якорю региона (без всплывающего зонда покрытия)."""
+        дропдаунам игрока и якорю региона (без всплывающего зонда покрытия).
+
+        F-JT-7 (волна 3, вердикт N5-r1 «подтверждение записи либо отдельное
+        поле»): авто-слежение БОЛЬШЕ НЕ переписывает молча файл настроек на
+        диске — save_settings из авто-пути (_poll_journal_location) убран,
+        шаблон/home player_system на диске сохраняется. Положение сессии в
+        памяти следует за игрой (заявленная функция галочки авто-слежения:
+        «обновляет Систему игрока и якорь»), а смена системы ВИДНА: метки
+        позиции + системное сообщение трея. Ручное чтение («Из игры») пишет
+        и сохраняет как раньше."""
         sys_name = (loc.get("system") or "").strip()
         st_name = (loc.get("station") or "").strip()
         if not sys_name:
             return
+        prev_system = str(getattr(self._settings, "player_system", "")
+                          or "").strip()
         self._settings.player_system = sys_name
         self.set_system_edit.blockSignals(True)
         self.set_system_edit.setText(sys_name)
@@ -5909,8 +6284,18 @@ class MainWindow(QMainWindow):
         self.journal_status_label.setText(txt)
         self.game_pos_label.setText("Позиция игры (журнал): %s%s" % (
             sys_name, (" — " + st_name) if st_name else " (вне станции)"))
-        log.info("Позиция игрока из журнала: %s / %s (%s)",
-                 sys_name, st_name or "—", loc.get("journal_file", ""))
+        # F-JT-7 (волна 3): авто-смена системы видна, а не молчалива — файл
+        # настроек при этом НЕ переписан (save_settings авто-пути убран)
+        if not manual and prev_system \
+                and prev_system.lower() != sys_name.lower():
+            self.region_tray_message.emit(
+                "Позиция игры",
+                "Авто-слежение: позиция «%s» (была «%s»). Положение сессии "
+                "обновлено, файл настроек не переписан." % (sys_name,
+                                                             prev_system))
+        log.info("Позиция игрока из журнала: %s / %s (%s)%s",
+                 sys_name, st_name or "—", loc.get("journal_file", ""),
+                 "" if manual else " (авто-путь: файл настроек не пишется)")
 
     def _journal_button_on_search(self):
         self._read_and_apply_journal(manual=True, save=True)
@@ -6005,7 +6390,9 @@ class MainWindow(QMainWindow):
                 self.region_tray_message.emit("Позиция из игры", msg)
             return False
         self._last_journal_key = (loc.get("system"), loc.get("station"))
-        self._apply_game_location(loc)
+        # F-JT-7 (волна 3): ручное чтение перезаписывает настройку системы;
+        # авто-тир (_poll_journal_location) — нет
+        self._apply_game_location(loc, manual=manual)
         if save:
             try:
                 save_settings(self._settings)
@@ -6022,11 +6409,10 @@ class MainWindow(QMainWindow):
             key = (loc.get("system"), loc.get("station"))
             if key != self._last_journal_key:
                 self._last_journal_key = key
+                # F-JT-7 (волна 3): авто-путь НЕ пишет файл настроек — шаблон
+                # player_system на диске сохраняется (положение — сессия);
+                # запись на диск — только по явному действию игрока
                 self._apply_game_location(loc)
-                try:
-                    save_settings(self._settings)
-                except OSError:
-                    pass
         # Статус игры (топливо, баланс, LegalState, цель навигатора) читаем из
         # крошечного Status.json каждый тик — индикатор всегда актуален.
         self._status_extras = game_session.read_player_status_extras()
@@ -6191,6 +6577,29 @@ class MainWindow(QMainWindow):
             return
         self.ft_anchor_combo.setCurrentText(sname)
         self.ft_plan_status_label.setText("Точка покупок взята из журнала игры: %s." % sname)
+
+    def _ft_default_anchor_from_journal(self):
+        """F-JT-3 (волна 3): дефолтная точка отсчёта плана закупки — позиция
+        из журнала игры (если есть). Нет журнала — остаётся настройка
+        player_system, подсказка честная (поиск идёт по этой системе)."""
+        try:
+            loc = journal_tracker.read_current_location()
+        except Exception:  # noqa: BLE001 — журнал недоступен не роняет вкладку
+            loc = None
+        sname = str((loc or {}).get("system") or "").strip()
+        if sname:
+            self.ft_anchor_combo.setCurrentText(sname)
+            self.ft_plan_status_label.setText(
+                self.ft_plan_status_label.text()
+                + "\nТочка покупок: позиция из журнала «%s»." % sname)
+        else:
+            preset = str(getattr(self._settings, "player_system", "") or "").strip()
+            self.ft_plan_status_label.setText(
+                self.ft_plan_status_label.text()
+                + ("\nЖурнал не найден — точка отсчёта из настроек «%s», "
+                   "поиск идёт по этой системе." % preset if preset
+                   else "\nЖурнал не найден и настройка системы пуста — "
+                        "укажите систему отсчёта покупок."))
 
     def _refresh_eq_db_label(self):
         lbl = getattr(self, "eq_db_label", None)
@@ -6495,8 +6904,11 @@ class MainWindow(QMainWindow):
         self._sort_eq_results()
         self._populate_eq_table()
         scope_txt = "только система «%s»" % anchor if only_sys else "радиус %g ly от «%s»" % (radius, anchor)
-        msg = "«%s» — найдено %d позиций на %d станциях (%s)%s." % (
-            what, meta["count"], meta["stations_count"], scope_txt, pad_note)
+        # F-EQ-1 (волна 3): склонение счётных имён (plural — единый хелпер)
+        msg = "«%s» — найдено %s на %s (%s)%s." % (
+            what, plural(meta["count"], "позиция", "позиции", "позиций"),
+            plural(meta["stations_count"], "станция", "станции", "станций"),
+            scope_txt, pad_note)
         cut_parts = []
         if meta.get("ls_excluded"):
             cut_parts.append("дальше лимита LS: %d" % meta["ls_excluded"])
@@ -6516,7 +6928,9 @@ class MainWindow(QMainWindow):
                 msg += " В локальной БД наличия пока НЕТ станций — нажмите «Синхронизировать регион и найти» или «Импорт из файлов игры»."
             else:
                 msg += (" В локальной БД есть %d станций, но под фильтры ничего не попало — проверьте охват "
-                        "(возможно, регион ещё не синхронизировали), расширьте радиус или ослабьте фильтры LS/прыжков/рейтинга." % st["stations"])
+                        "(возможно, регион ещё не синхронизировали), расширьте радиус, ослабьте фильтры "
+                        "LS/прыжков/рейтинга или включите галочку «Любой класс/рейтинг этого названия» "
+                        "сверху." % st["stations"])
         self.eq_status_label.setText(msg)
         self._refresh_eq_db_label()
         return self._eq_results
@@ -6588,8 +7002,10 @@ class MainWindow(QMainWindow):
                     elif r.get("price_kind") == "station":
                         it.setToolTip("Цена покупки игроком на этой станции из отчёта станции (Spansh или BuyPrice/ShipPrice файла игры).")
                 elif c == 10:
-                    it.setToolTip("Основа возраста: %s\nВремя: %s\nСкачано в нашу БД: %s"
-                                  % (r.get("age_basis"), r.get("source_ts"), r.get("synced_at")))
+                    # A2 (волна 3): к существующему тултипу — единая формулировка источника
+                    it.setToolTip("Основа возраста: %s\nВремя: %s\nСкачано в нашу БД: %s\n%s"
+                                  % (r.get("age_basis"), r.get("source_ts"), r.get("synced_at"),
+                                     AGE_TIP_DOWNLOAD))
                 elif c in (5, 6):
                     it.setToolTip("Прыжки — [ОЦЕНКА] BFS по прямым расстояниям между системами охвата; LS — удаление от точки выхода.")
                 if r.get("stale") and c == 10:
@@ -6971,10 +7387,12 @@ class MainWindow(QMainWindow):
         p1 = QWidget()
         v1 = QVBoxLayout(p1)
         v1.setContentsMargins(2, 2, 2, 2)
+        # F-EQ-3 (волна 3): «Статус» 150→190 — суффиксы «(ВЫКЛЮЧЕН)» /
+        # «(повреждён X%)» не обрезаются (тултип ячейки уже полный)
         self.ft_table = self._eq_make_table(
             ["Позиция шаблона", "Модуль (EN, класс, рейтинг)", "Слот корабля", "Статус",
              "Стоимость", "Масса, т", "Пояснение / причина"],
-            [230, 260, 115, 150, 115, 75, 320])
+            [230, 260, 115, 190, 115, 75, 320])
         self.ft_table.setToolTip("Двойной клик — полное пояснение позиции и ограничения раскладки. Ширина колонок тянется мышью.")
         self.ft_table.cellDoubleClicked.connect(lambda row, _c: self._open_ft_position_details(row))
         v1.addWidget(self.ft_table)
@@ -6989,6 +7407,9 @@ class MainWindow(QMainWindow):
         self.ft_plan_status_label.setWordWrap(True)
         self.ft_plan_status_label.setStyleSheet(_accent_style())
         v2.addWidget(self.ft_plan_status_label)
+        # F-JT-3 (волна 3): точка отсчёта плана закупки по умолчанию — позиция
+        # из журнала игры; нет журнала — настройки (честная подсказка)
+        self._ft_default_anchor_from_journal()
         self.ft_plan_table = self._eq_make_table(
             ["#", "Станция покупки", "Система", "Что купить здесь (× кол-во)", "Сумма остановки",
              "ly от точки", "LS", "Данные"],
@@ -7280,6 +7701,9 @@ class MainWindow(QMainWindow):
                         x["label"], x["qty"],
                         self._fmt_cr(x["unit_price"]) + ("/шт. (каталожная)" if x["price_kind"] == "catalog" else "/шт.")
                         if x.get("unit_price") else "—") for x in st.get("items") or []))
+                if c == 7:
+                    # A2 (волна 3): единый язык возраста — тултип источника
+                    it.setToolTip("%s\n%s" % (age_txt, AGE_TIP_DOWNLOAD))
                 if c == 7 and st.get("stale"):
                     bg_c, fg_c = _cell_contrast_colors("warn")
                     it.setBackground(bg_c)
@@ -7290,7 +7714,9 @@ class MainWindow(QMainWindow):
         if plan["uncovered"]:
             miss_names = [self._ft_short_missing_name(u) for u in plan["uncovered"]]
             shown = ", ".join(miss_names[:5]) + (" и ещё %d" % (len(miss_names) - 5) if len(miss_names) > 5 else "")
-            msg += " НЕ НАЙДЕНО в этом охвате/фильтрах (%d поз.): %s — расширьте радиус, ослабьте фильтры прыжков/LS/пада или выполните синхронизацию." % (len(miss_names), shown)
+            msg += (" НЕ НАЙДЕНО в этом охвате/фильтрах (%d поз.): %s — расширьте радиус, ослабьте фильтры "
+                    "прыжков/LS/пада, включите галочку «Любой класс/рейтинг этого названия» на вкладке "
+                    "«Где купить» или выполните синхронизацию." % (len(miss_names), shown))
         if not pos_list:
             msg = "Все отмеченные позиции уже стоят на вашем корабле (или все галочки позиций сняты) — покупать ничего не нужно."
         elif plan.get("meta", {}).get("stations_in_scope") == 0:
@@ -7582,7 +8008,55 @@ class MainWindow(QMainWindow):
             parts.append("Топливо: бак %g т (fuel_tank_t ed.db); на прыжок %.2f т; "
                          "серия без дозаправок ~%d прыжков [ОЦЕНКА]."
                          % (tank, jr.fuel_jump_t, max(series, 1)))
+        # A3 (волна 3): дальность с ПОЛНЫМ трюмом — та же формула, масса
+        # раскладки + груз из Cargo.json; возраст файла и SCO-маркер по ed.db.
+        laden = self._fit_laden_jump_text(ship_id, fsd_spec, mass_kw)
+        if laden:
+            parts.append(laden)
         return " ".join(parts)
+
+    def _fit_laden_jump_text(self, ship_id: str, fsd_spec, mass_kw) -> str | None:
+        """Строка «С полным трюмом» для карточки энергии/массы фита (A3).
+
+        Cargo.json отсутствует/пуст — строка опускается (честно: полного
+        трюма посчитать нечем). Старый файл (> STALE_LIMIT_H) — пометка
+        «[оценка по старому Cargo.json]». SCO-маркер — флаг ed.db ships
+        (ship_edb_info; нет БД/строки — маркер не выдумывается)."""
+        try:
+            inv = game_session.read_cargo_inventory()
+        except Exception:  # noqa: BLE001 — журнал недоступен не роняет карточку
+            inv = None
+        cargo_t = None
+        if isinstance(inv, dict) and inv.get("found"):
+            ct = inv.get("count_t")
+            if not isinstance(ct, (int, float)) or ct <= 0:
+                ct = sum(float(it.get("count_t") or 0.0)
+                         for it in inv.get("items") or []
+                         if isinstance(it, dict))
+            if isinstance(ct, (int, float)) and ct > 0:
+                cargo_t = float(ct)
+        sco_note = ""
+        try:
+            info = jump_range.ship_edb_info(ship_id)
+            if info.found and info.native_sco_optimised:
+                sco_note = " %s." % jump_range.SCO_MARKER_TEXT
+        except Exception:  # noqa: BLE001
+            sco_note = ""
+        if cargo_t is None or mass_kw is None:
+            return sco_note.strip() or None
+        try:
+            jrl = jump_range.compute_jump_range(
+                ship_id, fsd=fsd_spec, mass_override_t=mass_kw + cargo_t)
+        except Exception:  # noqa: BLE001 — нет данных корабля — строки нет
+            return None
+        ts = inv.get("timestamp") if isinstance(inv, dict) else None
+        age_h = equipment_engine.age_hours_from_iso(ts)
+        age_txt = equipment_engine.format_age_ru(age_h)
+        stale = age_h is not None and age_h > STALE_LIMIT_H
+        stale_note = " [оценка по старому Cargo.json]" if stale else ""
+        return ("С полным трюмом (%.0f т, Cargo.json): %.1f ly; возраст "
+                "Cargo.json: %s.%s%s"
+                % (cargo_t, jrl.jump_range_ly, age_txt, stale_note, sco_note))
 
     def _render_fit_power_label(self, res):
         lbl = getattr(self, "ft_power_label", None)
@@ -8569,6 +9043,74 @@ class MainWindow(QMainWindow):
             "найден. Английское имя и системный символ всегда остаются рядом: по "
             "ним модуль сверяется с гайдами, Coriolis/Inara и Journal Loadout игры."
         ))
+        # D (волна 3): абзацы «Помощи» о новых кнопках волны 06B — с РЕАЛЬНЫМИ
+        # именами кнопок и честным поведением (без выдуманных механик).
+        self._help_topics.append((
+            "19. Вкладка «Добыча» — кнопка «Продать найденный минерал»",
+            "В карточке места вкладки «Добыча» (двойной клик по строке "
+            "«Лучшие места» или кнопка «Детали выбранного места») есть кнопка "
+            "«Продать найденный минерал». Она переносит вас на вкладку «Поиск "
+            "контрактов» в блок «От текущей точки»: точка отсчёта ("
+            "«Система-якорь») становится система сбыта из вашего журнала "
+            "игры, а в жёлтую заметку над выдачей выносятся ТОЧНЫЕ цифры "
+            "сбыта минерала (цена, CR/ч, дистанция, число прыжков). "
+            "Важно: в блоке «От текущей точки» фильтра по товару нет — "
+            "после перехода нажмите «Лучшие контракты отсюда» и ищите этот "
+            "товар в выдаче, сверяясь с заметкой. Если журнал не дал данных "
+            "сбыта (нет событий рынка/сигналов) — программа честно скажет "
+            "причину и НИКУДА не перейдёт. Если позиция из журнала не "
+            "прочитана — переход без смены якоря, с явным ПРЕДУПРЕЖДЕНИЕМ "
+            "(якорь не меняется автоматически). Режим экономики при этом НЕ "
+            "переключается."
+        ))
+        self._help_topics.append((
+            "20. Вкладка «Сложные маршруты» — кнопка «Освежить цены этого маршрута»",
+            "Под сводкой построенного маршрута есть кнопка «Освежить цены "
+            "этого маршрута»: она запрашивает цены рынков лег лучшего "
+            "маршрута у Spansh (до 10 рынков, пауза ≥2 с между запросами), "
+            "сливает их в кэш региона и пересчитывает цепочки по новым "
+            "ценам. Результат — плашка «Цены лег обновлены: K из N рынков "
+            "(Spansh, <время>); остальные — из базы (возраст до X ч)». Кнопка "
+            "активна только после построения маршрута. В режиме экономики "
+            "«Только сохранённые данные (без сети)» кнопка выключена с "
+            "тултипом «Режим без сети: обновление невозможно». Если во время "
+            "обновления сменить режим экономики — результат честно "
+            "отбрасывается (check-and-discard), кэш не пишется. Леги с "
+            "устаревшими ценами подсвечены янтарной строкой и колонкой "
+            "«Возраст» — они и есть повод нажать кнопку."
+        ))
+        self._help_topics.append((
+            "21. Возраст данных: какое время показывает каждая метка",
+            "Метки возраста по всему приложению показывают РАЗНЫЕ времена — "
+            "тултип у каждой метки говорит, какое именно время показано "
+            "(единый язык возраста, модуль app/age_scale.py): (1) возраст "
+            "контрактов и цепочек («Возраст данных» колонок, «Возраст "
+            "цепочки») — время рынка станции (price_ts / market_update_time); "
+            "(2) вкладка «Синхронизация» и метки загрузки — время скачивания "
+            "данных; (3) блок «От текущей точки» и строка региона — время "
+            "синхронизации региона (кэш region-данных); (4) «Недавно "
+            "обновлённые рынки» — время fast-TTL кэша быстрой проверки. "
+            "Пороги одинаковые везде: свежий <6 ч (зелёный), возможно "
+            "устарело 6–24 ч (жёлтый), устарело >24 ч (красный). Старая дата "
+            "означает прежде всего «данные давно не обновлялись», а не "
+            "«цены изменились»."
+        ))
+        self._help_topics.append((
+            "22. Дальности прыжка: пустой корабль и полный трюм",
+            "Карточка «Энергия и масса» вкладки «Оснащение (фит)» показывает "
+            "дальность прыжка [ОЦЕНКА] (формула EDCD/coriolis, app/"
+            "jump_range.py) для пустого корабля и, если в журнале есть "
+            "Cargo.json, — дальность С ПОЛНЫМ ТРЮМОМ (масса раскладки + груз) "
+            "с возрастом файла Cargo.json. Для старого файла (>24 ч) "
+            "добавляется пометка «[оценка по старому Cargo.json]»; если "
+            "файла нет — показывается только пустой вариант. Корабль со "
+            "штатно SCO-оптимизированным FSD помечен «FSD SCO-оптимизирован» "
+            "(флаг из ed.db; нет данных — маркер не показывается). В блоке "
+            "поиска вкладки «Поиск контрактов» есть указатель на эту "
+            "карточку. Все дальности — оценки временной модели: реальная "
+            "дальность в игре зависит от SCO-режима, энергобаланса и веса "
+            "лимпетов; сверяйтесь с игрой перед длинными перелётами."
+        ))
         self.help_list.currentRowChanged.connect(self._show_help_row)
         self.help_tab = page
         self.tabs.addTab(page, "Помощь")
@@ -9445,9 +9987,14 @@ class MainWindow(QMainWindow):
         fe.addRow(row_scope)
         row_btn = QHBoxLayout()
         self.mining_search_btn = QPushButton("Найти места добычи")
+        # F-JT-5 (06B волна 3): честная маркировка сети — первый поиск при
+        # пустом/старом кэше требует сети (Spansh)
         self.mining_search_btn.setToolTip(
-            "Ищет по кэшу сканов (свежий кэш 24 ч — без сети; если кэша нет или "
-            "он старше 24 ч, идёт загрузка через sync-модуль Spansh с паузами)")
+            "Ищет по кэшу сканов (свежий кэш 24 ч — без сети). ВНИМАНИЕ: "
+            "первый поиск при пустом или старом кэше ТРЕБУЕТ СЕТИ — идёт "
+            "загрузка сканов через sync-модуль Spansh с паузами; статус под "
+            "кнопкой маркирует сетевые фазы суффиксом «(сеть)». Принудительная "
+            "загрузка — отдельная кнопка «Обновить сканы из Spansh (сеть)».")
         self.mining_search_btn.clicked.connect(
             lambda: self.run_mining_search(refresh=False))
         self.mining_force_btn = QPushButton("Обновить сканы из Spansh (сеть)")
@@ -9793,6 +10340,7 @@ class MainWindow(QMainWindow):
             3: rmap.get(o.reserve_level, 9), 4: o.hotspot_count or 0,
             5: o.sell_price, 6: o.sell_station_name.lower(), 7: o.time_min,
             8: o.cr_per_h, 9: o.signals_updated_at or "",
+            10: (o.target_mineral or "").lower(),  # N1-4: колонка «Минерал»
         }
         return keys.get(col, o.cr_per_h)
 
@@ -9807,15 +10355,25 @@ class MainWindow(QMainWindow):
                 else Qt.DescendingOrder)
         else:
             self._mining_sort_col = col
-            self._mining_sort_order = (Qt.AscendingOrder if col in (0, 1, 3, 6, 9)
+            self._mining_sort_order = (Qt.AscendingOrder
+                                       if col in (0, 1, 3, 6, 9, 10)
                                        else Qt.DescendingOrder)
         self._sort_mining_offers()
         self._populate_mining_results()
 
     def _populate_mining_results(self):
         self.mining_table.setRowCount(len(self._mining_offers))
+        # N1-4 (06B волна 3): режим «Любой минерал» — имя в строке выбрано
+        # программой (лучший CR/ч из сигналов кольца) — сноска в тултипе
+        any_mineral = self.mining_mineral_combo.currentIndex() == 0
         for row, o in enumerate(self._mining_offers):
             ring_cell = o.ring_name if getattr(o, "is_res", False) else "%s (%s)" % (o.ring_name, o.ring_type)
+            # N4-10 (06B волна 3): «Дата сканов / цен» — две подстроки с
+            # явными источниками (скан кольца / цена рынка сбыта)
+            scan_txt = ("Скан кольца: %s (TTL 24 ч)" % fmt_data_date(o.signals_updated_at)
+                        if o.signals_updated_at else "Скан кольца: —")
+            price_txt = ("Цена рынка сбыта: %s" % fmt_data_date(o.price_data_date)
+                         if o.price_data_date else "Цена рынка сбыта: —")
             vals = (
                 o.system_name, ring_cell, "%.1f" % o.distance_ly,
                 o.reserve_level,
@@ -9824,10 +10382,8 @@ class MainWindow(QMainWindow):
                 "%s (%s)" % (o.sell_station_name, o.sell_system_name),
                 "%.1f" % o.time_min,
                 "{:,.0f}".format(o.cr_per_h).replace(",", " "),
-                "%s / %s" % (fmt_data_date(o.signals_updated_at)
-                             if o.signals_updated_at else "—",
-                             fmt_data_date(o.price_data_date)
-                             if o.price_data_date else "—"),
+                "%s; %s" % (scan_txt, price_txt),
+                o.target_mineral or "—",
             )
             for col, text in enumerate(vals):
                 item = QTableWidgetItem(text)
@@ -9845,6 +10401,21 @@ class MainWindow(QMainWindow):
                                     "из локальной БД на %s" % (
                                         o.sell_station_name, o.sell_system_name,
                                         o.price_data_date or "—"))
+                elif col == 9:
+                    # N4-10: полная дата обоих источников + единый язык возраста
+                    item.setToolTip("%s\n%s\n%s" % (
+                        scan_txt, price_txt,
+                        "%s %s" % (AGE_TIP_DOWNLOAD, AGE_TIP_MARKET)))
+                elif col == 10:
+                    # N1-4: assumed-имя — пометка «выбран автоматически»
+                    if any_mineral:
+                        item.setToolTip(
+                            "«%s» — выбран автоматически (лучший CR/ч из сигналов "
+                            "этого кольца) в режиме «Любой минерал»."
+                            % (o.target_mineral or "—"))
+                    else:
+                        item.setToolTip("Минерал, под который посчитан сбыт: «%s»"
+                                        % (o.target_mineral or "—"))
                 self.mining_table.setItem(row, col, item)
 
     def _open_mining_details(self, row: int):
@@ -9855,8 +10426,94 @@ class MainWindow(QMainWindow):
                 "цены сбыта — локальная БД проекта ed.db"
                 if getattr(o, "is_res", False)
                 else "Spansh (spansh.co.uk) — сканы колец; цены — локальная БД проекта")
-        _show_text_dialog(self, "Детали места добычи — %s" % o.ring_name,
-                          mining_offer_details_text(o, self._mining_last_cfg, attribution=attr))
+        text = mining_offer_details_text(o, self._mining_last_cfg,
+                                         attribution=attr)
+        # 06B волна 3 (пункт 1, F-MI-3): диалог деталей С КНОПКОЙ-МОСТОМ
+        # «Продать найденный минерал» (app/mining_trade_bridge)
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Детали места добычи — %s" % o.ring_name)
+        layout = QVBoxLayout(dlg)
+        edit = QTextEdit(dlg)
+        edit.setReadOnly(True)
+        edit.setFont(QFont("Consolas"))
+        edit.setPlainText(text)
+        edit.setStyleSheet("QTextEdit { background-color: #2b2e33; "
+                           "color: #e8e8e8; "
+                           "border: 1px solid #565c63; }")
+        edit.setMinimumWidth(640)
+        edit.document().setDocumentMargin(6)
+        layout.addWidget(edit)
+        btns = QHBoxLayout()
+        btns.addStretch()
+        sell_btn = QPushButton("Продать найденный минерал")
+        sell_btn.setToolTip(
+            "Мост в «Поиск контрактов»: переносит товар, систему сбыта и "
+            "точку отсчёта (позиция из журнала) — готовый сбыт вместо ручного "
+            "переноса цифр. Числа сбыта (цена, ly, прыжки, CR/ч) — как в "
+            "таблице добычи. Если сбыта нет — честное сообщение БЕЗ перехода.")
+        sell_btn.clicked.connect(lambda: self._mine_sell_bridge(o, dlg))
+        btns.addWidget(sell_btn)
+        close_btn = QPushButton("Закрыть")
+        close_btn.setToolTip("Закрыть окно деталей места добычи.")
+        close_btn.clicked.connect(dlg.accept)
+        btns.addWidget(close_btn)
+        layout.addLayout(btns)
+        dlg.exec()
+
+    def _mine_sell_bridge(self, o, dlg):
+        """06B волна 3 (пункт 1): «Продать найденный минерал» — предзаполнение
+        блока «От текущей точки» (товар/сбыт — в заметку выдачи, точка
+        отсчёта — якорь из позиции журнала). !ok → честное сообщение без
+        перехода; anchor_available=False → переход БЕЗ якоря с предупреждением
+        (якорь не трогаем)."""
+        pre = mining_trade_bridge.prefill_from_journal(o)
+        if not pre.get("ok"):
+            QMessageBox.warning(
+                self, "Продажа найденного минерала",
+                pre.get("message")
+                or "Предзаполнение недоступно: данных сбыта нет.")
+            return
+        dlg.accept()
+        anchor = pre.get("anchor") or None
+        if pre.get("anchor_available") and anchor:
+            was = self._loading_filters
+            self._loading_filters = True
+            try:
+                self.region_anchor_combo.setCurrentText(
+                    str(anchor.get("system") or ""))
+            finally:
+                self._loading_filters = was
+        note = ("Мост «добыть → продать»: товар «%s» → сбыт %s%s: %s CR/т, %s "
+                "CR/ч; перелёт %g ly (~%d прыжков в одну сторону). "
+                % (pre.get("commodity"), pre.get("sell_system"),
+                   (", станция «%s»" % pre["sell_station"])
+                   if pre.get("sell_station") else "",
+                   pre.get("sell_price_cr", 0),
+                   pre.get("cr_per_h", 0.0),
+                   pre.get("sell_distance_ly", 0.0),
+                   pre.get("sell_jumps", 0)))
+        if pre.get("anchor_available") and anchor:
+            note += ("Точка отсчёта — позиция из журнала: %s%s. Нажмите "
+                     "«Лучшие контракты отсюда» — в выдаче ищите этот товар "
+                     "(фильтра по товару в блоке нет — цифры сбыта выше точные)."
+                     % (anchor.get("system"),
+                        (" (станция %s)" % anchor["station"])
+                        if anchor.get("station") else ""))
+        else:
+            note += ("ПРЕДУПРЕЖДЕНИЕ: позиция из журнала не прочитана — "
+                     "якорь НЕ изменён (%s). Поставьте систему сбыта/свою "
+                     "систему в «Система-якорь» вручную или кнопкой «Из игры»."
+                     % (self.region_anchor_combo.currentText() or "—"))
+        self.region_note_label.setText(note)
+        self.region_note_label.setVisible(True)
+        # Переключение на вкладку «Поиск контрактов»; блок «От текущей
+        # точки» видим — режим радиокнопки «От текущей точки» (это UI-режим
+        # вкладки, НЕ режим экономики; автосмены режима экономики нет)
+        if not self.search_mode_region_rb.isChecked():
+            self.search_mode_region_rb.setChecked(True)
+        self.tabs.setCurrentWidget(self.search_tab)
+        self.region_tray_message.emit("Мост «добыть → продать найденный минерал»",
+                                      str(pre.get("message") or note))
 
     def _open_selected_mining_details(self):
         row = self.mining_table.currentRow()
