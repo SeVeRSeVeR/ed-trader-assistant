@@ -333,3 +333,21 @@ fail-fast; time-зависимые данные — снимками `knowledge/
   (Поиск контрактов/Синхронизация/Настройки/Сложные маршруты), виджеты блока
   «От текущей точки» (region_anchor_combo/region_radius_spin/region_radius_hint/
   _chain_anchor/_persist_region_radius) на месте. Коммит d1cf6fc.
+- 2026-12-27 (станции игрока из кэшей региона): найден разрыв — вкладка «Настройки»
+  (дропдаун станции игрока, _refresh_station_combo) читала только econ_systems/
+  econ_markets в ed.db, а модуль economy пишет туда только Sol; синхронизация
+  региона пишет станции только в JSON-кэши data/economy/region_*.json. Для HIP 97950
+  (~139 ly от Sol, проверено EDSM API) выводилась ошибка «не синхронизирована».
+  Фикс ГА (без сабагентов, по просьбе пользователя): в sync_service добавлена
+  stations_from_region_caches(system_name, economy_dir=None) — читает станции из
+  всех region_*.json, дедуп по имени регистронезависимо, id только int, кэш индекса
+  по сигнатуре (путь, имя, mtime_ns, size), чтобы textEdited не парсил большие JSON
+  на каждый символ. _refresh_station_combo при отсутствии системы в ed.db берёт
+  станции из этого fallback и показывает подсказку «Станции загружены из кэша
+  региона (N шт.)». Тесты: +5 checks в test_sync_service (80) и UI-тест fallback
+  в test_ui_region_chains (174); run_all 12/12 зелёные, CJK-скан чист. Проверка на
+  реальном кэше Sol r=30 — станции системы находятся. make_dist пересобран с
+  сохранением рантайм-файлов пользователя (make_dist делает rmtree папки дистрибутива:
+  settings.json и region_sol_1.json из dist предварительно сохранены вне dist и
+  возвращены обратно; дополнительно в dist скопирован большой region_sol_30.json).
+  Личная проверка нового exe: запущен (PID 22732), трей создан, поиск v1 работает.

@@ -1237,6 +1237,51 @@ def test_region_cache_label(bridge):
         win.close()
 
 
+def test_settings_station_combo_region_cache(bridge):
+    """Настройки → станция игрока: система вне ed.db (только Sol там), но есть
+    в кэше региона — дропдаун заполняется станциями кэша, выбор сохраняется."""
+    from app.settings import default_settings
+    from app.window import MainWindow
+    from test_ui_smoke import FakeDataLayer
+
+    sync_service = _ss_region_mod
+    orig = sync_service.stations_from_region_caches
+    calls = []
+
+    def fake_lookup(name):
+        calls.append(name)
+        if (name or "").strip().lower() == "hip 97950":
+            return [{"id": 501, "name": "Stellar Dock"},
+                    {"id": 502, "name": "Orbital Hub"}]
+        return []
+
+    sync_service.stations_from_region_caches = fake_lookup
+    win = MainWindow(FakeDataLayer(), default_settings(), bridge)
+    try:
+        win.set_system_edit.setText("HIP 97950")
+        win._refresh_station_combo(502)
+        items = [win.set_station_combo.itemText(i)
+                 for i in range(win.set_station_combo.count())]
+        check(items == ["не задана", "Stellar Dock", "Orbital Hub"],
+              "комбо станций заполнено из кэша региона: %s" % items)
+        check(win.set_station_combo.currentData() == 502,
+              "select_id выбирает нужную станцию кэша")
+        check("кэша региона" in win.set_station_hint.text()
+              and "не синхронизирована" not in win.set_station_hint.text(),
+              "подсказка про кэш региона без ошибки: %s"
+              % win.set_station_hint.text())
+
+        win.set_system_edit.setText("No Such System XYZ")
+        win._refresh_station_combo(None)
+        check(win.set_station_combo.count() == 0
+              and "не синхронизирована" in win.set_station_hint.text(),
+              "отсутствующая везде система — честное сообщение")
+        check(calls[-1] == "No Such System XYZ", "lookup вызван с текстом поля")
+    finally:
+        sync_service.stations_from_region_caches = orig
+        win.close()
+
+
 # ------------------------------------------------------------------ запуск
 
 
@@ -1264,6 +1309,7 @@ def main():
     # Свежесть экономики (спека interstellar §6, night-18)
     test_region_coverage_probe(bridge)
     test_region_cache_label(bridge)
+    test_settings_station_combo_region_cache(bridge)
 
     # offline-first: в UI/мост-файлах нет сетевых импортов (сеть — только
     # в подпроцессах tools/sync)

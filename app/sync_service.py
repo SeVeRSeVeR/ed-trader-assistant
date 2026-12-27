@@ -434,6 +434,60 @@ def region_cache_path(anchor: str, radius_ly: float) -> Path:
         "region_%s_%s.json" % (_region_slug(anchor), "%g" % float(radius_ly)))
 
 
+_REGION_STATIONS_CACHE: dict = {}
+
+
+def stations_from_region_caches(system_name: str,
+                                economy_dir: Path | None = None) -> list[dict]:
+    """Станции системы из JSON-кэшей региона (data/economy/region_*.json).
+
+    Синхронизация региона пишет только JSON-кэши и не пополняет econ_systems/
+    econ_markets в ed.db — без этого fallback список станций игрока в настройках
+    работал только для Sol. Возвращает [{"id": int|None, "name": str}] с дедупом
+    по имени (регистронезависимо). Индекс кэшируется по сигнатуре файлов
+    (имя, mtime_ns, size), чтобы textEdited не перечитывал большие JSON.
+    """
+    name = (system_name or "").strip().lower()
+    if not name:
+        return []
+    directory = economy_dir or (ROOT / "data" / "economy")
+    try:
+        files = sorted(directory.glob("region_*.json"))
+        sig = tuple((f.name, f.stat().st_mtime_ns, f.stat().st_size)
+                    for f in files)
+    except OSError:
+        return []
+    key = (str(directory), sig)
+    if _REGION_STATIONS_CACHE.get("sig") != key:
+        by_sys: dict[str, dict[str, dict]] = {}
+        for f in files:
+            try:
+                data = json.loads(f.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            for sysrec in data.get("systems") or []:
+                if not isinstance(sysrec, dict):
+                    continue
+                sname = str(sysrec.get("name") or "").strip().lower()
+                if not sname:
+                    continue
+                slot = by_sys.setdefault(sname, {})
+                for st in sysrec.get("stations") or []:
+                    if not isinstance(st, dict):
+                        continue
+                    st_name = str(st.get("name") or "").strip()
+                    if not st_name or st_name.lower() in slot:
+                        continue
+                    sid = st.get("id")
+                    slot[st_name.lower()] = {
+                        "id": sid if isinstance(sid, int) else None,
+                        "name": st_name,
+                    }
+        _REGION_STATIONS_CACHE.clear()
+        _REGION_STATIONS_CACHE.update({"sig": key, "by_sys": by_sys})
+    return list((_REGION_STATIONS_CACHE["by_sys"].get(name) or {}).values())
+
+
 def load_region_cache_any(anchor: str, radius_ly: float) -> dict | None:
     """Кэш региона того же якоря/радиуса ЛЮБОГО возраста (сверка покрытия,
     спека interstellar §6.3); None — файла нет/битый/другой якорь или радиус."""

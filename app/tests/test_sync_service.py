@@ -449,6 +449,53 @@ def test_sphere_systems_mocked():
     sync_service._SPHERE_CACHE.clear()
 
 
+def test_stations_from_region_caches():
+    import json
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        (d / "region_a_30.json").write_text(json.dumps({
+            "systems": [
+                {"name": "HIP 97950", "stations": [
+                    {"id": 11, "name": "Alpha Dock"},
+                    {"id": 12, "name": "Beta Port"},
+                    {"id": 13, "name": "alpha dock"},
+                    {"name": "NoId Station"},
+                    {"id": "bad", "name": "StrId Station"},
+                ]},
+            ]}), encoding="utf-8")
+        (d / "region_b_30.json").write_text(json.dumps({
+            "systems": [
+                {"name": "hip 97950", "stations": [
+                    {"id": 21, "name": "Gamma Base"}]},
+                {"name": "Other", "stations": [{"id": 99, "name": "Other St"}]},
+            ]}), encoding="utf-8")
+        (d / "region_broken_30.json").write_text("{broken", encoding="utf-8")
+
+        got = sync_service.stations_from_region_caches("  hip 97950  ", d)
+        names = sorted(st["name"] for st in got)
+        check(names == sorted(["Alpha Dock", "Beta Port", "NoId Station",
+                               "StrId Station", "Gamma Base"]),
+              "станции собраны из обоих кэшей с дедупом по имени: %s" % names)
+        by_name = {st["name"]: st["id"] for st in got}
+        check(by_name["Alpha Dock"] == 11 and by_name["StrId Station"] is None
+              and by_name["NoId Station"] is None,
+              "id — только int, иначе None: %s" % by_name)
+        check(len(sync_service.stations_from_region_caches("Other", d)) == 1,
+              "другая система не смешивается")
+        check(sync_service.stations_from_region_caches("Missing", d) == []
+              and sync_service.stations_from_region_caches("", d) == [],
+              "нет системы / пустое имя -> []")
+
+        # инвалидация кэша по mtime/size: новый файл подхватывается без сброса
+        (d / "region_c_10.json").write_text(json.dumps({
+            "systems": [{"name": "HIP 97950",
+                         "stations": [{"id": 77, "name": "Delta Hub"}]}]
+        }), encoding="utf-8")
+        names2 = {st["name"] for st in
+                  sync_service.stations_from_region_caches("HIP 97950", d)}
+        check("Delta Hub" in names2, "новый кэш-файл инвалидирует индекс")
+
+
 def main():
     live = "--live" in sys.argv[1:]
     with tempfile.TemporaryDirectory() as td:
@@ -468,6 +515,7 @@ def main():
     test_coverage_summary()
     test_region_fresh_count()
     test_sphere_systems_mocked()
+    test_stations_from_region_caches()
     if live:
         live_ships()
     else:

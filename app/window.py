@@ -2946,31 +2946,46 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(page, "Настройки")
 
     def _refresh_station_combo(self, select_id):
-        """U5: дропдаун «Станция игрока» — станции системы игрока (econ_markets
-        в ed.db). select_id — какую станцию выбрать (None — «не задана»).
-        Система не синхронизирована — дропдаун пуст + пояснение."""
+        """U5: дропдаун «Станция игрока» — станции системы игрока из econ_markets
+        в ed.db, а если системы там нет — из JSON-кэшей регионов. select_id —
+        какую станцию выбрать (None — «не задана»). Ни там ни там нет —
+        дропдаун пуст + пояснение."""
         combo = self.set_station_combo
         combo.clear()
         self.set_station_hint.setText("")
         sys_name = self.set_system_edit.text().strip()
-        if self._data is None:
-            self.set_station_hint.setText(
-                "Данные недоступны — выполните синхронизацию "
-                "(вкладка «Синхронизация»).")
-            return
-        try:
-            systems = self._data.get_systems()
-        except DataLayerError:
-            systems = []
+        systems = []
+        if self._data is not None:
+            try:
+                systems = self._data.get_systems()
+            except DataLayerError:
+                systems = []
         sys_id = None
         if sys_name:
             sys_id = next((s.id64 for s in systems
                            if s.name.lower() == sys_name.lower()), None)
         if sys_id is None:
+            cached_stations = sync_service.stations_from_region_caches(sys_name)
+            if cached_stations:
+                combo.addItem("не задана", None)
+                for st in cached_stations:
+                    combo.addItem(st["name"], st["id"])
+                self.set_station_hint.setText(
+                    "Станции загружены из кэша региона (%d шт.). Для поиска "
+                    "«от текущей точки» данные уже есть." % len(cached_stations))
+                idx = combo.findData(select_id)
+                combo.setCurrentIndex(idx if idx >= 0 else 0)
+                return
+            if self._data is None:
+                self.set_station_hint.setText(
+                    "Данные недоступны — выполните синхронизацию "
+                    "(вкладка «Синхронизация»).")
+                return
             self.set_station_hint.setText(
                 "Укажите систему игрока." if not sys_name else
                 "Система «%s» не синхронизирована — список станций "
-                "недоступен." % sys_name)
+                "недоступен (ни в ed.db, ни в кэшах региона). Синхронизируйте "
+                "регион с этим якорем." % sys_name)
             return
         try:
             stations = self._data.get_stations(sys_id)

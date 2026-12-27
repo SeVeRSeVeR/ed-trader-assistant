@@ -183,3 +183,11 @@
   (Поиск контрактов/Синхронизация/Настройки/Сложные маршруты), виджеты блока
   «От текущей точки» (region_anchor_combo/region_radius_spin/region_radius_hint/
   _chain_anchor/_persist_region_radius) на месте. Коммит d1cf6fc.
+- 2026-12-27 (станции игрока из кэшей региона): _refresh_station_combo (Настройки →
+  «Станция игрока») при отсутствии системы в ed.db ищет её станции в кэшах региона
+  (новая sync_service.stations_from_region_caches с mtime-кэшем индекса). Раньше
+  список работал только для Sol (в econ_systems только Sol), хотя синк региона
+  сохранял станции в region_*.json. Тесты run_all 12/12 (test_sync_service 80,
+  test_ui_region_chains 174), CJK-скан чист. Дистрибутив пересобран с сохранением
+  settings.json и кэшей пользователя (region_sol_1.json + region_sol_30.json),
+  новый exe запущен и проверен (PID 22732).
