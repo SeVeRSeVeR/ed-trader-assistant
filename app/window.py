@@ -541,7 +541,8 @@ class RegionWorker(QRunnable, QObject):
     def _emit(self, **kw):
         base = {"status": "error", "offers": [], "error": "", "stale_hint": 0,
                 "warnings": [], "cache": None, "anchor": self.anchor,
-                "radius_ly": self.radius_ly, "only_anchor": self.only_anchor}
+                "radius_ly": self.radius_ly, "only_anchor": self.only_anchor,
+                "intra_fallback": False}
         base.update(kw)
         self.finished.emit(base)
 
@@ -573,8 +574,30 @@ class RegionWorker(QRunnable, QObject):
             for o in ranked:
                 buy_p, sell_p = _prices_of(idx, o)
                 rows.append(_RegionRow(o, buy_p, sell_p))
+            intra_fallback = False
+            # Кэш содержит ТОЛЬКО систему якоря (например после «Только система
+            # якоря» или импорта Market.json), а галочка only_anchor снята:
+            # межсистемных пар физически нет — не оставляем пустой экран, а
+            # считаем сделки между станциями этой системы и явно подписываем это.
+            if not offers and not self.only_anchor:
+                others = [s for s in (cache.get("systems") or [])
+                          if isinstance(s, dict)
+                          and str(s.get("name")) != str(self.anchor)]
+                if not others:
+                    intra = find_interstellar_offers(
+                        cache, self._cfg, on_warning=warnings.append,
+                        include_intra=True)
+                    if intra:
+                        offers = rank_interstellar_offers(intra)
+                        rows = []
+                        idx = _price_index(cache)
+                        for o in offers:
+                            buy_p, sell_p = _prices_of(idx, o)
+                            rows.append(_RegionRow(o, buy_p, sell_p))
+                        intra_fallback = True
             self._emit(status=res["status"], offers=rows,
-                       stale_hint=stale_hint, warnings=warnings, cache=cache)
+                       stale_hint=stale_hint, warnings=warnings, cache=cache,
+                       intra_fallback=intra_fallback)
         except Exception as exc:  # noqa: BLE001 — любая ошибка -> состояние error
             log.exception("RegionWorker: ошибка межзвёздного поиска")
             self._emit(error=str(exc))
@@ -1306,7 +1329,18 @@ class MainWindow(QMainWindow):
         self.region_table.customContextMenuRequested.connect(
             self._on_region_results_context_menu)
         rhdr.sectionClicked.connect(self._on_region_header_clicked)
-        self._region_results_page = self.region_table
+        # Страница результатов v2 — обёртка с поясняющей плашкой (фолбэк на
+        # внутрисистемные сделки, если в кэше нет систем, кроме якоря)
+        _rp = QWidget()
+        _rp_l = QVBoxLayout(_rp)
+        _rp_l.setContentsMargins(0, 0, 0, 0)
+        self.region_note_label = QLabel("")
+        self.region_note_label.setWordWrap(True)
+        self.region_note_label.setStyleSheet("color: #d9b36c;")
+        self.region_note_label.setVisible(False)
+        _rp_l.addWidget(self.region_note_label)
+        _rp_l.addWidget(self.region_table)
+        self._region_results_page = _rp
 
         self.states.addWidget(busy)
         self.states.addWidget(err)
@@ -1692,6 +1726,16 @@ class MainWindow(QMainWindow):
         self._region_sort_col = None
         self._region_sort_order = Qt.DescendingOrder
         self._populate_region_results(rows)
+        if result.get("intra_fallback"):
+            self.region_note_label.setText(
+                "В выбранном радиусе кэша нет других систем — показаны "
+                "внутрисистемные сделки между станциями «%s» (покупка на одной "
+                "станции, продажа на другой). Для маршрутов между системами "
+                "синхронизируйте регион большего радиуса." % result.get("anchor", ""))
+            self.region_note_label.setVisible(True)
+        else:
+            self.region_note_label.setVisible(False)
+            self.region_note_label.setText("")
         self.states.setCurrentWidget(self._region_results_page)
         log.info("Межзвёздный поиск «%s» r=%g: %d контрактов (ранжир CR/час)",
                  anchor, radius, len(rows))

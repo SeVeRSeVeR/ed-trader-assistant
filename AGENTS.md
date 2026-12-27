@@ -683,3 +683,59 @@ fail-fast; time-зависимые данные — снимками `knowledge/
   freshness/импорт/отсутствие дублей станции, текст деталей. run_all 15/15 зелёные,
   CJK чист. make_dist пересобран PyInstaller, commodity_ru.json в dist проверен,
   phantom Benitoite в dist ed.db = 0; новый exe запущен (PID 44460).
+- 2026-12-27 (проверка «Рынок из игры» вживую + отдельный анализ контрабанды, ГА без
+  сабагентов):
+  1) Сквозная проверка кнопки на РЕАЛЬНЫХ Market.json и DataLayer корневой ed.db
+     (offscreen MainWindow, вызов реального _import_market_from_game(), ожидание
+     воркеров по событию, QMessageBox только перехвачен от блокировки): Market.json
+     timestamp 09:08:27Z для Chamberlain's Rest при журнальном Docked 08:15:49Z на
+     той же станции — freshness_issue=None (свежий, относится к текущей станции).
+     Путь записи отработал полностью: 0 модальных предупреждений, подпись «Рынок из
+     игры обновлён ... активных позиций 81», в кэше Chamberlain source=game_Market.json,
+     в пересобранном ed.db market_update_time=2026-12-27T09:08:27Z, точные Stock/
+     цены (Liquor buy 581 / sell 554, stock=2, demand=1 — реальный остаток 2 т).
+     Также замечено: cache region_hip_97950_2.json получил станцию game_Market.json
+     через общий склад market_store — межкэшевый склад работает вживую.
+  2) Найденный проверкой UX-дефект: после импорта автоматический _proceed_region_search
+     вернул 0 предложений при снятой у пользователя галочке «Только система якоря» —
+     в кэше была только 1 система, межзвёздный find_interstellar_offers с
+     include_intra=False ищет только системы != якоря, хотя внутрисистемных сделок
+     на этих ценах 143 (и 143 при strict_stock=True). Фикс: в RegionWorker.run при
+     пустом результате и только-1-системе-якоре в кэше — фолбэк на include_intra=True,
+     флаг intra_fallback=True в результате (дефолт False в _emit), на странице
+     результатов v2 обёртка QWidget с новой плашкой region_note_label (text «В
+     выбранном радиусе кэша нет других систем — показаны внутрисистемные сделки...»;
+     self._region_results_page = обёртка, поэтому тесты currentWidget() is ...
+     сохраняют идентичность). Повторная живая сквозная проверка кнопки на настройках
+     пользователя (only_anchor=False, radius=2): offers=43, страница результатов
+     активна, плашка видна, топ — реальные товары именно с Chamberlain's Rest:
+     Mineral Extractors купить за 727 -> продать Hoffman Installation за 2302 CR
+     (маржа 1575 CR/т), Clothing 267 -> 1065.
+  3) Анализ контрабанды: новый knowledge/contraband_smuggling.md (факты с источником
+     и датой, теги консенсус/не проверено; локальные измерения 2026-12-27). Новые
+     открытые пробелы в knowledge/GAPS.md — ED-24 (данные запрещёнки/услуг Black
+     Market в кэше и ed.db, отсутствие цен сделок Black Market Contacts во внешних
+     API) и ED-25 (правила контрабанды на 4.5.x после L&D — замена битой ссылки
+     «GAP-M8» в game_mechanics.md, которая в GAPS.md отсутствовала: replace_all в
+     game_mechanics.md (2 места) на ED-25; вся сводка и сверка не-перепроверенных
+     пунктов L&D собраны в ED-25). Ведущие факты: (а) три разных понятия — запрет
+     юрисдикции (prohibitedCommodities), «IllegalElsewhere» (легален ЗДЕСЬ, торгуется
+     на обычном рынке — измерено: Liquor Stock=2 и IllegalElsewhere=True на обычном
+     рынке Chamberlain's) и Stolen Goods; (б) скупка нелегала на той же станции
+     Chamberlain's Rest ЖИВАЯ: в Docked 08:15:49Z пользователя StationServices
+     содержит 'blackmarket' (через Контакты → Black Market); (в) замер sol_30:
+     590 станций, 415 со списком запрещёнки (Slaves 415, Narcotics 399, Imperial
+     Slaves 365 и т.д.), пересечение товара рынка с запретом — 1 станция Franklin
+     Ring (Landmines sell_price=4621, demand=76 при Landmines в запрете), но в коде
+     trade_engine/chain_engine prohibited_commodities вообще не читается и в
+     econ_markets колонки под неё нет; у EDSM и game_Market.json станций список
+     запрещёнки = None; services Spansh ('Black Market') наш маппер в кэш не пишет;
+     (г) цены чёрного рынка внешние дампы не дают — прибыль по обычному sell_price
+     выдумывать нельзя. После правки MD пересобран build_db.py --skip-fetch (правило
+     «MD = истина»). Тесты: добавлен test_intra_fallback_when_only_anchor_system_in_cache
+     (первично упал на фикстуре из 1 станции в системе — для intra-сделки нужны 2
+     станции, в фикстуру добавлена Second Port). run_all 15/15 зелёные с `set -o
+     pipefail` (урок: без pipefail `pytest | grep` пропускает падение по коду grep
+     и `&&` продолжает сборку). PyInstaller пересобран после фикса кода окна —
+     dist exe запущен (PID 33060); последующая правка только тестовой фикстуры
+     пересборки exe не требует.

@@ -126,7 +126,7 @@
 - **Criminal systems** — обжитые anarchy → criminal (тег anarchy за uninhabited); патрули, bounty, enforcers; сдача бounty criminal-фракциям повышает influence. `[консенсус]`
 - **PvP / Pilot's Federation Bounties** — убийство игрока авто-репортится (мгновенный PFB, galaxy-wide); PF bounty крупнее, масштабируется по разнице combat rank и силы кораблей; реакция — Pilots' Federation ATR; disentanglement PvP/PvE от Powerplay. «crime reporting отключаем для PvP» — в офиц. notes 4.5.0.0 НЕ найдено (night-01a) `[не проверено]`, не удалять без проверки. `[консенсус]`
 - **Accidental crime** — смягчены наказания (friendly fire, столкновения, loitering у падов); предупреждения; стрельба в NFZ = warning → fines. «ATC угоняет корабль с пада вместо уничтожения» — в офиц. notes 4.5.0.0 НЕ найдено (night-01a) `[не проверено]`. `[консенсус]` (A, C)
-- **Контрабанда** — покупка нелегала в Criminal Markets, продажа через Black Market-контакты в lawful-системах; silent running; risk растёт с прыжками/патрулями/сканами. Существование `[консенсус]`; полный свод правил на 12.2026 — GAP-M8.
+- **Контрабанда** — покупка нелегала в Criminal Markets, продажа через Black Market-контакты в lawful-системах; silent running; risk растёт с прыжками/патрулями/сканами. Существование `[консенсус]`; полный свод правил на 12.2026 — ED-25.
 - **Новые модули** — Emissions Sink Stabiliser*, Scanner Scrambler, FSD Destabiliser, Manifest Scan Neutraliser*. ПРАВКА (night-01a/01b по офиц. notes 4.5.0.0): эксклюзивны Copperhead — **Emissions Sink Stabiliser и Manifest Scan Neutraliser** (сноски * в официальных заметках); Scanner Scrambler и FSD Destabiliser — новые ОБЩИЕ модули L&D (не эксклюзив). Детали — `[не проверено]` (C; B — два модуля)
 - **ATR (Advanced Tactical Response)** — суть извлечена из офиц. notes 4.5.0.0 (night-01a, закрывает G-B5): организация ATR переименована в **Omnipol**; «ATR» теперь — силовой ответ Pilots' Federation на Commander'а с PFB (Pilots' Federation ATR). `[консенсус]`
 
@@ -277,7 +277,7 @@
 - **Thargoid/Guardian:** статус incursions/AX CZ — GAP-M4/P-9 ЧАСТИЧНО (AX CZ в California Nebula подтверждены, night-02b; остальные incursions — открыты); список guardian-модулей — частично (PLasma Charger/Shard Cannon/Hybrid PD, XG7/8/9 — night-01b).
 - **Carriers:** цены Fleet/Squadron Carrier — GAP-M5 ЧАСТИЧНО (Drake 5 млрд CR — вики 2020; Javelin 25 млрд — вики ред. 2025-10-05, офиц. не подтверждено — night-01b); ED-12(г) закрыт; список сервисов — открыт.
 - **BGS:** состояния и веса активностей — GAP-M6/P-3 (открыт; состав состояний подтверждён); Turmoil/Expansion — P-3; Frontline Solutions/Beyond Frontline — GAP-M7 (существование подтверждено); ATR — G-B5 ЗАКРЫТ (night-01a: Omnipol/PF ATR).
-- **Контрабанда:** полный свод правил на 12.2026 — GAP-M8 (открыт).
+- **Контрабанда:** полный свод правил на 12.2026 — ED-25 (открыт).
 - **Корабли:** даты/классы/параметры новых — GAP-M9/P-7 ЧАСТИЧНО (Type-11, Copperhead, Anaconda Mk II, Rhino — подтверждены night-01a/02a; реестры отстают — ED-10); rank-lock 7 кораблей и Vessel Hangar 14 кораблей — закрыты night-02a (ED-15).
 - **Ранги/permits:** список и пороги — GAP-M10/G-B1 ЧАСТИЧНО (6 категорий PF закрыты night-02b; Navy 14+14 рангов night-02a; пороги — открыты).
 - **Экспедиции:** DW3 — GAP-M11 (открыт); официальные события — G-B4 (открыт); Distant Worlds история — подтверждена (вики ред. 2026-10-22, night-01a).

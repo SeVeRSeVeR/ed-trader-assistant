@@ -1673,6 +1673,52 @@ def test_ship_from_settings_and_no_label_overlap(bridge):
         win.close()
 
 
+def test_intra_fallback_when_only_anchor_system_in_cache(bridge):
+    """В кэше только система якоря, а галочка only_anchor снята — поиск v2
+    показывает внутрисистемные сделки (intra_fallback) и плашку на странице
+    результатов вместо пустого экрана (случай после «Рынок из игры»)."""
+    from app.settings import default_settings
+    from app.window import MainWindow, RegionWorker
+    from test_ui_smoke import FakeDataLayer
+    from app.trade_engine import TradeConfig
+
+    c1 = synth_cache()
+    c1["systems"] = c1["systems"][:1]  # оставляем только систему Sol (якорь кэша)
+    # в одной системе для intra-сделки нужны ДВЕ разные станции (купить на одной,
+    # продать на другой): добавляем вторую станцию скупающую Platinum 40000
+    st2 = {"id": 99, "name": "Second Port", "type": "Orbis", "landing_pads": _pads(),
+           "market_update_time": c1["meta"]["generated_at"],
+           "data_date": c1["meta"]["generated_at"],
+           "commodities": [_com("platinum", "Platinum", sell=40000, demand=100)]}
+    c1["systems"][0]["stations"].append(st2)
+    orig_fetch = _ss_region_mod.fetch_region_data
+    _ss_region_mod.fetch_region_data = \
+        lambda anchor, radius_ly, timeout_s=0, **kw: {
+            "status": "cache_hit", "cache": c1, "duration_s": 0.0, "detail": ""}
+    got = []
+    cfg = TradeConfig(ship_name="Adder", cargo_max_t=30, pad_size="S",
+                      capital_cr=10**7, max_price_age_h=None)
+    worker = RegionWorker("Sol", 5.0, cfg, only_anchor=False)
+    worker.finished.connect(lambda d: got.append(d))
+    try:
+        worker.run()
+        check(bool(got) and got[0]["intra_fallback"] is True
+              and len(got[0]["offers"]) > 0,
+              "RegionWorker: кэш из 1 системы -> фолбэк с intra-сделками")
+        win = MainWindow(FakeDataLayer(), default_settings(), bridge)
+        try:
+            win._region_running = True
+            win._on_region_search_finished(got[0])
+            check(win.states.currentWidget() is win._region_results_page
+                  and win.region_note_label.isVisibleTo(win)
+                  and "внутрисистемные сделки" in win.region_note_label.text(),
+                  "UI: открыта страница результатов с плашкой внутрисистемного фолбэка")
+        finally:
+            win.close()
+    finally:
+        _ss_region_mod.fetch_region_data = orig_fetch
+
+
 # ------------------------------------------------------------------ запуск
 
 
@@ -1709,6 +1755,7 @@ def main():
     test_force_refresh_button(bridge)
     test_journal_position_apply(bridge)
     test_ship_from_settings_and_no_label_overlap(bridge)
+    test_intra_fallback_when_only_anchor_system_in_cache(bridge)
 
     # offline-first: в UI/мост-файлах нет сетевых импортов (сеть — только
     # в подпроцессах tools/sync)
