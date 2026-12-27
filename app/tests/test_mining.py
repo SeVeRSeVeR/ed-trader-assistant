@@ -173,15 +173,24 @@ def main() -> int:
     try:
         with tempfile.TemporaryDirectory() as td:
             orig_cdir = ss.mining_cache_dir
+            orig_lcdb = ss.local_cache_db_path
             ss.mining_cache_dir = lambda: Path(td)
+            ss.local_cache_db_path = lambda: Path(td) / "local_cache.db"
             try:
                 res = ss.fetch_mining_data("Sol", 50, mineral="Platinum", refresh=True)
                 ok(res["status"] == "ok" and res["data"]["meta"]["candidates_rings"] == 5,
                    "sync_service.fetch_mining_data читает кэш из --out")
                 ok("--force" in fake_calls[0] and "--mineral" in fake_calls[0],
                    "refresh=True пробрасывает --force в подпроцесс")
+                from app import cache_db
+                dbd = ss.local_cache_db_path()
+                mfiles = list(Path(td).glob("mining_*.json"))
+                ok(len(mfiles) == 1
+                   and cache_db.load_mining(dbd, mfiles[0].stem)["meta"]["candidates_rings"] == 5,
+                   "сканы добычи сохранены в локальной SQLite-БД local_cache.db")
             finally:
                 ss.mining_cache_dir = orig_cdir
+                ss.local_cache_db_path = orig_lcdb
     finally:
         ss.subprocess.run = orig_sub
 
@@ -262,6 +271,62 @@ def main() -> int:
                "поиск на вкладке Добыча построил строку с 2× хотспотом LTD: rows=%d" % win.mining_table.rowCount())
         finally:
             wm.sync_service.fetch_mining_data = orig_fm
+
+        # --- фильтр числа прыжков в майнинге и регионе + трюм из настроек ---
+        s_mod = __import__("app.settings", fromlist=["default_settings"])
+        from dataclasses import replace as dc_replace
+        cfg_j = dc_replace(MiningConfig(jump_range_ly=10.0), max_sell_jumps=1)
+        # рынок в 5 ly -> 1 прыжок; лимит 1 пропускает, лимит 0 уже не None
+        offers_j, _ = evaluate_sites(
+            [{"system_name": "S", "ring_name": "R", "x": 0.0, "y": 0.0, "z": 0.0,
+              "distance_ly": 0.0, "target_mineral": "X", "signals": []}],
+            dc_replace(cfg_j, yield_t_per_h=50.0),
+            lambda n: "X",
+            lambda s: [{"system_name": "Far", "station_name": "F", "x": 25.0,
+                        "y": 0.0, "z": 0.0, "sell_price": 1000, "demand": 0,
+                        "data_date": "2026-12-27"}])
+        ok(offers_j == [] and offers_j is not None,
+           "фильтр max_sell_jumps=1 отсекает рынок в 25 ly (3 прыжка при 10 ly)")
+        offers_j2, _ = evaluate_sites(
+            [{"system_name": "S", "ring_name": "R", "x": 0.0, "y": 0.0, "z": 0.0,
+              "distance_ly": 0.0, "target_mineral": "X", "signals": []}],
+            dc_replace(cfg_j, max_sell_jumps=3), lambda n: "X",
+            lambda s: [{"system_name": "Far", "station_name": "F", "x": 25.0,
+                        "y": 0.0, "z": 0.0, "sell_price": 1000, "demand": 0,
+                        "data_date": "2026-12-27"}])
+        ok(len(offers_j2) == 1 and offers_j2[0].sell_jumps == 3,
+           "при лимите 3 прыжка рынок проходит, sell_jumps=3 записан")
+
+        st_def = s_mod.default_settings()
+        ok(st_def.cargo_capacity_t is None, "дефолт настроек трюма = None (база корабля)")
+        warns = []
+        st2 = s_mod._coerce({"cargo_capacity_t": 120}, st_def, warns)
+        ok(st2.cargo_capacity_t == 120 and not warns, "cargo_capacity_t принимается _coerce")
+
+        s_cargo = s_mod.default_settings()
+        s_cargo.cargo_capacity_t = 144.0
+        win._settings.cargo_capacity_t = 144.0
+        win._sync_cargo_spins_from_settings()
+        ok(win.search_cargo_spin.value() == 144 and win.mining_cargo_spin.value() == 144.0,
+           "трюм из настроек подтягивается и в поиск, и в добычу (144 т)")
+
+        # локальная SQLite: чтение снимка региона работает ДАЖЕ без JSON-файла
+        from app import cache_db as _cdb
+        with tempfile.TemporaryDirectory() as td2:
+            jp = Path(td2) / "region_x_10.json"
+            payload = {"meta": {"anchor": "X", "radius_ly": 10.0,
+                                "generated_at": "2026-12-27T00:00:00Z",
+                                "stats": {"systems_total": 1}},
+                       "systems": [{"name": "X", "stations": []}]}
+            jp.write_text(json.dumps(payload), encoding="utf-8")
+            ldb = Path(td2) / "local_cache.db"
+            got1 = _cdb.load_region(ldb, jp.name, jp)
+            jp.unlink()   # удаляем JSON — данные обязаны остаться в БД
+            got2 = _cdb.load_region(ldb, jp.name, jp)
+            meta2 = _cdb.load_region_meta(ldb, jp.name, jp)
+            ok(got1 == payload and got2 == payload
+               and meta2["systems_total"] == 1,
+               "кэш региона хранится в local_cache.db и читается из БД без JSON")
     finally:
         wm.save_settings = orig_save
         win.close()

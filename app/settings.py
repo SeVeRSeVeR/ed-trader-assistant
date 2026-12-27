@@ -27,6 +27,9 @@ class AppSettings:
     player_station_id: int | None = None
     ship_name: str = "Adder"
     capital_cr: int = 1_000_000
+    # Вместимость трюма с учётом грузовых модулей (т). None = базовый трюм
+    # выбранного корабля из ed.db (ShipInfo.cargo_max_t).
+    cargo_capacity_t: float | None = None
     # временная модель [ОЦЕНКА] — переопределение (app-spec §5.3; default'ы
     # дублируют trade_engine.TradeConfig — основания там же)
     t_intra_min: float = 3.0
@@ -67,6 +70,7 @@ def default_settings() -> AppSettings:
 # Значения — допустимые нет(None)-типы поля.
 _NULLABLE_FIELDS = {
     "player_station_id": (int,),
+    "cargo_capacity_t": (int, float),
     "max_hops": (int,),
     "max_price_age_h": (int, float),
     "horizon_radius_ly": (int, float),
@@ -199,7 +203,9 @@ def to_trade_config(s: AppSettings, ship):
     from app.trade_engine import TradeConfig
     return TradeConfig(
         ship_name=s.ship_name,
-        cargo_max_t=ship.cargo_max_t,
+        cargo_max_t=(int(round(float(s.cargo_capacity_t)))
+                     if s.cargo_capacity_t and float(s.cargo_capacity_t) > 0
+                     else ship.cargo_max_t),
         pad_size=ship.pad_size,
         capital_cr=s.capital_cr,
         t_intra_min=s.t_intra_min,

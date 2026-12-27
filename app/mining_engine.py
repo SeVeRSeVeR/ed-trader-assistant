@@ -37,6 +37,7 @@ class MiningConfig:
     t_dock_min: float = 3.0         # [ОЦЕНКА] посадка и продажа
     jump_range_ly: float = 15.0     # [ОЦЕНКА] дальность прыжка игрока
     max_sell_dist_ly: float | None = None  # макс. перелёт от кольца до рынка сбыта
+    max_sell_jumps: int | None = None      # макс. прыжков кольцо -> рынок (1 сторона)
     min_cr_per_h: float = 0.0
 
 
@@ -66,6 +67,7 @@ class MiningOffer:
     signals: list = field(default_factory=list)
     signals_updated_at: str | None = None
     price_data_date: str = ""
+    sell_jumps: int = 0            # прыжков в одну сторону до рынка (0 — внутрисист.)
 
 
 def _f(value, default=0.0) -> float:
@@ -112,27 +114,31 @@ def evaluate_sites(sites, cfg: MiningConfig, symbol_lookup, market_lookup):
                                   float(m["z"]))
             if cfg.max_sell_dist_ly is not None and d_ring > cfg.max_sell_dist_ly:
                 continue
-            markets.append((m, sell_p, d_ring))
+            n_jumps = 0 if d_ring < 0.1 else max(
+                1, math.ceil(d_ring / max(0.1, cfg.jump_range_ly)))
+            if cfg.max_sell_jumps is not None and n_jumps > cfg.max_sell_jumps:
+                continue
+            markets.append((m, sell_p, d_ring, n_jumps))
         if not markets:
             stats["no_local_market"] += 1
             continue
 
         t_mine_min = (cfg.cargo_max_t / cfg.yield_t_per_h) * 60.0
         best = None
-        for m, sell_p, d_ring in markets:
+        for m, sell_p, d_ring, n_jumps in markets:
             t_fly = leg_time_min(d_ring, cfg)
             cycle_min = 2.0 * t_fly + cfg.t_dock_min + t_mine_min
             revenue = cfg.cargo_max_t * sell_p
             cr_per_h = (revenue / cycle_min * 60.0) if cycle_min > 0 else 0.0
             if cr_per_h < cfg.min_cr_per_h:
                 continue
-            cand = (cr_per_h, cycle_min, m, sell_p, d_ring, revenue)
+            cand = (cr_per_h, cycle_min, m, sell_p, d_ring, revenue, n_jumps)
             if best is None or cand[0] > best[0]:
                 best = cand
         if best is None:
             stats["no_local_market"] += 1
             continue
-        cr_per_h, cycle_min, m, sell_p, d_ring, revenue = best
+        cr_per_h, cycle_min, m, sell_p, d_ring, revenue, n_jumps = best
         off = MiningOffer(
             system_name=str(site.get("system_name") or ""),
             planet_name=str(site.get("planet_name") or ""),
@@ -152,7 +158,7 @@ def evaluate_sites(sites, cfg: MiningConfig, symbol_lookup, market_lookup):
             volume_t=cfg.cargo_max_t, revenue_cr=revenue, time_min=cycle_min,
             cr_per_h=cr_per_h, signals=list(site.get("signals") or []),
             signals_updated_at=site.get("signals_updated_at"),
-            price_data_date=str(m.get("data_date") or ""))
+            price_data_date=str(m.get("data_date") or ""), sell_jumps=n_jumps)
         # одно и то же кольцо по одному и тому же минералу могло прийти со
         # страниц — дедуп по (кольцо, символ) с лучшим CR/ч
         key = (off.ring_name, off.symbol)
@@ -196,7 +202,11 @@ def mining_offer_details_text(o: MiningOffer, cfg: MiningConfig,
         "",
         "Рынок сбыта (только цены из локальной БД проекта, без сети):",
         "  станция продажи: %s (система %s)" % (o.sell_station_name, o.sell_system_name),
-        "  перелёт кольцо → рынок: %.1f ly" % o.sell_distance_ly,
+        "  перелёт кольцо → рынок: %.1f ly; прыжков в одну сторону: %d "
+        "(при дальности прыжка %.1f ly)%s"
+        % (o.sell_distance_ly, o.sell_jumps, cfg.jump_range_ly,
+           ("; лимит фильтра: %d" % cfg.max_sell_jumps)
+           if cfg.max_sell_jumps is not None else "; лимит прыжков не задан"),
         "  цена скупки: %s CR/т; спрос в данных рынка: %s" % (
             "{:,}".format(o.sell_price).replace(",", " "),
             o.demand if o.demand is not None else "—"),

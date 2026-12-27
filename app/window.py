@@ -1111,6 +1111,19 @@ class MainWindow(QMainWindow):
         self.system_combo = QComboBox()
         self.station_combo = QComboBox()
         self.ship_combo = QComboBox()
+        self.ship_combo.currentIndexChanged.connect(self._on_search_ship_changed)
+        self.search_cargo_spin = QSpinBox()
+        self.search_cargo_spin.setRange(1, 20000)
+        self.search_cargo_spin.setSuffix(" т")
+        self.search_cargo_spin.setValue(30)
+        self.search_cargo_spin.setToolTip(
+            "Фактическая вместимость трюма (с грузовыми модулями) — все расчёты "
+            "объёма сделки, прибыли и CR/ч используют это число. По умолчанию "
+            "подтягивается из Настроек (или базовый трюм выбранного корабля из "
+            "ed.db). Ручная правка сохраняется в Настройках и действует также "
+            "для сложных маршрутов и добычи.")
+        self._loading_cargo = False
+        self.search_cargo_spin.valueChanged.connect(self._on_search_cargo_changed)
         self.capital_edit = QLineEdit()
         # CR-16/и: капитал — только цифры (иначе «-500000» дал бы пустую
         # выдачу без объяснения, «1 000 000» — «настройки некорректны»)
@@ -1187,6 +1200,8 @@ class MainWindow(QMainWindow):
         grid.addWidget(self.age_check, 5, 1)
         grid.addWidget(self.strict_demand_chk, 5, 2, 1, 2)
         grid.addWidget(self.strict_stock_chk, 6, 1, 1, 2)
+        grid.addWidget(QLabel("Трюм с модулями"), 7, 0)
+        grid.addWidget(self.search_cargo_spin, 7, 1)
         root.addWidget(filters)
 
         # v2 «От текущей точки» (interstellar-spec §4 Q1/Q4): радиус-поиск
@@ -1274,6 +1289,21 @@ class MainWindow(QMainWindow):
         reg_labels.addWidget(self.region_cache_label)
         reg_labels.addWidget(self.game_pos_label)
         reg.addLayout(reg_labels, 2, 0, 1, 6)
+        self.region_max_hops_spin = QSpinBox()
+        self.region_max_hops_spin.setRange(0, 100)
+        self.region_max_hops_spin.setSpecialValueText("без лимита")
+        self.region_max_hops_spin.setSuffix(" пр.")
+        self.region_max_hops_spin.setValue(int(self._settings.max_hops or 0))
+        self.region_max_hops_spin.setToolTip(
+            "Максимальное число прыжков в ОДНУ сторону от системы-якоря до "
+            "станции продажи (при текущей дальности прыжка; hops = ceil(d / "
+            "jump_range), для системы якоря = 0). «без лимита» — без фильтра. "
+            "В петле туда-обратно перелётов примерно вдвое больше. Радиус в ly "
+            "ограничивает расстояние по прямой, но НЕ число прыжков: например, "
+            "20 ly при прыжке 8 ly — это 3 прыжка.")
+        self.region_max_hops_spin.setValue(int(self._settings.max_hops or 0))
+        reg.addWidget(QLabel("Макс. прыжков до цели"), 3, 0)
+        reg.addWidget(self.region_max_hops_spin, 3, 1)
         reg.setVerticalSpacing(6)
         root.addWidget(grp_region)
 
@@ -1459,6 +1489,62 @@ class MainWindow(QMainWindow):
         except OSError as exc:
             log.warning("region_radius_ly: настройки не сохранены: %s", exc)
 
+    def _effective_cargo_for_current_ship(self) -> int:
+        s = self._settings
+        if s.cargo_capacity_t is not None and float(s.cargo_capacity_t) > 0:
+            return max(1, int(round(float(s.cargo_capacity_t))))
+        ship = self.ship_combo.currentData() if hasattr(self, "ship_combo") else None
+        base = getattr(ship, "cargo_max_t", None) or 30
+        return max(1, int(base))
+
+    def _sync_cargo_spins_from_settings(self):
+        """Подтягивает трюм из настроек (или базу корабля) в панели поиска и
+        добычи БЕЗ срабатывания обработчиков valueChanged."""
+        val = self._effective_cargo_for_current_ship()
+        self._loading_cargo = True
+        try:
+            self.search_cargo_spin.setValue(val)
+            if hasattr(self, "mining_cargo_spin"):
+                self.mining_cargo_spin.setValue(float(val))
+        finally:
+            self._loading_cargo = False
+
+    def _save_cargo_capacity(self, value: float):
+        self._settings.cargo_capacity_t = float(value) if value and value > 0 else None
+        try:
+            save_settings(self._settings)
+        except OSError as exc:
+            log.warning("cargo_capacity_t: настройки не сохранены: %s", exc)
+
+    def _on_search_ship_changed(self, _idx):
+        if self._loading_filters or self._loading_cargo:
+            return
+        # Сменили корабль — трюм становится базовым нового корабля, пока
+        # пользователь снова не задаст свой объём с модулями.
+        self._save_cargo_capacity(0)
+        self._sync_cargo_spins_from_settings()
+
+    def _on_search_cargo_changed(self, value: int):
+        if self._loading_cargo or value <= 0:
+            return
+        self._loading_cargo = True
+        try:
+            if hasattr(self, "mining_cargo_spin"):
+                self.mining_cargo_spin.setValue(float(value))
+        finally:
+            self._loading_cargo = False
+        self._save_cargo_capacity(value)
+
+    def _on_mining_cargo_changed(self, value: float):
+        if self._loading_cargo or value <= 0:
+            return
+        self._loading_cargo = True
+        try:
+            self.search_cargo_spin.setValue(int(round(value)))
+        finally:
+            self._loading_cargo = False
+        self._save_cargo_capacity(value)
+
     def _confirm_region_reload(self, anchor: str, radius: float) -> bool:
         """Q4b (interstellar-spec §4, решение 2026-12-27): радиус >
         REGION_CONFIRM_LY — подтверждение с оценкой догрузки, когда кэш не
@@ -1563,8 +1649,11 @@ class MainWindow(QMainWindow):
                 min_profit_cr=self.min_profit_edit.value(),
                 min_margin_pct=self.min_margin_edit.value(),
                 horizon_radius_ly=radius,
+                max_hops=(int(self.region_max_hops_spin.value())
+                          if self.region_max_hops_spin.value() > 0 else None),
             ), ship), strict_demand=self.strict_demand_chk.isChecked(),
-            strict_stock=self.strict_stock_chk.isChecked())
+            strict_stock=self.strict_stock_chk.isChecked(),
+            cargo_max_t=int(self.search_cargo_spin.value()))
         except Exception as exc:  # noqa: BLE001
             self._set_error("Настройки поиска некорректны: %s" % exc)
             return
@@ -2311,8 +2400,12 @@ class MainWindow(QMainWindow):
         установка комбо — под флагом _loading_filters: зонд покрытия (§6.3)
         НЕ запускается на программную смену якоря."""
         self._loading_filters = True
+        self.region_max_hops_spin.blockSignals(True)
+        self.region_max_hops_spin.setValue(int(self._settings.max_hops or 0))
+        self.region_max_hops_spin.blockSignals(False)
         if self._data is None:
             self._loading_filters = False
+            self._sync_cargo_spins_from_settings()
             return
         try:
             systems = self._data.get_systems()
@@ -2362,6 +2455,7 @@ class MainWindow(QMainWindow):
         self.region_radius_spin.setValue(self._default_region_radius())
         self.region_radius_spin.blockSignals(False)
         self._update_region_hint()
+        self._sync_cargo_spins_from_settings()
         # Дублирующий блок на вкладке «Синхронизация»: тот же список систем,
         # то же значение якоря и радиуса
         self.sync_region_anchor_combo.clear()
@@ -2453,7 +2547,8 @@ class MainWindow(QMainWindow):
                 min_profit_cr=self.min_profit_edit.value(),
                 min_margin_pct=self.min_margin_edit.value(),
             ), ship), strict_demand=self.strict_demand_chk.isChecked(),
-            strict_stock=self.strict_stock_chk.isChecked())
+            strict_stock=self.strict_stock_chk.isChecked(),
+            cargo_max_t=int(self.search_cargo_spin.value()))
         except Exception as exc:  # noqa: BLE001
             self._set_error("Настройки поиска некорректны: %s" % exc)
             return
@@ -2895,7 +2990,8 @@ class MainWindow(QMainWindow):
             ship = self.ship_combo.currentData()
         except RuntimeError:
             ship = None
-        ship_label = ("%s (трюм %s т)" % (ship.name, ship.cargo_max_t)
+        cargo_t = int(self.search_cargo_spin.value())
+        ship_label = ("%s (трюм %s т)" % (ship.name, cargo_t)
                       if ship is not None else self._settings.ship_name)
         capital_label = "{:,} CR".format(
             int(self.capital_edit.text() or self._settings.capital_cr)
@@ -2913,8 +3009,7 @@ class MainWindow(QMainWindow):
         params["anchor_system"] = anchor_system
         params["anchor_station"] = anchor_station
         params["anchor_station_id"] = anchor_id_hint
-        params["cargo_max_t"] = (ship.cargo_max_t if ship is not None
-                                 else 30)
+        params["cargo_max_t"] = int(self.search_cargo_spin.value())
         params["capital_cr"] = int(self.capital_edit.text()
                                    or self._settings.capital_cr)
         self._start_chain_build(params)
@@ -3682,8 +3777,21 @@ class MainWindow(QMainWindow):
             "название вручную")
         self.set_capital_edit = QLineEdit()
         self.set_capital_edit.setValidator(QIntValidator(0, 2_000_000_000))  # CR-16/и
+        self.set_cargo_spin = QSpinBox()
+        self.set_cargo_spin.setRange(0, 20000)
+        self.set_cargo_spin.setSpecialValueText("по базе корабля")
+        self.set_cargo_spin.setSuffix(" т")
+        self.set_ship_combo.currentTextChanged.connect(self._update_cargo_base_tooltip)
+        self.set_cargo_spin.setToolTip(
+            "Размер трюма с учётом установленных грузовых модулей. «по базе "
+            "корабля» (0) — брать базовый cargo_max_t выбранного корабля из "
+            "базы ed.db. Заданное число подтягивается на вкладках «Поиск "
+            "контрактов» и «Добыча» (где его тоже можно скорректировать), и все "
+            "расчёты прибыли, объёма закупки и CR/ч опираются на него.")
+        self._update_cargo_base_tooltip(self.set_ship_combo.currentText())
         form_ship.addRow("Корабль", self.set_ship_combo)
         form_ship.addRow("Капитал, CR", self.set_capital_edit)
+        form_ship.addRow("Трюм с модулями", self.set_cargo_spin)
         root.addWidget(grp_ship)
 
         grp_time = QGroupBox("Временные модели [ОЦЕНКА]")
@@ -3735,6 +3843,21 @@ class MainWindow(QMainWindow):
         root.addStretch(1)
         self.settings_tab = page
         self.tabs.addTab(page, "Настройки")
+
+    def _update_cargo_base_tooltip(self, _text: str):
+        if not hasattr(self, "set_cargo_spin"):
+            return
+        base_txt = "неизвестен (корабль не найден в ed.db)"
+        for i in range(self.ship_combo.count()):
+            if self.ship_combo.itemText(i) == self.set_ship_combo.currentText():
+                sh = self.ship_combo.itemData(i)
+                if sh is not None and getattr(sh, "cargo_max_t", None):
+                    base_txt = "%s т (из ed.db)" % sh.cargo_max_t
+                break
+        self.set_cargo_spin.setToolTip(
+            "Базовый трюм выбранного корабля: %s. Укажите итоговый объём с "
+            "грузовыми модулями — он подтянется в поиск контрактов и добычу; "
+            "«по базе корабля» (0) — использовать базовый из ed.db." % base_txt)
 
     def _refresh_station_combo(self, select_id):
         """U5: дропдаун «Станция игрока» — станции системы игрока из econ_markets
@@ -3917,6 +4040,8 @@ class MainWindow(QMainWindow):
         self.set_ship_combo.setCurrentText(s.ship_name or "")
         self.set_ship_combo.blockSignals(False)
         self.set_capital_edit.setText(str(s.capital_cr))
+        self.set_cargo_spin.setValue(int(s.cargo_capacity_t or 0))
+        self._update_cargo_base_tooltip(self.set_ship_combo.currentText())
         self.set_forbidden_edit.setText(", ".join(s.forbidden_commodities))
         self.set_t_intra.setValue(s.t_intra_min)
         self.set_t_dock.setValue(s.t_dock_min)
@@ -3932,6 +4057,8 @@ class MainWindow(QMainWindow):
         # U5: станция — из дропдауна (currentData: station_id или None)
         s.player_station_id = self.set_station_combo.currentData()
         s.ship_name = self.set_ship_combo.currentText().strip() or s.ship_name
+        s.cargo_capacity_t = (float(self.set_cargo_spin.value())
+                              if self.set_cargo_spin.value() > 0 else None)
         try:
             s.capital_cr = int(self.set_capital_edit.text().strip() or 0)
         except ValueError:
@@ -3961,6 +4088,7 @@ class MainWindow(QMainWindow):
             "Настройки сохранены (%LOCALAPPDATA%\\EDTraderAssistant\\settings.json).")
         log.info("Настройки сохранены")
         self._load_filters()
+        self._sync_cargo_spins_from_settings()
         self._load_settings_tab()
         # Пересчитываем фоново и при сохранении с вкладки «Настройки», иначе
         # пользователь при возврате видел таблицу со СТАРЫМ кораблём/капиталом
@@ -4036,6 +4164,17 @@ class MainWindow(QMainWindow):
         self.mining_cargo_spin.setRange(1.0, 2000.0)
         self.mining_cargo_spin.setSuffix(" т")
         self.mining_cargo_spin.setValue(60.0)
+        self.mining_cargo_spin.valueChanged.connect(self._on_mining_cargo_changed)
+        self.mining_max_jumps_spin = QSpinBox()
+        self.mining_max_jumps_spin.setRange(0, 100)
+        self.mining_max_jumps_spin.setSpecialValueText("без лимита")
+        self.mining_max_jumps_spin.setSuffix(" пр.")
+        self.mining_max_jumps_spin.setToolTip(
+            "Максимальное число прыжков в ОДНУ сторону на плече «кольцо → рынок "
+            "сбыта» (при текущей дальности прыжка из настроек). Отсекает рынки "
+            "сбыта, куда лететь больше заданного числа прыжков, и выбирает "
+            "лучший оставшийся рынок. «без лимита» — фильтр выключен. Число "
+            "прыжков — это не расстояние по прямой: 20 ly при прыжке 8 ly = 3 пр.")
         self.mining_yield_spin = QDoubleSpinBox()
         self.mining_yield_spin.setRange(1.0, 1000.0)
         self.mining_yield_spin.setSuffix(" т/ч")
@@ -4051,6 +4190,15 @@ class MainWindow(QMainWindow):
         row_e.addWidget(self.mining_yield_spin)
         row_e.addStretch()
         fe.addRow(row_e)
+        row_j = QHBoxLayout()
+        row_j.addWidget(QLabel("Макс. прыжков до сбыта"))
+        row_j.addWidget(self.mining_max_jumps_spin)
+        jnote = QLabel("Ограничивает перелёты между кольцом добычи и рынком "
+                       "продажи в одну сторону (по вашей дальности прыжка).")
+        jnote.setStyleSheet("color: #b0b8bf;")
+        jnote.setWordWrap(True)
+        row_j.addWidget(jnote, 1)
+        fe.addRow(row_j)
         row_btn = QHBoxLayout()
         self.mining_search_btn = QPushButton("Найти места добычи")
         self.mining_search_btn.setToolTip(
@@ -4110,6 +4258,7 @@ class MainWindow(QMainWindow):
             init_j = None
         anchor0 = (init_j or self._settings.player_system or "Sol")
         self.mining_anchor_combo.setCurrentText(anchor0)
+        self._sync_cargo_spins_from_settings()
 
     def _refresh_mining_anchor_items(self):
         if not hasattr(self, "mining_anchor_combo"):
@@ -4164,11 +4313,13 @@ class MainWindow(QMainWindow):
 
     def _mining_config_from_ui(self) -> MiningConfig:
         s = self._settings
+        mj = int(self.mining_max_jumps_spin.value())
         return MiningConfig(
             cargo_max_t=float(self.mining_cargo_spin.value()),
             yield_t_per_h=float(self.mining_yield_spin.value()),
             t_jump_min=float(s.t_jump_min), t_intra_min=float(s.t_intra_min),
-            t_dock_min=float(s.t_dock_min), jump_range_ly=float(s.jump_range_ly))
+            t_dock_min=float(s.t_dock_min), jump_range_ly=float(s.jump_range_ly),
+            max_sell_jumps=(mj if mj > 0 else None))
 
     def run_mining_search(self, refresh: bool = False):
         if self._mining_running:

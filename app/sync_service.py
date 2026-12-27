@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from app import cache_db
 from app.paths import project_root, python_executable, user_data_root
 
 import hashlib
@@ -485,6 +486,12 @@ def mining_cache_dir() -> Path:
     return region_cache_dir().parent / "mining"
 
 
+def local_cache_db_path() -> Path:
+    """Единая SQLite-БД кэшей приложения (<user_data>/data/local_cache.db;
+    в тестах при подмене ROOT — <ROOT>/data/local_cache.db)."""
+    return region_cache_dir().parent / "local_cache.db"
+
+
 def _mining_params_key(anchor: str, radius_ly: float, mineral: str | None,
                        ring_type: str | None, reserves: list | None,
                        size: int, max_pages: int) -> dict:
@@ -512,11 +519,22 @@ def fetch_mining_data(anchor: str, radius_ly: float = 60.0,
                       max_pages: int = 2, refresh: bool = False,
                       timeout_s: float = MINING_TIMEOUT_S) -> dict:
     """Запуск fetch_mining.py подпроцессом (сеть только в sync-скрипте).
-    refresh=True добавляет --force (обход 24-ч кэша сканов); при refresh=False
-    скрипт сам вернёт свежий кэш без сети. Возвращает {status, data, detail}."""
+    Хранение и доступ — через локальную SQLite-БД local_cache.db: свежий
+    24-ч кэш при refresh=False берётся ИЗ БД сразу (без подпроцесса и сети);
+    после сетевого прогона ответ сохраняется в БД и возвращается чтением ИЗ БД.
+    refresh=True добавляет --force (обход 24-ч кэша)."""
     log = _logger("mining")
     path = mining_cache_path(anchor, radius_ly, mineral, ring_type, reserves,
                              size, max_pages)
+    db_path = local_cache_db_path()
+    cache_key = path.stem
+    if not refresh:
+        fresh_db = _load_fresh_mining_from_db(db_path, cache_key, path)
+        if fresh_db is not None:
+            log.info("fetch_mining_data: свежий кэш сканов найден в "
+                     "local_cache.db (%s) — без подпроцесса и сети", cache_key)
+            return {"status": "cache_hit", "data": fresh_db,
+                    "detail": "кэш сканов из локальной БД (local_cache.db)"}
     script = SYNC_DIR / MINING_SCRIPT
     cmd = [python_executable(), str(script), "--anchor", anchor,
            "--radius", "%g" % float(radius_ly), "--size", str(min(50, int(size))),
@@ -545,11 +563,17 @@ def fetch_mining_data(anchor: str, radius_ly: float = 60.0,
         log.error("fetch_mining_data: rc=%d — %s", proc.returncode, detail[-300:])
         return {"status": "error", "data": None, "detail": detail}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         return {"status": "error", "data": None,
                 "detail": "кэш сканов колец не прочитан после прогона: %s" % exc}
-    log.info("fetch_mining_data: ok — %s колец в кэше",
+    try:
+        cache_db.save_mining(db_path, cache_key, raw)
+        data = cache_db.load_mining(db_path, cache_key) or raw
+    except Exception as exc:  # noqa: BLE001
+        log.warning("local_cache.db: сохранение сканов не удалось (%s)", exc)
+        data = raw
+    log.info("fetch_mining_data: ok — %s колец в кэше (хранение local_cache.db)",
              (data.get("meta") or {}).get("candidates_rings"))
     status = "ok"
     for line in out_s.splitlines():
@@ -561,20 +585,44 @@ def fetch_mining_data(anchor: str, radius_ly: float = 60.0,
     return {"status": status, "data": data, "detail": _tail(out_s + "\n" + err_s)}
 
 
+def _load_fresh_mining_from_db(db_path: Path, cache_key: str,
+                               json_path: Path) -> dict | None:
+    """Свежий (<24 ч) кэш сканов ИЗ local_cache.db. Если записи в БД ещё нет,
+    но свежий JSON-файл кэша существует — переносит его в БД и читает из БД."""
+    data = cache_db.load_mining(db_path, cache_key)
+    if data is None and json_path.exists():
+        try:
+            raw = json.loads(json_path.read_text(encoding="utf-8"))
+            cache_db.save_mining(db_path, cache_key, raw)
+            data = cache_db.load_mining(db_path, cache_key)
+        except Exception:  # noqa: BLE001
+            return None
+    if not data:
+        return None
+    generated = _parse_iso((data.get("meta") or {}).get("generated_at"))
+    if generated is None:
+        return None
+    age_s = (_utcnow() - generated).total_seconds()
+    if age_s < 0 or age_s >= 24 * 3600.0:
+        return None
+    return data
+
+
 def stations_from_region_caches(system_name: str,
                                 economy_dir: Path | None = None) -> list[dict]:
-    """Станции системы из JSON-кэшей региона (data/economy/region_*.json).
+    """Станции системы из локальной SQLite-БД local_cache.db (region_cache).
 
-    Синхронизация региона пишет только JSON-кэши и не пополняет econ_systems/
-    econ_markets в ed.db — без этого fallback список станций игрока в настройках
-    работал только для Sol. Возвращает [{"id": int|None, "name": str}] с дедупом
-    по имени (регистронезависимо). Индекс кэшируется по сигнатуре файлов
-    (имя, mtime_ns, size), чтобы textEdited не перечитывал большие JSON.
+    Данные синхронизируются из JSON-файлов обмена sync-скрипта в local_cache.db;
+    списки systems читаются ИЗ БД (параметр economy_dir — явное чтение из папки,
+    используется в тестах). Возвращает [{"id", "name", "body_name"}] с дедупом
+    по имени (регистронезависимо). Индекс кэшируется по лёгкой сигнатуре
+    (cache_key, mtime_ns), чтобы textEdited не парсил большие payload.
     """
     name = (system_name or "").strip().lower()
     if not name:
         return []
     try:
+        from_db = economy_dir is None
         if economy_dir is not None:
             dirs = [Path(economy_dir)]
             files = sorted(dirs[0].glob("region_*.json"))
@@ -588,19 +636,29 @@ def stations_from_region_caches(system_name: str,
                     for f in d.glob("region_*.json"):
                         by_name[f.name] = f
             files = [by_name[k] for k in sorted(by_name)]
-        sig = tuple((f.name, f.stat().st_mtime_ns, f.stat().st_size)
-                    for f in files)
+        if from_db:
+            sig = tuple(cache_db.sync_region_files(local_cache_db_path(), files))
+        else:
+            sig = tuple((f.name, f.stat().st_mtime_ns, f.stat().st_size)
+                        for f in files)
     except OSError:
         return []
-    key = (tuple(str(p) for p in dirs), sig)
+    key = (from_db, tuple(str(p) for p in dirs), sig)
     if _REGION_STATIONS_CACHE.get("sig") != key:
         by_sys: dict[str, dict[str, dict]] = {}
-        for f in files:
-            try:
-                data = json.loads(f.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                continue
-            for sysrec in data.get("systems") or []:
+        if from_db:
+            sources = cache_db.region_systems_by_keys(
+                local_cache_db_path(), [s[0] for s in sig])
+        else:
+            sources = []
+            for f in files:
+                try:
+                    data = json.loads(f.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                sources.append(data.get("systems") or [])
+        for sys_list in sources:
+            for sysrec in sys_list:
                 if not isinstance(sysrec, dict):
                     continue
                 sname = str(sysrec.get("name") or "").strip().lower()
@@ -629,11 +687,12 @@ def load_region_cache_any(anchor: str, radius_ly: float,
     """Кэш региона того же якоря/радиуса (или only_anchor-кэш якоря, для
     которого радиус не важен) ЛЮБОГО возраста; None — файла нет/битый/чужой."""
     path = region_cache_path(anchor, radius_ly, only_anchor=only_anchor)
-    if not path.exists():
-        return None
     try:
-        cache = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        cache = cache_db.load_region(local_cache_db_path(), path.name, path)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("local_cache.db: чтение кэша региона %s: %s", path.name, exc)
+        cache = None
+    if cache is None:
         return None
     meta = cache.get("meta") or {}
     if meta.get("anchor") != anchor:
@@ -665,40 +724,24 @@ def load_region_cache(anchor: str, radius_ly: float,
 
 
 def region_cache_head(anchor: str, radius_ly: float) -> dict | None:
-    """ЛЁГКОЕ чтение головы кэша региона (BD-4): поля meta (anchor, radius_ly,
-    generated_at, stats.systems_total) извлекаются regex'ом из первых
-    REGION_HEAD_BYTES байт — БЕЗ полного парсинга JSON (кэш r=60–100 ly —
-    десятки МБ; UI-поток их не парсит). Схема fetch_region: «meta» — первый
-    ключ файла, все нужные поля — в первых ~1 КБ. None — файла нет/не читается.
-
-    Regex-извлечение — эвристика: обрезанная/битая голова -> отсутствующие
-    поля (conservative: freshness при этом = False)."""
+    """ЛЁГКОЕ чтение meta кэша региона из SQLite local_cache.db (колонка
+    meta_json — без чтения и парсинга payload_json десятков МБ). При первом
+    обращении или изменении JSON-файла mtime-синхронизация переносит meta в БД.
+    Возвращает anchor, radius_ly, generated_at, systems_total; None — записи нет."""
     path = region_cache_path(anchor, radius_ly)
     try:
-        with open(path, "rb") as f:
-            head = f.read(REGION_HEAD_BYTES)
-    except OSError:
+        meta = cache_db.load_region_meta(local_cache_db_path(), path.name, path)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("local_cache.db: чтение meta региона %s: %s", path.name, exc)
+        meta = None
+    if meta is None:
         return None
-    text = head.decode("utf-8", errors="ignore")
-
-    def _str(key: str):
-        m = re.search(r'"%s"\s*:\s*"([^"]*)"' % key, text)
-        return m.group(1) if m else None
-
-    def _num(key: str):
-        m = re.search(r'"%s"\s*:\s*([0-9]+(?:\.[0-9]+)?)' % key, text)
-        if not m:
-            return None
-        try:
-            return float(m.group(1))
-        except ValueError:
-            return None
-
-    total = _num("systems_total")
-    return {"anchor": _str("anchor"),
-            "radius_ly": _num("radius_ly"),
-            "generated_at": _str("generated_at"),
-            "systems_total": int(total) if total is not None else None}
+    total = meta.get("systems_total")
+    return {"anchor": meta.get("anchor"),
+            "radius_ly": meta.get("radius_ly"),
+            "generated_at": meta.get("generated_at"),
+            "systems_total": int(total) if isinstance(total, (int, float))
+            else None}
 
 
 def region_cache_fresh(anchor: str, radius_ly: float,
@@ -893,16 +936,23 @@ def prune_region_caches(keep: int = REGION_CACHE_KEEP,
     if protect is not None and protect.name not in keep_names:
         keep_names.add(protect.name)   # только что записанный не удаляем
     removed = 0
+    removed_names = []
     for p in files:
         if p.name in keep_names:
             continue
         try:
             p.unlink()
             removed += 1
+            removed_names.append(p.name)
             log.info("prune_region_caches: удалён старый кэш %s (хранится "
                      "новейшие %d)", p.name, keep)
         except OSError as exc:
             log.warning("prune_region_caches: %s не удалён (%s)", p.name, exc)
+    if removed_names:
+        try:
+            cache_db.delete_regions(local_cache_db_path(), removed_names)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("prune_region_caches: очистка local_cache.db: %s", exc)
     return removed
 
 
