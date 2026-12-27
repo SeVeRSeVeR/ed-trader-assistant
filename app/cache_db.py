@@ -13,8 +13,11 @@ Stdlib only (sqlite3/json). БЕЗ Qt и БЕЗ сети. Соединение �
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 
 _DDL = (
@@ -36,7 +39,260 @@ _DDL = (
         meta_json TEXT NOT NULL,
         payload_json TEXT NOT NULL
     )""",
+    # Объектное хранилище базы добычи: одна строка = одно физическое кольцо с его
+    # объективными координатами и всеми сигналами минералов (не снимок запроса).
+    """CREATE TABLE IF NOT EXISTS mining_rings (
+        ring_key TEXT PRIMARY KEY,
+        system_id64 INTEGER,
+        system_name TEXT NOT NULL,
+        planet_name TEXT,
+        ring_name TEXT NOT NULL,
+        ring_type TEXT,
+        reserve_level TEXT,
+        x REAL, y REAL, z REAL,
+        signals_json TEXT NOT NULL,
+        signals_updated_at TEXT,
+        body_updated_at TEXT,
+        fetched_at TEXT NOT NULL
+    )""",
+    # Учёт уже выполненных сетевых сканов областей (охватов) и их времени скачивания:
+    # повторный запрос внутри свежего охвата читает кольца из mining_rings без сети.
+    """CREATE TABLE IF NOT EXISTS mining_area_scans (
+        scan_key TEXT PRIMARY KEY,
+        anchor_name TEXT NOT NULL,
+        x REAL, y REAL, z REAL,
+        radius_ly REAL NOT NULL,
+        only_system INTEGER NOT NULL DEFAULT 0,
+        mineral_filter TEXT NOT NULL DEFAULT '',
+        ring_type TEXT NOT NULL DEFAULT '',
+        reserves_json TEXT NOT NULL DEFAULT '[]',
+        fetched_at TEXT NOT NULL
+    )""",
 )
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _iso_age_s(iso_ts: str | None) -> float | None:
+    if not iso_ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(iso_ts).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - dt).total_seconds()
+
+
+def _scan_key(anchor_name, radius_ly, only_system, mineral, ring_type, reserves) -> str:
+    payload = {"anchor": str(anchor_name or "").strip().lower(),
+               "radius_ly": 0.0 if only_system else round(float(radius_ly or 0), 3),
+               "only_system": bool(only_system),
+               "mineral": (mineral or "").strip() or None,
+               "ring_type": ring_type or None,
+               "reserves": sorted(reserves or [])}
+    return hashlib.sha1(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+
+
+def _fnum(v):
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def upsert_mining_objects(db_path: Path, sites: list, fetched_at: str | None = None) -> int:
+    """Записать/обновить объекты колец в объектной базе (таблица mining_rings).
+
+    Скрипт сканов в каждом теле возвращает ПОЛНЫЙ список сигналов кольца (`rings`
+    тела содержит все сигналы), поэтому обновление кольца по ключу ring_key
+    обновляет состав минералов целиком и время его скачивания fetched_at —
+    записи не плодятся по разным запросам минералов/точек отсчёта."""
+    ts = fetched_at or _now_iso()
+    rows = []
+    for s in sites or []:
+        if not isinstance(s, dict):
+            continue
+        rname = str(s.get("ring_name") or "").strip()
+        sname = str(s.get("system_name") or "").strip()
+        if not rname or not sname:
+            continue
+        sid64 = s.get("system_id64") if isinstance(s.get("system_id64"), int) else None
+        rkey = "%s:%s" % (sid64 if sid64 is not None else sname.lower(), rname)
+        sigs = []
+        for sig in s.get("signals") or []:
+            if isinstance(sig, dict) and sig.get("name"):
+                cnt = sig.get("count")
+                sigs.append({"name": str(sig["name"]),
+                             "count": int(cnt) if isinstance(cnt, (int, float)) else 0})
+        rows.append((rkey, sid64, sname, str(s.get("planet_name") or ""),
+                     rname, s.get("ring_type"), s.get("reserve_level"),
+                     _fnum(s.get("x")), _fnum(s.get("y")), _fnum(s.get("z")),
+                     json.dumps(sigs, ensure_ascii=False),
+                     s.get("signals_updated_at"), s.get("body_updated_at"), ts))
+    if not rows:
+        return 0
+    con = _connect(db_path)
+    try:
+        _ensure_schema(con)
+        with con:
+            con.executemany(
+                "INSERT OR REPLACE INTO mining_rings "
+                "(ring_key, system_id64, system_name, planet_name, ring_name, "
+                " ring_type, reserve_level, x, y, z, signals_json, "
+                " signals_updated_at, body_updated_at, fetched_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+    finally:
+        con.close()
+    return len(rows)
+
+
+def upsert_mining_scan(db_path: Path, anchor_name: str, coords: dict | None,
+                      radius_ly: float, only_system: bool, mineral: str | None,
+                      ring_type: str | None, reserves: list | None,
+                      fetched_at: str | None = None) -> None:
+    c = coords or {}
+    ts = fetched_at or _now_iso()
+    skey = _scan_key(anchor_name, radius_ly, only_system, mineral, ring_type, reserves)
+    con = _connect(db_path)
+    try:
+        _ensure_schema(con)
+        with con:
+            con.execute(
+                "INSERT OR REPLACE INTO mining_area_scans "
+                "(scan_key, anchor_name, x, y, z, radius_ly, only_system, "
+                " mineral_filter, ring_type, reserves_json, fetched_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (skey, anchor_name.strip(),
+                 _fnum(c.get("x")), _fnum(c.get("y")), _fnum(c.get("z")),
+                 0.0 if only_system else float(radius_ly),
+                 1 if only_system else 0, (mineral or "").strip(),
+                 ring_type or "",
+                 json.dumps(sorted(reserves or [])), ts))
+    finally:
+        con.close()
+
+
+def find_fresh_mining_scan(db_path: Path, anchor_name: str, radius_ly: float,
+                          only_system: bool, mineral: str | None,
+                          ring_type: str | None, reserves: list | None,
+                          ttl_s: float = 24 * 3600.0) -> dict | None:
+    """Свежий (< ttl_s по времени скачивания в нашу БД) учтённый сетевой охват сканов
+    с теми же серверными фильтрами. Для сферного режима (не only_system) подходит
+    охват с радиусом >= запрошенного радиуса того же якоря — меньший радиус читаем
+    из БД без сети. Возвращает dict с x,y,z, fetched_at, radius_ly или None."""
+    con = _connect(db_path)
+    try:
+        _ensure_schema(con)
+        if only_system:
+            sql = ("SELECT x, y, z, radius_ly, fetched_at FROM mining_area_scans "
+                   "WHERE lower(anchor_name)=lower(?) AND only_system=1 "
+                   "AND mineral_filter=? AND ring_type=? AND reserves_json=? "
+                   "ORDER BY fetched_at DESC LIMIT 8")
+            params = (anchor_name.strip(), (mineral or "").strip(), ring_type or "",
+                      json.dumps(sorted(reserves or [])))
+        else:
+            sql = ("SELECT x, y, z, radius_ly, fetched_at FROM mining_area_scans "
+                   "WHERE lower(anchor_name)=lower(?) AND only_system=0 "
+                   "AND mineral_filter=? AND ring_type=? AND reserves_json=? "
+                   "AND radius_ly >= ? ORDER BY fetched_at DESC LIMIT 8")
+            params = (anchor_name.strip(), (mineral or "").strip(), ring_type or "",
+                      json.dumps(sorted(reserves or [])), float(radius_ly) - 1e-6)
+        rows = con.execute(sql, params).fetchall()
+    finally:
+        con.close()
+    for r in rows:
+        age = _iso_age_s(r[4])
+        if age is not None and 0 <= age < ttl_s:
+            return {"x": r[0], "y": r[1], "z": r[2], "radius_ly": r[3],
+                    "fetched_at": r[4]}
+    return None
+
+
+def query_mining_rings(db_path: Path, anchor_name: str, ax, ay, az,
+                      radius_ly: float, only_system: bool = False,
+                      mineral: str | None = None, ring_type: str | None = None,
+                      reserves: list | None = None) -> list[dict]:
+    """Чтение объектов колец ИЗ SQLite с пересчётом расстояния до текущего якоря.
+
+    - only_system=True: строго кольца, у которых system_name == якорь (без учёта
+      регистра), без ограничения сферы радиуса;
+    - иначе: кольца в сфере radius_ly от координат (ax, ay, az) точки отсчёта;
+      distance_ly в результате — актуальная дистанция до ЭТОЙ точки отсчёта;
+    - mineral задан: остаются кольца с сигналом точно этого минерала и проставляется
+      target_mineral + hotspot_count этого сигнала;
+    - mineral=None («Любой минерал»): кольца с любыми сигналами, target_mineral=None
+      (лучший минерал выбирает движок по CR/ч из сигналов кольца).
+    """
+    want_sys = str(anchor_name or "").strip().lower()
+    want_min = (mineral or "").strip().lower()
+    con = _connect(db_path)
+    try:
+        _ensure_schema(con)
+        conds, params = [], []
+        if ring_type:
+            conds.append("ring_type=?")
+            params.append(ring_type)
+        if reserves:
+            ph = ",".join("?" for _ in reserves)
+            conds.append(f"reserve_level IN ({ph})")
+            params.extend(list(reserves))
+        sql = ("SELECT system_id64, system_name, planet_name, ring_name, ring_type, "
+               "reserve_level, x, y, z, signals_json, signals_updated_at, "
+               "body_updated_at FROM mining_rings")
+        if conds:
+            sql += " WHERE " + " AND ".join(conds)
+        rows = con.execute(sql, params).fetchall()
+    finally:
+        con.close()
+    out = []
+    for r in rows:
+        sname = str(r[1] or "").strip()
+        sx, sy, sz = r[6], r[7], r[8]
+        if only_system:
+            if sname.lower() != want_sys:
+                continue
+            dist = 0.0 if (sx is None or ax is None) else math.sqrt(
+                (sx - ax) ** 2 + (sy - ay) ** 2 + (sz - az) ** 2)
+        else:
+            if None in (sx, sy, sz, ax, ay, az):
+                continue
+            dist = math.sqrt((sx - ax) ** 2 + (sy - ay) ** 2 + (sz - az) ** 2)
+            if dist > float(radius_ly) + 1e-6:
+                continue
+        try:
+            sigs = json.loads(r[9]) or []
+        except ValueError:
+            sigs = []
+        target, hcount = None, None
+        if want_min:
+            m = next((s for s in sigs
+                      if str(s.get("name") or "").strip().lower() == want_min), None)
+            if m is None:
+                continue
+            target = m["name"]
+            hcount = int(m.get("count") or 0)
+        if not sigs:
+            continue  # пустые кольца без сигналов минералов мест добычи не дают
+        out.append({
+            "system_id64": r[0], "system_name": sname, "planet_name": r[2],
+            "ring_name": r[3], "ring_type": r[4], "reserve_level": r[5],
+            "x": sx, "y": sy, "z": sz, "distance_ly": round(dist, 4),
+            "signals": sigs, "signal_count": len(sigs),
+            "target_mineral": target, "hotspot_count": hcount,
+            "signals_updated_at": r[10], "body_updated_at": r[11],
+        })
+    out.sort(key=lambda s: s.get("distance_ly") or 0.0)
+    return out
+
+
+def count_mining_rings(db_path: Path) -> int:
+    con = _connect(db_path)
+    try:
+        _ensure_schema(con)
+        return int(con.execute("SELECT COUNT(*) FROM mining_rings").fetchone()[0])
+    finally:
+        con.close()
 
 
 def _connect(db_path: Path) -> sqlite3.Connection:

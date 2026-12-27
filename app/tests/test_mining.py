@@ -151,9 +151,10 @@ def main() -> int:
     finally:
         dl.close()
 
-    # ---- 4. sync_service.fetch_mining_data с моком subprocess.run ----
+    # ---- 4. sync_service.fetch_mining_data с моком subprocess.run (объектный кэш БД) ----
     from app import sync_service as ss
     fake_calls = []
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     class FakeProc:
         returncode = 0
@@ -164,8 +165,15 @@ def main() -> int:
         fake_calls.append(list(cmd))
         out_p = Path(cmd[cmd.index("--out") + 1])
         out_p.parent.mkdir(parents=True, exist_ok=True)
-        out_p.write_text(json.dumps({"meta": {"candidates_rings": 5},
-                                     "sites": []}), encoding="utf-8")
+        out_p.write_text(json.dumps({
+            "meta": {"candidates_rings": 1, "generated_at": now_iso,
+                     "anchor_coords": {"x": 0.0, "y": 0.0, "z": 0.0}},
+            "sites": [{"system_name": "Sol", "system_id64": 100, "planet_name": "Earth Ring",
+                       "ring_name": "Earth Ring A", "ring_type": "Metal Rich",
+                       "reserve_level": "Pristine", "x": 10.0, "y": 0.0, "z": 0.0,
+                       "signals": [{"name": "Platinum", "count": 2}], "target_mineral": "Platinum",
+                       "hotspot_count": 2, "signals_updated_at": now_iso}]}),
+            encoding="utf-8")
         return FakeProc()
 
     orig_sub = ss.subprocess.run
@@ -178,16 +186,24 @@ def main() -> int:
             ss.local_cache_db_path = lambda: Path(td) / "local_cache.db"
             try:
                 res = ss.fetch_mining_data("Sol", 50, mineral="Platinum", refresh=True)
-                ok(res["status"] == "ok" and res["data"]["meta"]["candidates_rings"] == 5,
-                   "sync_service.fetch_mining_data читает кэш из --out")
+                ok(res["status"] == "ok" and len(res["data"]["sites"]) == 1,
+                   "после сетевого прогона кольца читаются из объектной таблицы БД")
                 ok("--force" in fake_calls[0] and "--mineral" in fake_calls[0],
                    "refresh=True пробрасывает --force в подпроцесс")
                 from app import cache_db
                 dbd = ss.local_cache_db_path()
-                mfiles = list(Path(td).glob("mining_*.json"))
-                ok(len(mfiles) == 1
-                   and cache_db.load_mining(dbd, mfiles[0].stem)["meta"]["candidates_rings"] == 5,
-                   "сканы добычи сохранены в локальной SQLite-БД local_cache.db")
+                ok(cache_db.count_mining_rings(dbd) == 1,
+                   "объекты колец сохранены в таблицу mining_rings локальной БД")
+                # повтор в радиусе 20 (<50 сканированного, но кольцо на 10 ly) — cache_hit БЕЗ subprocess
+                n_calls_before = len(fake_calls)
+                res2 = ss.fetch_mining_data("Sol", 20, mineral="Platinum", refresh=False)
+                ok(res2["status"] == "cache_hit" and len(res2["data"]["sites"]) == 1
+                   and len(fake_calls) == n_calls_before,
+                   "меньший радиус внутри свежего объектного кэша читается из БД без подпроцесса/сети")
+                # режим only_system пробрасывает --only-system в подпроцесс
+                res3 = ss.fetch_mining_data("Sol", 50, mineral=None, only_system=True, refresh=True)
+                ok("--only-system" in fake_calls[-1],
+                   "флаг only_system пробрасывается в CLI fetch_mining.py")
             finally:
                 ss.mining_cache_dir = orig_cdir
                 ss.local_cache_db_path = orig_lcdb
@@ -269,7 +285,7 @@ def main() -> int:
             app.processEvents()
             ok(not win._mining_running and win.mining_table.rowCount() == 1
                and win._mining_offers and win._mining_offers[0].hotspot_count == 2,
-               "поиск на вкладке Добыча построил строку с 2× хотспотом LTD: rows=%d" % win.mining_table.rowCount())
+               "поиск на вкладке Добыча построил строку с 2× хотспотом LTD: rows=%d; status=%s" % (win.mining_table.rowCount(), win.mining_status_label.text()))
         finally:
             wm.sync_service.fetch_mining_data = orig_fm
 

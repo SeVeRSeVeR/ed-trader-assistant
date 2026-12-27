@@ -1022,3 +1022,39 @@ fail-fast; time-зависимые данные — снимками `knowledge/
   512 px (system), окно 1100×720 не раздувается до 797, таблица в режиме system высотой 326 px (~10–12
   строк против 4). Значок ↺ из ячейки маршрута убран (Arial рисовал его квадратиком — оставлен чистый
   `A → B`, тултип == текст по U1 тесту). Помощь обновлена под переключатель. run_all 18/18 зелёные.
+
+- 2026-12-27 — добыча (любой минерал/only_system/RES/объектный кэш БД) + возраст экономики (без сабагентов):
+  - Баг «Любой минерал» (был 0): `extract_ring_candidates` при mineral=None ставил `target_mineral=None`,
+    а `evaluate_sites` делал `symbol_lookup("")` → каждый сайт уходил в `unmapped_symbol`. Теперь при
+    пустом `target_mineral` движок перебирает `site["signals"]` и выбирает минерал+рынок с макс. CR/ч,
+    `hotspot_count` берётся из count выбранного сигнала, дедуп по `(ring_name, system_name)`. Скрипт
+    отсекает кольца с пустым `sigs` (`if not sigs: continue`). ВНИМАНИЕ в `_on_mining_finished`: локальной
+    переменной `mineral` там нет (она в `run_mining_search`) — минерал читается заново из
+    `mining_mineral_combo` в начале `_on_mining_finished` (тест без прокачки событий скрывал NameError).
+  - `--only-system` в `fetch_mining.py` (галочка `mining_only_system_chk` в UI): серверный фильтр
+    `filters["system_name"] = {"value": anchor}` (сырая строка даёт HTTP 400 — проверено; {"value":...}
+    на несуществующей системе дал count=0), серверная сфера 100 ly + клиентский `only_system_name`
+    в `extract_ring_candidates` (`system_name` lower == want). `ring_signals` с несколькими именами —
+    ИЛИ (проверено count=9 на LTD+Platinum). В UI разведены «где добывать» (галочка only_system) и
+    «где продавать» (`sell_system_name` рынка сбыта), статус пустого результата даёт рецепт действий.
+  - Точки «Место добычи ресурсов» (RES): схема Spansh (61 поле searchable_fields) НЕ содержит RES;
+    но журнал игрока содержит `FSSSignalDiscovered` с `SignalType="ResourceExtraction"`, `SystemAddress`,
+    `SignalName` (токен), `SignalName_Localised` («Место добычи ресурсов [низк.]» и др. уровни), а
+    `Location` несёт `StarPos` — по ним `game_session.read_res_sites` собирает точки RES (дедуп по
+    системе/названию/токену, последний timestamp; координат точки внутри системы НЕТ — не выдумываем).
+    `MiningOffer.is_res=True` + `evaluate_res_sites` (оценка товара при «любом» — лучший из
+    MINING_MINERALS как МОДЕЛЬНЫЙ допуск, прямо подписано в `_res_details_text`; `hotspot_count=None`,
+    `reserve_level="—"`). Галочка `mining_include_res_chk` (дефолт True). В `knowledge/mining_data_sources.md`
+    дописаны факты. На живом прогоне в HIP 97950 есть 6 колец с сигналами (4–5 с минералами) и все 4 типа RES.
+  - Объектный кэш добычи: `cache_db` таблицы `mining_rings` (PK ring_key=`system_id64:ring_name`,
+    координаты x,y,z, `signals_json` полный список, `fetched_at` — честное время generated_at снимка,
+    НЕ перезаписывать моментом чтения файла!) и `mining_area_scans` (охваты сканов, `only_system` →
+    radius_ly=0 в ключе). Методы upsert_mining_objects, upsert_mining_scan, find_fresh_mining_scan
+    (меньший радиус внутри большего свежего охвата — без сети), query_mining_rings (SQL по ring_type/
+    reserves, точный фильтр сигналов mineral в Python, пересчёт distance_ly от текущего якоря, пропуск
+    пустых sigs), count_mining_rings. Старые save_mining/load_mining оставлены legacy.
+  - Возраст экономики: `economy_age_label` раньше брал `economy_age_hours` (`spansh_economy.data_date`
+    канон Sol) — синк региона его не обновляет, пользователь видел 8.1 ч после синка. Добавлено
+    `sync_service.region_cache_age_hours` (+ `only_anchor` в `region_cache_head`) и второй серый
+    лейбл `canon_economy_age_label`; верхний лейбл показывает возраст/свежесть (6 ч) вашего региона.
+  run_all 19/19 зелёные (новый `test_mining_cache_res.py` — 11 проверок).

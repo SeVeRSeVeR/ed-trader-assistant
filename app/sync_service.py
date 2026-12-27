@@ -494,20 +494,25 @@ def local_cache_db_path() -> Path:
 
 def _mining_params_key(anchor: str, radius_ly: float, mineral: str | None,
                        ring_type: str | None, reserves: list | None,
-                       size: int, max_pages: int) -> dict:
-    return {"anchor": anchor.strip(), "radius_ly": float(radius_ly),
-            "mineral": mineral or None, "ring_type": ring_type or None,
-            "reserves": list(reserves) if reserves else None,
-            "size": min(50, max(1, int(size))),
-            "max_pages": max(1, min(10, int(max_pages)))}
+                       size: int, max_pages: int,
+                       only_system: bool = False) -> dict:
+    d = {"anchor": anchor.strip(), "radius_ly": float(radius_ly),
+         "mineral": mineral or None, "ring_type": ring_type or None,
+         "reserves": list(reserves) if reserves else None,
+         "size": min(50, max(1, int(size))),
+         "max_pages": max(1, min(10, int(max_pages)))}
+    if only_system:
+        d["only_system"] = True
+    return d
 
 
 def mining_cache_path(anchor: str, radius_ly: float, mineral: str | None = None,
                       ring_type: str | None = None, reserves: list | None = None,
-                      size: int = 50, max_pages: int = 2) -> Path:
-    """Тот же sha1[:12] параметров, что fetch_mining._query_hash — путь кэша."""
+                      size: int = 50, max_pages: int = 2,
+                      only_system: bool = False) -> Path:
+    """Путь JSON-файла ОБМЕНА с подпроцессом (основное хранилище — таблицы БД)."""
     p = _mining_params_key(anchor, radius_ly, mineral, ring_type, reserves,
-                           size, max_pages)
+                           size, max_pages, only_system=only_system)
     blob = json.dumps(p, ensure_ascii=False, sort_keys=True).encode("utf-8")
     h = hashlib.sha1(blob).hexdigest()[:12]
     return mining_cache_dir() / ("mining_%s.json" % h)
@@ -517,28 +522,55 @@ def fetch_mining_data(anchor: str, radius_ly: float = 60.0,
                       mineral: str | None = None, ring_type: str | None = None,
                       reserves: list | None = None, size: int = 50,
                       max_pages: int = 2, refresh: bool = False,
-                      timeout_s: float = MINING_TIMEOUT_S) -> dict:
-    """Запуск fetch_mining.py подпроцессом (сеть только в sync-скрипте).
-    Хранение и доступ — через локальную SQLite-БД local_cache.db: свежий
-    24-ч кэш при refresh=False берётся ИЗ БД сразу (без подпроцесса и сети);
-    после сетевого прогона ответ сохраняется в БД и возвращается чтением ИЗ БД.
-    refresh=True добавляет --force (обход 24-ч кэша)."""
+                      timeout_s: float = MINING_TIMEOUT_S,
+                      only_system: bool = False) -> dict:
+    """База добычи в локальной SQLite (local_cache.db): объектные таблицы
+    `mining_rings` (объекты колец с координатами и ВСЕМИ сигналами минералов) и
+    `mining_area_scans` (учтённые сетевые охваты сканов с честным временем их
+    скачивания generated_at).
+
+    При refresh=False сначала ищется свежий (<24 ч) охват сканов тех же серверных
+    фильтров (для сферного режима — с радиусом >= запрошенного). Если он есть —
+    кольца читаются SQL-запросом ИЗ `mining_rings` с пересчётом расстояния до
+    текущего якоря БЕЗ подпроцесса и БЕЗ сети (status='cache_hit'). Иначе
+    запускается sync-подпроцесс fetch_mining.py (сеть только там), его кандидаты
+    нормализованно сохраняются в `mining_rings` и охват в `mining_area_scans`,
+    а приложение получает результат чтением ИЗ `mining_rings` (status='ok').
+    Время свежести — всегда честное generated_at снимка (не момент чтения файла).
+    only_system=True — сканировать кольца строго внутри системы точки отсчёта.
+    """
     log = _logger("mining")
     path = mining_cache_path(anchor, radius_ly, mineral, ring_type, reserves,
-                             size, max_pages)
+                             size, max_pages, only_system=only_system)
     db_path = local_cache_db_path()
-    cache_key = path.stem
+    radius_ly = float(radius_ly)
     if not refresh:
-        fresh_db = _load_fresh_mining_from_db(db_path, cache_key, path)
-        if fresh_db is not None:
-            log.info("fetch_mining_data: свежий кэш сканов найден в "
-                     "local_cache.db (%s) — без подпроцесса и сети", cache_key)
-            return {"status": "cache_hit", "data": fresh_db,
-                    "detail": "кэш сканов из локальной БД (local_cache.db)"}
+        scan = cache_db.find_fresh_mining_scan(
+            db_path, anchor, radius_ly, only_system, mineral, ring_type, reserves)
+        if scan is not None:
+            sites = cache_db.query_mining_rings(
+                db_path, anchor, scan["x"], scan["y"], scan["z"], radius_ly,
+                only_system=only_system, mineral=mineral, ring_type=ring_type,
+                reserves=reserves)
+            meta = {"anchor": anchor, "anchor_coords": {
+                        "x": scan["x"], "y": scan["y"], "z": scan["z"]},
+                    "radius_ly": radius_ly, "mineral": mineral,
+                    "ring_type": ring_type,
+                    "reserves": list(reserves) if reserves else None,
+                    "only_system": bool(only_system),
+                    "generated_at": scan["fetched_at"], "from_db_cache": True,
+                    "candidates_rings": len(sites),
+                    "attribution": "Данные сканов колец: Spansh (https://spansh.co.uk)"}
+            log.info("fetch_mining_data: объектный кэш БД свежий (%s, охват r=%g) — "
+                     "%d колец из mining_rings без сети", anchor, radius_ly, len(sites))
+            return {"status": "cache_hit", "data": {"meta": meta, "sites": sites},
+                    "detail": "кольца из объектного кэша local_cache.db (без сети)"}
     script = SYNC_DIR / MINING_SCRIPT
     cmd = [python_executable(), str(script), "--anchor", anchor,
-           "--radius", "%g" % float(radius_ly), "--size", str(min(50, int(size))),
+           "--radius", "%g" % radius_ly, "--size", str(min(50, int(size))),
            "--pages", str(min(10, int(max_pages))), "--out", str(path)]
+    if only_system:
+        cmd.append("--only-system")
     if mineral:
         cmd += ["--mineral", mineral]
     if ring_type:
@@ -548,8 +580,8 @@ def fetch_mining_data(anchor: str, radius_ly: float = 60.0,
     if refresh:
         cmd.append("--force")
     path.parent.mkdir(parents=True, exist_ok=True)
-    log.info("fetch_mining_data: запуск %s --anchor '%s' --radius %g (refresh=%s)",
-             script.name, anchor, radius_ly, refresh)
+    log.info("fetch_mining_data: запуск %s --anchor '%s' --radius %g (refresh=%s, only_system=%s)",
+             script.name, anchor, radius_ly, refresh, only_system)
     try:
         proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True,
                               text=True, encoding="utf-8", errors="replace",
@@ -567,14 +599,27 @@ def fetch_mining_data(anchor: str, radius_ly: float = 60.0,
     except (OSError, json.JSONDecodeError) as exc:
         return {"status": "error", "data": None,
                 "detail": "кэш сканов колец не прочитан после прогона: %s" % exc}
+    rmeta = raw.get("meta") or {}
+    fetched_at = rmeta.get("generated_at") or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    coords = rmeta.get("anchor_coords") or {}
     try:
-        cache_db.save_mining(db_path, cache_key, raw)
-        data = cache_db.load_mining(db_path, cache_key) or raw
+        cache_db.upsert_mining_objects(db_path, raw.get("sites") or [], fetched_at)
+        cache_db.upsert_mining_scan(db_path, anchor, coords, radius_ly, only_system,
+                                   mineral, ring_type, reserves, fetched_at)
+        # Ответ приложению формируется чтением ИЗ объектной таблицы БД:
+        sites = cache_db.query_mining_rings(
+            db_path, anchor, coords.get("x"), coords.get("y"), coords.get("z"),
+            radius_ly, only_system=only_system, mineral=mineral,
+            ring_type=ring_type, reserves=reserves)
     except Exception as exc:  # noqa: BLE001
-        log.warning("local_cache.db: сохранение сканов не удалось (%s)", exc)
-        data = raw
-    log.info("fetch_mining_data: ok — %s колец в кэше (хранение local_cache.db)",
-             (data.get("meta") or {}).get("candidates_rings"))
+        log.exception("local_cache.db: запись/чтение объектного кэша добычи: %s", exc)
+        return {"status": "error", "data": None,
+                "detail": "ошибка сохранения базы добычи в local_cache.db: %s" % exc}
+    data = {"meta": dict(rmeta, sites_in_db=len(sites),
+                         generated_at=fetched_at, from_db_cache=True,
+                         candidates_rings=len(sites), only_system=bool(only_system)),
+            "sites": sites}
+    log.info("fetch_mining_data: объектный кэш БД обновлён — %d объектов колец прочитано из БД", len(sites))
     status = "ok"
     for line in out_s.splitlines():
         if line.startswith("RESULT_JSON "):
@@ -723,12 +768,26 @@ def load_region_cache(anchor: str, radius_ly: float,
     return cache
 
 
-def region_cache_head(anchor: str, radius_ly: float) -> dict | None:
+def region_cache_age_hours(anchor: str, radius_ly: float,
+                           only_anchor: bool = False) -> float | None:
+    """Возраст снимка регионального кэша (по meta.generated_at) в часах; None —
+    кэша региона ещё нет. Это и есть свежесть данных после синка региона."""
+    head = region_cache_head(anchor, radius_ly, only_anchor=only_anchor)
+    if head is None:
+        return None
+    ts = _parse_iso(head.get("generated_at"))
+    if ts is None:
+        return None
+    return max(0.0, (_utcnow() - ts).total_seconds() / 3600.0)
+
+
+def region_cache_head(anchor: str, radius_ly: float,
+                      only_anchor: bool = False) -> dict | None:
     """ЛЁГКОЕ чтение meta кэша региона из SQLite local_cache.db (колонка
     meta_json — без чтения и парсинга payload_json десятков МБ). При первом
     обращении или изменении JSON-файла mtime-синхронизация переносит meta в БД.
     Возвращает anchor, radius_ly, generated_at, systems_total; None — записи нет."""
-    path = region_cache_path(anchor, radius_ly)
+    path = region_cache_path(anchor, radius_ly, only_anchor=only_anchor)
     try:
         meta = cache_db.load_region_meta(local_cache_db_path(), path.name, path)
     except Exception as exc:  # noqa: BLE001

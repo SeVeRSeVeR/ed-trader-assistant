@@ -35,7 +35,7 @@ from app import (cache_db, game_session, i18n, journal_tracker, market_import,
                  sync_service)
 from app.chain_engine import ChainConfig, build_chains
 from app.data_layer import DataLayerError
-from app.mining_engine import (MiningConfig, evaluate_sites,
+from app.mining_engine import (MiningConfig, evaluate_res_sites, evaluate_sites,
                                mining_offer_details_text)
 from app.settings import (AppSettings, effective_jump_range_ly, save_settings,
                           to_trade_config)
@@ -758,7 +758,7 @@ class MiningWorker(QRunnable, QObject):
     finished = Signal(object)
 
     def __init__(self, anchor, radius_ly, mineral, ring_type, reserves,
-                 refresh=False):
+                 refresh=False, only_system=False):
         super().__init__()
         QObject.__init__(self)
         self.anchor = anchor
@@ -767,13 +767,14 @@ class MiningWorker(QRunnable, QObject):
         self.ring_type = ring_type
         self.reserves = reserves
         self.refresh = refresh
+        self.only_system = bool(only_system)
 
     def run(self):
         try:
             res = sync_service.fetch_mining_data(
                 self.anchor, radius_ly=self.radius_ly, mineral=self.mineral,
                 ring_type=self.ring_type, reserves=self.reserves,
-                refresh=self.refresh)
+                refresh=self.refresh, only_system=self.only_system)
         except Exception as exc:  # noqa: BLE001
             log.exception("MiningWorker: ошибка загрузки сканов")
             res = {"status": "error", "data": None, "detail": str(exc)}
@@ -3873,6 +3874,14 @@ class MainWindow(QMainWindow):
         self.economy_age_label = QLabel("")
         self.economy_age_label.setWordWrap(True)
         root.addWidget(self.economy_age_label)
+        self.canon_economy_age_label = QLabel("")
+        self.canon_economy_age_label.setWordWrap(True)
+        self.canon_economy_age_label.setStyleSheet("color: #5b6570;")
+        self.canon_economy_age_label.setToolTip(
+            "Пояснение разницы: кнопка «Экономика от текущей точки» синхронизирует региональный "
+            "кэш (цены станций вокруг вашей системы) и обновляет возраст в верхнем лейбле. Она НЕ "
+            "скачивает заново базовый снимок Spansh Sol, от которого считается канонный возраст.")
+        root.addWidget(self.canon_economy_age_label)
         self.bg_status_label = QLabel("")
         self.bg_status_label.setWordWrap(True)
         self.bg_status_label.setStyleSheet("color: #5b6570;")
@@ -4053,28 +4062,48 @@ class MainWindow(QMainWindow):
                     self.sync_table.fontMetrics().height() + 8)
         hdr_h = self.sync_table.horizontalHeader().sizeHint().height() or row_h
         self.sync_table.setFixedHeight(hdr_h + row_h * len(rows) + 4)
+        # Верхний лейбл — возраст ВАШЕГО региона от текущей точки (его и обновляет
+        # кнопка «Экономика от текущей точки»). Раньше здесь показывался возраст
+        # канон-снимка Spansh Sol (8+ ч), и после синка региона казалось, что ничего
+        # не обновилось. Канон вынесен в отдельную серую строку ниже.
+        ra_anchor = (self.region_anchor_combo.currentText().strip()
+                     or self._settings.player_system or "").strip()
+        ra_rad = float(self.region_radius_spin.value())
+        ra_only = self.region_only_anchor_chk.isChecked()
+        try:
+            reg_age = (sync_service.region_cache_age_hours(ra_anchor, ra_rad, ra_only)
+                       if ra_anchor else None)
+        except Exception:  # noqa: BLE001
+            reg_age = None
+        if reg_age is not None:
+            if reg_age < sync_service.REGION_TTL_S / 3600.0:
+                color, note = "#2e7d32", "свежие (хранятся 6 ч)"
+            else:
+                color, note = "#b07d00", "старше 6 ч — нажмите синк региона/«Обновить принудительно»"
+            self.economy_age_label.setText(
+                "Возраст данных экономики вашего региона «%s»: снимок обновлён %s назад — %s."
+                % (ra_anchor, fmt_hours(reg_age), note))
+            self.economy_age_label.setStyleSheet("color: %s;" % color)
+        else:
+            self.economy_age_label.setText(
+                "Возраст данных экономики вашего региона: регион «%s» ещё не синхронизирован — "
+                "нажмите «Экономика от текущей точки» (или «Синхронизировать регион»)." % (ra_anchor or "—"))
+            self.economy_age_label.setStyleSheet("color: #5b6570;")
+        # Нижняя серая строка — отдельно канон-снимок Spansh Sol (для отчёта/общего фона)
         try:
             age_h = sync_service.economy_age_hours(state)
         except Exception:  # noqa: BLE001
             age_h = None
-        if age_h is None:
-            self.economy_age_label.setText(
-                "Возраст данных экономики: нет данных (выполните синхронизацию "
-                "экономики).")
-            self.economy_age_label.setStyleSheet("color: #b00020;")
+        if age_h is not None:
+            self.canon_economy_age_label.setText(
+                "Отдельно базовый снимок Spansh (Sol и список systems.json): цены внутри снимка от %s "
+                "(%s назад) — это НЕ ваш региональный кэш; его обновляют «Синхронизировать всё» и фоновый "
+                "синк канон-экономики, а синк региона на него не влияет."
+                % (state.get("spansh_economy", {}).get("data_date", "—"),
+                   fmt_hours(max(0.0, age_h))))
         else:
-            # CR-13/ж: пороги — из trade_engine (единый источник), не хардкод
-            if age_h < FRESH_LIMIT_H:
-                color, note = "#4caf50", "свежие"  # D8: зелёный осветлён
-            elif age_h <= STALE_LIMIT_H:
-                color, note = "#b07d00", "возможно устарело (>%.0f ч)" % FRESH_LIMIT_H
-            else:
-                color, note = ("#b00020",
-                               "устарело (>%.0f ч) — рекомендуется синхронизация"
-                               % STALE_LIMIT_H)
-            self.economy_age_label.setText(
-                "Возраст данных экономики: %s — %s." % (fmt_hours(age_h), note))
-            self.economy_age_label.setStyleSheet("color: %s;" % color)
+            self.canon_economy_age_label.setText(
+                "Базовый снимок Spansh (Sol): даты цен в данных нет (на поиск региона не влияет).")
         self._update_bg_status()
         self._update_age_banner()
 
@@ -4805,9 +4834,23 @@ class MainWindow(QMainWindow):
             )),
             ("9. Вкладка «Добыча» (места майнинга)", (
                 "ПОИСК ВЫГОДНЫХ МЕСТ ДОБЫЧИ\n\n"
-                "Откуда данные: реальные сканы колец и хотспотов из базы Spansh (загрузка только при нажатии кнопок "
-                "через sync-скрипт с паузами ≥2 сек между запросами к сайту — вежливо к серверу). Цены сбыта "
-                "вычисляются ТОЛЬКО из локальной БД проекта ed.db (при расчёте в интернет программа не лезет).\n\n"
+                "Откуда данные: (1) сканы планетарных колец и их сигналов минералов из базы Spansh — хранятся как "
+                "объекты колец в локальной SQLite-БД local_cache.db (TTL кэша 24 ч по честному времени сканирования; "
+                "меньший радиус внутри уже скачанного свежего региона берётся из БД БЕЗ сети); (2) точки «Место "
+                "добычи ресурсов» (Resource Extraction Site — RES) из вашего игрового журнала: события вашего "
+                "сканера FSS (FSSSignalDiscovered). Важно: RES — это скопления астероидов в космосе, а НЕ кольца с "
+                "хотспотами, в базе Spansh их нет — программа честно помечает их отдельно, не приписывает число "
+                "хотспотов и объясняет состав неизвестен в деталях. Цены сбыта для обоих типов — ТОЛЬКО из локальной БД ed.db.\n\n"
+                "Как выбрать, где искать и что искать:\n"
+                "   • Галочка «Скан колец только в текущей системе» — кольца ищутся строго внутри системы точки "
+                "отсчёта (поле радиуса тогда отключается). Если в самой системе у Spansh нет таких колец, программа "
+                "прямо скажет об этом и предложит снять галочку, но точки RES из вашего журнала при этом всё равно "
+                "могут быть найдены в вашей системе.\n"
+                "   • Минерал «Любой минерал» — для каждого кольца программа перебирает ВСЕ его сигналы минералов и "
+                "считает прибыль по тому минералу из кольца, который даст лучший CR/час с учётом вашего трюма и цен "
+                "сбыта (в колонке хотспотов показано число хотспотов именно выбранного минерала). Для точек RES при "
+                "«Любом» подбирается лучший торгуемый товар для оценки сбыта с пометкой в деталях, что состав руды "
+                "на месте проверяется в игре.\n"
                 "Параметры поиска:\n"
                 "   • Точка отсчёта расстояний — выбор любой системы из списка вручную, кнопка «Из игры» "
                 "(система из журнала) или кнопка «Из настроек» (система игрока из Настроек). Радиус колец 5–500 ly.\n"
@@ -5610,6 +5653,39 @@ class MainWindow(QMainWindow):
         row_a.addWidget(self.mining_radius_spin)
         f.addRow(row_a)
 
+        self.mining_only_system_chk = QCheckBox(
+            "Скан колец только в текущей системе (системы точки отсчёта)")
+        self.mining_only_system_chk.setToolTip(
+            "Когда включено: ищем кольца с сигналами минералов СТРОГО внутри системы, "
+            "указанной в «Точке отсчёта», без соседних систем (поле «Радиус колец» "
+            "тогда не используется и отключено). Где искать рынок сбыта — отдельная "
+            "настройка «Система рынка сбыта» в блоке ниже. Честное предупреждение: "
+            "если в самой этой системе в базе Spansh нет отсканированных колец с "
+            "хотспотами, программа прямо сообщит об этом и предложит снять галочку "
+            "для поиска в соседних системах.")
+        self.mining_only_system_chk.toggled.connect(
+            lambda checked: self.mining_radius_spin.setEnabled(not checked))
+        only_sys_row = QHBoxLayout()
+        only_sys_row.addWidget(self.mining_only_system_chk)
+        os_note = QLabel("Определяет, ГДЕ добывать (в этой системе или в соседних вокруг). "
+                         "Где продавать — параметр «Система рынка сбыта» ниже.")
+        os_note.setStyleSheet("color: #5b6570;")
+        os_note.setWordWrap(True)
+        only_sys_row.addWidget(os_note, 1)
+        f.addRow(only_sys_row)
+        self.mining_include_res_chk = QCheckBox(
+            "Добавлять точки «Место добычи ресурсов» (RES) из моего журнала FSS")
+        self.mining_include_res_chk.setChecked(True)
+        self.mining_include_res_chk.setToolTip(
+            "Точки «Место добычи ресурсов [низк./сред./…]» — это Resource Extraction Site "
+            "(RES): скопления астероидов в космосе, которые вы находите сканером FSS, а НЕ "
+            "планетарные кольца с хотспотами минералов. В базе Spansh по колец их нет, "
+            "но ваш игровой журнал их записывает (события FSSSignalDiscovered). Включите — "
+            "и такие точки из систем в радиусе от точки отсчёта (или только текущей системы "
+            "при галочке выше) будут добавляться в таблицу с расчётом сбыта по локальным ценам. "
+            "В деталях честно написано, что точный состав астероидов точки журнал не хранит.")
+        f.addRow(self.mining_include_res_chk)
+
         row_b = QHBoxLayout()
         self.mining_mineral_combo = QComboBox()
         self.mining_mineral_combo.setEditable(True)
@@ -5869,7 +5945,8 @@ class MainWindow(QMainWindow):
             "%g ly)%s. Если кэш этих параметров свежий — сеть не вызывается…"
             % (anchor, radius, " [принудительное обновление]" if refresh else ""))
         worker = MiningWorker(anchor, radius, mineral, ring_type, reserves,
-                              refresh=refresh)
+                              refresh=refresh,
+                              only_system=self.mining_only_system_chk.isChecked())
         worker.finished.connect(self._on_mining_finished)
         self._active_workers.append(worker)
         worker.finished.connect(lambda *a: self._active_workers.remove(worker))
@@ -5890,30 +5967,91 @@ class MainWindow(QMainWindow):
             return
         data = result["data"]
         self._mining_meta = data.get("meta") or {}
+        mineral = self.mining_mineral_combo.currentData()
+        if mineral is None and self.mining_mineral_combo.currentIndex() != 0:
+            mineral = self.mining_mineral_combo.currentText().strip() or None
         cfg = self._mining_config_from_ui()
         self._mining_last_cfg = cfg
         self._mining_last_sites = list(data.get("sites") or [])
         offers, stats = evaluate_sites(
             self._mining_last_sites, cfg,
             self._mining_symbol_lookup, self._mining_market_lookup)
-        self._mining_offers = offers
+        # Точки Resource Extraction Site (RES) из вашего журнала FSS (не кольца!)
+        res_offers, rstats = [], {"offers": 0}
+        if self.mining_include_res_chk.isChecked():
+            res_all = game_session.read_res_sites()
+            acoords = (self._mining_meta or {}).get("anchor_coords") or {}
+            origin_xyz = (float(acoords["x"]), float(acoords["y"]), float(acoords["z"])) \
+                if all(isinstance(acoords.get(k), (int, float)) for k in ("x", "y", "z")) else None
+            only_sys = self.mining_only_system_chk.isChecked()
+            cand_min = [val for _label, val in MINING_MINERALS if val]
+            res_offers, rstats = evaluate_res_sites(
+                res_all, cfg, mineral, cand_min,
+                self._mining_symbol_lookup, self._mining_market_lookup,
+                origin_coords=origin_xyz,
+                max_dist_ly=(None if only_sys else float(self.mining_radius_spin.value())),
+                only_system_name=(anchor if only_sys else None))
+
+        self._mining_offers = list(offers) + list(res_offers)
         self._sort_mining_offers()
         self._populate_mining_results()
-        src_word = ("из локального кэша сканов (без сети)" if status == "cache_hit"
-                    else "загружены через сеть из Spansh")
-        hint_db = ""
-        if offers and stats["no_local_market"] > stats["offers"] * 2:
-            hint_db = (" Много колец без цены сбыта — локальная БД пока не покрывает "
-                       "станции около этих колец; синхронизируйте регион экономики "
-                       "около нужного района добычи на вкладке «Синхронизация».")
+        src_word = ("объекты колец прочитаны из локальной БД-кэша local_cache.db (без сети)"
+                    if status == "cache_hit"
+                    else "кольца скачаны через сеть из Spansh и сохранены в базе local_cache.db")
+        anchor_txt = (self._mining_meta.get("anchor")
+                      or self.mining_anchor_combo.currentText().strip() or "?")
+        only_sys_txt = ("только система «%s»" % anchor_txt
+                        if self.mining_only_system_chk.isChecked()
+                        else "радиус %g ly вокруг «%s»" % (
+                            float(self.mining_radius_spin.value()), anchor_txt))
+        miner_txt = (mineral if mineral else "любой минерал (лучший по CR/ч из сигналов кольца)")
+
+        if stats["input_sites"] == 0 and not res_offers:
+            extra_hint = (" Попробуйте снять галочку «Скан колец только в текущей системе» "
+                          "(поиск в соседних системах), сменить минерал на «Любой минерал», "
+                          "ослабить фильтры типа кольца/запасов или увеличить радиус."
+                          if self.mining_only_system_chk.isChecked() else
+                          " Попробуйте увеличить радиус или сменить фильтр минерала/типа.")
+            self.mining_status_label.setText(
+                "По сканам колец Spansh (%s) в источнике не найдено отсканированных колец "
+                "с сигналами (%s, минерал: %s). Если в самой системе вам в игре видны "
+                "«Место добычи ресурсов» — это точки Resource Extraction Site, их ищет "
+                "галочка учёта RES из журнала (сейчас %s). Цен сбыта из БД проверка не "
+                "понадобилась, т.к. 0 кандидатов-объектов.%s"
+                % (src_word, only_sys_txt, miner_txt,
+                   ("включена, но таких сигналов в журнале для этого охвата не найдено"
+                    if self.mining_include_res_chk.isChecked() else "выключена"),
+                   extra_hint))
+            return
+
+        sell_filter_note = ""
+        if not offers and stats["input_sites"] > 0 and stats["no_local_market"] > 0:
+            sell_filter_note = (
+                " Кольца с сигналами найдены (%d шт.), но сбыт не подобран: проверьте "
+                "фильтры «Макс. удалённость сбыта» / «Макс. прыжков до сбыта» и поле "
+                "«Система рынка сбыта» (у вас %s). Поставьте «Любая система» или увеличьте "
+                "пределы, либо синхронизируйте цены станций около мест добычи."
+                % (stats["input_sites"],
+                   ("стоит «Только текущая система»" if cfg.sell_system_name else
+                    ("стоит ограничение %g ly" % cfg.max_sell_dist_ly)
+                    if cfg.max_sell_dist_ly is not None else "в пределах заданных прыжков/БД")))
+        mineral_note = ""
+        if mineral is None and offers:
+            chosen_names = sorted({o.target_mineral for o in offers})[:5]
+            mineral_note = (" Для «Любого минерала» на каждом кольце выбран минерал с "
+                            "лучшим CR/ч из его сигналов (напр. %s)." % ", ".join(chosen_names))
+
         self.mining_status_label.setText(
-            "Сканы колец (%s): подходящих колец в ответе — %d; с рынком сбыта в "
-            "локальной БД — %d (ранжир по CR/ч [ОЦЕНКА]). Без символа в справочнике: "
-            "%d; без цены сбыта в локальной БД: %d. Дата формирования данных: %s. "
-            "Данные сканов: Spansh. Цены: локальная ed.db.%s"
-            % (src_word, stats["input_sites"], stats["offers"],
+            "Места добычи: строк в таблице — %d (мест с кольцами от Spansh — %d; точек RES "
+            "«Место добычи ресурсов» из вашего журнала FSS — %d). Источник колец: %s. "
+            "Охват: %s; минерал: %s. От источника получено колец-кандидатов: %d (отсев: "
+            "символ не найден — %d, рынок сбыта не подошёл в локальной БД/лимитах — %d). "
+            "Дата сканов/снимка БД: %s. Цены сбыта — только из локальной ed.db.%s%s%s"
+            % (len(self._mining_offers), len(offers), len(res_offers),
+               src_word, only_sys_txt, miner_txt, stats["input_sites"],
                stats["unmapped_symbol"], stats["no_local_market"],
-               self._mining_meta.get("generated_at") or "—", hint_db))
+               self._mining_meta.get("generated_at") or "—",
+               mineral_note, sell_filter_note))
 
     def _mining_sort_key(self, o):
         col = self._mining_sort_col
@@ -5945,7 +6083,7 @@ class MainWindow(QMainWindow):
     def _populate_mining_results(self):
         self.mining_table.setRowCount(len(self._mining_offers))
         for row, o in enumerate(self._mining_offers):
-            ring_cell = "%s (%s)" % (o.ring_name, o.ring_type)
+            ring_cell = o.ring_name if getattr(o, "is_res", False) else "%s (%s)" % (o.ring_name, o.ring_type)
             vals = (
                 o.system_name, ring_cell, "%.1f" % o.distance_ly,
                 o.reserve_level,
@@ -5962,8 +6100,14 @@ class MainWindow(QMainWindow):
             for col, text in enumerate(vals):
                 item = QTableWidgetItem(text)
                 if col == 1:
-                    item.setToolTip("Кольцо: %s; планета/тело: %s (%s)" % (
-                        o.ring_name, o.planet_name, o.ring_type))
+                    if getattr(o, "is_res", False):
+                        item.setToolTip("Точка Resource Extraction Site (RES, не планетарное "
+                                        "кольцо): «%s» в системе %s — обнаружена вашим FSS "
+                                        "в журнале игры %s. Состав астероидов точки журнал не хранит."
+                                        % (o.ring_name, o.system_name, o.signals_updated_at or "—"))
+                    else:
+                        item.setToolTip("Кольцо: %s; планета/тело: %s (%s)" % (
+                            o.ring_name, o.planet_name, o.ring_type))
                 elif col == 5 or col == 6:
                     item.setToolTip("Рынок сбыта: станция «%s», система «%s» — цены "
                                     "из локальной БД на %s" % (
@@ -5975,10 +6119,12 @@ class MainWindow(QMainWindow):
         if row < 0 or row >= len(self._mining_offers):
             return
         o = self._mining_offers[row]
+        attr = ("событие FSSSignalDiscovered вашего журнала игры (точка RES из сканера системы); "
+                "цены сбыта — локальная БД проекта ed.db"
+                if getattr(o, "is_res", False)
+                else "Spansh (spansh.co.uk) — сканы колец; цены — локальная БД проекта")
         _show_text_dialog(self, "Детали места добычи — %s" % o.ring_name,
-                          mining_offer_details_text(
-                              o, self._mining_last_cfg,
-                              attribution="Spansh (spansh.co.uk) — сканы колец; цены — локальная БД проекта"))
+                          mining_offer_details_text(o, self._mining_last_cfg, attribution=attr))
 
     def _open_selected_mining_details(self):
         row = self.mining_table.currentRow()

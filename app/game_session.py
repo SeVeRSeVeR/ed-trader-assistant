@@ -445,3 +445,95 @@ def evaluate_cargo_offers(items: list[dict], buy_price_lookup: dict,
                 "buy_ts": (lp or {}).get("timestamp"), "demand": demand}
     out.sort(key=lambda o: (0 if o.source == "cargo_sell" else 1, -o.cr_per_h, -o.profit_cr))
     return out, details
+
+
+def read_res_sites(journal_dir=None, max_files: int = 10,
+                   max_total_bytes: int = 10 * 1024 * 1024) -> list[dict]:
+    """Точки «Место добычи ресурсов» (Resource Extraction Site) из журнала игрока.
+
+    Формат проверен живьём 2026-12-27: событие FSSSignalDiscovered с
+    SignalType='ResourceExtraction', поля SystemAddress (id64 системы),
+    SignalName (внутренний токен сценария), SignalName_Localised (точное
+    русское название игрока — напр. 'Место добычи ресурсов [низк.]'), timestamp.
+    Имя и координаты системы берём из событий положения (Location/FSDJump/Docked
+    с StarSystem и StarPos — поле StarPos проверено в живом журнале). Координат
+    самой точки RES внутри системы в этом событии НЕТ — мы их не выдумываем.
+    """
+    from pathlib import Path
+    d = journal_tracker.default_journal_dir() if journal_dir is None else Path(journal_dir)
+    if d is None:
+        return []
+    try:
+        files = sorted(d.glob("Journal.*.log"), key=lambda p: p.stat().st_mtime)
+    except OSError:
+        return []
+    files = files[-max_files:]
+    budget = max_total_bytes
+    chunks = []
+    for p in reversed(files):
+        if budget <= 0:
+            break
+        try:
+            size = p.stat().st_size
+            take = min(size, budget)
+            budget -= take
+            with open(p, "rb") as fh:
+                fh.seek(size - take)
+                raw = fh.read().decode("utf-8", errors="replace")
+            lines = raw.splitlines()
+            if size > take:
+                lines = lines[1:]
+            chunks.append(lines)
+        except OSError:
+            continue
+    # восстанавливаем хронологию (от старого блока к новому)
+    sys_pos: dict = {}
+    sys_names: dict = {}
+    cur_id, cur_name, cur_xyz = None, None, (None, None, None)
+    dedup: dict = {}
+    ordered_lines = [ln for block in reversed(chunks) for ln in block]
+    for line in ordered_lines:
+        if '"event"' not in line:
+            continue
+        if not ('"StarSystem"' in line or '"ResourceExtraction"' in line):
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        kind = ev.get("event")
+        if kind in ("Location", "FSDJump", "Docked", "Undocked", "CarrierJump"):
+            sn = ev.get("StarSystem")
+            sa = ev.get("SystemAddress")
+            sp = ev.get("StarPos")
+            xyz = tuple(float(v) for v in sp[:3]) if (isinstance(sp, list) and len(sp) >= 3
+                                                      and all(isinstance(v, (int, float)) for v in sp[:3])) else cur_xyz
+            if kind in ("Location", "FSDJump", "CarrierJump") and isinstance(sn, str) and sn.strip():
+                cur_name = sn.strip()
+            if isinstance(sa, int):
+                cur_id = sa
+            cur_xyz = xyz
+            if cur_id is not None and cur_name:
+                sys_names[cur_id] = cur_name
+                sys_pos[cur_id] = cur_xyz
+        elif kind == "FSSSignalDiscovered" and ev.get("SignalType") == "ResourceExtraction":
+            sa = ev.get("SystemAddress") if isinstance(ev.get("SystemAddress"), int) else cur_id
+            sname = sys_names.get(sa) or cur_name
+            if not sname:
+                continue
+            label = ev.get("SignalName_Localised") or ev.get("SignalName")
+            if not isinstance(label, str) or not label.strip():
+                continue
+            token = ev.get("SignalName") if isinstance(ev.get("SignalName"), str) else ""
+            key = (sa or sname.lower(), label.strip(), token)
+            xyz = sys_pos.get(sa) or cur_xyz
+            ts = ev.get("timestamp") if isinstance(ev.get("timestamp"), str) else None
+            dedup[key] = {
+                "system_name": sname, "system_id64": sa, "label": label.strip(),
+                "timestamp": ts, "x": xyz[0] if xyz else None,
+                "y": xyz[1] if xyz else None, "z": xyz[2] if xyz else None,
+                "signal_token": token,
+            }
+    return list(dedup.values())

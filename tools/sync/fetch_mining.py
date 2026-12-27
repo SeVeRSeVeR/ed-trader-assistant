@@ -101,8 +101,13 @@ def resolve_system_coords(anchor, http, sleep, log=None):
 
 
 def build_search_payload(coords, radius_ly, mineral=None, ring_type=None,
-                         reserves=None, size=MAX_SIZE, page=0):
+                         reserves=None, size=MAX_SIZE, page=0,
+                         only_system=False, anchor_name=None):
     filters = {"distance": {"min": 0, "max": float(radius_ly)}}
+    if only_system:
+        # Серверный фильтр system_name проверен живьём 2026-12-27: формат {"value": name}
+        # (сырая строка даёт HTTP 400); ниже дублируется клиентской проверкой.
+        filters["system_name"] = {"value": str(anchor_name or coords.get("name") or "").strip()}
     if mineral:
         filters["ring_signals"] = [{"name": mineral.strip()}]
     if ring_type:
@@ -118,16 +123,22 @@ def build_search_payload(coords, radius_ly, mineral=None, ring_type=None,
     }
 
 
-def extract_ring_candidates(bodies, mineral=None, ring_type=None):
+def extract_ring_candidates(bodies, mineral=None, ring_type=None,
+                            only_system_name=None):
     """Тела ответа -> плоские записи КОЛЕЦ, удовлетворяющих mineral/ring_type.
 
     Берём только подходящие кольца (у тела может быть несколько колец разных
     типов), сохраняем весь список сигналов кольца — он нужен для честного показа
-    соседних минералов и передачи ограничения «нет координат контуров»."""
+    соседних минералов и передачи ограничения «нет координат контуров».
+    only_system_name — дополнительный строгий фильтр тела по имени его системы
+    (без учёта регистра), для режима «скан только в текущей системе»."""
     out = []
     want_min = (mineral or "").strip().lower()
+    want_sys = (only_system_name or "").strip().lower()
     for b in bodies or []:
         if not isinstance(b, dict):
+            continue
+        if want_sys and str(b.get("system_name") or "").strip().lower() != want_sys:
             continue
         rings = b.get("rings") or []
         if not isinstance(rings, list):
@@ -141,6 +152,8 @@ def extract_ring_candidates(bodies, mineral=None, ring_type=None):
             sigs = [{"name": str(s.get("name")), "count": int(s.get("count") or 0)}
                     for s in raw_sigs
                     if isinstance(s, dict) and s.get("name")]
+            if not sigs:
+                continue  # кольцо без сигналов минералов — не кандидат на добычу по сигналам
             match = None
             if want_min:
                 match = next((s for s in sigs
@@ -208,7 +221,7 @@ def load_fresh_mining_cache(path: Path, params_hash: str, now, ttl_s=CACHE_TTL_S
 def fetch_mining(anchor, radius_ly=60.0, mineral=None, ring_type=None,
                  reserves=None, size=MAX_SIZE, max_pages=2, force=False,
                  cache_dir=None, out=None, http=None, sleep=time.sleep,
-                 log=None, mark=None, now=None):
+                 log=None, mark=None, now=None, only_system=False):
     http = http or _default_http
     log = log or (lambda m, level="INFO": sc.log(SOURCE, m, level))
     mark = mark or (lambda status, **kw: sc.mark(SOURCE, status, **kw))
@@ -221,9 +234,11 @@ def fetch_mining(anchor, radius_ly=60.0, mineral=None, ring_type=None,
     params = {"anchor": anchor.strip(), "radius_ly": radius_ly, "mineral": mineral,
               "ring_type": ring_type, "reserves": list(reserves) if reserves else None,
               "size": size, "max_pages": max_pages}
+    if only_system:
+        params["only_system"] = True
     ph = _query_hash(params)
     path = cache_file_for(params, cache_dir, out)
-    if not force:
+    if not force and not only_system:
         cached = load_fresh_mining_cache(path, ph, now)
         if cached is not None:
             log("кэш сканов колец свежий (TTL 24 ч) — без сети -> %s" % path.name)
@@ -231,6 +246,11 @@ def fetch_mining(anchor, radius_ly=60.0, mineral=None, ring_type=None,
 
     t0 = time.monotonic()
     coords = resolve_system_coords(anchor, http, sleep, log)
+    anchor_exact = coords.get("name") or anchor.strip()
+    # В режиме «только текущая система» серверная сфера берётся с запасом 100 ly
+    # (компаньон-звёзды могут быть в стороне), но она ограничена серверным фильтром
+    # system_name И строгим клиентским отбором по точному имени системы.
+    srv_radius = 100.0 if only_system else radius_ly
     if sleep:
         sleep(PAUSE_S)
     sites = []
@@ -239,8 +259,10 @@ def fetch_mining(anchor, radius_ly=60.0, mineral=None, ring_type=None,
     for p in range(max_pages):
         if p > 0 and sleep:
             sleep(PAUSE_S)
-        payload = build_search_payload(coords, radius_ly, mineral, ring_type,
-                                       reserves, size, p)
+        payload = build_search_payload(coords, srv_radius, mineral, ring_type,
+                                       reserves, size, p,
+                                       only_system=only_system,
+                                       anchor_name=anchor_exact if only_system else None)
         page_data = _with_retries(
             lambda pl=payload: http("%s/api/bodies/search" % SPANSH, pl),
             "spansh bodies/search page %d" % p, sleep, log=log)
@@ -248,7 +270,9 @@ def fetch_mining(anchor, radius_ly=60.0, mineral=None, ring_type=None,
         if total_count is None:
             total_count = (page_data or {}).get("count")
         pages_done += 1
-        sites.extend(extract_ring_candidates(bodies, mineral, ring_type))
+        sites.extend(extract_ring_candidates(
+            bodies, mineral, ring_type,
+            only_system_name=anchor_exact if only_system else None))
         if len(bodies) < size:
             break  # последняя страница
 
@@ -257,6 +281,8 @@ def fetch_mining(anchor, radius_ly=60.0, mineral=None, ring_type=None,
             "anchor": anchor.strip(), "anchor_coords": coords, "radius_ly": radius_ly,
             "mineral": mineral, "ring_type": ring_type,
             "reserves": list(reserves) if reserves else None,
+            "only_system": bool(only_system),
+            "server_sphere_ly": srv_radius,
             "params_hash": ph,
             "generated_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "source": "spansh /api/bodies/search",
@@ -292,6 +318,8 @@ def main(argv=None):
     p.add_argument("--size", type=int, default=MAX_SIZE)
     p.add_argument("--pages", type=int, default=2)
     p.add_argument("--force", action="store_true")
+    p.add_argument("--only-system", action="store_true",
+                   help="сканировать кольца только внутри системы-якоря (без соседних)")
     p.add_argument("--out", default=None)
     args = p.parse_args(argv)
     reserves = [t.strip() for t in (args.reserves or "").split(",") if t.strip()] or None
@@ -299,7 +327,7 @@ def main(argv=None):
         r = fetch_mining(args.anchor, radius_ly=args.radius, mineral=args.mineral,
                          ring_type=args.ring_type, reserves=reserves,
                          size=args.size, max_pages=args.pages, force=args.force,
-                         out=args.out)
+                         out=args.out, only_system=args.only_system)
         # машинный ASCII-статус для вызывающего приложения (не зависит от кодировки консоли)
         print("RESULT_JSON " + json.dumps(
             {"status": r["status"], "path": str(r.get("path") or "")}))
