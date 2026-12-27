@@ -837,3 +837,24 @@
 2026-12-27T08:58:30Z [INFO] [ed_db] econ_markets: 597 строк
 2026-12-27T08:58:30Z [INFO] [ed_db] econ_commodities: 90993 строк
 2026-12-27T08:58:31Z [INFO] [ed_db] ok: knowledge/ed.db пересобран, sha256=f91e89c6aeebbf358575bcf9e32e86d6b0e9c3309c6340d4e0e23a07e1802a8c
+2026-12-27T09:15:59Z [INFO] [edsm_region] режим «только система якоря»: сфера не запрашивается, цель — только 'HIP 97950'
+2026-12-27T09:16:00Z [INFO] [edsm_region] estimated: 1 systems, оценка ~0 мин (2 запроса/систему, pacing 2.0 с)
+2026-12-27T09:16:06Z [INFO] [edsm_region] HIP 97950: рынки -> Spansh dump (id64=2557619442410, станций=2)
+2026-12-27T09:16:13Z [INFO] [edsm_region] HIP 97950: добрано из EDSM вне дампа Spansh станций с рынком: 3 (всего станций 5)
+2026-12-27T09:16:13Z [INFO] [edsm_region] прогресс: 1/1 систем (ok=1 empty=0 errors=0 skipped=0, запросов=6)
+2026-12-27T09:16:13Z [INFO] [edsm_region] ok: 1/1 систем ok (empty=0, errors=0, skipped=0, spansh=1, edsm=0, carriers_skipped=0) -> C:\Users\sever\AppData\Local\EDTraderAssistant\data\economy\region_hip_97950_anchor.json
+2026-12-27T09:16:13Z [INFO] [ed_db] start (skip_fetch=True)
+2026-12-27T09:16:13Z [WARN] [ed_db] модули: 61 дублей symbol (разные class/rating при одном symbol; естественный ключ — category+grp+id)
+2026-12-27T09:16:13Z [INFO] [ed_db] объединение с кэшами региона: +292 систем, +587 станций, +89199 строк commodities (всего систем 293, станций 597)
+2026-12-27T09:16:13Z [INFO] [ed_db] ships: 49 строк
+2026-12-27T09:16:13Z [INFO] [ed_db] modules: 1019 строк
+2026-12-27T09:16:13Z [INFO] [ed_db] ship_slots: 1388 строк
+2026-12-27T09:16:13Z [INFO] [ed_db] fdev_outfitting: 1260 строк
+2026-12-27T09:16:13Z [INFO] [ed_db] fdev_shipyard: 50 строк
+2026-12-27T09:16:13Z [INFO] [ed_db] fdev_commodity: 270 строк
+2026-12-27T09:16:13Z [INFO] [ed_db] fdev_economy: 17 строк
+2026-12-27T09:16:13Z [INFO] [ed_db] econ_systems: 293 строк
+2026-12-27T09:16:13Z [INFO] [ed_db] econ_factions: 6 строк
+2026-12-27T09:16:13Z [INFO] [ed_db] econ_markets: 597 строк
+2026-12-27T09:16:14Z [INFO] [ed_db] econ_commodities: 90133 строк
+2026-12-27T09:16:14Z [INFO] [ed_db] ok: knowledge/ed.db пересобран, sha256=123d726f4a06bd985142228669bce77de7e724355d8502fb52e06aa770b8a21c
