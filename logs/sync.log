@@ -858,3 +858,48 @@
 2026-12-27T09:16:13Z [INFO] [ed_db] econ_markets: 597 строк
 2026-12-27T09:16:14Z [INFO] [ed_db] econ_commodities: 90133 строк
 2026-12-27T09:16:14Z [INFO] [ed_db] ok: knowledge/ed.db пересобран, sha256=123d726f4a06bd985142228669bce77de7e724355d8502fb52e06aa770b8a21c
+2026-12-27T09:20:14Z [INFO] [ed_db] start (skip_fetch=True)
+2026-12-27T09:20:14Z [WARN] [ed_db] модули: 61 дублей symbol (разные class/rating при одном symbol; естественный ключ — category+grp+id)
+2026-12-27T09:20:14Z [INFO] [ed_db] объединение с кэшами региона: +292 систем, +587 станций, +89199 строк commodities (всего систем 293, станций 597)
+2026-12-27T09:20:14Z [INFO] [ed_db] ships: 49 строк
+2026-12-27T09:20:14Z [INFO] [ed_db] modules: 1019 строк
+2026-12-27T09:20:14Z [INFO] [ed_db] ship_slots: 1388 строк
+2026-12-27T09:20:14Z [INFO] [ed_db] fdev_outfitting: 1260 строк
+2026-12-27T09:20:14Z [INFO] [ed_db] fdev_shipyard: 50 строк
+2026-12-27T09:20:14Z [INFO] [ed_db] fdev_commodity: 270 строк
+2026-12-27T09:20:14Z [INFO] [ed_db] fdev_economy: 17 строк
+2026-12-27T09:20:14Z [INFO] [ed_db] econ_systems: 293 строк
+2026-12-27T09:20:14Z [INFO] [ed_db] econ_factions: 6 строк
+2026-12-27T09:20:14Z [INFO] [ed_db] econ_markets: 597 строк
+2026-12-27T09:20:15Z [INFO] [ed_db] econ_commodities: 90133 строк
+2026-12-27T09:20:15Z [INFO] [ed_db] ok: knowledge/ed.db пересобран, sha256=ef7bb297319989f15848136eba52255ea65c4748dbdd59f19b47b2b8a678126b
+2026-12-27T09:22:01Z [INFO] [ed_db] start (skip_fetch=True)
+2026-12-27T09:22:01Z [WARN] [ed_db] модули: 61 дублей symbol (разные class/rating при одном symbol; естественный ключ — category+grp+id)
+2026-12-27T09:22:01Z [INFO] [ed_db] объединение с кэшами региона: +292 систем, +587 станций, +89199 строк commodities (всего систем 293, станций 597)
+2026-12-27T09:22:01Z [INFO] [ed_db] ships: 49 строк
+2026-12-27T09:22:01Z [INFO] [ed_db] modules: 1019 строк
+2026-12-27T09:22:01Z [INFO] [ed_db] ship_slots: 1388 строк
+2026-12-27T09:22:01Z [INFO] [ed_db] fdev_outfitting: 1260 строк
+2026-12-27T09:22:01Z [INFO] [ed_db] fdev_shipyard: 50 строк
+2026-12-27T09:22:01Z [INFO] [ed_db] fdev_commodity: 270 строк
+2026-12-27T09:22:01Z [INFO] [ed_db] fdev_economy: 17 строк
+2026-12-27T09:22:01Z [INFO] [ed_db] econ_systems: 293 строк
+2026-12-27T09:22:01Z [INFO] [ed_db] econ_factions: 6 строк
+2026-12-27T09:22:01Z [INFO] [ed_db] econ_markets: 597 строк
+2026-12-27T09:22:02Z [INFO] [ed_db] econ_commodities: 90133 строк
+2026-12-27T09:22:02Z [INFO] [ed_db] ok: knowledge/ed.db пересобран, sha256=ef7bb297319989f15848136eba52255ea65c4748dbdd59f19b47b2b8a678126b
+2026-12-27T09:24:10Z [INFO] [ed_db] start (skip_fetch=True)
+2026-12-27T09:24:10Z [WARN] [ed_db] модули: 61 дублей symbol (разные class/rating при одном symbol; естественный ключ — category+grp+id)
+2026-12-27T09:24:10Z [INFO] [ed_db] объединение с кэшами региона: +292 систем, +587 станций, +89199 строк commodities (всего систем 293, станций 597)
+2026-12-27T09:24:10Z [INFO] [ed_db] ships: 49 строк
+2026-12-27T09:24:10Z [INFO] [ed_db] modules: 1019 строк
+2026-12-27T09:24:10Z [INFO] [ed_db] ship_slots: 1388 строк
+2026-12-27T09:24:10Z [INFO] [ed_db] fdev_outfitting: 1260 строк
+2026-12-27T09:24:10Z [INFO] [ed_db] fdev_shipyard: 50 строк
+2026-12-27T09:24:10Z [INFO] [ed_db] fdev_commodity: 270 строк
+2026-12-27T09:24:10Z [INFO] [ed_db] fdev_economy: 17 строк
+2026-12-27T09:24:10Z [INFO] [ed_db] econ_systems: 293 строк
+2026-12-27T09:24:10Z [INFO] [ed_db] econ_factions: 6 строк
+2026-12-27T09:24:10Z [INFO] [ed_db] econ_markets: 597 строк
+2026-12-27T09:24:11Z [INFO] [ed_db] econ_commodities: 90133 строк
+2026-12-27T09:24:11Z [INFO] [ed_db] ok: knowledge/ed.db пересобран, sha256=ef7bb297319989f15848136eba52255ea65c4748dbdd59f19b47b2b8a678126b
