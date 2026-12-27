@@ -34,7 +34,10 @@ def main() -> int:
     # Изоляция пользовательских данных: тесты не пишут настройки/кэши в реальный
     # %LOCALAPPDATA% пользователя (настройки/кэши теперь живут там, а не в dist)
     with tempfile.TemporaryDirectory(prefix="ed_tests_userdata_") as ud:
-        env = dict(os.environ, PYTHONIOENCODING="utf-8", ED_TRADER_USER_DATA=ud)
+        empty_jdir = Path(ud) / "empty_journal"
+        empty_jdir.mkdir(parents=True, exist_ok=True)
+        env = dict(os.environ, PYTHONIOENCODING="utf-8", ED_TRADER_USER_DATA=ud,
+                   ED_JOURNAL_DIR=str(empty_jdir))
         for path in files:
             print(f"=== {path.name} ===")
             result = subprocess.run(

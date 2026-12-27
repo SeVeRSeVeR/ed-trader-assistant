@@ -389,11 +389,13 @@ def test_ui_region_block(bridge):
               "цена покупки из кэша: %s" % win.region_table.item(0, 3).text())
         check(win.region_table.item(0, 4).text() == "40 000",
               "цена продажи из кэша: %s" % win.region_table.item(0, 4).text())
-        check(win.region_table.item(0, 7).text() == "1",
-              "хопы = ceil(4.4/15) = 1: %s" % win.region_table.item(0, 7).text())
-        check("свежие" in win.region_table.item(0, 11).text(),
+        check(win.region_table.item(0, 5).text() == "33.3",
+              "маржа в процентах (колонка 5): %s" % win.region_table.item(0, 5).text())
+        check(win.region_table.item(0, 8).text() == "1",
+              "хопы = ceil(4.4/15) = 1: %s" % win.region_table.item(0, 8).text())
+        check("свежие" in win.region_table.item(0, 12).text(),
               "возраст данных fresh (1 ч): %s"
-              % win.region_table.item(0, 11).text())
+              % win.region_table.item(0, 12).text())
         check(win._last_region is not None
               and win._last_region["cache"] is not None,
               "кэш региона сохранён для цепочек")
@@ -1598,6 +1600,8 @@ def test_journal_position_apply(bridge):
               "индикатор позиции игры обновлён: %s" % win.game_pos_label.text())
 
         # смена позиции в журнале -> авто-таймер (_poll_journal_location)
+        # (галочка по умолчанию включена — снимаем и включаем для проверки toggled)
+        win.journal_auto_chk.setChecked(False)
         loc.update({"system": "HIP 97950", "station": None, "docked": False})
         win.journal_auto_chk.setChecked(True)
         check(win._journal_timer.isActive(),
@@ -1765,6 +1769,7 @@ def test_econ_from_current_position_button(bridge):
         # без журнала — используется система из настроек, когда поле якоря пусто
         calls.clear()
         jt.read_current_location = lambda journal_dir=None: None
+        win._settings.player_system = "BackupSys"   # авто-поллинг при старте обновил player_system по журналу
         win.sync_region_anchor_combo.setCurrentText("")
         win.sync_region_from_current_position()
         check(wait_until(lambda: not win._region_sync_running

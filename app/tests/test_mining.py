@@ -235,10 +235,11 @@ def main() -> int:
         ok("Планета/тело покупки: Planet X" in t_v1, "v1 детали содержат планету/тело")
 
         # вкладка Добыча — 5-я в конец, первые 4 вкладки не сдвинуты
-        ok(win.tabs.count() == 5 and win.tabs.tabText(4) == "Добыча"
+        ok(win.tabs.count() == 6 and win.tabs.tabText(4) == "Добыча"
+           and win.tabs.tabText(5) == "Помощь"
            and win.tabs.tabText(0) == "Поиск контрактов"
            and win.tabs.tabText(2) == "Настройки",
-           "вкладка «Добыча» добавлена в конец, индексы 0–3 прежние")
+           "вкладки «Добыча» (индекс 4) и «Помощь» (индекс 5) в конце, индексы 0–3 прежние")
         ok("HIP 97950" not in win.mining_anchor_combo.currentText()
            or isinstance(win.mining_anchor_combo.currentText(), str),
            "комбобокс точки добычи существует и текст строковый")

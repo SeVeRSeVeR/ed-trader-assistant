@@ -38,6 +38,7 @@ class MiningConfig:
     jump_range_ly: float = 15.0     # [ОЦЕНКА] дальность прыжка игрока
     max_sell_dist_ly: float | None = None  # макс. перелёт от кольца до рынка сбыта
     max_sell_jumps: int | None = None      # макс. прыжков кольцо -> рынок (1 сторона)
+    sell_system_name: str | None = None    # если задано — сбыт только в этой системе
     min_cr_per_h: float = 0.0
 
 
@@ -105,13 +106,19 @@ def evaluate_sites(sites, cfg: MiningConfig, symbol_lookup, market_lookup):
         sx, sy, sz = _f(site.get("x")), _f(site.get("y")), _f(site.get("z"))
         markets = []
         for m in market_lookup(sym) or []:
+            if cfg.sell_system_name and str(m.get("system_name") or "").strip().lower() \
+                    != cfg.sell_system_name.strip().lower():
+                continue  # фильтр «только текущая система» рынка сбыта
             if m.get("x") is None or m.get("y") is None or m.get("z") is None:
                 continue
             sell_p = int(m.get("sell_price") or 0)
             if sell_p <= 0:
                 continue
-            d_ring = euclidean_ly(sx, sy, sz, float(m["x"]), float(m["y"]),
-                                  float(m["z"]))
+            m_sys = str(m.get("system_name") or "").strip().lower()
+            s_sys_name = str(site.get("system_name") or "").strip().lower()
+            same_sys = bool(m_sys and s_sys_name and m_sys == s_sys_name)
+            d_ring = 0.0 if same_sys else euclidean_ly(
+                sx, sy, sz, float(m["x"]), float(m["y"]), float(m["z"]))
             if cfg.max_sell_dist_ly is not None and d_ring > cfg.max_sell_dist_ly:
                 continue
             n_jumps = 0 if d_ring < 0.1 else max(
@@ -202,11 +209,20 @@ def mining_offer_details_text(o: MiningOffer, cfg: MiningConfig,
         "",
         "Рынок сбыта (только цены из локальной БД проекта, без сети):",
         "  станция продажи: %s (система %s)" % (o.sell_station_name, o.sell_system_name),
-        "  перелёт кольцо → рынок: %.1f ly; прыжков в одну сторону: %d "
-        "(при дальности прыжка %.1f ly)%s"
+        "  перелёт кольцо → рынок: %.1f ly (межсистемное расстояние между "
+        "звёздами); прыжков в одну сторону: %d (при дальности прыжка %.1f ly)%s%s"
         % (o.sell_distance_ly, o.sell_jumps, cfg.jump_range_ly,
-           ("; лимит фильтра: %d" % cfg.max_sell_jumps)
-           if cfg.max_sell_jumps is not None else "; лимит прыжков не задан"),
+           ("; лимит фильтра: %d пр." % cfg.max_sell_jumps)
+           if cfg.max_sell_jumps is not None else "; лимит прыжков не задан",
+           ("; лимит дистанции: %g ly" % cfg.max_sell_dist_ly)
+           if cfg.max_sell_dist_ly is not None else ""),
+        ("  Рынок сбыта в ТОЙ ЖЕ системе: прыжков 0, дистанция "
+         "между системами 0 ly; внутрисистемный перелёт до станции в модели "
+         "времени идёт фиксированно t_intra_min (%.1f мин [ОЦЕНКА]), а не 0 мин."
+         % cfg.t_intra_min) if o.sell_jumps == 0 else
+        "  Дальность считается между координатами систем (не от контура хотспота "
+        "на карте кольца) — время суперкруиза внутри системы моделируется через "
+        "t_intra / t_jump [ОЦЕНКА].",
         "  цена скупки: %s CR/т; спрос в данных рынка: %s" % (
             "{:,}".format(o.sell_price).replace(",", " "),
             o.demand if o.demand is not None else "—"),

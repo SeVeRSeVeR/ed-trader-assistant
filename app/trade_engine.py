@@ -704,3 +704,198 @@ def rank_interstellar_offers(offers: list[InterstellarOffer]
         o.hops,
         o.distance_ly,
     ))
+
+
+def find_area_offers(region_cache: dict, cfg: TradeConfig,
+                     area_mode: str = "system", area_jumps: int = 3,
+                     now: datetime | None = None,
+                     on_warning=None) -> list[InterstellarOffer]:
+    """Поиск выгодных сделок НЕ от покупок в якоре, а ЛЮБЫХ пар станций A→B
+    внутри выбранного охвата вокруг системы-якоря:
+      - 'system' — в системе якоря (сделки между разными станциями, hops=0);
+      - 'radius' — в радиусе cfg.horizon_radius_ly от якоря (любые станции);
+      - 'jumps' — в пределах area_jumps прыжков от якоря (ceil(d_якорь / jump_range)).
+
+    Рейс ОДНОСТОРОННИЙ «купил в A → продал в B» (legs=1), без выдуманного
+    обратного плеча: time_min = estimate_time_min([dist_AB или None], 2, cfg)
+    (перелёт плеча + 2×t_dock_min на закупку и посадку/продажу; [ОЦЕНКА]).
+    o.hops / o.distance_ly — прыжки и дистанция плеча покупка→продажа.
+    cfg.max_hops («Макс. прыжков до цели») ограничивает плечо A→B.
+    Объём/прибыль/фильтры — контракт v2 (трюм, капитал, остаток/спрос,
+    strict_stock/strict_demand, возраст data_date по CR-7).
+    """
+    if now is None:
+        now = datetime.now(timezone.utc)
+    if cfg.jump_range_ly <= 0:
+        raise ValueError("jump_range_ly должен быть > 0")
+    if area_mode not in ("system", "radius", "jumps"):
+        raise ValueError("area_mode должен быть system|radius|jumps")
+    if not isinstance(region_cache, dict):
+        return []
+    systems = region_cache.get("systems") or []
+    if not systems:
+        return []
+    anchor = region_cache.get("anchor") or {}
+    anchor_name = anchor.get("name")
+    anchor_coords = anchor.get("coords") if isinstance(anchor.get("coords"), dict) else None
+    meta = region_cache.get("meta") or {}
+    source_tag = "region:%s" % (meta.get("source") or "cache")
+
+    def warn(msg: str) -> None:
+        if on_warning is not None:
+            on_warning(msg)
+
+    scope_sys = []
+    for sysrec in systems:
+        if not isinstance(sysrec, dict) or not sysrec.get("name"):
+            continue
+        if sysrec["name"] == anchor_name:
+            scope_sys.append(sysrec)
+            continue
+        if area_mode == "system":
+            continue
+        d_anchor = _v2_distance(anchor_coords, sysrec)
+        if d_anchor is None:
+            continue
+        if area_mode == "radius":
+            rad = cfg.horizon_radius_ly
+            if rad is None or d_anchor <= float(rad) + 1e-6:
+                scope_sys.append(sysrec)
+        else:
+            j_anchor = max(1, math.ceil(d_anchor / cfg.jump_range_ly)) \
+                if d_anchor > 1e-9 else 0
+            if j_anchor <= max(0, int(area_jumps)):
+                scope_sys.append(sysrec)
+    if not scope_sys:
+        return []
+
+    stations_area = []
+    pads_warned: set[str] = set()
+    for sysrec in scope_sys:
+        s_id64 = sysrec.get("id64")
+        for st in sysrec.get("stations") or []:
+            if not isinstance(st, dict) or not st.get("name"):
+                continue
+            info = _v2_station_info(st, s_id64, source_tag, now)
+            pads = st.get("landing_pads")
+            if not isinstance(pads, dict):
+                if st["name"] not in pads_warned:
+                    pads_warned.add(st["name"])
+                    warn("Станция '%s': нет данных о палах — допущена без проверки палы" % st["name"])
+            elif not can_land(cfg.pad_size, info):
+                continue
+            coms = {}
+            for c in st.get("commodities") or []:
+                if isinstance(c, dict):
+                    coms[str(c.get("symbol") or c.get("name") or "")] = c
+            stations_area.append((sysrec, info, coms))
+    if len(stations_area) < 2:
+        return []
+    sells_by_sym: dict[str, list[tuple]] = {}
+    max_sell_by_sym: dict[str, int] = {}
+    for sysrec, info, coms in stations_area:
+        for symbol, row in coms.items():
+            sell_p = int(row.get("sell_price") or 0)
+            if sell_p <= 0 or symbol in cfg.forbidden_symbols:
+                continue
+            raw_dem = row.get("demand")
+            demand = int(raw_dem or 0)
+            if cfg.strict_demand and raw_dem is not None and demand == 0:
+                continue
+            sells_by_sym.setdefault(symbol, []).append(
+                (info.station_id, info.station_name, sysrec.get("name"),
+                 sysrec.get("id64"), sysrec.get("coords"), sell_p, demand, info))
+    for symbol, lst in sells_by_sym.items():
+        lst.sort(key=lambda x: x[5], reverse=True)
+        max_sell_by_sym[symbol] = lst[0][5]
+
+    offers: list[InterstellarOffer] = []
+    dist_cache: dict = {}
+    for b_sys, b_info, b_coms in stations_area:
+        good_buys = []
+        for symbol, bc in b_coms.items():
+            buy_p = int(bc.get("buy_price") or 0)
+            if buy_p <= 0 or symbol not in sells_by_sym or symbol in cfg.forbidden_symbols:
+                continue
+            cat = str(bc.get("category") or "")
+            if cfg.categories is not None and cat not in cfg.categories:
+                continue
+            supply = int(bc.get("supply") or 0)
+            if cfg.strict_stock and supply == 0:
+                continue
+            if min(cfg.cargo_max_t, cfg.capital_cr // buy_p) <= 0:
+                continue  # капитала не хватает хотя бы на 1 т
+            if max_sell_by_sym[symbol] <= buy_p:
+                continue  # ни на одном рынке области нет маржи по этой закупке
+            good_buys.append((symbol, bc, buy_p, supply, cat))
+        for symbol, bc, buy_p, supply, cat in good_buys:
+            b_id64 = b_sys.get("id64")
+            b_coords = b_sys.get("coords")
+            for (_sid, _sname_st, s_sys_name, s_id64, s_coords,
+                 sell_p, demand, s_info) in sells_by_sym[symbol]:
+                if s_info.station_id == b_info.station_id and s_sys_name == b_sys.get("name"):
+                    continue
+                if sell_p <= buy_p:
+                    continue  # дальше в списке по убыванию цены только ниже
+                vol = min(cfg.cargo_max_t, cfg.capital_cr // buy_p)
+                if supply > 0:
+                    vol = min(vol, supply)
+                if demand > 0:
+                    vol = min(vol, demand)
+                if vol <= 0:
+                    continue
+                unit_margin = sell_p - buy_p
+                margin_pct = unit_margin / buy_p * 100.0
+                if margin_pct < cfg.min_margin_pct:
+                    continue
+                profit_cr = vol * unit_margin
+                if profit_cr < cfg.min_profit_cr:
+                    continue
+                if b_sys.get("name") == s_sys_name:
+                    dist_ab = 0.0
+                    hops_ab = 0
+                    time_min = estimate_time_min([None], 2, cfg)
+                else:
+                    dk = (b_id64 if isinstance(b_id64, int) else id(b_sys),
+                          s_id64 if isinstance(s_id64, int) else (s_id64, str(s_sys_name)))
+                    dist_ab = dist_cache.get(dk)
+                    if dist_ab is None:
+                        if not (isinstance(b_coords, dict) and isinstance(s_coords, dict)):
+                            continue
+                        try:
+                            dist_ab = math.sqrt(sum(
+                                (float(b_coords[k]) - float(s_coords[k])) ** 2
+                                for k in ("x", "y", "z")))
+                        except (KeyError, TypeError, ValueError):
+                            continue
+                        dist_cache[dk] = dist_ab
+                    hops_ab = max(1, math.ceil(dist_ab / cfg.jump_range_ly)) \
+                        if dist_ab > 1e-9 else 0
+                    time_min = estimate_time_min([dist_ab], 2, cfg)
+                if cfg.max_hops is not None and hops_ab > cfg.max_hops:
+                    continue
+                dates = [_parse_ts(b_info.data_date or None),
+                         _parse_ts(s_info.data_date or None)]
+                oldest = min(d for d in dates if d is not None) if any(
+                    d is not None for d in dates) else now
+                data_age_h = max(0.0, (now - oldest).total_seconds() / 3600.0)
+                if cfg.max_price_age_h is not None and data_age_h > cfg.max_price_age_h:
+                    continue
+                offers.append(InterstellarOffer(
+                    buy_station_id=b_info.station_id or None,
+                    buy_station_name=b_info.station_name,
+                    buy_system_name=str(b_sys.get("name") or ""),
+                    buy_system_id64=b_id64 if isinstance(b_id64, int) else None,
+                    sell_station_id=s_info.station_id or None,
+                    sell_station_name=s_info.station_name,
+                    sell_system_name=str(s_sys_name or ""),
+                    sell_system_id64=s_id64 if isinstance(s_id64, int) else None,
+                    symbol=symbol, commodity_name=str(bc.get("name") or symbol),
+                    category=cat, unit_margin_cr=unit_margin, margin_pct=margin_pct,
+                    volume_t=vol, profit_cr=profit_cr, hops=hops_ab,
+                    distance_ly=dist_ab, time_min=time_min,
+                    cr_per_h=profit_cr / time_min * 60.0 if time_min > 0 else 0.0,
+                    legs=1, data_age_h=data_age_h,
+                    data_date=b_info.data_date or "", source=source_tag,
+                    age_flag=_age_flag(data_age_h, b_info, s_info, now)))
+    return offers

@@ -1,6 +1,7 @@
 """app/window.py — главное окно приложения-помощника (PySide6).
 
-Три вкладки (app-spec §7): «Поиск контрактов», «Синхронизация», «Настройки».
+Шесть вкладок: «Поиск контрактов», «Синхронизация», «Настройки», «Сложные
+маршруты», «Добыча», «Помощь» (справка по приложению с оглавлением и поиском).
 Тяжёлая работа — ТОЛЬКО в QThreadPool/QRunnable-воркерах (SearchWorker/_SyncWorker
 в main.py), UI-поток не блокируется. Сетевых вызовов нет (offline-first): вся
 сеть — в подпроцессах tools/sync через SyncBridge.
@@ -25,9 +26,9 @@ from PySide6.QtGui import QColor, QFont, QIntValidator
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFormLayout, QGridLayout,
     QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
-    QMenu, QMessageBox, QPushButton, QRadioButton, QSpinBox, QStackedWidget,
-    QTabWidget, QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout,
-    QWidget,
+    QListWidget, QListWidgetItem, QMenu, QMessageBox, QPushButton, QRadioButton,
+    QSpinBox, QStackedWidget, QTabWidget, QTableWidget, QTableWidgetItem,
+    QTextEdit, QVBoxLayout, QWidget,
 )
 
 from app import i18n, journal_tracker, market_import, sync_service
@@ -39,7 +40,7 @@ from app.settings import AppSettings, save_settings, to_trade_config
 # CR-13/ж: пороги свежести — ЕДИНЫЙ источник (trade_engine); хардкод 6 ч в UI
 # рассинхронизировался бы при изменении порогов движка.
 from app.trade_engine import (FRESH_LIMIT_H, STALE_LIMIT_H, TradeConfig,
-                              find_interstellar_offers, find_trades,
+                              find_area_offers, find_interstellar_offers, find_trades,
                               is_anomalous_margin,
                               rank_interstellar_offers, rank_offers)
 
@@ -169,16 +170,18 @@ SORT_COLUMNS = ("buy_station_name", "commodity_name", "unit_margin_cr",
 # spec §4). «Купил по/Продал по» — цены станций из кэша региона (в
 # InterstellarOffer их нет — воркер обогащает строку _price_index по кэшу).
 REGION_COLUMNS = ("Система", "Станция", "Товар", "Купил по, CR",
-                  "Продал по, CR", "Объём, т", "Прибыль, CR", "Хопов",
-                  "Distance, ly", "Время, мин", "CR/час", "Возраст данных")
+                  "Продал по, CR", "Маржа, %", "Объём, т", "Прибыль, CR",
+                  "Хопов", "Distance, ly", "Время, мин", "CR/час", "Возраст данных")
 
-REGION_COL_WIDTHS = {0: 150, 1: 150, 2: 150, 3: 100, 4: 100, 5: 80, 6: 110,
-                     7: 70, 8: 90, 9: 90, 10: 100, 11: 120}
+REGION_COL_WIDTHS = {0: 130, 1: 140, 2: 135, 3: 90, 4: 90, 5: 85, 6: 75,
+                     7: 105, 8: 65, 9: 80, 10: 80, 11: 105, 12: 115}
 
 REGION_HEADER_HINTS = {
-    7: "Число прыжков от системы-якоря (дистанция / дальность прыжка)",
-    8: "Дистанция от системы-якоря в световых годах",
-    11: "Возраст данных рынка: свежий <6 ч, возможно устарело 6–24 ч, "
+    5: "Маржа в процентах: (цена продажи − цена покупки) / цена покупки × 100 %",
+    8: "Число прыжков: в режиме «Покупка в системе-якоре» — от якоря; в режиме "
+       "охвата области — на плече покупка → продажа (дистанция / дальность прыжка)",
+    9: "Дистанция в световых годах (в режиме охвата области — плечо A→B)",
+    12: "Возраст данных рынка: свежий <6 ч, возможно устарело 6–24 ч, "
         "устарело >24 ч",
 }
 
@@ -346,13 +349,14 @@ def _region_sort_key(col: int):
         lambda r: r.offer.commodity_name.lower(),        # 2 Товар
         lambda r: r.buy_price,                           # 3 Купил по
         lambda r: r.sell_price,                          # 4 Продал по
-        lambda r: r.offer.volume_t,                      # 5 Объём
-        lambda r: r.offer.profit_cr,                     # 6 Прибыль
-        lambda r: r.offer.hops,                          # 7 Хопов
-        lambda r: r.offer.distance_ly,                   # 8 Distance, ly
-        lambda r: r.offer.time_min,                      # 9 Время, мин
-        lambda r: r.offer.cr_per_h,                      # 10 CR/час
-        lambda r: r.offer.data_age_h,                    # 11 Возраст
+        lambda r: r.offer.margin_pct,                    # 5 Маржа, %
+        lambda r: r.offer.volume_t,                      # 6 Объём
+        lambda r: r.offer.profit_cr,                     # 7 Прибыль
+        lambda r: r.offer.hops,                          # 8 Хопов
+        lambda r: r.offer.distance_ly,                   # 9 Distance, ly
+        lambda r: r.offer.time_min,                      # 10 Время, мин
+        lambda r: r.offer.cr_per_h,                      # 11 CR/час
+        lambda r: r.offer.data_age_h,                    # 12 Возраст
     )[col]
 
 
@@ -549,18 +553,22 @@ class RegionWorker(QRunnable, QObject):
     finished = Signal(object)
 
     def __init__(self, anchor: str, radius_ly: float, cfg: TradeConfig,
-                 only_anchor: bool = False):
+                 only_anchor: bool = False, area_mode: str = "anchor",
+                 area_jumps: int = 3):
         super().__init__()
         QObject.__init__(self)  # PySide6 6.12: база QObject инициализировать явно
         self.anchor = anchor
         self.radius_ly = radius_ly
         self._cfg = cfg
         self.only_anchor = only_anchor
+        self.area_mode = area_mode or "anchor"
+        self.area_jumps = int(area_jumps or 3)
 
     def _emit(self, **kw):
         base = {"status": "error", "offers": [], "error": "", "stale_hint": 0,
                 "warnings": [], "cache": None, "anchor": self.anchor,
                 "radius_ly": self.radius_ly, "only_anchor": self.only_anchor,
+                "area_mode": self.area_mode, "area_jumps": self.area_jumps,
                 "intra_fallback": False}
         base.update(kw)
         self.finished.emit(base)
@@ -576,15 +584,25 @@ class RegionWorker(QRunnable, QObject):
                 return
             cache = res["cache"]
             warnings: list = []
-            offers = find_interstellar_offers(
-                cache, self._cfg, on_warning=warnings.append,
-                include_intra=self.only_anchor)
+            if self.area_mode != "anchor":
+                offers = find_area_offers(
+                    cache, self._cfg, area_mode=self.area_mode,
+                    area_jumps=self.area_jumps, on_warning=warnings.append)
+            else:
+                offers = find_interstellar_offers(
+                    cache, self._cfg, on_warning=warnings.append,
+                    include_intra=self.only_anchor)
             stale_hint = 0
             if not offers and self._cfg.max_price_age_h is not None:
                 try:
                     alt = replace(self._cfg, max_price_age_h=None)
-                    stale_hint = len(find_interstellar_offers(
-                        cache, alt, include_intra=self.only_anchor))
+                    if self.area_mode != "anchor":
+                        stale_hint = len(find_area_offers(
+                            cache, alt, area_mode=self.area_mode,
+                            area_jumps=self.area_jumps))
+                    else:
+                        stale_hint = len(find_interstellar_offers(
+                            cache, alt, include_intra=self.only_anchor))
                 except Exception:  # noqa: BLE001 — подсказка не критична
                     stale_hint = 0
             ranked = rank_interstellar_offers(offers)
@@ -598,7 +616,7 @@ class RegionWorker(QRunnable, QObject):
             # якоря» или импорта Market.json), а галочка only_anchor снята:
             # межсистемных пар физически нет — не оставляем пустой экран, а
             # считаем сделки между станциями этой системы и явно подписываем это.
-            if not offers and not self.only_anchor:
+            if not offers and not self.only_anchor and self.area_mode == "anchor":
                 others = [s for s in (cache.get("systems") or [])
                           if isinstance(s, dict)
                           and str(s.get("name")) != str(self.anchor)]
@@ -897,8 +915,10 @@ class ChainDialog(QDialog):
         btns = QHBoxLayout()
         btns.addStretch()
         ok = QPushButton("Построить")
+        ok.setToolTip("Запустить построение сложного маршрута с указанными параметрами.")
         ok.clicked.connect(self.accept)
         cancel = QPushButton("Отмена")
+        cancel.setToolTip("Закрыть диалог, ничего не строя и не сохраняя изменений.")
         cancel.clicked.connect(self.reject)
         btns.addWidget(ok)
         btns.addWidget(cancel)
@@ -984,8 +1004,10 @@ class SyncDialog(QDialog):
             layout.addWidget(cb)
         btns = QHBoxLayout()
         ok = QPushButton("Синхронизировать")
+        ok.setToolTip("Запустить выбранную синхронизацию через sync-модуль.")
         ok.clicked.connect(self.accept)
         cancel = QPushButton("Отмена")
+        cancel.setToolTip("Отменить запуск синхронизации и закрыть диалог.")
         cancel.clicked.connect(self.reject)
         btns.addStretch()
         btns.addWidget(ok)
@@ -1062,6 +1084,8 @@ class MainWindow(QMainWindow):
         self._build_settings_tab()
         self._build_chains_tab()
         self._build_mining_tab()
+        self._build_help_tab()
+        self._ensure_button_tooltips()
 
         if bridge is not None:
             bridge.sync_finished.connect(self._on_sync_finished)
@@ -1078,6 +1102,11 @@ class MainWindow(QMainWindow):
         self._journal_timer = QTimer(self)
         self._journal_timer.setInterval(15_000)
         self._journal_timer.timeout.connect(self._poll_journal_location)
+        if getattr(self._settings, "journal_auto_follow", True):
+            # Автозаполнение полей позиции из журнала при старте и при каждом
+            # фактическом перелёте/посадке в игре (только локальный файл лога).
+            self._poll_journal_location()
+            self._journal_timer.start()
         self.tabs.currentChanged.connect(self._on_main_tab_changed)
         if data is None:
             self._set_error("Данные недоступны: выполните синхронизацию "
@@ -1101,6 +1130,10 @@ class MainWindow(QMainWindow):
             "color: #b00020; font-weight: bold;")
         warn_layout.addWidget(self._econ_warn_label, 1)
         self._econ_warn_btn = QPushButton("Синхронизировать экономику")
+        self._econ_warn_btn.setToolTip(
+            "Запустить фоновое обновление снимка канонической экономики "
+            "(корабли/модули не трогает) с последующей пересборкой ed.db. "
+            "Пока идёт синхронизация, поиск продолжает работать по текущей БД.")
         self._econ_warn_btn.clicked.connect(lambda: self._start_sync("economy"))
         warn_layout.addWidget(self._econ_warn_btn)
         self._econ_warn_bar.setVisible(False)
@@ -1110,6 +1143,8 @@ class MainWindow(QMainWindow):
         grid = QGridLayout(filters)
         self.system_combo = QComboBox()
         self.station_combo = QComboBox()
+        self.system_combo.currentIndexChanged.connect(self._on_search_system_changed)
+        self.station_combo.currentIndexChanged.connect(self._on_station_combo_changed)
         self.ship_combo = QComboBox()
         self.ship_combo.currentIndexChanged.connect(self._on_search_ship_changed)
         self.search_cargo_spin = QSpinBox()
@@ -1167,9 +1202,19 @@ class MainWindow(QMainWindow):
         self.pad_combo.addItem("Medium (M)", "M")
         self.pad_combo.addItem("Large (L)", "L")
         self.search_btn = QPushButton("Найти контракты")
+        self.search_btn.setToolTip(
+            "Обычный поиск по локальной БД ed.db ВНУТРИ выбранной «Системы "
+            "игрока» (без сети): режим «петли A→B→A» — маршруты между разными "
+            "станциями системы; режим «от станции» — рейсы покупки именно с "
+            "указанной «Станции игрока». Все расчёты объёма и прибыли — от "
+            "вашего трюма и капитала.")
         self.search_btn.clicked.connect(self.run_search)
         # U9: настройки — дефолты; кнопка возвращает поля фильтров к ним
         self.reset_btn = QPushButton("Сбросить к настройкам")
+        self.reset_btn.setToolTip(
+            "Вернуть поля фильтров вкладки (корабль, трюм, система-якорь, "
+            "радиус, лимит прыжков, пала станций и др.) к значениям, сохранённым "
+            "во вкладке «Настройки». Сам поиск не запускает.")
         self.reset_btn.clicked.connect(self._reset_filters_to_settings)
 
         # D4: сетка 2×N с ровными правыми краями ячеек; чекбокс возраста —
@@ -1202,6 +1247,16 @@ class MainWindow(QMainWindow):
         grid.addWidget(self.strict_stock_chk, 6, 1, 1, 2)
         grid.addWidget(QLabel("Трюм с модулями"), 7, 0)
         grid.addWidget(self.search_cargo_spin, 7, 1)
+        self.search_pos_now_btn = QPushButton("Определить позицию из игры сейчас")
+        self.search_pos_now_btn.setToolTip(
+            "Прочитать локальные файлы игры (без сети): журнал (система, станция, "
+            "событие Loadout — фактический корабль, трюм CargoCapacity с модулями, "
+            "дальность прыжка MaxJumpRange) и Status.json (баланс Balance). "
+            "Подставит систему, станцию, якорь, корабль, трюм, дальность прыжка и "
+            "капитал сразу в эти поля и в Настройки. А ещё поля позиции сами "
+            "обновляются при каждом вашем перелёте/посадке (каждые 15 с).")
+        self.search_pos_now_btn.clicked.connect(self._apply_full_game_snapshot)
+        grid.addWidget(self.search_pos_now_btn, 7, 2, 1, 2)
         root.addWidget(filters)
 
         # v2 «От текущей точки» (interstellar-spec §4 Q1/Q4): радиус-поиск
@@ -1304,6 +1359,42 @@ class MainWindow(QMainWindow):
         self.region_max_hops_spin.setValue(int(self._settings.max_hops or 0))
         reg.addWidget(QLabel("Макс. прыжков до цели"), 3, 0)
         reg.addWidget(self.region_max_hops_spin, 3, 1)
+        self.area_mode_combo = QComboBox()
+        self.area_mode_combo.addItem(
+            "Покупка в системе-якоре (от текущей точки)", "anchor")
+        self.area_mode_combo.addItem(
+            "В текущей системе (любые станции, не от якоря)", "system")
+        self.area_mode_combo.addItem(
+            "В радиусе R ly (любые станции области)", "radius")
+        self.area_mode_combo.addItem(
+            "В пределах N прыжков от точки (любые станции)", "jumps")
+        self.area_mode_combo.setToolTip(
+            "Что считать: «Покупка в системе-якоре» — классический поиск от "
+            "текущей точки (берём товары, которые продаются в якоре). Остальные "
+            "три категории ищут ВЫГОДНЫЕ СДЕЛКИ МЕЖДУ ЛЮБЫМИ СТАНЦИЯМИ охвата, "
+            "не опираясь на покупки именно в якоре: односторонний рейс «купил "
+            "в A → продал в B» без выдуманного обратного плеча. Рейс считается "
+            "с вашим трюмом, капиталом, фильтрами наличия/возраста и лимитом "
+            "«Макс. прыжков до цели» (для него hops = прыжки между A и B).")
+        self.area_jumps_spin = QSpinBox()
+        self.area_jumps_spin.setRange(1, 50)
+        self.area_jumps_spin.setValue(3)
+        self.area_jumps_spin.setSuffix(" пр.")
+        self.area_jumps_spin.setToolTip(
+            "Размер области охвата в прыжках от системы-якоря (считается по "
+            "дальности прыжка из настроек/из игры). Работает для режима «В "
+            "пределах N прыжков от точки» внутри загруженного кэша радиуса R ly "
+            "(если N×дальность прыжка больше R — увеличьте поле «Радиус» и "
+            "синхронизируйте регион).")
+        self.area_mode_combo.currentIndexChanged.connect(self._on_area_mode_changed)
+        reg.addWidget(QLabel("Охват контрактов"), 4, 0)
+        reg.addWidget(self.area_mode_combo, 4, 1, 1, 2)
+        reg.addWidget(self.area_jumps_spin, 4, 3)
+        self.area_hint_label = QLabel("")
+        self.area_hint_label.setWordWrap(True)
+        self.area_hint_label.setStyleSheet("color: #b0b8bf;")
+        reg.addWidget(self.area_hint_label, 5, 0, 1, 6)
+        self._on_area_mode_changed(0)
         reg.setVerticalSpacing(6)
         root.addWidget(grp_region)
 
@@ -1326,6 +1417,9 @@ class MainWindow(QMainWindow):
         self._error_label.setWordWrap(True)
         err_layout.addWidget(self._error_label)
         err_btn = QPushButton("Синхронизировать данные")
+        err_btn.setToolTip(
+            "Запустить полную синхронизацию справочников и экономики (корабли, "
+            "модули, цены), чтобы заполнить локальную базу ed.db.")
         err_btn.clicked.connect(lambda: self._start_sync("all"))
         err_layout.addWidget(err_btn, 0, Qt.AlignCenter)
         err_layout.addStretch()
@@ -1343,11 +1437,18 @@ class MainWindow(QMainWindow):
         empty_btns = QHBoxLayout()
         empty_btns.addStretch()
         self._empty_sync_btn = QPushButton("Синхронизировать экономику/системы")
+        self._empty_sync_btn.setToolTip(
+            "Запустить загрузку актуальных рыночных данных: если пуст был "
+            "обычный поиск — обновит канон-экономику; если пуст «От текущей "
+            "точки» — повторит загрузку и поиск региона.")
         # Диспетчер по режиму последнего поиска: v1 — синк экономики,
         # v2 «От текущей точки» — повторить региональный поиск.
         self._empty_sync_btn.clicked.connect(self._empty_sync_clicked)
         empty_btns.addWidget(self._empty_sync_btn)
         self._empty_age_btn = QPushButton("Снять фильтр возраста")
+        self._empty_age_btn.setToolTip(
+            "Выключить галочку «фильтровать по возрасту» и сразу повторить "
+            "поиск — строки старше порога вернутся в выдачу с пометкой возраста.")
         self._empty_age_btn.clicked.connect(self._clear_age_filter_and_search)
         empty_btns.addWidget(self._empty_age_btn)
         empty_btns.addStretch()
@@ -1663,9 +1764,12 @@ class MainWindow(QMainWindow):
             "Загружаем регион «%s» (радиус %g ly) и ищем контракты…"
             % (anchor, radius))
         self.states.setCurrentWidget(self._busy_page)
+        area_mode = (self.area_mode_combo.currentData() or "anchor")
         worker = RegionWorker(
             anchor, radius, cfg,
-            only_anchor=self.region_only_anchor_chk.isChecked())
+            only_anchor=self.region_only_anchor_chk.isChecked(),
+            area_mode=area_mode,
+            area_jumps=int(self.area_jumps_spin.value()))
         worker.finished.connect(self._on_region_search_finished)
         self._active_workers.append(worker)
         worker.finished.connect(lambda *a: self._active_workers.remove(worker))
@@ -1835,6 +1939,7 @@ class MainWindow(QMainWindow):
         self._busy_label.setText("Читаем ed.db…")
         anchor = result.get("anchor", "")
         radius = result.get("radius_ly", 0.0)
+        self._region_area_mode = result.get("area_mode") or "anchor"
         self._last_region_params = (anchor, radius)
         if result.get("cache") is not None:
             self._last_region = {"anchor": anchor, "radius": radius,
@@ -1872,6 +1977,19 @@ class MainWindow(QMainWindow):
                 "станции, продажа на другой). Для маршрутов между системами "
                 "синхронизируйте регион большего радиуса." % result.get("anchor", ""))
             self.region_note_label.setVisible(True)
+        elif self._region_area_mode != "anchor":
+            am_titles = {
+                "system": "в текущей системе «%s» (любые станции)" % anchor,
+                "radius": "в радиусе %g ly от «%s» (любые станции области)" % (radius, anchor),
+                "jumps": "в пределах %d прыжков от «%s» (внутри загруженного радиуса %g ly)"
+                         % (result.get("area_jumps", 3), anchor, radius),
+            }
+            self.region_note_label.setText(
+                "Показаны сделки «купить в A → продать в B» %s — не привязаны к "
+                "товарам якоря и не возвращаются в него. Колонка хопов — прыжки "
+                "между точкой покупки и продажей; время — односторонний рейс без "
+                "обратного плеча [ОЦЕНКА]." % am_titles.get(self._region_area_mode, ""))
+            self.region_note_label.setVisible(True)
         else:
             self.region_note_label.setVisible(False)
             self.region_note_label.setText("")
@@ -1885,7 +2003,23 @@ class MainWindow(QMainWindow):
         """Пустой межзвёздный результат: причина + действие (по образцу v1/U8)."""
         self._empty_mode = "region"
         only_a = bool(result.get("only_anchor"))
-        if only_a:
+        amode = result.get("area_mode") or "anchor"
+        if amode != "anchor":
+            lines = ["Выгодных сделок между разными станциями для выбранного "
+                     "охвата не найдено (якорь «%s», охват: %s; макс. прыжков "
+                     "плеча: %s)." % (
+                         result.get("anchor", ""),
+                         {"system": "текущая система", "radius": "радиус %g ly" % result.get("radius_ly", 0.0),
+                          "jumps": "%d пр. от точки (внутри радиуса %g ly)" % (
+                              result.get("area_jumps", 3), result.get("radius_ly", 0.0))}.get(amode, amode),
+                         ("%d" % self.region_max_hops_spin.value())
+                         if self.region_max_hops_spin.value() > 0 else "без лимита")]
+            lines.append(
+                "Попробуйте увеличить «Радиус» (и синхронизировать регион), "
+                "увеличить N прыжков охвата, снять «Только в наличии» или "
+                "проверить капитал/трюм: в рейсах между любыми станциями объём "
+                "ограничен вашим капиталом (не хватает на 1 т товара — пара отсекается).")
+        elif only_a:
             lines = ["Внутрисистемных контрактов между станциями «%s» не "
                      "найдено." % result.get("anchor", "")]
         else:
@@ -2135,6 +2269,7 @@ class MainWindow(QMainWindow):
                       if r.buy_price else "—",
                       "{:,}".format(r.sell_price).replace(",", " ")
                       if r.sell_price else "—",
+                      "%.1f" % o.margin_pct,
                       str(o.volume_t),
                       "{:,}".format(o.profit_cr).replace(",", " "),
                       str(o.hops),
@@ -2179,6 +2314,7 @@ class MainWindow(QMainWindow):
         extra = self._offer_cache_extra(r.offer)
         extra["t_intra"] = float(self._settings.t_intra_min)
         extra["t_dock"] = float(self._settings.t_dock_min)
+        extra["area_mode"] = getattr(self, "_region_area_mode", "anchor")
         _show_text_dialog(self, "Детали контракта",
                           self._region_offer_details_text(r, extra))
 
@@ -2303,9 +2439,13 @@ class MainWindow(QMainWindow):
                 extra.get("buy_body") or "нет в данных кэша (обновите регион)"),
             "  Планета/тело продажи: %s" % (
                 extra.get("sell_body") or "нет в данных кэша (обновите регион)"),
-            ("  Вид перелёта: внутри одной системы (без прыжков, дистанция %.1f ly)"
-             % o.distance_ly) if same_sys else
-            ("  Расстояние до системы продажи от якоря: %.1f ly" % o.distance_ly),
+            ("  Вид перелёта: внутри одной системы (без прыжков)"
+             if extra.get("area_mode", "anchor") != "anchor" else
+             ("  Вид перелёта: внутри одной системы (без прыжков, дистанция %.1f ly)"
+              % o.distance_ly)) if same_sys else
+            (("  Расстояние перелёта покупка → продажа: %.1f ly" % o.distance_ly)
+             if extra.get("area_mode", "anchor") != "anchor" else
+             ("  Расстояние до системы продажи от якоря: %.1f ly" % o.distance_ly)),
             _commodity_full_line(o.commodity_name, o.category, o.symbol),
             "",
             "Цены и объём:",
@@ -2334,7 +2474,12 @@ class MainWindow(QMainWindow):
             "  прибыль     = %d × %d = %d\u00A0CR"
             % (o.volume_t, o.unit_margin_cr, o.profit_cr),
         ]
-        if o.hops == 0:
+        if extra.get("area_mode", "anchor") != "anchor":
+            lines.append(
+                "  время       = %.1f\u00A0мин — односторонний рейс «купил A → "
+                "продал B» (перелёт плеча + 2×посадка/торговля [ОЦЕНКА], обратное "
+                "плечо НЕ прибавляется; параметры — «Настройки»)" % o.time_min)
+        elif o.hops == 0:
             if "t_intra" in extra and "t_dock" in extra:
                 lines.append(
                     "  время       = %.1f\u00A0мин = 2×перелёт внутри системы (%.1f) "
@@ -2363,7 +2508,9 @@ class MainWindow(QMainWindow):
             "  дата данных пары: %s" % fmt_data_date(o.data_date),
             "  возраст данных: %.1f ч (%s)" % (o.data_age_h,
                                                AGE_LABELS.get(o.age_flag, o.age_flag)),
-            "  переходов между системами: %d" % o.hops,
+            ("  прыжков на плече покупка → продажа: %d (не от якоря)" % o.hops)
+            if extra.get("area_mode", "anchor") != "anchor"
+            else ("  переходов между системами: %d" % o.hops),
         ]
         return "\n".join(lines)
 
@@ -2430,7 +2577,6 @@ class MainWindow(QMainWindow):
         self.ship_combo.clear()
         for ship in ships:
             self.ship_combo.addItem(ship.name, ship)
-        self._populate_stations()
         s = self._settings
         # itemData у ship_combo — объект ShipInfo, поэтому ищем по ТЕКСТУ
         # (itemText = ship.name); findData(s.ship_name) строку с объектом не
@@ -2441,6 +2587,7 @@ class MainWindow(QMainWindow):
         sys_idx = self.system_combo.findText(s.player_system)
         if sys_idx >= 0:
             self.system_combo.setCurrentIndex(sys_idx)
+        self._populate_stations()
         # v2: дефолты блока «От текущей точки»: якорь — player_system (или
         # первая синхронизированная; без данных — Sol), радиус — settings/2×jump
         if systems:
@@ -2486,22 +2633,83 @@ class MainWindow(QMainWindow):
         self._loading_filters = False
         self._update_region_cache_label()
 
-    def _populate_stations(self):
-        """Комбо станций: «любая» + станции всех синхронизированных систем
-        (id64 станции — в data; подпись — имя станции)."""
-        self.station_combo.clear()
-        self.station_combo.addItem("любая", None)
-        if self._data is None:
-            return
+    def _populate_stations(self, preferred_station_name: str | None = None):
+        """Комбо «Станция игрока» — станции ВЫБРАННОЙ в «Система игрока» системы
+        (раньше сюда сваливались станции всех 290+ систем подряд с одинаковыми
+        именами, а в петлях выбранная станция вообще игнорировалась).
+        Программное заполнение блокирует сигналы, чтобы не переключать схему."""
+        combo = self.station_combo
+        combo.blockSignals(True)
         try:
-            stations = self._data.get_stations()
-        except DataLayerError:
+            combo.clear()
+            combo.addItem("любая станция системы", None)
+            sys_id = self.system_combo.currentData()
+            sys_name = self.system_combo.currentText().strip()
+            items: list[tuple[str, object]] = []
+            if self._data is not None and sys_id is not None:
+                try:
+                    for st in self._data.get_stations(sys_id):
+                        items.append((st.station_name, st.station_id))
+                except DataLayerError:
+                    pass
+            if not items and sys_name:
+                for rec in sync_service.stations_from_region_caches(sys_name):
+                    items.append((rec["name"], rec.get("id")))
+            for name, sid in items:
+                combo.addItem(name, sid)
+            want_idx = 0
+            if preferred_station_name:
+                want_idx = next((i for i in range(1, combo.count())
+                                 if combo.itemText(i).lower()
+                                 == preferred_station_name.lower()), 0)
+            elif (sys_name and sys_name.lower()
+                  == (self._settings.player_system or "").lower()
+                  and self._settings.player_station_id is not None):
+                found = combo.findData(self._settings.player_station_id)
+                if found > 0:
+                    want_idx = found
+            combo.setCurrentIndex(want_idx)
+        finally:
+            combo.blockSignals(False)
+
+    def _on_search_system_changed(self, _idx):
+        # Смена «Системы игрока» — список станций строго пересобирается по ней;
+        # в петлях ищем только внутри этой системы (см. run_search).
+        self._populate_stations()
+
+    def _on_station_combo_changed(self, _idx):
+        if self._loading_filters:
             return
-        for st in stations:
-            self.station_combo.addItem(st.station_name, st.station_id)
-        sel = self.station_combo.findData(self._settings.player_station_id)
-        if sel >= 0:
-            self.station_combo.setCurrentIndex(sel)
+        if self.station_combo.currentData() is not None:
+            # Пользователь явно указал конкретную станцию — ищем ОТ НЕЁ, а не
+            # игнорируем её в режиме «петли» (причина жалобы со старой точкой).
+            idx = self.mode_combo.findData("from_station")
+            if idx >= 0 and self.mode_combo.currentIndex() != idx:
+                self.mode_combo.blockSignals(True)
+                self.mode_combo.setCurrentIndex(idx)
+                self.mode_combo.blockSignals(False)
+
+    def _on_area_mode_changed(self, _idx):
+        mode = self.area_mode_combo.currentData() or "anchor"
+        self.area_jumps_spin.setEnabled(mode == "jumps")
+        hints = {
+            "anchor": "Режим «от текущей точки»: покупаем товары, которые продаются "
+                      "в системе-якоре, и везём продавать в системы области. "
+                      "Время — модель петли [ОЦЕНКА].",
+            "system": "Не опирается на товары якоря: сделки «купить на одной "
+                      "станции системы → продать на другой» внутри системы "
+                      "якоря. Прыжков 0, рейс в одну сторону (время — модель "
+                      "[ОЦЕНКА] без обратного плеча).",
+            "radius": "Не опирается на товары якоря: ищет лучшие пары «покупка A "
+                      "→ продажа B» между ЛЮБЫМИ станциями систем в радиусе R ly "
+                      "(поле «Радиус»). Рейс в одну сторону без обратного плеча; "
+                      "лимит «Макс. прыжков до цели» ограничивает плечо A→B.",
+            "jumps": "Не опирается на товары якоря: пары «покупка A → продажа B» "
+                     "между станциями систем в пределах N прыжков от якоря (N — "
+                     "спин рядом). Учитываются системы внутри загруженного кэша "
+                     "радиуса R ly; рейс в одну сторону [ОЦЕНКА].",
+        }
+        self.area_hint_label.setText(hints.get(mode, ""))
 
     @Slot()
     def run_search(self):
@@ -2512,10 +2720,19 @@ class MainWindow(QMainWindow):
             return
         try:
             rows = self._data.get_market_rows(liquid_only=True)
-            stations = self._data.get_stations()
+            all_stations = self._data.get_stations()
         except DataLayerError as exc:
             self._set_error(str(exc))
             return
+        # Поиск ограничен выбранной «Системой игрока» (раньше find_trades
+        # перебирал внутрисистемные петли сразу по всем системам в БД).
+        sys_id = self.system_combo.currentData()
+        if sys_id is not None:
+            stations = [st for st in all_stations if st.system_id64 == sys_id]
+            sids = {st.station_id for st in stations}
+            rows = [r for r in rows if r.station_id in sids]
+        else:
+            stations = all_stations
         ship = self.ship_combo.currentData()
         if ship is None:
             self._set_error("Корабль не выбран — уточните данные (вкладка "
@@ -2775,6 +2992,7 @@ class MainWindow(QMainWindow):
         text.setFixedHeight(n_visual * fm.height() + 20)
         layout.addWidget(text)
         close_btn = QPushButton("Закрыть")
+        close_btn.setToolTip("Закрыть это окно с подробным расчётом.")
         close_btn.setStyleSheet(
             "QPushButton { border: 1px solid #565c63; padding: 4px 18px; }"
             " QPushButton:focus { border: 1px solid #4caf50; }")
@@ -2869,6 +3087,7 @@ class MainWindow(QMainWindow):
         apply_btn.clicked.connect(self._apply_chain_template)
         tpl_row.addWidget(apply_btn)
         delete_btn = QPushButton("Удалить")
+        delete_btn.setToolTip("Удалить выбранный в списке сохранённый шаблон маршрута.")
         delete_btn.clicked.connect(self._delete_chain_template)
         tpl_row.addWidget(delete_btn)
         save_btn = QPushButton("Сохранить шаблон")
@@ -2897,6 +3116,10 @@ class MainWindow(QMainWindow):
         self._chain_error_label.setWordWrap(True)
         el.addWidget(self._chain_error_label)
         err_btn = QPushButton("Синхронизировать регион")
+        err_btn.setToolTip(
+            "Перейти на вкладку «Поиск контрактов» и запустить поиск/загрузку "
+            "региона вокруг выбранного якоря — после загрузки кэша сложный "
+            "маршрут построится автоматически.")
         err_btn.clicked.connect(self._chain_sync_region_clicked)
         el.addWidget(err_btn, 0, Qt.AlignCenter)
         el.addStretch()
@@ -3367,9 +3590,13 @@ class MainWindow(QMainWindow):
         # панелью сразу под таблицей.
         root.addWidget(self.sync_table)
         btns = QHBoxLayout()
+        # Отдельную кнопку «Синхронизировать экономику (Sol)» убрали с панели по
+        # решению пользователя 2026-12-27: приложение работает от текущей системы,
+        # кнопка Sol сбивала с толку. Модуль economy остаётся доступен внутри
+        # «Синхронизировать всё», в меню трея и по кнопке баннера возраста; для
+        # текущего региона используйте «Экономика от текущей точки» ниже.
         for module, title in (("ships", "Синхронизировать корабли"),
                               ("modules", "Синхронизировать модули"),
-                              ("economy", "Синхронизировать экономику (Sol)"),
                               ("all", "Синхронизировать всё")):
             b = QPushButton(title)
             if module == "economy":
@@ -3382,6 +3609,9 @@ class MainWindow(QMainWindow):
             btns.addWidget(b)
         btns.addStretch()
         refresh = QPushButton("Обновить статусы")
+        refresh.setToolTip(
+            "Перечитать файл статусов синхронизаций и время последних загрузок "
+            "с диска и обновить таблицу на этой вкладке (без сети).")
         refresh.clicked.connect(self._refresh_sync_tab)
         btns.addWidget(refresh)
         root.addLayout(btns)
@@ -3389,7 +3619,8 @@ class MainWindow(QMainWindow):
         grp_region = QGroupBox("Регион «от текущей точки» (системы и станции)")
         grp_region.setToolTip(
             "Синхронизация цен и станций областей вокруг любой системы-якоря "
-            "(JSON-кэш региона для поиска «От текущей точки» и маршрутов)")
+            "(кэш региона в локальной БД local_cache.db для поиска «От текущей "
+            "точки», охватов по области и сложных маршрутов)")
         form_reg = QFormLayout(grp_region)
         row_reg = QHBoxLayout()
         self.sync_region_anchor_combo = QComboBox()
@@ -3747,7 +3978,8 @@ class MainWindow(QMainWindow):
         form_player.addRow(self.set_station_hint)
         self.journal_auto_chk = QCheckBox(
             "Следить за положением из журнала игры (каждые 15 с)")
-        self.journal_auto_chk.setChecked(False)
+        self.journal_auto_chk.setChecked(
+            bool(getattr(self._settings, "journal_auto_follow", True)))
         self.journal_auto_chk.setToolTip(
             "Автоматически читает Journal.*.log из папки Saved Games\\Frontier "
             "Developments\\Elite Dangerous (только чтение файла, без сети). "
@@ -3830,6 +4062,10 @@ class MainWindow(QMainWindow):
 
         # U9: «Мин. прибыль» — только на вкладке поиска (здесь дубля нет)
         self.save_btn = QPushButton("Сохранить")
+        self.save_btn.setToolTip(
+            "Сохранить все поля вкладки «Настройки» в файл настроек (%LOCALAPPDATA%\\"
+            "EDTraderAssistant\\settings.json), подтянуть новый трюм/капитал/"
+            "корабль в панели поиска и добычи и перезапустить обычный поиск.")
         self.save_btn.clicked.connect(self._save_settings)
         self.settings_status = QLabel("")
         root.addWidget(self.save_btn, 0, Qt.AlignLeft)
@@ -3958,6 +4194,20 @@ class MainWindow(QMainWindow):
         try:
             self.region_anchor_combo.setCurrentText(sys_name)
             self.sync_region_anchor_combo.setCurrentText(sys_name)
+            # Синхронизируем и верхнюю сетку «Система игрока / Станция игрока»,
+            # чтобы v1-поиск «Найти контракты» шёл с ТЕКУЩЕЙ станции игры, а не
+            # со старой (по имени станции внутри системы — id берётся из ed.db).
+            sys_combo_idx = self.system_combo.findText(sys_name)
+            if sys_combo_idx < 0:
+                self.system_combo.blockSignals(True)
+                self.system_combo.addItem(sys_name, None)
+                sys_combo_idx = self.system_combo.count() - 1
+                self.system_combo.blockSignals(False)
+            self.system_combo.blockSignals(True)
+            self.system_combo.setCurrentIndex(sys_combo_idx)
+            self.system_combo.blockSignals(False)
+            self._populate_stations(preferred_station_name=st_name or None)
+            self._settings.player_station_id = self.station_combo.currentData()
         finally:
             self._loading_filters = was_loading
         self._update_region_cache_label()
@@ -3973,6 +4223,84 @@ class MainWindow(QMainWindow):
 
     def _journal_button_on_search(self):
         self._read_and_apply_journal(manual=True, save=True)
+
+    def _apply_full_game_snapshot(self):
+        """Кнопка «Определить позицию из игры сейчас» на вкладке поиска:
+        подтягивает из локальных файлов игры позицию (система/станция/якорь),
+        корабль (Ship -> ships.id), фактический трюм с модулями (CargoCapacity),
+        дальность прыжка (MaxJumpRange) и капитал (Balance из Status.json).
+        Показывает отчёт, что именно и с какой датой снимка подставлено."""
+        snap = journal_tracker.read_game_snapshot()
+        loc = (snap or {}).get("location")
+        if not loc:
+            msg = ("Не удалось прочитать позицию из журнала игры "
+                   "(Journal.*.log). Убедитесь, что игра запускалась и путь "
+                   "Saved Games\\Frontier Developments\\Elite Dangerous доступен.")
+            self.journal_status_label.setText(msg)
+            QMessageBox.information(self, "Позиция из игры", msg)
+            return
+        self._read_and_apply_journal(manual=True, save=False)
+        s = self._settings
+        applied = ["Позиция: %s%s (система, станция и якорь поиска)" % (
+            loc.get("system"),
+            (" — станция %s" % loc.get("station")) if loc.get("station")
+            else " (вне станции)")]
+        ship_info = snap.get("ship") or {}
+        ship_id = ship_info.get("ship_id")
+        if ship_id and self._data is not None and hasattr(
+                self._data, "get_ship_by_journal_id"):
+            try:
+                sh = self._data.get_ship_by_journal_id(ship_id)
+            except DataLayerError:
+                sh = None
+            if sh is not None:
+                s.ship_name = sh.name
+                idx = self.ship_combo.findText(sh.name)
+                if idx >= 0:
+                    self.ship_combo.setCurrentIndex(idx)
+                self.set_ship_combo.blockSignals(True)
+                self.set_ship_combo.setCurrentText(sh.name)
+                self.set_ship_combo.blockSignals(False)
+                applied.append("Корабль: %s (из события Loadout, код «%s»)" % (sh.name, ship_id))
+        cap_t = ship_info.get("cargo_capacity_t")
+        if cap_t and cap_t > 0:
+            s.cargo_capacity_t = float(cap_t)
+            self._sync_cargo_spins_from_settings()
+            applied.append("Трюм с модулями: %g т (CargoCapacity из Loadout — "
+                           "подставлен в поиск, добычу и настройки)" % cap_t)
+        jr = ship_info.get("max_jump_range_ly")
+        if jr and jr > 0:
+            s.jump_range_ly = round(float(jr), 2)
+            self._update_region_hint()
+            applied.append("Дальность прыжка: %.2f ly (MaxJumpRange из Loadout)" % s.jump_range_ly)
+        st_info = snap.get("status") or {}
+        if st_info.get("balance_cr") is not None:
+            s.capital_cr = int(st_info["balance_cr"])
+            self.capital_edit.setText(str(s.capital_cr))
+            self.set_capital_edit.setText(str(s.capital_cr))
+            applied.append("Капитал: %s CR (Balance из Status.json, снимок %s)" % (
+                "{:,}".format(s.capital_cr).replace(",", " "),
+                st_info.get("timestamp") or "—"))
+        if st_info.get("legal_state"):
+            applied.append("Юридический статус в игре: %s (из Status.json)" % st_info["legal_state"])
+        cargo_info = snap.get("cargo") or {}
+        if cargo_info.get("count_t") is not None:
+            applied.append("Сейчас груза в трюме: %g т (Cargo.json; свободное место "
+                           "в расчётах берётся полным трюмом)" % cargo_info["count_t"])
+        applied.append("Данные Loadout на событие журнала: %s" % (ship_info.get("timestamp") or "—"))
+        applied.append("Вы можете вручную поправить любое из этих чисел на панели "
+                       "фильтров перед запуском поиска.")
+        try:
+            save_settings(s)
+        except OSError as exc:
+            log.warning("Не удалось сохранить снимок игры в настройки: %s", exc)
+        self.journal_status_label.setText("\n".join(applied))
+        self.game_pos_label.setText("Из игры: %s%s; трюм %s т; капитал %s CR" % (
+            loc.get("system"),
+            (" — " + loc.get("station")) if loc.get("station") else "",
+            ("%g" % s.cargo_capacity_t) if s.cargo_capacity_t else str(self.search_cargo_spin.value()),
+            "{:,}".format(s.capital_cr).replace(",", " ")))
+        QMessageBox.information(self, "Позиция и параметры из игры", "\n\n".join(applied))
 
     def _read_and_apply_journal(self, manual: bool = True,
                                 save: bool = False) -> bool:
@@ -4011,11 +4339,419 @@ class MainWindow(QMainWindow):
                 pass
 
     def _toggle_journal_auto(self, checked: bool):
-        if checked:
-            self._poll_journal_location()
-            self._journal_timer.start()
+        self._settings.journal_auto_follow = bool(checked)
+        timer = getattr(self, "_journal_timer", None)
+        if timer is not None:
+            if checked:
+                self._poll_journal_location()
+                timer.start()
+            else:
+                timer.stop()
+        try:
+            save_settings(self._settings)
+        except OSError:
+            pass
+
+    def _build_help_tab(self):
+        """6-я вкладка «Помощь»: оглавление слева (с фильтром поиска по тексту),
+        справа подробное описание выбранного раздела. Только реальное поведение
+        программы — никаких обещаний несуществующих функций."""
+        page = QWidget()
+        root = QVBoxLayout(page)
+        top_row = QHBoxLayout()
+        top_row.addWidget(QLabel("Разделы помощи:"))
+        self.help_filter_edit = QLineEdit()
+        self.help_filter_edit.setPlaceholderText("Поиск по справке (например: трюм, прыжки, маржа)…")
+        self.help_filter_edit.setToolTip(
+            "Оставляет в списке слева только те разделы справки, где встречается "
+            "введённое слово или фраза. Очистите поле — вернутся все разделы.")
+        self.help_filter_edit.textChanged.connect(self._filter_help_topics)
+        top_row.addWidget(self.help_filter_edit, 1)
+        root.addLayout(top_row)
+
+        body = QHBoxLayout()
+        self.help_list = QListWidget()
+        self.help_list.setMinimumWidth(270)
+        self.help_list.setMaximumWidth(360)
+        self.help_list.setToolTip("Выберите тему слева — её описание откроется справа.")
+        self.help_browser = QTextEdit()
+        self.help_browser.setReadOnly(True)
+        self.help_browser.setLineWrapMode(QTextEdit.LineWrapMode.WidgetWidth)
+        font = QFont(self.help_browser.font())
+        font.setPointSize(font.pointSize() + 1)
+        self.help_browser.setFont(font)
+        body.addWidget(self.help_list)
+        body.addWidget(self.help_browser, 1)
+        root.addLayout(body, 1)
+
+        self._help_topics = [
+            ("1. Быстрый старт — как получить первые маршруты", (
+                "БЫСТРЫЙ СТАРТ (5 шагов)\n\n"
+                "1) Нажмите кнопку «Определить позицию из игры сейчас» на панели «Фильтры» (вкладка «Поиск контрактов»). "
+                "Программа прочитает локальные файлы игры без сети и подставит вашу реальную систему, станцию, "
+                "корабль, размер трюма с модулями, дальность прыжка и текущий баланс (капитал).\n\n"
+                "2) Если цены региона ещё не загружены — на вкладке «Синхронизация» нажмите синхронизацию региона "
+                "«от текущей позиции» (или прямо здесь запустите поиск «От текущей точки»: при отсутствии/старости "
+                "кэша региона старше 6 часов программа загрузит его сама через sync-модуль).\n\n"
+                "3) Выберите, как искать:\n"
+                "   • «Лучшие контракты отсюда» (блок «От текущей точки») — ищет по данным регионального кэша "
+                "(EDSM/Spansh), можно задавать радиус, лимит прыжков и разный охват сделок.\n"
+                "   • «Найти контракты» (верхний блок «Фильтры») — быстрый офлайн-поиск по локальной БД ed.db "
+                "строго внутри выбранной «Системы игрока».\n\n"
+                "4) Кликните по заголовку любой колонки — таблица отсортируется (повторный клик меняет порядок). "
+                "По умолчанию сделки уже отсортированы по доходности CR/час (денег в час), а не просто по цене товара.\n\n"
+                "5) Двойной клик по строке (или Enter) открывает детальный расчёт: цены покупки и продажи, "
+                "планету/тело станций, остаток товара, точную формулу прибыли и времени, возраст цен и источник."
+            )),
+            ("2. Позиция из игры: кнопка и автозаполнение", (
+                "КАК ПОЛУЧАЕТСЯ ПОЗИЦИЯ И ПОЧЕМУ ПОЛЯ ТЕПЕРЬ СИНХРОНИЗИРОВАНЫ\n\n"
+                "Что читается из файлов игры (только чтение, папка Saved Games\\Frontier Developments\\Elite Dangerous):\n"
+                "   • Journal.*.log — последние события Location / FSDJump / Docked / Undocked: фактическая система, "
+                "станция и пришвартованы ли вы сейчас.\n"
+                "   • Событие журнала Loadout (при кнопке полного снимка) — код корабля (Ship, напр. hauler → Hauler), "
+                "ФАКТИЧЕСКИЙ трюм с модулями (CargoCapacity), дальность прыжка (MaxJumpRange).\n"
+                "   • Status.json (при кнопке полного снимка) — ваш текущий баланс Balance (в поле «Капитал»), "
+                "юридический статус LegalState (Clean и т.д.).\n"
+                "   • Cargo.json — сколько тонн груза физически лежит в трюме сейчас (показывается справочно в отчёте; "
+                "расчёт прибыли считает рейс с полным трюмом).\n\n"
+                "АВТОЗАПОЛНЕНИЕ (без нажатия кнопок):\n"
+                "   • По умолчанию включено авто-слежение за журналом (галочка в «Настройках»): каждые 15 секунд "
+                "программа проверяет хвост журнала. Когда вы прилетели на новую станцию или сделали прыжок в другую "
+                "систему, поля «Система игрока», «Станция игрока», якорь «От текущей точки» и настройки сами "
+                "обновляются — в течение ~15 секунд после прибытия.\n"
+                "   • Авто-слежение НЕ перетирает ваши ручные правки между перелётами и НЕ трогает капитал (чтобы "
+                "вы могли проверять «что если у меня капитал X»). Прилетели на новую станцию — обновится позиция.\n"
+                "   • Кнопка «Определить позицию из игры сейчас» обновляет ВСЁ сразу и по требованию (позиция + "
+                "корабль + трюм с модулями + дальность прыжка + капитал из Balance) и показывает окно со списком "
+                "применённых значений и датами снимков. После этого любое число можно поправить руками.\n\n"
+                "Если журнал не найден — проверьте, что игра запускалась на этом компьютере под вашей учётной записью Windows."
+            )),
+            ("3. «Фильтры» и «Найти контракты» (поиск по ed.db)", (
+                "ОБЫЧНЫЙ ПОИСК КОНТРАКТОВ (верхняя панель «Фильтры», кнопка «Найти контракты»)\n\n"
+                "• Источник данных — только локальная база проекта knowledge/ed.db (сеть не вызывается). Поиск "
+                "ограничен выбранной вами «Системой игрока» — не разбредается по сотням других систем.\n"
+                "• «Станция игрока» — список содержит станции ТОЛЬКО выбранной системы (плюс пункт «любая станция системы»). "
+                "Если вы явно выбрали конкретную станцию — схема автоматически переключается на «от станции», "
+                "чтобы ваш выбор реально работал, а не игнорировался.\n"
+                "• «Схема поиска»:\n"
+                "   – «петли A→B→A» — внутрисистемные пары «купить на станции A → продать на станции B» (модель времени "
+                "учитывает петлю); станция игрока в этом режиме не ограничивает покупку.\n"
+                "   – «от станции» — покупка идёт именно с выбранной «Станции игрока» (требует выбрать станцию, "
+                "не «любая станция»). Межсистемные пары этот v1-поиск не строит — для соседних систем используйте "
+                "блок «От текущей точки» ниже.\n"
+                "• «Только в наличии» (включено по умолчанию) — отсекает позиции с нулевым остатком на складе, "
+                "у которых в сторонних базах висит старая цена, хотя физически купить товар нельзя.\n"
+                "• «Строгий спрос» — не считать нулевой спрос бесконечным (по умолчанию выключено: demand=0 в данных "
+                "стандартно означает «не ограничено»).\n"
+                "• Возраст данных — галочка «фильтровать по возрасту» скрывает сделки старше указанного порога в часах. "
+                "Когда галочка снята, старые цены НЕ скрываются, а помечаются в колонке «Возраст данных».\n"
+                "• «Сбросить к настройкам» возвращает фильтры к сохранённым в Настройках значениям (сам поиск не запускает)."
+            )),
+            ("4. «От текущей точки»: охваты и прыжки", (
+                "БЛОК «ОТ ТЕКУЩЕЙ ТОЧКИ» — МЕЖЗВЁЗДНЫЙ ПОИСК\n\n"
+                "Данные — региональный кэш (TTL «живого» кэша 6 часов) вокруг системы-якоря в заданном радиусе R ly. "
+                "Хранится в локальной SQLite-БД local_cache.db. При свежем кэше поиск идёт БЕЗ сети.\n\n"
+                "ПОЛЕ «ОХВАТ КОНТРАКТОВ» — 4 варианта (ответ «как искать не от товаров якоря»):\n"
+                "   1. «Покупка в системе-якоре (от текущей точки)» — классика: ищем товары, которые продаются в "
+                "системе-якоре, и считаем выгодную продажу их в соседних системах. Время — модель петли.\n"
+                "   2. «В текущей системе (любые станции, не от якоря)» — сделки между РАЗНЫМИ станциями самой "
+                "системы якоря: покупать можно на любой станции, а не только на вашей. Прыжков между системами 0.\n"
+                "   3. «В радиусе R ly (любые станции области)» — ищет пары «покупка A → продажа B» между любыми "
+                "станциями всех систем в радиусе R (задаётся полем «Радиус»), а не только из якоря.\n"
+                "   4. «В пределах N прыжков от точки» — то же, но системы отбираются по числу прыжков от якоря "
+                "(N прыжков — поле справа; сколько световых лет «в прыжке», зависит от дальности прыжка корабля). "
+                "Охват считается внутри загруженного радиуса кэша R ly: если нужно больше — увеличьте «Радиус».\n\n"
+                "В трёх последних режимах рейс считается ОДНОСТОРОННИМ «купил в A → продал в B» (без возврата к "
+                "начальной точке и без выдуманного обратного плеча): прибыль честная за груз, время = перелёт плеча "
+                "+ посадки/торговля [ОЦЕНКА]. В таблице колонка «Хопов» и «Distance» означают прыжки и дистанцию "
+                "между покупкой A и продажей B.\n\n"
+                "«Макс. прыжков до цели» (спин «без лимита» = 0): ограничивает число прыжков В ОДНУ СТОРОНУ. "
+                "В режиме «от якоря» — от якоря до цели, в режиме охвата области — на плече покупка → продажа.\n"
+                "Нужно ли вводить лимит прыжков ещё и в «Настройках»? НЕТ: лимит прыжков — разовый фильтр на "
+                "панели поиска (и на панели добычи). В настройках важна только ДАЛЬНОСТЬ прыжка корабля в ly — "
+                "по ней программа переводит расстояние в прыжки. Меняя лимит прыжков на панели, в Настройки идти не надо.\n\n"
+                "«Только система якоря» — сужает кэш и поиск строго до одной системы без соседей (синхронизируется "
+                "быстро — одна система вместо сферы).\n"
+                "Радиус — это дистанция по прямой, а не прыжки: сфера 20 ly при дальности прыжка 8 ly содержит "
+                "системы и в 1 прыжке (8 ly), и в 3 прыжках (20 ly). Поэтому фильтр прыжков полезен дополнительно к радиусу."
+            )),
+            ("5. Трюм с модулями, капитал и корабль", (
+                "ТРЮМ (вместимость грузового отсека) И КАПИТАЛ — ГЛАВНЫЕ ПАРАМЕТРЫ ПРИБЫЛИ\n\n"
+                "Почему это критично: реальный объём закупки = минимум из [ваш трюм; капитал / цена товара; "
+                "остаток товара на складе; спрос станции-покупателя]. Если указать трюм 100 т при реальном "
+                "трюме 10 т — программа завысит ожидаемую прибыль в 10 раз. Если капитал указан 1 млн при "
+                "балансе 200 тыс. — объём дорогих товаров окажется завышенным.\n\n"
+                "Где задаётся трюм:\n"
+                "   • В «Настройках → Корабль и капитал» поле «Трюм с модулями»: 0 («по базе корабля») берёт базовый "
+                "трюм пустого корпуса из справочника ed.db (подсказка поля показывает эту цифру). Если вы ставили "
+                "грузовые стойки — впишите итоговое число тонн (его же точно пишет игра в CargoCapacity!).\n"
+                "   • На панели «Поиск контрактов» поле «Трюм с модулями» и на вкладке «Добыча» поле «Трюм» — "
+                "это те же значения: меняя одно, вы меняете и другое (сохраняется в Настройках).\n"
+                "   • Смена корабля в списке поиска сбрасывает ручной трюм к базовому трюму нового корабля — "
+                "после смены корабля при расширенных модулях задайте его объём заново или нажмите позицию из игры.\n\n"
+                "Откуда трюм/дальность/капитал берутся из игры автоматически по кнопке:\n"
+                "   • CargoCapacity из Loadout — это вместимость С вашими грузовыми модулями (точнее базового справочника);\n"
+                "   • MaxJumpRange из Loadout — дальность прыжка корабля (подставляется в настройки дальности прыжка);\n"
+                "   • Balance из Status.json — фактический баланс денег на вашем счёте (подставляется в «Капитал»).\n\n"
+                "Все расчёты прибыли, объёма в тоннах, выручки за рейс и CR/час во всех режимах (обычный поиск, "
+                "«От текущей точки», «Сложные маршруты», «Добыча») опираются на указанный трюм."
+            )),
+            ("6. Таблицы, колонка маржи, сортировка, цвета", (
+                "РАБОТА С ТАБЛИЦАМИ РЕЗУЛЬТАТОВ\n\n"
+                "• Колонка «Маржа, %» — спред (процентный): (цена продажи − цена покупки) / цена покупки × 100 %. "
+                "Она есть в обеих таблицах поиска: в обычном поиске («Маржа/т, CR» и «Маржа, %» слева) и в таблице "
+                "«От текущей точки» (колонка «Маржа, %» сразу после «Продал по, CR» — специально вынесена в левую "
+                "видимую часть таблицы, чтобы не уходить за край экрана).\n"
+                "• Ширина КАЖДОЙ колонки регулируется вручную мышью за границу заголовка — таблицы не «прижимают» "
+                "последний столбец автоматически.\n"
+                "• Сортировка — клик по заголовку колонки (первый клик по числовой — по убыванию, по тексту — по алфавиту; "
+                "повторный клик переворачивает порядок; стрелка ▼/▲ в заголовке показывает направление).\n"
+                "• «⚠ » перед названием товара — аномально высокая маржа (≥100 %, товар якобы удваивается в цене). "
+                "Это сигнал проверить спрос и наличие в игре: такие спреды часто стоят на фоне нулевого спроса или "
+                "устаревших выгрузок.\n"
+                "• Возраст данных: свежие (<6 ч), «возможно устарело» (6–24 ч), «устарело» (>24 ч). Возраст считается "
+                "строго по дате самих цен (data_date рынка), а не по дате запуска скрипта.\n"
+                "• Двойной клик / Enter — подробный расчёт с планетой/телом покупки и продажи (планета берётся из "
+                "данных EDSM кэша региона; для старых кэшей без планеты будет подпись «обновите регион»).\n"
+                "• Правый клик по строке — меню: «Детали расчёта…», «Копировать маршрут (текстом)» (удобно вставить "
+                "в чат/блокнот) и «Построить сложный маршрут…»."
+            )),
+            ("7. Кнопка «Рынок из игры» (Market.json)", (
+                "ТОЧНЫЕ ЦЕНЫ И ОСТАТКИ ВАШЕЙ СТАНЦИИ БЕЗ ИНТЕРНЕТА\n\n"
+                "Кнопка «Рынок из игры» (рядом с кнопками блока «От текущей точки») читает файл игры Market.json.\n\n"
+                "Как пользоваться:\n"
+                "   1. Пришвартуйтесь на нужной станции и ОТКРОЙТЕ В ИГРЕ экран рынка (Commodities Market) — игра "
+                "перезаписывает Market.json именно при открытии рынка. Если просто сидеть на станции, файл может "
+                "хранить рынок прошлой станции или старое время — программа проверяет совпадение системы/станции "
+                "и свежесть и честно предупредит, если файл не от текущего рынка.\n"
+                "   2. Нажмите «Рынок из игры». Из файла берутся ТОЧНЫЕ цены покупки/продажи игры и реальный остаток "
+                "Stock на складе (без «нулевых остатков со старой ценой»).\n"
+                "   3. Рынок записывается в кэш текущей станции (с приоритетом над сторонними выгрузками), и поиск "
+                "«От текущей точки» сразу учитывает эти цены. Если у вас выбран режим «Только система якоря» — "
+                "внутри системы считаются пары между её станциями."
+            )),
+            ("8. Сложные маршруты (цепочки)", (
+                "ВКЛАДКА «СЛОЖНЫЕ МАРШРУТЫ» — ПОСЛЕДОВАТЕЛЬНАЯ ТОРГОВЛЯ БЕЗ ХОЛОСТЫХ ПЕРЕЛЁТОВ\n\n"
+                "Идея: после продажи товара в пункте B не лететь обратно пустым, а тут же купить в B другой товар "
+                "и везти его в C — и так N шагов, а в конце вернуться в стартовую точку (если включена петля).\n\n"
+                "Как построить:\n"
+                "   • На вкладке «Поиск контрактов» правый клик по выбранному контракту → «Построить сложный маршрут…». "
+                "Старт (якорь цепочки) — станция покупки выбранного контракта.\n"
+                "   • В диалоге задаются число шагов (ног маршрута; шаг 1 — как раз ваш выбранный контракт), "
+                "тип маршрута (петля «вернуться в начальную точку» или «конечная остановка не важна»), критерий "
+                "оптимизации (CR/час, прибыль и др.), бюджет времени (необязательно) и галочка «продолжать с лучшим "
+                "доступным» (если при заданных жёстких условиях шагов больше нет — продолжает лучшим оставшимся, "
+                "иначе цепочка обрывается с пометкой «продолжений нет»).\n"
+                "   • Цепочка строится по кэшу того же региона, что и «От текущей точки» (свежесть кэша 6 ч). Если "
+                "кэша нет или он старый — приложение предложит синхронизировать регион и достроит маршрут автоматически.\n"
+                "   • Трюм берётся с панели поиска (поле «Трюм с модулями»), капитал — с панели поиска. На каждой ноге "
+                "объём заново ограничивается трюмом, капиталом, остатком и спросом, а цены пересчитываются по модели времени.\n"
+                "   • Сохраняются ТОЛЬКО шаблоны (параметры поиска маршрута: якорь, число ног, тип, критерий), а не "
+                "конкретные цены — при следующем применении шаблона маршрут пересчитывается по свежим ценам. Убыточное "
+                "обратное плечо, если возврат обязателен, показывается честно (прибыль может уменьшиться, а не скрывается)."
+            )),
+            ("9. Вкладка «Добыча» (места майнинга)", (
+                "ПОИСК ВЫГОДНЫХ МЕСТ ДОБЫЧИ\n\n"
+                "Откуда данные: реальные сканы колец и хотспотов из базы Spansh (загрузка только при нажатии кнопок "
+                "через sync-скрипт с паузами ≥2 сек между запросами к сайту — вежливо к серверу). Цены сбыта "
+                "вычисляются ТОЛЬКО из локальной БД проекта ed.db (при расчёте в интернет программа не лезет).\n\n"
+                "Параметры поиска:\n"
+                "   • Точка отсчёта расстояний — выбор любой системы из списка вручную, кнопка «Из игры» "
+                "(система из журнала) или кнопка «Из настроек» (система игрока из Настроек). Радиус колец 5–500 ly.\n"
+                "   • Ограничения рынка сбыта (две величины, работают совместно): «Макс. удалённость сбыта» в "
+                "световых годах ly («без лимита» = 0) и «Макс. прыжков до сбыта» в прыжках («без лимита» = 0) — "
+                "если включены оба, рынок обязан пройти ОБА предела. Плюс выбор «Система рынка сбыта»: «Любая "
+                "система» или «Только текущая система (система точки отсчёта)» — тогда минерал продаётся строго "
+                "на станциях этой системы, без перелёта в соседние системы.\n"
+                "   • Минерал (проверенные названия сигналов — LTD, Void Opal, Painite, Platinum, Alexandrite, "
+                "Monazite, Tritium — или свой английский вариант вручную; первый пункт — «Любой минерал»).\n"
+                "   • Тип кольца (любой / Icy — ледяное / Metal Rich — металлическое) и запасы (по умолчанию без Depleted — "
+                "истощённых; или только Pristine; или любые).\n"
+                "   • «Макс. прыжков до сбыта» — ограничивает число прыжков в ОДНУ сторону на повторяющемся перелёте "
+                "от кольца до станции продажи (по вашей дальности прыжка). «без лимита» — не ограничивать. Выбирается "
+                "лучший рынок СРЕДИ доступных по прыжкам (не обязательно самый дорогой и не обязательно самый близкий — "
+                "побеждает лучший CR/час цикла).\n\n"
+                "Модель прибыли [ОЦЕНКА] — что программа считает и чего НЕ знает:\n"
+                "   • Выручка за рейс = трюм (тонны) × цена скупки (CR/т). Закупки товара в добыче нет.\n"
+                "   • Время цикла = время добычи полного трюма (трюм / «Скорость добычи [ОЦЕНКА]») + перелёт "
+                "кольцо↔рынок туда и обратно (по числу прыжков) + посадка/продажа.\n"
+                "   • «Скорость добычи» — это ВАШ допуск в тоннах за час (по умолчанию 50 т/ч — ориентир, а не факт "
+                "игры; задайте свою реальную скорость с вашими лазерами, буром и навыком).\n"
+                "   • Расход топлива на перелёты в прибыль НЕ вычитается (пометка в деталях).\n"
+                "   • «Хотспотов минерала» — это количество хотспотов выбранного минерала в кольце по базе сканов. "
+                "Другие минералы в списке сигналов в деталях — «тоже встречаются в этом кольце». Координат контуров "
+                "хотспотов внутри кольца база НЕ хранит: пересекаются ли контуры разных минералов в одной точке — "
+                "покажет только сканер кольца в игре.\n"
+                "   • Сканы колец кэшируются на 24 часа в local_cache.db: повторный поиск с теми же параметрами за "
+                "сутки идёт из локальной БД мгновенно и без сети. Кнопка «Обновить сканы из Spansh (сеть)» принудительно "
+                "обновляет их свежими данными.\n"
+                "   • Если много мест помечены «без цены сбыта» — локальная БД ещё не содержит цен станций вокруг "
+                "этих колец: синхронизируйте регион экономики с якорем рядом с районом добычи (вкладка «Синхронизация»)."
+            )),
+            ("10. Синхронизация, кэши и локальные базы", (
+                "ГДЕ ХРАНЯТСЯ ДАННЫЕ И ЧТО ОБНОВЛЯЕТСЯ ПО СЕТИ\n\n"
+                "Приложение построено по принципу офлайн-доступа: поиск, детали и расчёты читают локальные базы и НЕ "
+                "ходят в интернет сами. Сеть вызывается ТОЛЬКО вашими действиями (кнопки синхронизации, поиск при "
+                "истёкшем кэше, обновление сканов Spansh, проверка покрытия региона).\n\n"
+                "Локальные хранилища:\n"
+                "   • knowledge/ed.db (SQLite) — главная база знаний и экономики: справочник кораблей, модулей, "
+                "товаров FDEV и таблица цен станций (econ_markets). Пересобирается только скриптом build_db.py; "
+                "после синхронизации региона новые станции и системы автоматически добавляются в ed.db (существующие "
+                "канонические цены дампов не затираются хуже).\n"
+                "   • data/local_cache.db (SQLite, в %LOCALAPPDATA%\\EDTraderAssistant\\data\\) — единая локальная БД "
+                "кэшей приложения: снимки регионов поиска и сканы колец добычи хранятся и читаются отсюда.\n"
+                "   • market_store.db — per-system склад рынков (по одной самой свежей системной записи, чтобы "
+                "синхронизация одного региона ускоряла следующий: системы со свежей отметкой fetched_at не качаются заново).\n"
+                "   • settings.json — ваши настройки (корабль, трюм, капитал, позиция и т.д.). Лежит в %LOCALAPPDATA%, "
+                "поэтому пересборка дистрибутива и обновление программы НЕ сбрасывают ваши настройки.\n"
+                "   • data/sync_state.json (в папке проекта) — журнал статусов последних запусков sync-скриптов "
+                "(статус ok / частично / ошибка и время последней синхронизации каждого модуля).\n\n"
+                "Вкладка «Синхронизация»:\n"
+                "   • Таблица показывает статус и давность последней синхронизации по каждому модулю. Баннеры/цвета "
+                "предупреждают, если экономика в БД давно не обновлялась.\n"
+                "   • На панели кнопок вкладки «Синхронизация» оставлены «Синхронизировать корабли», «Синхронизировать "
+                "модули» и «Синхронизировать всё» (отдельную кнопку «Синхронизировать экономику (Sol)» мы убрали, "
+                "чтобы она не путала при работе от текущей системы). «Синхронизировать всё» обновляет и канонический "
+                "снимок экономики, и после успеха пересобирает ed.db.\n"
+                "   • Кнопка «Экономика от текущей точки (по позиции из игры)» синхронизирует регион вокруг системы, "
+                "где вы реально находитесь в игре, без скачивания Sol.\n"
+                "   • При смене системы-якоря программа оценивает покрытие радиуса (какие системы есть в БД и кэше и "
+                "какого они возраста) и предлагает догрузить только недостающее — не качает заново свежие системы.\n"
+                "   • Кнопка «Обновить статусы» просто перечитывает файл статусов с диска, без сети."
+            )),
+            ("11. Трей, уведомления и гайд", (
+                "ИКОНКА В СИСТЕМНОМ ТРЕЕ И ВСПОМОГАТЕЛЬНЫЕ ДЕЙСТВИЯ\n\n"
+                "При сворачивании приложение продолжает работать и висит в трее (иконка рядом с часами Windows).\n"
+                "Меню трея (правый клик по иконке):\n"
+                "   • Раздел «Синхронизация данных» — запуск синхронизации отдельных модулей.\n"
+                "   • «Синхронизировать…» — диалог выбора модулей синхронизации.\n"
+                "   • «Синхронизировать регион «X» (r=Y ly)…» — синхронизирует регион вокруг якоря и с радиусом, "
+                "которые сейчас стоят в блоке «От текущей точки» на вкладке поиска (а не систему из Настроек). "
+                "Окончание приходит уведомлением (баллуном) в трее, даже если окно скрыто.\n"
+                "   • «Поиск контрактов» — развернуть/показать главное окно приложения.\n"
+                "   • «Открыть гайд» — открыть HTML-гайд новичка проекта в браузере (гайд по игре, механикам, "
+                "интерфейсу и стратегиям заработка; если файл гайда не найден в папке рядом с программой — пункт "
+                "помечается «файл не найден»).\n"
+                "   • «Выход» — полностью закрыть приложение и убрать иконку из трея.\n\n"
+                "Уведомления CR/час (порог в Настройках): если задан порог «Порог уведомления, CR/час», программа "
+                "может сообщать через трей о сделках, превышающих этот порог доходности.\n\n"
+                "ВСЕ кнопки приложения имеют всплывающую подсказку: задержите курсор мыши на кнопке на ~1 секунду — "
+                "появится пояснение, что именно сделает кнопка и какие данные она использует."
+            )),
+            ("12. Что ещё можно брать из файлов игры (анализ и планы)", (
+                "КАКИЕ ФАЙЛЫ ИГРЫ СУЩЕСТВУЮТ И ЧТО В НИХ ПОЛЕЗНОГО (проверено на файлах игрока 27.12.2026)\n\n"
+                "В папке Saved Games\\Frontier Developments\\Elite Dangerous лежат (все — локальные JSON/логи, читаются без сети):\n"
+                "   УЖЕ ИСПОЛЬЗУЕТСЯ В ПРОГРАММЕ:\n"
+                "   • Market.json — цены, Stock и спрос рынка станции (кнопка «Рынок из игры»); пишется при открытии рынка.\n"
+                "   • Journal.*.log — текущая система/станция (Location, Docked, Undocked, FSDJump), а из события "
+                "Loadout — CargoCapacity (трюм с модулями), MaxJumpRange (дальность прыжка), модель корабля, его "
+                "модули (список с классами и рейтингами), значение перепокупки Rebuy и стоимость.\n"
+                "   • Status.json — баланс Balance (капитал), топливо Fuel (FuelMain и FuelReservoir в тоннах — "
+                "остаток топлива прямо сейчас), LegalState (чист или в розыске — важно перед чёрным рынком), флаги "
+                "состояния Flags (пришвартован/в суперкруизе/на поверхности), Destination (система и станция, куда "
+                "проложена цель в вашем бортовом навигаторе прямо сейчас) и время снимка timestamp. Внимание: "
+                "Status.json обновляется игрой не каждую секунду — на его свежесть ориентируетесь по timestamp.\n"
+                "   • Cargo.json — точный список товаров, которые УЖЕ лежат в вашем трюме (поле Inventory: названия "
+                "и количество в тоннах) и общий вес Count. Это позволяет сделать функцию «продать груз, который уже везу» "
+                "или учитывать занятое место в трюме (сейчас программа показывает только вес груза справочно).\n\n"
+                "   ДОСТУПНО ДЛЯ СЛЕДУЮЩИХ ДОРАБОТОК (файлы/события существуют, но пока в расчётах не используются):\n"
+                "   • МодулиInfo.json (ModulesInfo.json) — точный список установленных модулей вашего корабля по "
+                "слотам (класс, рейтинг, характеристики) — можно выводить фактические модули корабля вместо описания по памяти.\n"
+                "   • Outfitting.json — модули, выставленные на продажу на ТЕКУЩЕЙ станции; Shipyard.json — корабли, "
+                "которые продаются на текущей станции (и скидки станции, если есть) — пригодится помощнику по закупке "
+                "модулей/кораблей, чтобы ехать за дешёвым модулем туда, где он есть в наличии.\n"
+                "   • Backpack.json — предметы в рюкзаке командира (материалы для инженеров и т.п. на вас); "
+                "ShipLocker.json — материалы и данные, лежащие в бортовом хранилище корабля. Полезно помощнику "
+                "инженеров (не ходить за тем материалом, который уже лежит у вас в хранилище).\n"
+                "   • События журнала MarketBuy / MarketSell (цена сделки и сколько тонн реально купили/продали), "
+                "MissionCompleted (выплаты за задания), RedeemVoucher (оплата ваучеров за баны/бой) — по ним можно "
+                "считать ФАКТИЧЕСКИЙ заработок за игровую сессию и сравнивать его с прогнозом CR/час нашей модели.\n\n"
+                "Чего в файлах игры НЕТ (не будем выдумывать): реальной выгодности рынка СЕЙЧАС на других станциях, "
+                "кроме той, чей рынок вы открыли (для этого нужны сетевые агрегаторы EDSM/Spansh); координат контуров "
+                "хотспотов внутри колец; точного времени перелёта суперкруиза до конкретной планеты (зависит от "
+                "расстояния в ls и манёвра — поэтому времена в приложении честно помечены как модель [ОЦЕНКА])."
+            )),
+            ("13. Частые проблемы и ответы (FAQ)", (
+                "ЧАСТЫЕ ВОПРОСЫ И ЧТО ДЕЛАТЬ\n\n"
+                "«Прилетел на новую станцию, а программа показывает старую / чужие сделки»\n"
+                "   Нажмите «Определить позицию из игры сейчас» — она обновит всё мгновенно. Либо подождите до 15 секунд "
+                "(работает авто-слежение). В старой версии в верхней сетке мог стоять режим «петли», который не "
+                "учитывал станцию, и список станций смешивал сотни систем — теперь список станций строго по выбранной "
+                "системе, а выбор станции переключает схему на «от станции».\n\n"
+                "«Почему расчётная прибыль не совпадает с тем, что я получил в игре?»\n"
+                "   Основные причины: (1) стоял не ваш трюм (базовый вместо расширенного или наоборот — проверьте "
+                "поле «Трюм с модулями» или нажмите «Из игры»); (2) не хватило капитала — купили меньше тонн, чем "
+                "поместилось бы в трюм (сверьте «Капитал» с балансом); (3) цены в агрегаторе старые — проверьте "
+                "колонку «Возраст данных» и кнопку «Рынок из игры» после открытия рынка в игре; (4) низкий фактический "
+                "остаток Stock или вы слили большой объём и спрос упал; (5) в добыче/маршрутах время посчитано по "
+                "модели [ОЦЕНКА] — реальное время суперкруиза может отличаться.\n\n"
+                "«Пишет, что в радиусе/системе не найдено ни одного контракта»\n"
+                "   Проверьте: (а) регион вообще синхронизирован (есть ли станции этой системы — посмотрите подсказку "
+                "в Настройках или синхронизируйте регион); (б) не стоит ли радиус слишком маленьким (например 5 ly "
+                "без галочки «Только система якоря» может не захватить нужные станции продажи); (в) снимите галочку "
+                "«фильтровать по возрасту» или нажмите в пустом экране «Снять фильтр возраста»; (г) проверьте капитал "
+                "— если баланс 50 тыс. CR, дорогие контракты с закупкой дороже 50 тыс. за тонну физически недоступны.\n\n"
+                "«Прыжки считаются слишком большими/маленькими»\n"
+                "   Число прыжков = ceil(расстояние по прямой / дальность прыжка). Откройте Настройки и проверьте "
+                "дальность прыжка или нажмите «Определить позицию из игры сейчас» — подставится MaxJumpRange из файла "
+                "корабля. Помните: при рейсе с полным грузовым трюмом реальная дальность прыжка в игре обычно НИЖЕ, "
+                "чем максимальная разгруженная, поэтому можно задать дальность чуть меньше для запаса.\n\n"
+                "«Почему станция из списка синхронизирована, но рынок пустой или неправильный?»\n"
+                "   Сторонние базы обновляются, когда другие игроки сливают данные с этой станции. Если туда давно "
+                "никто не летал — цены старые. Встаньте на самой станции, откройте рынок в игре и нажмите «Рынок из игры» — "
+                "цены вашей станции станут точными и свежими.\n\n"
+                "«Куда писать жалобу или смотреть детали ошибки?»\n"
+                "   Журналы работы программы — файлы logs/app.log и logs/sync.log в папке приложения (рядом с exe в "
+                "собранном варианте). Там записаны причины ошибок синхронизации (например, код возврата sync-скрипта)."
+            )),
+        ]
+        self.help_list.currentRowChanged.connect(self._show_help_row)
+        self.help_tab = page
+        self.tabs.addTab(page, "Помощь")
+        self._filter_help_topics("")
+
+    def _filter_help_topics(self, query: str):
+        q = (query or "").strip().lower()
+        cur_row = self.help_list.currentRow()
+        self.help_list.blockSignals(True)
+        self.help_list.clear()
+        first_idx = None
+        for idx, (title, text) in enumerate(self._help_topics):
+            if q and q not in title.lower() and q not in text.lower():
+                continue
+            item = QListWidgetItem(title)
+            item.setData(Qt.ItemDataRole.UserRole, idx)
+            self.help_list.addItem(item)
+            if first_idx is None:
+                first_idx = self.help_list.count() - 1
+        self.help_list.blockSignals(False)
+        if first_idx is not None:
+            self.help_list.setCurrentRow(first_idx)
+            self._show_help_row(first_idx)
         else:
-            self._journal_timer.stop()
+            self.help_browser.setPlainText("По запросу «%s» ничего не найдено. Попробуйте другое слово или очистите поле поиска." % (query or ""))
+
+    def _show_help_row(self, row: int):
+        if row < 0 or row >= self.help_list.count():
+            return
+        item = self.help_list.item(row)
+        t_idx = item.data(Qt.ItemDataRole.UserRole) if item is not None else -1
+        if isinstance(t_idx, int) and 0 <= t_idx < len(self._help_topics):
+            self.help_browser.setPlainText(self._help_topics[t_idx][1])
+
+    def _ensure_button_tooltips(self):
+        """Контроль UX: ни одна кнопка окна не остаётся без подсказки при наведении."""
+        by_label = {
+            "Применить": "Открыть диалог параметров выбранного шаблона маршрута.",
+            "Сохранить шаблон": "Сохранить параметры последнего построенного маршрута как шаблон (только параметры, не цены).",
+            "Закрыть": "Закрыть текущее окно или диалог.",
+            "Отмена": "Закрыть диалог без применения изменений.",
+        }
+        for btn in self.findChildren(QPushButton):
+            if not (btn.toolTip() or "").strip():
+                label = btn.text().strip()
+                btn.setToolTip(by_label.get(
+                    label, "Выполнить действие «%s». Подробнее — на вкладке «Помощь»." % label))
 
     def _on_main_tab_changed(self, index: int):
         """При открытии вкладки «Настройки» перечитываем поля из settings —
@@ -4126,6 +4862,13 @@ class MainWindow(QMainWindow):
         row_a.addWidget(QLabel("Точка отсчёта"))
         row_a.addWidget(self.mining_anchor_combo, 1)
         row_a.addWidget(self.mining_from_journal_btn)
+        self.mining_anchor_settings_btn = QPushButton("Из настроек")
+        self.mining_anchor_settings_btn.setToolTip(
+            "Подставить в «Точку отсчёта» систему игрока из вкладки «Настройки» "
+            "(без чтения журнала). Удобно для поиска колец и сбыта вокруг вашей "
+            "выбранной текущей системы.")
+        self.mining_anchor_settings_btn.clicked.connect(self._mining_anchor_from_settings)
+        row_a.addWidget(self.mining_anchor_settings_btn)
         row_a.addWidget(QLabel("Радиус колец"))
         row_a.addWidget(self.mining_radius_spin)
         f.addRow(row_a)
@@ -4193,12 +4936,39 @@ class MainWindow(QMainWindow):
         row_j = QHBoxLayout()
         row_j.addWidget(QLabel("Макс. прыжков до сбыта"))
         row_j.addWidget(self.mining_max_jumps_spin)
-        jnote = QLabel("Ограничивает перелёты между кольцом добычи и рынком "
-                       "продажи в одну сторону (по вашей дальности прыжка).")
+        self.mining_sell_dist_spin = QSpinBox()
+        self.mining_sell_dist_spin.setRange(0, 2000)
+        self.mining_sell_dist_spin.setSpecialValueText("без лимита")
+        self.mining_sell_dist_spin.setSuffix(" ly")
+        self.mining_sell_dist_spin.setToolTip(
+            "Максимальная удалённость рынка сбыта от системы кольца в световых "
+            "годах (расстояние между звёздами; «без лимита» = 0 — без ограничения). "
+            "Работает ВМЕСТЕ с фильтром «Макс. прыжков до сбыта»: рынок обязан "
+            "пройти оба заданных вами предела (если оба включены).")
+        row_j.addWidget(QLabel("Макс. удалённость сбыта"))
+        row_j.addWidget(self.mining_sell_dist_spin)
+        jnote = QLabel("Оба предела ограничивают перелёт от кольца до рынка "
+                       "продажи в одну сторону; «без лимита» = фильтр выключен.")
         jnote.setStyleSheet("color: #b0b8bf;")
         jnote.setWordWrap(True)
         row_j.addWidget(jnote, 1)
         fe.addRow(row_j)
+        row_scope = QHBoxLayout()
+        row_scope.addWidget(QLabel("Система рынка сбыта"))
+        self.mining_sell_scope_combo = QComboBox()
+        self.mining_sell_scope_combo.addItem(
+            "Любая система в пределах дистанции / прыжков", None)
+        self.mining_sell_scope_combo.addItem(
+            "Только текущая система (система точки отсчёта)", "anchor_system")
+        self.mining_sell_scope_combo.setToolTip(
+            "Где продавать добытый минерал: «Любая система» — программа ищет "
+            "лучший рынок среди всех станций локальной БД, прошедших ваши лимиты "
+            "в ly и прыжках. «Только текущая система» — продажа ТОЛЬКО внутри "
+            "системы, указанной в «Точке отсчёта» (например в вашей текущей "
+            "системе из настроек или журнала): перелёты между системами не "
+            "нужны, сбыт внутрисистемный.")
+        row_scope.addWidget(self.mining_sell_scope_combo, 1)
+        fe.addRow(row_scope)
         row_btn = QHBoxLayout()
         self.mining_search_btn = QPushButton("Найти места добычи")
         self.mining_search_btn.setToolTip(
@@ -4213,6 +4983,11 @@ class MainWindow(QMainWindow):
         self.mining_force_btn.clicked.connect(
             lambda: self.run_mining_search(refresh=True))
         self.mining_details_btn = QPushButton("Детали выбранного места")
+        self.mining_details_btn.setToolTip(
+            "Открыть подробный расчёт выбранной в таблице строки (также — "
+            "двойной клик по строке): все сигналы минералов кольца, цена сбыта "
+            "и её дата в локальной БД, число прыжков до сбыта, формула времени "
+            "цикла, выручки и CR/час с честными допусками модели.")
         self.mining_details_btn.clicked.connect(self._open_selected_mining_details)
         row_btn.addWidget(self.mining_search_btn)
         row_btn.addWidget(self.mining_force_btn)
@@ -4281,6 +5056,12 @@ class MainWindow(QMainWindow):
             self.mining_anchor_combo.setCurrentText(cur)
         self.mining_anchor_combo.blockSignals(False)
 
+    def _mining_anchor_from_settings(self):
+        ps = (self._settings.player_system or "").strip() or "Sol"
+        self.mining_anchor_combo.setCurrentText(ps)
+        self.mining_status_label.setText(
+            "Точка отсчёта установлена из настроек (система игрока): %s" % ps)
+
     def _mining_anchor_from_journal(self):
         loc = journal_tracker.read_current_location()
         sname = str((loc or {}).get("system") or "").strip()
@@ -4314,12 +5095,18 @@ class MainWindow(QMainWindow):
     def _mining_config_from_ui(self) -> MiningConfig:
         s = self._settings
         mj = int(self.mining_max_jumps_spin.value())
+        sd = float(self.mining_sell_dist_spin.value())
+        scope = self.mining_sell_scope_combo.currentData()
+        sell_sys = (self.mining_anchor_combo.currentText().strip()
+                    if scope == "anchor_system" else None) or None
         return MiningConfig(
             cargo_max_t=float(self.mining_cargo_spin.value()),
             yield_t_per_h=float(self.mining_yield_spin.value()),
             t_jump_min=float(s.t_jump_min), t_intra_min=float(s.t_intra_min),
             t_dock_min=float(s.t_dock_min), jump_range_ly=float(s.jump_range_ly),
-            max_sell_jumps=(mj if mj > 0 else None))
+            max_sell_jumps=(mj if mj > 0 else None),
+            max_sell_dist_ly=(sd if sd > 0 else None),
+            sell_system_name=sell_sys)
 
     def run_mining_search(self, refresh: bool = False):
         if self._mining_running:

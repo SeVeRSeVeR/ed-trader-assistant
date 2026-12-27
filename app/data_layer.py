@@ -271,6 +271,27 @@ class DataLayer:
                 return ship
         return None
 
+    def get_ship_by_journal_id(self, journal_id: str | None) -> ShipInfo | None:
+        """Корабль по внутреннему идентификатору из события Loadout журнала
+        (поле Ship — напр. 'hauler' — совпадает с ships.id в нижнем регистре;
+        fallback — точное journal_symbol без учёта регистра)."""
+        key = (journal_id or "").strip().lower()
+        if not key or not all(c.isalnum() or c == "_" for c in key):
+            return None
+        col = "id"
+        rows = self._query(
+            f"SELECT name, pad_size, cargo_max_t, retail_cost_cr, source, "
+            f"verified_at FROM ships WHERE lower({col}) = '{key}' LIMIT 1")
+        if not rows:
+            rows = self._query(
+                f"SELECT name, pad_size, cargo_max_t, retail_cost_cr, source, "
+                f"verified_at FROM ships WHERE lower(journal_symbol) = '{key}' LIMIT 1")
+        if not rows:
+            return None
+        r = rows[0]
+        return ShipInfo(name=r[0], pad_size=r[1], cargo_max_t=r[2],
+                        retail_cost_cr=r[3], source=r[4], verified_at=r[5])
+
     def commodity_symbol_for_name(self, name: str) -> str | None:
         """FDEV symbol по ТОЧНОМУ английскому названию товара (fdev_commodity.name).
 

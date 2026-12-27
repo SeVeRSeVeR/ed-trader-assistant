@@ -54,6 +54,9 @@ class AppSettings:
     # поиска, ly. None = авто 2×jump_range_ly (дефолт 30 ly при дальности 15);
     # целое — фиксированный радиус (спинбокс на вкладке поиска).
     region_radius_ly: int | None = None
+    # Авто-слежение за позицией из журнала игры (каждые 15 с, только локальный
+    # файл журнала; поля позиции обновляются при фактическом перелёте/посадке).
+    journal_auto_follow: bool = True
     notify_threshold_cr_per_h: float | None = None   # S4, опц.
     # templates (S3)
     saved_searches: dict = field(default_factory=dict)
