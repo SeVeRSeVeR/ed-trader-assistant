@@ -1545,8 +1545,20 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ search
 
     def _build_search_tab(self):
+        # Внутренняя прокрутка внутри вкладки «Поиск контрактов» — тот же
+        # приём, что у вкладки «Настройки»: при высоте окна 760 px контент
+        # страницы выше вьюпорта, и без прокрутки многострочные подсказки
+        # панели «От текущей точки» вертикально сжимались в обрезанную строку
         page = QWidget()
-        root = QVBoxLayout(page)
+        outer = QVBoxLayout(page)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea(page)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        inner = QWidget()
+        scroll.setWidget(inner)
+        outer.addWidget(scroll)
+        root = QVBoxLayout(inner)
 
         # Явное предупреждение возраста канон-экономики >24 ч (спека §6.4):
         # немодалный баннер + кнопка синка (запуск поиска не блокируется)
@@ -4657,6 +4669,14 @@ class MainWindow(QMainWindow):
         rl = QVBoxLayout(res)
         self.chain_summary = QLabel("")
         self.chain_summary.setWordWrap(True)
+        # 06B-GCH-WAVE6 (решение ГЧ по п.17): CR/час сводки — модель времени,
+        # может отличаться от региональной строки (расхождение зафиксировано
+        # golden-тестом; каноничная модель в игру не вводится до живой сверки)
+        self.chain_summary.setToolTip(
+            "Модель времени цепочки может отличаться от региональной строки: "
+            "разные входы (трюм/капитал) и модель плеча; расхождение "
+            "зафиксировано golden-тестом app/tests/test_golden_time_model.py. "
+            "CR/час сводки — [ОЦЕНКА] модели времени.")
         rl.addWidget(self.chain_summary)
         self.chain_age_label = QLabel("")
         self.chain_age_label.setWordWrap(True)
@@ -5018,7 +5038,7 @@ class MainWindow(QMainWindow):
         lines = [
             "Суммарная прибыль: %s CR" % _fmt_cr(best.total_profit_cr),
             "Общее время: %.0f мин" % best.total_time_min,
-            "CR/час цепочки: %s; лучший одиночный контракт: %s"
+            "CR/час цепочки: %s [ОЦЕНКА]; лучший одиночный контракт: %s"
             % (_fmt_cr(best.cr_per_h),
                _fmt_cr(best_single) if best_single is not None else "—"),
             "Всего прыжков: %d; систем: %d"
@@ -8091,14 +8111,16 @@ class MainWindow(QMainWindow):
         if ib < 0:
             ib = 1 if combo_b_ship.count() > 1 else 0
         combo_b_ship.setCurrentIndex(ib)
+        # Две строки на сборку (A/B) — диалог читается и на окне 1100 px
+        # (одна строка из четырёх виджетов давала минимум ~1312 px)
         sel_lay.addWidget(QLabel("Сборка A — пресет:"), 0, 0)
         sel_lay.addWidget(combo_a_preset, 0, 1)
-        sel_lay.addWidget(QLabel("корабль:"), 0, 2)
-        sel_lay.addWidget(combo_a_ship, 0, 3)
-        sel_lay.addWidget(QLabel("Сборка B — пресет:"), 1, 0)
-        sel_lay.addWidget(combo_b_preset, 1, 1)
-        sel_lay.addWidget(QLabel("корабль:"), 1, 2)
-        sel_lay.addWidget(combo_b_ship, 1, 3)
+        sel_lay.addWidget(QLabel("Сборка A — корабль:"), 1, 0)
+        sel_lay.addWidget(combo_a_ship, 1, 1)
+        sel_lay.addWidget(QLabel("Сборка B — пресет:"), 2, 0)
+        sel_lay.addWidget(combo_b_preset, 2, 1)
+        sel_lay.addWidget(QLabel("Сборка B — корабль:"), 3, 0)
+        sel_lay.addWidget(combo_b_ship, 3, 1)
         lay.addLayout(sel_lay)
         result = QTextEdit()
         result.setReadOnly(True)
