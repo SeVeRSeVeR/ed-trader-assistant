@@ -822,3 +822,18 @@
 2026-12-27T08:22:05Z [INFO] [ed_db] объединение с кэшами региона: +1 систем, +3 станций, +2 строк commodities (всего систем 2, станций 4)
 2026-12-27T08:22:05Z [WARN] [ed_db] кэш региона region_broken_5.json пропущен (Expecting property name enclosed in double quotes: line 1 column 2 (char 1))
 2026-12-27T08:22:05Z [INFO] [ed_db] объединение с кэшами региона: +2 систем, +3 станций, +3 строк commodities (всего систем 3, станций 4)
+2026-12-27T08:58:30Z [INFO] [ed_db] start (skip_fetch=True)
+2026-12-27T08:58:30Z [WARN] [ed_db] модули: 61 дублей symbol (разные class/rating при одном symbol; естественный ключ — category+grp+id)
+2026-12-27T08:58:30Z [INFO] [ed_db] объединение с кэшами региона: +292 систем, +587 станций, +90059 строк commodities (всего систем 293, станций 597)
+2026-12-27T08:58:30Z [INFO] [ed_db] ships: 49 строк
+2026-12-27T08:58:30Z [INFO] [ed_db] modules: 1019 строк
+2026-12-27T08:58:30Z [INFO] [ed_db] ship_slots: 1388 строк
+2026-12-27T08:58:30Z [INFO] [ed_db] fdev_outfitting: 1260 строк
+2026-12-27T08:58:30Z [INFO] [ed_db] fdev_shipyard: 50 строк
+2026-12-27T08:58:30Z [INFO] [ed_db] fdev_commodity: 270 строк
+2026-12-27T08:58:30Z [INFO] [ed_db] fdev_economy: 17 строк
+2026-12-27T08:58:30Z [INFO] [ed_db] econ_systems: 293 строк
+2026-12-27T08:58:30Z [INFO] [ed_db] econ_factions: 6 строк
+2026-12-27T08:58:30Z [INFO] [ed_db] econ_markets: 597 строк
+2026-12-27T08:58:30Z [INFO] [ed_db] econ_commodities: 90993 строк
+2026-12-27T08:58:31Z [INFO] [ed_db] ok: knowledge/ed.db пересобран, sha256=f91e89c6aeebbf358575bcf9e32e86d6b0e9c3309c6340d4e0e23a07e1802a8c
