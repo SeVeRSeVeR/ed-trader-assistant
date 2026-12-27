@@ -119,6 +119,9 @@ def main() -> int:
             {"timestamp": "2026-12-27T08:00:07Z", "event": "FSSSignalDiscovered",
              "SystemAddress": 2557619442410, "SignalName": "$Beacon;",
              "SignalName_Localised": "Нав. маяк", "SignalType": "NavBeacon"},
+            {"timestamp": "2026-12-27T08:00:08Z", "event": "Scan", "BodyName": "HIP 97940 2",
+             "StarSystem": "HIP 97940", "PlanetClass": "Icy body",
+             "Rings": [{"Name": "HIP 97940 2 A Ring", "RingClass": "eRingClass_Icy"}]},
         ]
         (Path(jd) / "Journal.2026-12-27T080000.01.log").write_text(
             "\n".join(json.dumps(x, ensure_ascii=False) for x in jlines), encoding="utf-8")
@@ -143,6 +146,16 @@ def main() -> int:
         ok("Resource Extraction Site" in dt and "FSSSignalDiscovered" in dt and "не кольцо" in dt.lower()
            and "не записан" in dt.lower(),
            "детали RES честно объясняют источник из FSS и отсутствие факта состава астероидов")
+
+        conf = gs.read_scanned_ring_confirmations(journal_dir=jd)
+        ok(conf.get("HIP 97940 2 A Ring") == "2026-12-27T08:00:08Z",
+           "read_scanned_ring_confirmations читает кольцо из события Scan с точным временем")
+        ring_off = offs_any[0]
+        ring_off.player_scanned_at = conf["HIP 97940 2 A Ring"]
+        rtxt = mining_offer_details_text(ring_off, MiningConfig())
+        ok("Куда лететь" in rtxt and "Detailed Surface Scanner" in rtxt
+           and "подтверждено игрой" in rtxt and "НАЗЕМНЫЕ" in rtxt,
+           "детали кольца содержат навигацию на тело-владельца, факт подтверждения Scan и прояснение DSS/наземных сигналов")
 
     print("OK test_mining_cache_res: %d checks" % checks)
     return 0

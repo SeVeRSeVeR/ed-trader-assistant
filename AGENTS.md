@@ -1058,3 +1058,19 @@ fail-fast; time-зависимые данные — снимками `knowledge/
     `sync_service.region_cache_age_hours` (+ `only_anchor` в `region_cache_head`) и второй серый
     лейбл `canon_economy_age_label`; верхний лейбл показывает возраст/свежесть (6 ч) вашего региона.
   run_all 19/19 зелёные (новый `test_mining_cache_res.py` — 11 проверок).
+
+- 2026-12-27 — кольцо vs спутник/RES/наземные сигналы по живому кейсу HIP 97940:
+  Игрок получил строку `HIP 97940 2 A Ring (Icy)`, но в игре насканировал `HIP 97940 2`,
+  `<HIP 97940 2 a>` и `Место добычи ресурсов [высок.]`. В журнале доказано: `Scan` в 12:08:22 по
+  `BodyName='HIP 97940 2 a'` (спутник, без Rings), `Scan` в 12:08:34 по `BodyName='HIP 97940 2'`
+  (`PlanetClass='Icy body'`) с `Rings:[{Name:'HIP 97940 2 A Ring', RingClass:'eRingClass_Icy'}]`.
+  Формат события `Scan` с `Rings[].Name` — факт журнала, использован в новой функции
+  `game_session.read_scanned_ring_confirmations` → `MiningOffer.player_scanned_at` (заполняется в
+  `_on_mining_finished`). В журнале `SAAScanComplete` = 0 — DSS-зонды в кольца игрок не запускал;
+  хотспоты минералов проявляются в игре только после зондов модуля Detailed Surface Scanner (DSS —
+  имя модуля проверено в таблице `modules` ed.db: name='Detailed Surface Scanner', symbol
+  Int_DetailedSurfaceScanner_Tiny; точный официальный RU-перевод модуля в проекте не хранится, пишем
+  англ. имя + пояснение). Сигналы `FSSBodySignals` типа «Участок для планетарной добычи ресурсов»
+  (`$PlanetaryMiningLocation_Name;`) — наземная добыча на планете, не кольцо. В `mining_offer_details_text`
+  (не-RES) добавлены строки навигации на точный `o.planet_name`, отличие спутников `2 a` и пометка, что
+  скан Spansh — чужие прошлые сканы. Тесты 19/19 зелёные.

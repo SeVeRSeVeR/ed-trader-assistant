@@ -5993,6 +5993,13 @@ class MainWindow(QMainWindow):
                 only_system_name=(anchor if only_sys else None))
 
         self._mining_offers = list(offers) + list(res_offers)
+        try:
+            ring_conf = game_session.read_scanned_ring_confirmations()
+        except Exception:  # noqa: BLE001
+            ring_conf = {}
+        for _o in self._mining_offers:
+            if not getattr(_o, "is_res", False) and ring_conf:
+                _o.player_scanned_at = ring_conf.get(_o.ring_name)
         self._sort_mining_offers()
         self._populate_mining_results()
         src_word = ("объекты колец прочитаны из локальной БД-кэша local_cache.db (без сети)"

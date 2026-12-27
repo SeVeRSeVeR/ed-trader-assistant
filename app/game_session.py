@@ -537,3 +537,33 @@ def read_res_sites(journal_dir=None, max_files: int = 10,
                 "signal_token": token,
             }
     return list(dedup.values())
+
+
+def read_scanned_ring_confirmations(journal_dir=None) -> dict:
+    """Подтверждённые вашим бортовым сканером кольца из событий `Scan` журнала.
+
+    Формат проверен живьём на журнале игрока 2026-12-27:
+    {"event":"Scan","BodyName":"HIP 97940 2","Rings":[{"Name":"HIP 97940 2 A Ring",
+      "RingClass":"eRingClass_Icy",...}]}. Возвращает {ring_name: last_timestamp}.
+    Это подтверждение существования кольца у тела — НЕ скан хотспотов (те только DSS)."""
+    path = journal_tracker.newest_journal_path(journal_dir)
+    if path is None:
+        return {}
+    lines = journal_tracker._read_tail_lines(path)
+    out: dict = {}
+    for line in lines or []:
+        if '"Scan"' not in line or '"Rings"' not in line:
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if ev.get("event") != "Scan" or not isinstance(ev.get("Rings"), list):
+            continue
+        ts = ev.get("timestamp") if isinstance(ev.get("timestamp"), str) else ""
+        for rg in ev["Rings"]:
+            if isinstance(rg, dict) and isinstance(rg.get("Name"), str) and rg["Name"].strip():
+                rname = rg["Name"].strip()
+                if rname not in out or ts >= out[rname]:
+                    out[rname] = ts
+    return out
