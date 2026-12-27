@@ -739,3 +739,34 @@ fail-fast; time-зависимые данные — снимками `knowledge/
      и `&&` продолжает сборку). PyInstaller пересобран после фикса кода окна —
      dist exe запущен (PID 33060); последующая правка только тестовой фикстуры
      пересборки exe не требует.
+- 2026-12-27 (кнопка «Экономика от текущей точки» на вкладке «Синхронизация» +
+  найденный в боевом коде KeyError баннера): по запросу пользователя добавлена
+  кнопка «Экономика от текущей точки (по позиции из игры)» — НЕ в тесный верхний
+  ряд модульных кнопок, а отдельной строкой внутри группы «Регион «от текущей
+  точки»» на вкладке «Синхронизация» (setMinimumWidth(320)). Метод
+  sync_region_from_current_position(): берёт систему из журнала игры
+  (journal_tracker.read_current_location() — последняя известная позиция в
+  игре); при отсутствии журнала — текущий sync_region_anchor_combo, затем
+  settings.player_system (fallback Sol); ставит якорь в sync_region_anchor_combo
+  и переносит якорь/радиус/режим only_anchor в главный блок через
+  _sync_region_fields_from_sync_tab() и вызывает обычный sync_region()
+  (TTL/склад без повторной сети, авто-пересборка ed.db через _on_region_sync_finished
+  — базовый дамп Sol при этом не перекачивается). Кнопка отключается во время
+  _region_sync_running и включается обратно в _on_region_sync_finished. Напоминание
+  в ответе пользователю: прежняя кнопка «Синхронизировать экономику (Sol)» уже
+  делает авто-добор player_system после базового прогона, но новая кнопка идёт
+  сразу от позиции игрока без скачивания Sol. ПОПУТНЫЙ БОЕВОЙ БАГ (пойман тестами,
+  когда реальный возраст экономики Sol в корневом sync_state перешагнул 6 ч):
+  _update_age_banner индексировал AGE_COLORS[level] ключами 'marker' (6–24 ч) и
+  'warning' (>24 ч), которых нет в словаре AGE_COLORS (там fresh/aged/stale/
+  unknown) -> KeyError при старте окна / в тике таймера на ЛЮБОЙ базе старше 6 ч
+  (до сих пор не срабатывал только потому, что экономика была моложе 6 ч; в логе
+  запущенного exe KeyError было 0 — у dist был свой более свежий last_sync).
+  Фикс: palette_key = {"marker": "aged", "warning": "stale"}.get(level, level) +
+  AGE_COLORS.get(..., AGE_COLORS["unknown"]). Регресс-тест
+  test_age_banner_levels_do_not_crash (проверка через isHidden(), т.к. isVisible()
+  у детей непоказанного окна всегда False) и test_econ_from_current_position_button
+  (журнал -> якорь JournalCurrent, без force/refresh; без журнала -> BackupSys).
+  Важно для тестовой дисциплины: гонять тесты через `set -o pipefail`, не параллельно
+  с Edit в одном пакете. run_all 15/15 зелёные, CJK чист; make_dist пересобран
+  PyInstaller, новый exe запущен (PID 42356), лог чист.

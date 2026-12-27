@@ -1719,6 +1719,87 @@ def test_intra_fallback_when_only_anchor_system_in_cache(bridge):
         _ss_region_mod.fetch_region_data = orig_fetch
 
 
+def test_econ_from_current_position_button(bridge):
+    """Кнопка «Экономика от текущей точки» на вкладке «Синхронизация»: якорь
+    берётся из журнала игры (не Sol и не старый якорь), запускается региональный
+    синк с авто-обновлением полей; без журнала — fallback на якорь/настройки."""
+    from app import journal_tracker as jt
+    from app.settings import default_settings
+    from app.window import MainWindow
+    import app.window as window_module
+    from test_ui_smoke import FakeDataLayer
+
+    s = default_settings()
+    s.player_system = "BackupSys"
+    orig_save = window_module.save_settings
+    orig_fetch = _ss_region_mod.fetch_region_data
+    orig_read = jt.read_current_location
+    window_module.save_settings = lambda s_, path=None: None
+    calls = []
+
+    def fake_fetch(anchor, radius_ly, timeout_s=_ss_region_mod.REGION_TIMEOUT_S,
+                   **kw):
+        calls.append((anchor, radius_ly, kw))
+        return {"status": "ok", "cache": synth_cache(), "detail": "",
+                "duration_s": 0.05}
+
+    _ss_region_mod.fetch_region_data = fake_fetch
+    jt.read_current_location = lambda journal_dir=None: {
+        "system": "JournalCurrent", "station": "Port X", "timestamp": "x"}
+    win = MainWindow(FakeDataLayer(), s, bridge)
+    try:
+        win.sync_region_anchor_combo.setCurrentText("OldAnchor")
+        win.sync_region_radius_spin.setValue(12)
+        win.sync_region_only_anchor_chk.setChecked(False)
+        win.econ_from_pos_btn.click()
+        check(wait_until(lambda: not win._region_sync_running and calls),
+              "синк от текущей точки завершился")
+        check(calls[0][0] == "JournalCurrent"
+              and win.region_anchor_combo.currentText() == "JournalCurrent",
+              "якорь взят из журнала игры, общие поля обновлены: %s" % (calls[0],))
+        check("region_anchor_combo" not in "" and "only_anchor" not in calls[0][2]
+              and "force" not in calls[0][2] and "refresh" not in calls[0][2],
+              "региональный синк идёт обычным путём (TTL/склад), без force: %s"
+              % (calls[0][2],))
+
+        # без журнала — используется система из настроек, когда поле якоря пусто
+        calls.clear()
+        jt.read_current_location = lambda journal_dir=None: None
+        win.sync_region_anchor_combo.setCurrentText("")
+        win.sync_region_from_current_position()
+        check(wait_until(lambda: not win._region_sync_running
+                         and bool(calls)), "fallback без журнала завершился")
+        check(calls[0][0] == "BackupSys", "fallback якорь = player_system: %s" % (calls[0],))
+    finally:
+        _ss_region_mod.fetch_region_data = orig_fetch
+        jt.read_current_location = orig_read
+        window_module.save_settings = orig_save
+        win.close()
+
+
+def test_age_banner_levels_do_not_crash(bridge):
+    """Регресс KeyError 'marker'/'warning' в _update_age_banner: баннер обязан
+    корректно строиться и для возраста базы 7 ч (уровень marker) и 25 ч (warning)."""
+    from app.settings import default_settings
+    from app.window import MainWindow
+    from test_ui_smoke import FakeDataLayer
+
+    win = MainWindow(FakeDataLayer(), default_settings(), bridge)
+    orig_age = _ss_region_mod.economy_age_hours
+    try:
+        for age_h, expect_warn_bar in ((None, False), (5.0, False), (7.0, False),
+                                       (25.0, True), (48.0, True)):
+            _ss_region_mod.economy_age_hours = lambda _v=age_h: _v
+            win._update_age_banner()
+            check((not win._econ_warn_bar.isHidden()) == expect_warn_bar
+                  and ("color:" in win._age_banner.styleSheet() if age_h and age_h >= 6
+                       else True),
+                  "баннер строится без KeyError при возрасте %s ч" % age_h)
+    finally:
+        _ss_region_mod.economy_age_hours = orig_age
+        win.close()
+
+
 # ------------------------------------------------------------------ запуск
 
 
@@ -1756,6 +1837,8 @@ def main():
     test_journal_position_apply(bridge)
     test_ship_from_settings_and_no_label_overlap(bridge)
     test_intra_fallback_when_only_anchor_system_in_cache(bridge)
+    test_econ_from_current_position_button(bridge)
+    test_age_banner_levels_do_not_crash(bridge)
 
     # offline-first: в UI/мост-файлах нет сетевых импортов (сеть — только
     # в подпроцессах tools/sync)

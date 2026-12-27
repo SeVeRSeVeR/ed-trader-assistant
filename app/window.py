@@ -1841,6 +1841,8 @@ class MainWindow(QMainWindow):
             self.sync_region_tab_btn.setEnabled(False)
         if hasattr(self, "sync_region_refresh_btn"):
             self.sync_region_refresh_btn.setEnabled(False)
+        if hasattr(self, "econ_from_pos_btn"):
+            self.econ_from_pos_btn.setEnabled(False)
         worker = RegionSyncWorker(anchor, radius, only_anchor=only_anchor,
                                   refresh=refresh, force=force)
         worker.finished.connect(self._on_region_sync_finished)
@@ -1863,6 +1865,8 @@ class MainWindow(QMainWindow):
             self.sync_region_tab_btn.setEnabled(True)
         if hasattr(self, "sync_region_refresh_btn"):
             self.sync_region_refresh_btn.setEnabled(True)
+        if hasattr(self, "econ_from_pos_btn"):
+            self.econ_from_pos_btn.setEnabled(True)
         status = result.get("status", "error")
         log.info("Синхронизация региона завершена: статус %s (%.0f с)",
                  status, float(result.get("duration_s") or 0.0))
@@ -3262,6 +3266,20 @@ class MainWindow(QMainWindow):
         self.sync_region_tab_hint.setWordWrap(True)
         self.sync_region_tab_hint.setStyleSheet("color: #b0b8bf;")
         form_reg.addRow(self.sync_region_tab_hint)
+        self.econ_from_pos_btn = QPushButton(
+            "Экономика от текущей точки (по позиции из игры)")
+        self.econ_from_pos_btn.setMinimumWidth(320)
+        self.econ_from_pos_btn.setToolTip(
+            "Синхронизировать цены и станции вокруг ВАШЕГО текущего положения: "
+            "система берётся из журнала игры (последняя известная позиция), если "
+            "журнал доступен — иначе из поля системы-якоря / настроек. Радиус и "
+            "режим «Только система якоря» — из полей этого блока выше; свежие "
+            "системы переиспользуются из общего склада без повторной загрузки. "
+            "После синка ed.db пересобирается автоматически — данные доступны и "
+            "в классическом поиске, и в «От текущей точки». Дамп Sol не качается.")
+        self.econ_from_pos_btn.clicked.connect(
+            self.sync_region_from_current_position)
+        form_reg.addRow(self.econ_from_pos_btn)
         root.addWidget(grp_region)
 
         self.economy_age_label = QLabel("")
@@ -3295,6 +3313,27 @@ class MainWindow(QMainWindow):
         принудительная перезагрузка; для радиуса — инкрементный догруз)."""
         self._sync_region_fields_from_sync_tab()
         self.sync_region(force_refresh=True)
+
+    def sync_region_from_current_position(self) -> bool:
+        """Кнопка «Экономика от текущей точки»: якорь — фактическая последняя
+        система игрока из журнала (fallback — поле якоря/настроек), радиус и
+        режим — из блока региона на вкладке «Синхронизация». Идёт общий путь
+        sync_region (кэш/склад/скачивание + авто-пересборка ed.db в фоне)."""
+        loc = journal_tracker.read_current_location()
+        anchor = str((loc or {}).get("system") or "").strip()
+        src = "журнал игры"
+        if not anchor:
+            anchor = (self.sync_region_anchor_combo.currentText() or "").strip()
+            if not anchor:
+                anchor = (self._settings.player_system or "").strip() or "Sol"
+            src = "настройки/поле якоря (журнал игры не найден)"
+        self.sync_region_anchor_combo.setCurrentText(anchor)
+        self._sync_region_fields_from_sync_tab()
+        log.info("Экономика от текущей точки: якорь «%s» (источник — %s), "
+                 "r=%g ly, only_anchor=%s", anchor, src,
+                 self.region_radius_spin.value(),
+                 self.region_only_anchor_chk.isChecked())
+        return self.sync_region(force_refresh=False)
 
     def _start_sync(self, module: str):
         log.info("Запрошена синхронизация: %s", module)
@@ -3489,8 +3528,12 @@ class MainWindow(QMainWindow):
         self._age_banner.setText(
             "Экономика: %s — обновлялась %s" % (word, fmt_hours(age_h)))
         bold = "; font-weight: bold" if level == "warning" else ""
-        self._age_banner.setStyleSheet("color: %s%s" % (AGE_COLORS[level],
-                                                        bold))
+        # Уровни economy_age_level — fresh/marker/warning, а ключи палитры
+        # AGE_COLORS — fresh/aged/stale/unknown: прежде обращение AGE_COLORS[level]
+        # давало KeyError 'marker'/'warning' на возрасте базы >6 ч (падение окна).
+        palette_key = {"marker": "aged", "warning": "stale"}.get(level, level)
+        self._age_banner.setStyleSheet("color: %s%s" % (
+            AGE_COLORS.get(palette_key, AGE_COLORS["unknown"]), bold))
         if level == "warning":
             self._econ_warn_label.setText(
                 "База экономики не обновлялась %s — рекомендуется "
