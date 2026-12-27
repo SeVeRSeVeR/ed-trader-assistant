@@ -274,6 +274,28 @@ def main() -> int:
     except ValueError:
         ok(True, "region_cache не-словарь -> ValueError")
 
+    # ================= include_intra: «Только система якоря» =================
+    r_intra = _region()
+    r_intra["systems"][0]["stations"][1]["commodities"].append(
+        _com("Gold", 100, 120))
+    default_off = find_interstellar_offers(r_intra, _cfg(), now=NOW)
+    ok(all(o.sell_system_name != "Alpha" for o in default_off),
+       "по умолчанию include_intra=False: intra-пары якоря не возвращаются")
+    intra = find_interstellar_offers(r_intra, _cfg(), now=NOW,
+                                     include_intra=True)
+    gold_a2 = [o for o in intra if o.symbol == "Gold"
+               and o.buy_station_name == "Alpha Station 1"
+               and o.sell_station_name == "Alpha Station 2"]
+    ok(len(gold_a2) == 1, "include_intra: пара A1 -> A2 внутри якоря найдена")
+    g0 = gold_a2[0]
+    ok(g0.hops == 0 and g0.distance_ly == 0.0 and abs(g0.time_min - 15.0) < 1e-9
+       and g0.unit_margin_cr == 20 and g0.profit_cr == 600,
+       "intra: hops=0, dist=0, time=2*t_intra+3*t_dock=15 мин, маржа/профит верные "
+       "(%s, time=%.2f)" % (g0.unit_margin_cr, g0.time_min))
+    ok(not any(o.buy_system_name == o.sell_system_name
+               and o.buy_station_name == o.sell_station_name for o in intra),
+       "intra: сделок «купил и продал на той же станции» нет")
+
     # ================= регресс v1 (минимум; полное — test_trade_engine.py) ====
     ok(callable(find_trades) and callable(rank_offers),
        "v1 find_trades/rank_offers на месте (импорты целы)")

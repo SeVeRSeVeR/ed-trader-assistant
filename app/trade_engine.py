@@ -457,7 +457,8 @@ def _v2_distance(anchor_coords, sysrec) -> float | None:
 
 def find_interstellar_offers(region_cache: dict, cfg: TradeConfig,
                              now: datetime | None = None,
-                             on_warning=None) -> list[InterstellarOffer]:
+                             on_warning=None,
+                             include_intra: bool = False) -> list[InterstellarOffer]:
     """Межзвёздный ранжиг v2: лучшие продажи из системы якоря в системы
     радиуса. now=None -> datetime.now(timezone.utc); в тестах — фиксированное.
 
@@ -561,9 +562,11 @@ def find_interstellar_offers(region_cache: dict, cfg: TradeConfig,
         if not isinstance(sysrec, dict):
             continue
         s_name = sysrec.get("name")
-        if not s_name or s_name == anchor_name:
-            continue  # intra-пары якоря — зона v1 (find_trades)
-        dist = _v2_distance(anchor_coords, sysrec)
+        if not s_name or (s_name == anchor_name and not include_intra):
+            continue  # intra-пары якоря — по умолчанию зона v1 (find_trades);
+                      # include_intra=True (режим «Только система якоря») включает
+                      # сделки между разными станциями самой системы якоря
+        dist = 0.0 if s_name == anchor_name else _v2_distance(anchor_coords, sysrec)
         if dist is None:
             if s_name not in coord_warned:
                 coord_warned.add(s_name)
@@ -594,6 +597,8 @@ def find_interstellar_offers(region_cache: dict, cfg: TradeConfig,
                 if isinstance(c, dict):
                     sells[str(c.get("symbol") or c.get("name") or "")] = c
             for b_name, (buy_info, buy_coms) in buys_by_station.items():
+                if s_name == anchor_name and b_name == st["name"]:
+                    continue  # та же станция: покупка и продажа на месте не маршрут
                 for symbol, bc in buy_coms.items():
                     sc_row = sells.get(symbol)
                     if sc_row is None:

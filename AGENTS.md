@@ -497,3 +497,24 @@ fail-fast; time-зависимые данные — снимками `knowledge/
   make_dist пересобран PyInstaller (window.py внутри exe) с сохранением
   settings.json и region_*.json; новый exe запущен (PID 35332), лог: «Поиск:
   10554 контрактов».
+- 2026-12-27 (пустой поиск в режиме «Только система якоря»): пользователь с галочкой
+  «Только система якоря» нажимал «Лучшие контракты отсюда» и получал «Межзвёздных
+  контрактов в радиусе 5 ly от HIP 97950 не найдено… попробуйте другой радиус».
+  Причина по коду: find_interstellar_offers (v2) ИЗНАЧАЛЬНО пропускал систему
+  якоря (`if s_name == anchor_name: continue # intra-пары — зона v1`), поэтому
+  односистемный кэш давал строго 0 результатов. Фикс ГА:
+  (1) find_interstellar_offers получил параметр include_intra=False (по умолчанию
+  поведение прежнее — существующие тесты/контракт не тронуты); при include_intra=True
+  система якоря не пропускается (dist принудительно 0.0, ветка legs=[None,None]
+  уже даёт time = 2*t_intra_min + 3*t_dock_min и hops=0), а пара «та же станция
+  buy==sell» исключается (не маршрут); RegionWorker передаёт
+  include_intra=self.only_anchor в основной вызов и в stale_hint-пересчёт.
+  (2) RegionWorker._emit добавляет "only_anchor": self.only_anchor в результат;
+  _show_region_empty для only_anchor показывает «Внутрисистемных контрактов между
+  станциями «X» не найдено» и совет по фильтрам/снятию галочки вместо «попробуйте
+  другой радиус». Проверка на реальном кэше region_hip_97950_anchor.json: при
+  age<=6 ч — 274 внутрисистемные сделки (без фильтра возраста — 940) между
+  станциями HIP 97950. Тесты: test_trade_engine_v2 (+4 checks: 43) и
+  test_ui_region_chains (199; мок find_interstellar_offers в BD-1 обновлён сигнатурой
+  с include_intra). run_all 13/13, CJK-скан чист. make_dist пересобран PyInstaller
+  с сохранением settings.json/кэшей, новый exe запущен (PID 29728).

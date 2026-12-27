@@ -471,7 +471,7 @@ class RegionWorker(QRunnable, QObject):
     def _emit(self, **kw):
         base = {"status": "error", "offers": [], "error": "", "stale_hint": 0,
                 "warnings": [], "cache": None, "anchor": self.anchor,
-                "radius_ly": self.radius_ly}
+                "radius_ly": self.radius_ly, "only_anchor": self.only_anchor}
         base.update(kw)
         self.finished.emit(base)
 
@@ -486,13 +486,15 @@ class RegionWorker(QRunnable, QObject):
                 return
             cache = res["cache"]
             warnings: list = []
-            offers = find_interstellar_offers(cache, self._cfg,
-                                              on_warning=warnings.append)
+            offers = find_interstellar_offers(
+                cache, self._cfg, on_warning=warnings.append,
+                include_intra=self.only_anchor)
             stale_hint = 0
             if not offers and self._cfg.max_price_age_h is not None:
                 try:
                     alt = replace(self._cfg, max_price_age_h=None)
-                    stale_hint = len(find_interstellar_offers(cache, alt))
+                    stale_hint = len(find_interstellar_offers(
+                        cache, alt, include_intra=self.only_anchor))
                 except Exception:  # noqa: BLE001 — подсказка не критична
                     stale_hint = 0
             ranked = rank_interstellar_offers(offers)
@@ -1575,8 +1577,13 @@ class MainWindow(QMainWindow):
     def _show_region_empty(self, result):
         """Пустой межзвёздный результат: причина + действие (по образцу v1/U8)."""
         self._empty_mode = "region"
-        lines = ["Межзвёздных контрактов в радиусе %g ly от «%s» не найдено."
-                 % (result.get("radius_ly", 0.0), result.get("anchor", ""))]
+        only_a = bool(result.get("only_anchor"))
+        if only_a:
+            lines = ["Внутрисистемных контрактов между станциями «%s» не "
+                     "найдено." % result.get("anchor", "")]
+        else:
+            lines = ["Межзвёздных контрактов в радиусе %g ly от «%s» не найдено."
+                     % (result.get("radius_ly", 0.0), result.get("anchor", ""))]
         age_on, age_val = self._last_age_filter
         if age_on:
             if self._last_stale_hint:
@@ -1589,8 +1596,14 @@ class MainWindow(QMainWindow):
                 lines.append(
                     "Фильтр возраста данных включён (≤ %g ч) — попробуйте "
                     "выключить." % age_val)
-        lines.append("Кэш региона хранится 6 ч; попробуйте другой радиус или "
-                     "другую систему-якорь.")
+        if only_a:
+            lines.append(
+                "Проверьте фильтры (возраст цен, мин. маржу/прибыль, капитал) "
+                "или выключите «Только система якоря» для поиска соседних "
+                "систем. Кэш хранится 6 ч.")
+        else:
+            lines.append("Кэш региона хранится 6 ч; попробуйте другой радиус или "
+                         "другую систему-якорь.")
         self._empty_label.setText("\n".join(lines))
         self._empty_age_btn.setVisible(False)
         self._empty_sync_btn.setText("Повторить поиск от «%s»"

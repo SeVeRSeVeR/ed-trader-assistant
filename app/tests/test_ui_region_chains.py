@@ -787,7 +787,7 @@ def test_pending_chain_after_empty_region(bridge):
             "duration_s": 0.0}
     # Одиночный поиск пуст (фильтры/радиус) — но кэш региона свежий
     window_module.find_interstellar_offers = \
-        lambda cache, cfg, on_warning=None: []
+        lambda cache, cfg, on_warning=None, include_intra=False: []
     try:
         win.run_region_search()
         check(wait_until(lambda: not win._region_running
@@ -1444,6 +1444,12 @@ def test_only_anchor_sync_mode(bridge):
               "fetch_region_data получил only_anchor=True: %s" % calls)
         win.region_only_anchor_chk.setChecked(False)
         check(win.region_radius_spin.isEnabled(), "снятие галочки вернуло радиус")
+        win._show_region_empty({"anchor": "HIP 97950", "radius_ly": 5.0,
+                                "only_anchor": True})
+        txt = win._empty_label.text()
+        check("Внутрисистемных контрактов" in txt
+              and "попробуйте другой радиус" not in txt,
+              "пустой экран для only_anchor без совета менять радиус: %s" % txt)
     finally:
         sync_service.fetch_region_data = orig_fetch
         window_module.save_settings = orig_save
