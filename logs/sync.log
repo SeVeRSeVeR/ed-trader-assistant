@@ -754,3 +754,8 @@
 2026-12-27T06:34:19Z [INFO] [edsm_region] LHS 253: рынки -> Spansh dump (id64=29258525255073, станций=2)
 2026-12-27T06:34:19Z [INFO] [edsm_region] прогресс: 289/289 систем (ok=286 empty=3 errors=0 skipped=0, запросов=579)
 2026-12-27T06:34:19Z [INFO] [edsm_region] ok: 286/289 систем ok (empty=3, errors=0, skipped=0, spansh=286, edsm=3) -> C:\Users\sever\PyCharm\EliteDangerous\data\economy\region_sol_30.json
+2026-12-27T07:58:42Z [INFO] [edsm_region] режим «только система якоря»: сфера не запрашивается, цель — только 'HIP 97950'
+2026-12-27T07:58:42Z [INFO] [edsm_region] estimated: 1 systems, оценка ~0 мин (2 запроса/систему, pacing 2.0 с)
+2026-12-27T07:58:48Z [INFO] [edsm_region] HIP 97950: рынки -> Spansh dump (id64=2557619442410, станций=2)
+2026-12-27T07:58:48Z [INFO] [edsm_region] прогресс: 1/1 систем (ok=1 empty=0 errors=0 skipped=0, запросов=3)
+2026-12-27T07:58:48Z [INFO] [edsm_region] ok: 1/1 систем ok (empty=0, errors=0, skipped=0, spansh=1, edsm=0, carriers_skipped=0) -> C:\Users\sever\PyCharm\EliteDangerous\data\economy\region_hip_97950_anchor.json
