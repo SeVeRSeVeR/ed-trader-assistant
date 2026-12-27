@@ -1586,6 +1586,8 @@ class MainWindow(QMainWindow):
                 "занять десятки минут. О завершении придёт уведомление."
                 % (anchor, radius))
         self._region_sync_running = True
+        if hasattr(self, "sync_region_tab_btn"):
+            self.sync_region_tab_btn.setEnabled(False)
         worker = RegionSyncWorker(anchor, radius)
         worker.finished.connect(self._on_region_sync_finished)
         self._active_workers.append(worker)
@@ -1601,6 +1603,8 @@ class MainWindow(QMainWindow):
         edsm_region на вкладке «Синхронизация» (sync_state mark'ит сам
         fetch_region); ошибка — модальный диалог (пользовательский запуск)."""
         self._region_sync_running = False
+        if hasattr(self, "sync_region_tab_btn"):
+            self.sync_region_tab_btn.setEnabled(True)
         status = result.get("status", "error")
         log.info("Синхронизация региона завершена: статус %s (%.0f с)",
                  status, float(result.get("duration_s") or 0.0))
@@ -1853,6 +1857,15 @@ class MainWindow(QMainWindow):
         self.region_radius_spin.setValue(self._default_region_radius())
         self.region_radius_spin.blockSignals(False)
         self._update_region_hint()
+        # Дублирующий блок на вкладке «Синхронизация»: тот же список систем,
+        # то же значение якоря и радиуса
+        self.sync_region_anchor_combo.clear()
+        self.sync_region_anchor_combo.addItems(
+            [self.region_anchor_combo.itemText(i)
+             for i in range(self.region_anchor_combo.count())])
+        self.sync_region_anchor_combo.setCurrentText(
+            self.region_anchor_combo.currentText())
+        self.sync_region_radius_spin.setValue(self.region_radius_spin.value())
         self.capital_edit.setText(str(s.capital_cr))
         mode_idx = self.mode_combo.findData(s.mode)
         if mode_idx >= 0:
@@ -2709,6 +2722,47 @@ class MainWindow(QMainWindow):
         refresh.clicked.connect(self._refresh_sync_tab)
         btns.addWidget(refresh)
         root.addLayout(btns)
+
+        grp_region = QGroupBox("Регион «от текущей точки» (системы и станции)")
+        grp_region.setToolTip(
+            "Синхронизация цен и станций областей вокруг любой системы-якоря "
+            "(JSON-кэш региона для поиска «От текущей точки» и маршрутов)")
+        form_reg = QFormLayout(grp_region)
+        row_reg = QHBoxLayout()
+        self.sync_region_anchor_combo = QComboBox()
+        self.sync_region_anchor_combo.setEditable(True)
+        self.sync_region_anchor_combo.setToolTip(
+            "Система-якорь: выберите из списка (первый пункт — «Система "
+            "игрока») или впишите вручную")
+        self.sync_region_radius_spin = QSpinBox()
+        self.sync_region_radius_spin.setRange(
+            1, sync_service.REGION_MAX_RADIUS_LY)
+        self.sync_region_radius_spin.setSuffix(" ly")
+        self.sync_region_radius_spin.setToolTip(
+            "Радиус области вокруг якоря в световых годах (1–100)")
+        self.sync_region_tab_btn = QPushButton("Синхронизировать регион")
+        self.sync_region_tab_btn.setToolTip(
+            "Загрузить станции и цены систем вокруг выбранного якоря (сеть "
+            "только в модуле синхронизации; результат — в уведомлениях трея "
+            "и в строке «Регион «от текущей точки»» выше)")
+        self.sync_region_tab_btn.clicked.connect(
+            self._sync_region_from_sync_tab)
+        row_reg.addWidget(QLabel("Система-якорь"))
+        row_reg.addWidget(self.sync_region_anchor_combo, 1)
+        row_reg.addWidget(QLabel("Радиус"))
+        row_reg.addWidget(self.sync_region_radius_spin)
+        row_reg.addWidget(self.sync_region_tab_btn)
+        form_reg.addRow(row_reg)
+        self.sync_region_tab_hint = QLabel(
+            "Загружает станции и цены областей в JSON-кэш региона (таблица "
+            "«Регион «от текущей точки»» выше). Системы и станции в ed.db для "
+            "классического поиска заполняет отдельно кнопка «Синхронизировать "
+            "экономику» (пока только Sol).")
+        self.sync_region_tab_hint.setWordWrap(True)
+        self.sync_region_tab_hint.setStyleSheet("color: #b0b8bf;")
+        form_reg.addRow(self.sync_region_tab_hint)
+        root.addWidget(grp_region)
+
         self.economy_age_label = QLabel("")
         self.economy_age_label.setWordWrap(True)
         root.addWidget(self.economy_age_label)
@@ -2720,6 +2774,15 @@ class MainWindow(QMainWindow):
         self._refresh_sync_tab()
         self.sync_tab = page
         self.tabs.addTab(page, "Синхронизация")
+
+    def _sync_region_from_sync_tab(self):
+        """Кнопка на вкладке «Синхронизация»: переносит якорь/радиус в общий
+        блок «От текущей точки» и вызывает общий путь sync_region()."""
+        anchor = self.sync_region_anchor_combo.currentText().strip()
+        self.region_anchor_combo.setCurrentText(anchor)
+        self.region_radius_spin.setValue(
+            self.sync_region_radius_spin.value())
+        self.sync_region()
 
     def _start_sync(self, module: str):
         log.info("Запрошена синхронизация: %s", module)

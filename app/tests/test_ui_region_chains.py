@@ -1357,6 +1357,56 @@ def test_region_use_player_system_anchor(bridge):
         win.close()
 
 
+def test_sync_tab_region_sync_button(bridge):
+    """Вкладка «Синхронизация»: блок «Регион «от текущей точки»» — выбор якоря
+    из списка и кнопка «Синхронизировать регион» идут через общий sync_region,
+    синхронизируя главный блок, с блокировкой кнопки на время работы."""
+    from app.settings import default_settings
+    from app.window import MainWindow
+    import app.window as window_module
+    from test_ui_smoke import FakeDataLayer
+
+    s = default_settings()
+    s.player_system = "HIP 97950"
+    sync_service = _ss_region_mod
+    orig_save = window_module.save_settings
+    orig_fetch = sync_service.fetch_region_data
+    window_module.save_settings = lambda s_, path=None: None
+    calls = []
+
+    def fake_fetch(anchor, radius_ly, timeout_s=sync_service.REGION_TIMEOUT_S):
+        calls.append((anchor, radius_ly))
+        return {"status": "ok", "cache": synth_cache(), "detail": "",
+                "duration_s": 0.2}
+
+    sync_service.fetch_region_data = fake_fetch
+    win = MainWindow(FakeDataLayer(), s, bridge)
+    try:
+        items = [win.sync_region_anchor_combo.itemText(i)
+                 for i in range(win.sync_region_anchor_combo.count())]
+        check("HIP 97950" in items and "Sol" in items,
+              "на вкладке синхронизации список якорей общий: %s" % items)
+        check(win.sync_region_anchor_combo.currentText() == "HIP 97950"
+              and win.sync_region_radius_spin.value() == win.region_radius_spin.value(),
+              "поля блока синхронизации инициализированы из общего блока")
+        win.sync_region_anchor_combo.setCurrentText("Sol")
+        win.sync_region_radius_spin.setValue(12)
+        win.sync_region_tab_btn.click()
+        check(win.region_anchor_combo.currentText() == "Sol"
+              and win.region_radius_spin.value() == 12,
+              "якорь и радиус перенесены в общий блок")
+        check(not win.sync_region_tab_btn.isEnabled(),
+              "кнопка отключена на время синка региона")
+        check(wait_until(lambda: not win._region_sync_running
+                         and win.sync_region_tab_btn.isEnabled()),
+              "синк завершён и кнопка снова активна")
+        check(calls == [("Sol", 12.0)], "fetch_region вызван с выбранными параметрами: %s" % calls)
+    finally:
+        sync_service.fetch_region_data = orig_fetch
+        window_module.save_settings = orig_save
+        win.close()
+
+
 # ------------------------------------------------------------------ запуск
 
 
@@ -1387,6 +1437,7 @@ def main():
     test_settings_station_combo_region_cache(bridge)
     test_region_sync_tray_balloons(bridge)
     test_region_use_player_system_anchor(bridge)
+    test_sync_tab_region_sync_button(bridge)
 
     # offline-first: в UI/мост-файлах нет сетевых импортов (сеть — только
     # в подпроцессах tools/sync)
