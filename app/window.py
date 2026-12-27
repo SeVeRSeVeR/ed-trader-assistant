@@ -24,7 +24,7 @@ from datetime import datetime, timezone
 from PySide6.QtCore import QEvent, QObject, QRunnable, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QColor, QFont, QIntValidator
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFormLayout, QGridLayout,
+    QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFormLayout, QFrame, QGridLayout,
     QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
     QListWidget, QListWidgetItem, QMenu, QMessageBox, QPushButton, QRadioButton,
     QScrollArea, QSpinBox, QStackedWidget, QTabWidget, QTableWidget, QTableWidgetItem,
@@ -5813,6 +5813,55 @@ class MainWindow(QMainWindow):
         fe.addRow(row_btn)
         root.addWidget(grp_econ)
 
+        # Сворачиваемая памятка игрока — по фактам механики добычи и форматов данных
+        self.mining_memo_box = QFrame()
+        self.mining_memo_box.setObjectName("miningMemoBox")
+        self.mining_memo_box.setStyleSheet(
+            "#miningMemoBox { background-color: #f4f7fa; border: 1px solid #c9d3dd;"
+            " border-radius: 4px; }"
+            "#miningMemoBox QLabel { background: transparent; border: none; color: #1f2d3d; }")
+        memo_outer = QVBoxLayout(self.mining_memo_box)
+        memo_outer.setContentsMargins(8, 4, 8, 5)
+        memo_outer.setSpacing(3)
+        self.mining_memo_btn = QPushButton("Памятка добычи: что лететь, модули и колонки (нажмите, чтобы свернуть/развернуть)")
+        self.mining_memo_btn.setCheckable(True)
+        self.mining_memo_btn.setChecked(True)
+        self.mining_memo_btn.setToolTip(
+            "Сворачивает или разворачивает памятку добычи. Свёрнутая памятка "
+            "освобождает больше высоты для таблицы мест добычи.")
+        self.mining_memo_btn.setStyleSheet(
+            "text-align: left; font-weight: bold; color: #16324f; padding: 2px 0;")
+        self.mining_memo_btn.toggled.connect(self._toggle_mining_memo)
+        memo_outer.addWidget(self.mining_memo_btn, 0, Qt.AlignmentFlag.AlignLeft)
+
+        # QTextEdit только для чтения фиксированной высоты: QLabel с длинным
+        # текстом при сжатии окна молча обрезал последние строки без скролла.
+        # Здесь текст либо помещается целиком, либо внутри поля есть прокрутка.
+        self.mining_memo_label = QTextEdit()
+        self.mining_memo_label.setReadOnly(True)
+        self.mining_memo_label.setFixedHeight(168)
+        self.mining_memo_label.setFrameShape(QFrame.Shape.NoFrame)
+        self.mining_memo_label.setStyleSheet(
+            "QTextEdit { background: transparent; border: none; color: #1f2d3d; }")
+        self.mining_memo_label.setHtml(
+            "<b>Куда лететь по строкам (не путайте):</b><br>"
+            "• <b>«... A Ring» (Icy/Metal Rich/Rocky)</b> — кольцо планеты: выбирайте в навигации <b>планету-владельца</b> "
+            "(её имя — в деталях по двойному клику и тултипе строки), а НЕ спутник «... 2 a». Строки «A Ring» в навигации "
+            "нет: выберите планету, подлетите суперкруизом к <b>полосе кольца</b> (не к центру планеты) и запустите зонды "
+            "<b>DSS</b> — после этого проявятся и захватятся локации минералов. Состав в строке — прошлые чужие сканы Spansh (дата в колонке дат).<br>"
+            "• <b>«Место добычи ресурсов [...]» (RES)</b> — скопление астероидов из вашего журнала FSS: летите прямо по "
+            "названию в навигации, DSS не нужен, состав руды смотрите на месте («Хотспотов» — «—»). «Участок для планетарной добычи» в FSS — наземная точка на планете, не кольцо.<br>"
+            "<b>Модули на корабле (нужны и на кольцах, и на RES):</b> <b>Refinery («Очиститель»)</b> — <b>обязателен</b>: "
+            "перерабатывает осколки в тонны товара в трюме (внутренний слот, хватает класса 1). <b>Mining Laser</b> — бьёт "
+            "по астероидам. <b>Collector Limpet Controller + лимпеты</b> — собирают осколки (<b>купите сами лимпеты на "
+            "станции</b>, грузовой люк открыт). Для хотспотов колец дополнительно <b>DSS</b> (на корабле, плюс зонды).<br>"
+            "<b>Колонки и прибыль:</b> «Система» (1-я) — где добывать (при галочке только текущей — все строки из неё). "
+            "«Рынок сбыта» (система в скобках) — куда <b>продавать</b>: при «Любой системе» это соседние системы с лучшей "
+            "ценой — туда везём товар (для продажи дома — «Только текущая система»). CR/ч — модель [ОЦЕНКА] с вашим трюмом "
+            "и скоростью, без топлива; цены — только из локальной ed.db (формула и дата цен — в деталях двойным кликом).")
+        memo_outer.addWidget(self.mining_memo_label)
+        root.addWidget(self.mining_memo_box)
+
         self.mining_status_label = QLabel(
             "Данные сканов колец: Spansh (загрузка только через кнопки поиска; "
             "повторный запрос тех же параметров за 24 ч идёт из кэша без сети). "
@@ -5851,6 +5900,15 @@ class MainWindow(QMainWindow):
         anchor0 = (init_j or self._settings.player_system or "Sol")
         self.mining_anchor_combo.setCurrentText(anchor0)
         self._sync_cargo_spins_from_settings()
+
+    def _toggle_mining_memo(self, checked: bool):
+        if hasattr(self, "mining_memo_label"):
+            self.mining_memo_label.setVisible(bool(checked))
+        if hasattr(self, "mining_memo_btn"):
+            self.mining_memo_btn.setText(
+                "Памятка добычи: что лететь, модули и колонки (нажмите, чтобы свернуть)"
+                if checked else
+                "Памятка добычи: что лететь, модули и колонки (нажмите, чтобы развернуть)")
 
     def _refresh_mining_anchor_items(self):
         if not hasattr(self, "mining_anchor_combo"):

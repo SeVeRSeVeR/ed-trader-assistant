@@ -179,6 +179,15 @@ def main() -> int:
         # 2) предварительно кладём старые строки чужой системы в таблицу
         win.mining_table.setRowCount(2)
         win._mining_offers = []
+        # памятка на вкладке «Добыча»: содержит ключевые факты и сворачивается кнопкой
+        ok(hasattr(win, "mining_memo_label")
+           and all(k in win.mining_memo_label.toPlainText() for k in ("Refinery", "DSS", "Место добычи ресурсов", "Рынок сбыта")),
+           "на вкладке «Добыча» есть памятка с Refinery, DSS, RES и пояснением колонок")
+        ok(not win.mining_memo_label.isHidden(), "по умолчанию памятка развёрнута (сразу видна)")
+        win.mining_memo_btn.setChecked(False)
+        ok(win.mining_memo_label.isHidden(), "кнопкой памятка сворачивается (освобождает высоту таблицы)")
+        win.mining_memo_btn.setChecked(True)
+
         win.mining_only_system_chk.setChecked(True)
         win.mining_include_res_chk.setChecked(True)
         win.mining_mineral_combo.setCurrentIndex(win.mining_mineral_combo.findData("Platinum"))
