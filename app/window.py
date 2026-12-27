@@ -34,7 +34,7 @@ from PySide6.QtWidgets import (
 
 from app import (age_scale, cache_db, equipment_engine, fit_engine,
                  game_session, i18n, journal_tracker, jump_range,
-                 market_import, mining_trade_bridge, quick_check,
+                 loadout_fit, market_import, mining_trade_bridge, quick_check,
                  refresh_service, ship_guide, sync_service)
 from app.chain_engine import ChainConfig, build_chains
 from app.data_layer import DataLayerError
@@ -1917,11 +1917,45 @@ class MainWindow(QMainWindow):
         self.area_hint_label.setWordWrap(True)
         self.area_hint_label.setStyleSheet(_muted_style())
         reg.addWidget(self.area_hint_label, 5, 0, 1, 6)
+        # Пункт 14 (волна 4): «Куда продать товар» — сбыт выбранного товара
+        # в охвате панели (общая machinery с «Продать груз из трюма»)
+        reg.addWidget(QLabel("Продать товар"), 6, 0)
+        self.sell_commodity_combo = QComboBox()
+        self.sell_commodity_combo.setToolTip(
+            "Товар для сбыта: груз из трюма (Cargo.json — реальные тонны), "
+            "рынок текущей станции (Market.json), рынок системы-якоря "
+            "(кэш региона), минералы из вкладки «Добыча». Список "
+            "обновляется при построении вкладки, после поиска добычи и "
+            "импорта «Рынок из игры».")
+        reg.addWidget(self.sell_commodity_combo, 6, 1, 1, 2)
+        self.sell_volume_spin = QSpinBox()
+        self.sell_volume_spin.setRange(1, 100000)
+        self.sell_volume_spin.setValue(1)
+        self.sell_volume_spin.setSuffix(" т")
+        self.sell_volume_spin.setToolTip(
+            "Объём товара для сбыта, т. Для груза из Cargo.json подставляется "
+            "реальная тонна этого товара; для товара, которого нет в трюме — "
+            "оценка «где продать N тонн» (спрос рынка ограничивает строки).")
+        reg.addWidget(self.sell_volume_spin, 6, 3)
+        self.sell_go_btn = QPushButton("Куда продать товар")
+        self.sell_go_btn.setToolTip(
+            "Таблица станций сбыта выбранного товара в охвате панели "
+            "(радиус/прыжки «От текущей точки»): цена продажи, CR/т, прыжки "
+            "от точки, возраст данных. Точка отсчёта — позиция журнала или "
+            "якорь поиска. Результат — на странице результатов (как сбыт "
+            "груза из трюма). Офлайн-режим: по сохранённым данным, без сети.")
+        self.sell_go_btn.clicked.connect(self._sell_commodity_clicked)
+        reg.addWidget(self.sell_go_btn, 6, 4, 1, 2,
+                     Qt.AlignmentFlag.AlignLeft)
+        self.sell_commodity_combo.currentIndexChanged.connect(
+            self._on_sell_commodity_changed)
         self._on_area_mode_changed(0)
         reg.setVerticalSpacing(4)
         self.grp_region_group = grp_region
         root.addWidget(grp_region)
         self._apply_search_ui_mode_visibility()
+        # Пункт 14 (волна 4): комбо «Продать товар» наполняется из источников
+        self._refresh_sell_commodities()
 
         # Состояния: busy (loading) / error / empty / results.
         self.states = QStackedWidget()
@@ -3738,6 +3772,8 @@ class MainWindow(QMainWindow):
             "%s)" % (anchor_name, info["station"], info["n_commodities"],
                      fmt_data_date(info["timestamp"])))
         self._schedule_db_rebuild("game_Market.json")
+        # Пункт 14 (волна 4): рынок станции — источник комбо «Продать товар»
+        self._refresh_sell_commodities()
         self.region_tray_message.emit(
             "Рынок из игры загружен",
             "Станция «%s» (%s): %d позиций с реальным остатком и спросом из "
@@ -5852,6 +5888,15 @@ class MainWindow(QMainWindow):
         form_player.addRow(self.journal_auto_chk)
         jr_row = QHBoxLayout()
         jr_row.addWidget(self.journal_refresh_btn)
+        # Пункт 15 (волна 4): «Карточка корабля» — свой реальный корабль в одном месте
+        self.set_ship_card_btn = QPushButton("Карточка корабля")
+        self.set_ship_card_btn.setToolTip(
+            "Диалог «Карточка корабля»: масса без/с грузом, дальность прыжка "
+            "без груза/с грузом, трюм, живучесть [ОЦЕНКА] + список "
+            "установленных модулей (RU+EN) из Loadout журнала игры. "
+            "Только чтение журнала и каталога ed.db — без сети.")
+        self.set_ship_card_btn.clicked.connect(self._show_ship_card)
+        jr_row.addWidget(self.set_ship_card_btn)
         jr_row.addStretch()
         form_player.addRow(jr_row)
         form_player.addRow(self.journal_status_label)
@@ -6601,6 +6646,66 @@ class MainWindow(QMainWindow):
                    else "\nЖурнал не найден и настройка системы пуста — "
                         "укажите систему отсчёта покупок."))
 
+    def _ft_loadout_basis_clicked(self):
+        """Пункт 2 (волна 4, P1 №2, семантика (a)): «Мой корабль: подтянуть
+        Loadout» — basis фита из установленного Loadout журнала игры
+        (app/loadout_fit.py). Пресет НЕ меняется; комбо корабля переключается
+        на корабль журнала; ok=False — честное сообщение, UI не трогаем."""
+        pk = self.ft_preset_combo.currentData() or "laser_mining"
+        include_keys = {k for k, cb in self.ft_item_checks.items()
+                        if cb.isChecked()}
+        fill_cargo = self.ft_fill_cargo_chk.isChecked()
+        ship_sym = self.ft_ship_combo.currentData()
+        try:
+            res = loadout_fit.build_loadout_basis(
+                ship_symbol=ship_sym, preset_key=pk,
+                fill_cargo=fill_cargo, include_keys=include_keys)
+        except Exception as exc:  # noqa: BLE001 — сбой не роняет вкладку
+            log.exception("loadout_fit.build_loadout_basis: ошибка")
+            QMessageBox.information(
+                self, "Мой корабль: подтянуть Loadout",
+                "Не удалось построить basis по Loadout журнала: %s" % exc)
+            return
+        if not res.get("ok"):
+            QMessageBox.information(
+                self, "Мой корабль: подтянуть Loadout",
+                res.get("message") or loadout_fit.NO_LOADOUT_MESSAGE)
+            return
+        lines = [res.get("summary") or "", res.get("message") or ""]
+        # Комбо корабля — на корабль журнала (таблица пересоберётся сама)
+        jship = str(res.get("ship_symbol") or "").strip().lower()
+        idx = self.ft_ship_combo.findData(jship)
+        if idx >= 0:
+            if self.ft_ship_combo.currentIndex() != idx:
+                self.ft_ship_combo.setCurrentIndex(idx)
+            lines.append("Комбо «Корабль» переключено на корабль журнала: %s."
+                         % (res.get("ship_name") or jship))
+        else:
+            lines.append("Корабль журнала (%s) не найден в комбо «Корабль» — "
+                         "выберите его вручную; таблица не пересобиралась."
+                         % jship)
+        ship_mismatch = [m for m in res.get("mismatches") or []
+                         if m.get("kind") == "ship"]
+        for m in ship_mismatch:
+            lines.append("Сверка кораблей: %s" % m.get("reason"))
+        mod_mism = [m for m in res.get("mismatches") or []
+                    if m.get("kind") != "ship"]
+        if mod_mism:
+            lines.append("Установленные модули вне раскладки пресета (%d):"
+                         % len(mod_mism))
+            for m in mod_mism[:8]:
+                lines.append("  • %s (%s): %s" % (m.get("name") or m.get("symbol"),
+                                                 m.get("symbol") or "—",
+                                                 m.get("reason") or ""))
+            if len(mod_mism) > 8:
+                lines.append("  • …и ещё %d" % (len(mod_mism) - 8))
+        for w in res.get("warnings") or []:
+            lines.append(str(w))
+        lines = [x for x in lines if x]
+        self.ft_loadout_label.setText("\n".join(lines))
+        self.ft_loadout_label.setVisible(bool(lines))
+        log.info("Loadout-basis: %s", res.get("summary"))
+
     def _refresh_eq_db_label(self):
         lbl = getattr(self, "eq_db_label", None)
         if lbl is None:
@@ -7204,6 +7309,7 @@ class MainWindow(QMainWindow):
         self._fit_result = None
         self._fit_plan = None
         self._ft_plan_text = ""
+        self._ft_route = None
         page = QWidget()
         root = QVBoxLayout(page)
         root.setContentsMargins(8, 8, 8, 8)
@@ -7267,6 +7373,19 @@ class MainWindow(QMainWindow):
         self.ft_summary_label = QLabel("")
         self.ft_summary_label.setWordWrap(True)
         root.addWidget(self.ft_summary_label)
+        # Пункт 6 (волна 4): строка сводки «Цена фита / Rebuy» (app/fit_cost.py)
+        self.ft_cost_label = QLabel("")
+        self.ft_cost_label.setWordWrap(True)
+        self.ft_cost_label.setStyleSheet(_muted_style())
+        self.ft_cost_label.setToolTip(
+            "Цена фита: каталожные цены ed.db (корпус + размещённые модули), а НЕ "
+            "цены станции покупки. Rebuy (повторная покупка) [ОЦЕНКА]: стоимость "
+            "страховки по уровням 95.0% (Стандарт) / 96.3% (Beta тестер) / 97.5% "
+            "(Alpha тестер) — терминология уровней по дампу локализации EDSY "
+            "(lang-ru.json, Crowdin, обращение 28.12.2026); формула — доля от "
+            "(корпус + модули), расчёт может отличаться от игры.")
+        self.ft_cost_label.setVisible(False)
+        root.addWidget(self.ft_cost_label)
         self.ft_comp_label = QLabel("")
         self.ft_comp_label.setWordWrap(True)
         self.ft_comp_label.setStyleSheet(_accent_style())
@@ -7381,12 +7500,69 @@ class MainWindow(QMainWindow):
         self.ft_copy_plan_btn.setToolTip("Скопировать весь текстовый план закупки в буфер обмена.")
         self.ft_copy_plan_btn.clicked.connect(self.copy_fit_plan)
         sr3.addWidget(self.ft_copy_plan_btn)
+        # Пункт 7 (волна 4): «Маршрут поездок» (app/route_order.py)
+        self.ft_route_btn = QPushButton("Маршрут поездок")
+        self.ft_route_btn.setToolTip(
+            "Порядок объезда остановок плана закупки от текущей точки (эвристика "
+            "«ближайший сосед», НЕ оптимум): колонка «Порядок» в таблице плана + "
+            "текст маршрута с плечами «прыжков от предыдущей остановки» [ОЦЕНКА], "
+            "обратным плечом к якорю и проверкой дальности прыжка корабля. "
+            "Якорь — позиция из журнала игры (fallback — комбо «Точка отсчёта»). "
+            "Только локальные данные — без сети.")
+        self.ft_route_btn.clicked.connect(self._ft_route_clicked)
+        sr3.addWidget(self.ft_route_btn)
+        # Пункт 8 (волна 4): «Экспорт плана…» (app/fit_export.py)
+        self.ft_export_plan_btn = QPushButton("Экспорт плана…")
+        self.ft_export_plan_btn.setToolTip(
+            "Сохранить план закупки текстом (.txt) в папку exports пользовательского "
+            "каталога программы; если посчитан «Маршрут поездок» — строки маршрута "
+            "добавляются в файл. Пустой план не экспортируется — честное сообщение.")
+        self.ft_export_plan_btn.clicked.connect(self._export_plan_clicked)
+        sr3.addWidget(self.ft_export_plan_btn)
         sr3.addStretch(1)
         s.addLayout(sr3)
         self.ft_subtabs = QTabWidget()
         p1 = QWidget()
         v1 = QVBoxLayout(p1)
         v1.setContentsMargins(2, 2, 2, 2)
+        # Пункт 2 (волна 4, P1 №2): «Мой корабль: подтянуть Loadout» — basis
+        # фита из установленного Loadout журнала (app/loadout_fit.py)
+        lo_row = QHBoxLayout()
+        self.ft_loadout_btn = QPushButton("Мой корабль: подтянуть Loadout")
+        self.ft_loadout_btn.setToolTip(
+            "Поставить basis фита из установленного на ваш корабль модулей "
+            "(последнее событие Loadout журнала игры): позиции пресета, "
+            "совпавшие с установленными, получают статус «Уже стоит» "
+            "(со статусами ВЫКЛЮЧЕН/повреждён); комбо «Корабль» "
+            "переключается на корабль журнала; пресет НЕ меняется. "
+            "Несовпавшие модули и расхождение корабля — честный список "
+            "под кнопкой. Только чтение журнала — без сети.")
+        self.ft_loadout_btn.clicked.connect(self._ft_loadout_basis_clicked)
+        lo_row.addWidget(self.ft_loadout_btn)
+        # Пункт 15 (волна 4): «Карточка корабля» — дубль кнопки из «Настройки» → «Игрок»
+        self.ft_ship_card_btn = QPushButton("Карточка корабля")
+        self.ft_ship_card_btn.setToolTip(
+            "Диалог «Карточка корабля»: масса без/с грузом, дальность прыжка "
+            "без груза/с грузом, трюм, живучесть [ОЦЕНКА] + список "
+            "установленных модулей (RU+EN) из Loadout журнала игры. "
+            "Только чтение журнала и каталога ed.db — без сети.")
+        self.ft_ship_card_btn.clicked.connect(self._show_ship_card)
+        lo_row.addWidget(self.ft_ship_card_btn)
+        # Пункт 8 (волна 4): «Экспорт фита…» (app/fit_export.py)
+        self.ft_export_fit_btn = QPushButton("Экспорт фита…")
+        self.ft_export_fit_btn.setToolTip(
+            "Сохранить текущий состав фита текстом (.txt) в папку exports "
+            "пользовательского каталога программы. Пустой/непостроенный фит не "
+            "экспортируется — честное сообщение.")
+        self.ft_export_fit_btn.clicked.connect(self._export_fit_clicked)
+        lo_row.addWidget(self.ft_export_fit_btn)
+        lo_row.addStretch()
+        v1.addLayout(lo_row)
+        self.ft_loadout_label = QLabel("")
+        self.ft_loadout_label.setWordWrap(True)
+        self.ft_loadout_label.setStyleSheet(_muted_style())
+        self.ft_loadout_label.setVisible(False)
+        v1.addWidget(self.ft_loadout_label)
         # F-EQ-3 (волна 3): «Статус» 150→190 — суффиксы «(ВЫКЛЮЧЕН)» /
         # «(повреждён X%)» не обрезаются (тултип ячейки уже полный)
         self.ft_table = self._eq_make_table(
@@ -7412,8 +7588,8 @@ class MainWindow(QMainWindow):
         self._ft_default_anchor_from_journal()
         self.ft_plan_table = self._eq_make_table(
             ["#", "Станция покупки", "Система", "Что купить здесь (× кол-во)", "Сумма остановки",
-             "ly от точки", "LS", "Данные"],
-            [35, 175, 125, 360, 125, 80, 70, 125])
+             "ly от точки", "LS", "Данные", "Порядок"],
+            [35, 175, 125, 360, 125, 80, 70, 125, 70])
         self.ft_plan_table.setToolTip("Двойной клик — полный состав закупки на этой станции с ценами каждой позиции.")
         self.ft_plan_table.cellDoubleClicked.connect(lambda row, _c: self._open_ft_stop_details(row))
         v2.addWidget(self.ft_plan_table)
@@ -7530,6 +7706,7 @@ class MainWindow(QMainWindow):
             self._fit_result = None
             self.ft_table.setRowCount(0)
             self.ft_summary_label.setText("Каталог кораблей ed.db недоступен — фит построить нельзя.")
+            self._update_fit_cost_line(None)
             return None
         pk = self.ft_preset_combo.currentData() or "laser_mining"
         include_keys = {k for k, cb in self.ft_item_checks.items() if cb.isChecked()}
@@ -7614,6 +7791,7 @@ class MainWindow(QMainWindow):
             % (res["preset_title"], res["ship_name"], len(res["positions"]), res["mass_fit_modules_t"],
                res["cargo_added_t"], self._fmt_cr(res["cost_total_cr"]), self._fmt_cr(res["cost_to_buy_cr"]))
             + limpet_s + warn_s)
+        self._update_fit_cost_line(res)
         self.ft_comp_label.setText(res["comparison_note"])
         self._render_fit_power_label(res)
         self._ft_populate_pad_tooltip()
@@ -7624,6 +7802,189 @@ class MainWindow(QMainWindow):
             self.ft_pad_chk.setToolTip(
                 "Учитывать посадочный пад корабля ФИТА (%s) — станция покупки должна принимать корабль такого размера."
                 % ((self._ft_selected_ship() or {}).get("pad_size") or "?"))
+
+    def _update_fit_cost_line(self, res):
+        """Пункт 6 (волна 4): строка сводки «Цена фита … Rebuy (повторная
+        покупка) [ОЦЕНКА] … (страховка Y%)» через app/fit_cost.py (каталожные
+        цены ed.db). Модуль не готов или ошибка расчёта — честная строка;
+        на сам фит и его пересборку строка цены не влияет."""
+        lbl = self.ft_cost_label
+        if res is None:
+            lbl.setVisible(False)
+            return
+        try:
+            from app import fit_cost
+        except ImportError:
+            lbl.setText("Цена фита / Rebuy: модуль app/fit_cost.py ещё не готов — "
+                        "появится после интеграции волной 4A.")
+            lbl.setVisible(True)
+            return
+        try:
+            ship = self._ship_by_id(res.get("ship_id")) or res.get("ship_id")
+            r = fit_cost.compute_fit_cost(ship, res.get("positions") or [])
+            lbl.setText(r.summary or "")
+            lbl.setVisible(bool(r.summary))
+        except Exception as exc:  # noqa: BLE001
+            lbl.setText("Цена фита / Rebuy: ошибка расчёта — %s" % exc)
+            lbl.setVisible(True)
+
+    def _ft_route_clicked(self):
+        """Пункт 7 (волна 4): «Маршрут поездок» — порядок объезда остановок
+        плана закупки (app/route_order.py, nearest-neighbour от якоря позиции
+        журнала): колонка «Порядок» таблицы плана + текст плеч. Эвристика
+        порядка, НЕ оптимум."""
+        plan = getattr(self, "_fit_plan", None)
+        if not plan or not plan.get("stops"):
+            self._ft_route = None
+            self.ft_plan_status_label.setText(
+                "Маршрут поездок: план закупки ещё не построен — сначала постройте "
+                "план («План из ed.db» / «Синхронизировать и план»), затем можно "
+                "считать порядок объезда остановок.")
+            return
+        try:
+            from app import route_order
+        except ImportError:
+            self.ft_plan_status_label.setText(
+                "Маршрут поездок: модуль app/route_order.py ещё не готов — "
+                "появится после интеграции волной 4A.")
+            return
+        try:
+            loc = journal_tracker.read_current_location()
+        except Exception:  # noqa: BLE001 — журнал недоступен — fallback комбо
+            loc = None
+        anchor_name = str((loc or {}).get("system") or "").strip()
+        anchor_src = "позиция журнала"
+        if not anchor_name:
+            anchor_name = self.ft_anchor_combo.currentText().strip()
+            anchor_src = "комбо «Точка отсчёта» (журнал не найден)"
+        if not anchor_name:
+            self.ft_plan_status_label.setText(
+                "Маршрут поездок: нет точки отсчёта — позиция журнала пуста и "
+                "комбо «Точка отсчёта» пусто; укажите систему отсчёта.")
+            return
+        anchor_xyz = (self._equip_catalog().get("systems_xyz") or {}).get(anchor_name.lower())
+        ship_id = str((getattr(self, "_fit_result", None) or {}).get("ship_id") or "")
+        jr = None
+        if ship_id:
+            try:
+                jr = route_order.compute_ship_jump_range(ship_id)
+            except Exception:  # noqa: BLE001 — корабль не распознан — настройки
+                jr = None
+        if not jr or jr <= 0:
+            jr = effective_jump_range_ly(self._settings)
+        try:
+            order = route_order.order_route(plan["stops"], anchor_name, anchor_xyz, jr)
+        except ValueError as exc:
+            self.ft_plan_status_label.setText("Маршрут поездок: %s" % exc)
+            return
+        self._ft_route = order
+        self._populate_ft_order_column(order)
+        self.ft_plan_status_label.setText(
+            "Маршрут поездок: порядок объезда %d остановок посчитан (якорь «%s» — %s; "
+            "дальность прыжка %.1f ly). Порядок — эвристика «ближайший сосед», НЕ "
+            "оптимум; полные строки плеч открыты в окне."
+            % (len(order.order), anchor_name, anchor_src, jr))
+        _show_text_dialog(self, "Маршрут поездок (план закупки)",
+                          route_order.route_text(order))
+
+    def _populate_ft_order_column(self, order):
+        """Пункт 7 (волна 4): заполнить колонку «Порядок» таблицы плана
+        order_index посчитанного маршрута (сопоставление остановок по market_id;
+        остановка без координат/ключа — колонка пуста, честно)."""
+        t = self.ft_plan_table
+        stops = (getattr(self, "_fit_plan", None) or {}).get("stops") or []
+        idx_by_mid: dict = {}
+        for st in order.order or []:
+            mid = st.get("market_id")
+            if mid is not None:
+                idx_by_mid.setdefault(mid, st.get("order_index"))
+        for r in range(t.rowCount()):
+            it0 = t.item(r, 0)
+            i = it0.data(Qt.ItemDataRole.UserRole) if it0 is not None else None
+            if not isinstance(i, int) or not (0 <= i < len(stops)):
+                continue
+            oi = idx_by_mid.get(stops[i].get("market_id"))
+            txt = "" if oi is None else str(oi)
+            cell = t.item(r, 8)
+            if cell is None:
+                cell = QTableWidgetItem(txt)
+                t.setItem(r, 8, cell)
+            else:
+                cell.setText(txt)
+            cell.setToolTip(
+                ("Порядок объезда из «Маршрут поездок»: %s-я остановка маршрута. "
+                 "Эвристика порядка, НЕ оптимум." % oi) if oi is not None
+                else "Порядок объезда: остановка не получила номер маршрута "
+                     "(нет market_id/координат) — честно пусто.")
+
+    def _export_fit_clicked(self):
+        """Пункт 8 (волна 4): «Экспорт фита…» — текст текущего фита
+        (app/fit_export.py) в папку exports пользовательского каталога."""
+        res = getattr(self, "_fit_result", None)
+        if res is None:
+            res = self.ft_rebuild_fit()
+        if res is None:
+            QMessageBox.warning(
+                self, "Экспорт фита",
+                "Фит не построен — экспортировать нечего. Выберите корабль и пресет "
+                "и нажмите «Пересобрать».")
+            return
+        try:
+            from app import fit_export
+        except ImportError:
+            QMessageBox.warning(
+                self, "Экспорт фита",
+                "Модуль app/fit_export.py ещё не готов — появится после интеграции "
+                "волной 4A.")
+            return
+        try:
+            content = fit_export.build_fit_text(res)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "Экспорт фита",
+                                "Ошибка подготовки текста фита — %s" % exc)
+            return
+        ship_tag = str(res.get("ship_id") or "ship")
+        pk = self.ft_preset_combo.currentData() or "laser_mining"
+        path, msg = fit_export.export_text(content, "fit_%s_%s" % (ship_tag, pk))
+        if path:
+            self.region_tray_message.emit("Экспорт фита", msg)
+        else:
+            QMessageBox.warning(self, "Экспорт фита", msg)
+
+    def _export_plan_clicked(self):
+        """Пункт 8 (волна 4): «Экспорт плана…» — текст плана закупки
+        (app/fit_export.py); если посчитан «Маршрут поездок» — строки маршрута
+        добавляются в файл. Пустой план не экспортируется — честно."""
+        plan = getattr(self, "_fit_plan", None)
+        if not plan or not plan.get("stops"):
+            self.ft_plan_status_label.setText(
+                "Экспорт плана: план закупки ещё не построен — экспортировать нечего. "
+                "Сначала постройте план («План из ed.db» / «Синхронизировать и план»).")
+            return
+        try:
+            from app import fit_export
+        except ImportError:
+            self.ft_plan_status_label.setText(
+                "Экспорт плана: модуль app/fit_export.py ещё не готов — появится "
+                "после интеграции волной 4A.")
+            return
+        try:
+            content = fit_export.build_shopping_plan_text(plan)
+            rt = getattr(self, "_ft_route", None)
+            if rt is not None:
+                from app import route_order
+                content += "\n\n" + route_order.route_text(rt)
+        except Exception as exc:  # noqa: BLE001
+            self.ft_plan_status_label.setText(
+                "Экспорт плана: ошибка подготовки текста — %s" % exc)
+            return
+        anchor = self.ft_anchor_combo.currentText().strip() or "plan"
+        anchor_tag = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in anchor)
+        path, msg = fit_export.export_text(content, "plan_%s" % anchor_tag)
+        if path:
+            self.region_tray_message.emit("Экспорт плана", msg)
+        else:
+            QMessageBox.warning(self, "Экспорт плана", msg)
 
     def _ft_short_pos_label(self, p: dict) -> str:
         m = p.get("module") or {}
@@ -7676,10 +8037,12 @@ class MainWindow(QMainWindow):
         if plan.get("meta", {}).get("error"):
             self._fit_plan = None
             self._ft_plan_text = ""
+            self._ft_route = None
             self.ft_plan_table.setRowCount(0)
             self.ft_plan_status_label.setText(str(plan["meta"]["error"]))
             return None
         self._fit_plan = plan
+        self._ft_route = None
         self._ft_plan_text = equipment_engine.shopping_plan_text(
             plan, title="План закупки: «%s» для корабля %s" % (fit["preset_title"], fit["ship_name"]))
         t = self.ft_plan_table
@@ -7690,8 +8053,10 @@ class MainWindow(QMainWindow):
             if st.get("stale"):
                 age_txt += " [>30 дн.]"
             ls_txt = "%.0f" % st["distance_ls"] if st.get("distance_ls") is not None else "—"
+            # Пункт 7 (волна 4): колонка «Порядок» — порядок объезда из
+            # «Маршрут поездок» (заполняется _populate_ft_order_column)
             vals = [str(i + 1), st["station_name"], st["system_name"], items_short,
-                    self._fmt_cr(st["stop_cost"]), "%g" % st["distance_ly"], ls_txt, age_txt]
+                    self._fmt_cr(st["stop_cost"]), "%g" % st["distance_ly"], ls_txt, age_txt, ""]
             for c, val in enumerate(vals):
                 it = QTableWidgetItem(str(val))
                 if c == 0:
@@ -8225,11 +8590,19 @@ class MainWindow(QMainWindow):
         if not res:
             self.ft_plan_status_label.setText("Фит не построен — карточка живучести недоступна.")
             return
-        ship = None
+        ship = self._ship_by_id(res.get("ship_id"))
+        lines = self._survivability_text(res, ship)
+        _show_text_dialog(self, "Живучесть [ОЦЕНКА] — %s" % (res.get("ship_name") or ""), "\n".join(lines))
+
+    def _ship_by_id(self, ship_id):
         for s in self._equip_catalog().get("ships") or []:
-            if s.get("id") == res.get("ship_id"):
-                ship = s
-                break
+            if s.get("id") == ship_id:
+                return s
+        return {}
+
+    def _survivability_text(self, res, ship) -> list:
+        """Текст карточки живучести [ОЦЕНКА] — вынесено из show_fit_survivability
+        (пункт 15 «Карточка корабля» переиспользует его без дублирования)."""
         ship = ship or {}
         lines = ["Живучесть фита «%s» — корабль %s" % (res["preset_title"], res["ship_name"]),
                  "[ОЦЕНКА] только по данным каталога ed.db (GAP-2 вердикта 2026-12-28, арбитраж №7: "
@@ -8320,7 +8693,193 @@ class MainWindow(QMainWindow):
                          "кинетический — по корпусу» — Frontier Forums 634891, 2025).")
         else:
             lines += ["", "3. ВООРУЖЕНИЕ: в фите нет fitted-оружия с данными damage в ed.db."]
-        _show_text_dialog(self, "Живучесть [ОЦЕНКА] — %s" % (res.get("ship_name") or ""), "\n".join(lines))
+        return lines
+
+    # ------------------------------------------------- п.15: карточка корабля
+
+    def _ship_card_module_info(self) -> dict:
+        """lower(symbol) -> {"name", "mass"} по каталогу ed.db (покупные модули
+        + стандартные core) — для списка установленных модулей карточки."""
+        out: dict = {}
+        cat = self._equip_catalog()
+        for m in list(cat.get("modules") or []) \
+                + list((cat.get("core_by_symbol") or {}).values()):
+            sym = str(m.get("symbol") or "").strip().lower()
+            if sym and sym not in out:
+                out[sym] = {"name": str(m.get("name") or sym),
+                            "mass": m.get("mass")}
+        return out
+
+    @staticmethod
+    def _ship_card_status(d: dict) -> str:
+        """Хвост статуса установленного модуля — те же правила FIX-8/D10:
+        «(ВЫКЛЮЧЕН)» при On=false, «(повреждён X%)» при Health<1.0."""
+        parts = []
+        if d.get("on") is False:
+            parts.append("ВЫКЛЮЧЕН")
+        h = d.get("health")
+        if isinstance(h, (int, float)) and h < 1.0:
+            parts.append("повреждён %d%%" % int(round((1.0 - float(h)) * 100)))
+        return (" (%s)" % "; ".join(parts)) if parts else ""
+
+    def _show_ship_card(self):
+        """Пункт 15 (волна 4): «Карточка корабля» — свой реальный корабль в
+        одном месте: масса/мощность/прыжок/трюм/живучесть [ОЦЕНКА] + список
+        установленных модулей (RU+EN) из Loadout журнала.
+
+        Источники: журнал (Loadout/Cargo.json) + каталог ed.db (ships/modules)
+        + jump_range — всё локально, без сети. Корабль: Loadout журнала, при
+        его отсутствии — корабль настроек. Расчётные величины помечены
+        [ОЦЕНКА]; терминология масс/прыжков — по EDSY lang-ru.json
+        («масса без груза/с грузом», «дальность прыжка без груза/с грузом»)."""
+        try:
+            ld = equipment_engine.read_player_installed_loadout()
+        except Exception:  # noqa: BLE001 — журнал недоступен не роняет диалог
+            ld = None
+        cat = self._equip_catalog()
+        ship = None
+        ship_id = str((ld or {}).get("ship_id") or "").strip().lower()
+        if ship_id:
+            for s in cat.get("ships") or []:
+                if str(s.get("id") or "").strip().lower() == ship_id \
+                        or str(s.get("journal_symbol") or "").strip().lower() == ship_id:
+                    ship = s
+                    break
+        if ship is None:
+            want = str(getattr(self._settings, "ship_name", "") or "").strip().lower()
+            for s in cat.get("ships") or []:
+                if str(s.get("name") or "").strip().lower() == want:
+                    ship = s
+                    break
+        lines = ["КАРТОЧКА КОРАБЛЯ — свой реальный корабль (журнал игры + каталог ed.db;",
+                 "расчётные величины помечены [ОЦЕНКА]; сеть не используется).", ""]
+        if ship is None:
+            lines.append("Корабль не определён: Loadout журнала не найден, и корабль")
+            lines.append("настроек («%s») нет в каталоге ed.db."
+                         % (getattr(self._settings, "ship_name", "") or "—"))
+            _show_text_dialog(self, "Карточка корабля", "\n".join(lines))
+            return
+        lines.append("Корабль: %s (%s)." % (ship.get("name") or "?",
+                                            ship.get("id") or "—"))
+        if ld:
+            lines.append("Источник: журнал игры, событие Loadout (%s); установлено модулей: %d."
+                         % (ld.get("timestamp") or "—",
+                            len(ld.get("item_list") or [])))
+        else:
+            lines.append("Журнал Loadout не найден — карточка по кораблю настроек;")
+            lines.append("установленные модули не перечисляются (запустите игру —")
+            lines.append("журнал появится после первого Loadout).")
+        lines.append("")
+        # Масса без/с грузом [ОЦЕНКА] (терминология EDSY ru: «Масса без груза»)
+        info_by_sym = self._ship_card_module_info()
+        from collections import Counter
+        inst_mass = 0.0
+        missing_mass = []
+        for sym, n in Counter(str(s).strip().lower()
+                              for s in (ld or {}).get("item_list") or []).items():
+            rec = info_by_sym.get(sym)
+            if rec is not None and isinstance(rec.get("mass"), (int, float)):
+                inst_mass += float(rec["mass"]) * n
+            else:
+                missing_mass.append("%s ×%d" % (sym, n))
+        hull = ship.get("hull_mass_t")
+        inv = None
+        try:
+            inv = game_session.read_cargo_inventory()
+        except Exception:  # noqa: BLE001
+            inv = None
+        cargo_t = None
+        if isinstance(inv, dict) and inv.get("found") and isinstance(
+                inv.get("count_t"), (int, float)) and inv["count_t"] > 0:
+            cargo_t = float(inv["count_t"])
+        if isinstance(hull, (int, float)) and hull > 0:
+            total = hull + inst_mass
+            lines.append("Масса без груза [ОЦЕНКА]: корпус %g т + установленные модули "
+                         "%g т = %.1f т." % (hull, inst_mass, total))
+            if cargo_t is not None:
+                lines.append("Масса с грузом [ОЦЕНКА]: %.1f т + груз %g т (Cargo.json от %s) "
+                             "= %.1f т." % (total, cargo_t, inv.get("timestamp") or "—",
+                                            total + cargo_t))
+            else:
+                lines.append("Масса с грузом: Cargo.json не найден или трюм пуст — не считается.")
+        else:
+            lines.append("Масса корпуса в ed.db отсутствует — масса не считается.")
+        if missing_mass:
+            lines.append("Масса не учтена для модулей, нет в каталоге ed.db: %s."
+                         % ", ".join(missing_mass[:6])
+                         + (" …и ещё %d" % (len(missing_mass) - 6)
+                            if len(missing_mass) > 6 else ""))
+        lines.append("")
+        # Дальность прыжка без/с грузом [ОЦЕНКА] (терминология EDSY ru)
+        mass_kw = (hull + inst_mass) if isinstance(hull, (int, float)) and hull > 0 else None
+        sco_note = ""
+        try:
+            edb = jump_range.ship_edb_info(str(ship.get("id") or ""))
+            if edb.found and edb.native_sco_optimised:
+                sco_note = " %s." % jump_range.SCO_MARKER_TEXT
+        except Exception:  # noqa: BLE001
+            sco_note = ""
+        if mass_kw:
+            try:
+                jr = jump_range.compute_jump_range(str(ship.get("id") or ""),
+                                                   mass_override_t=mass_kw)
+                lines.append("Дальность прыжка без груза [ОЦЕНКА]: %.1f ly (масса %.1f т).%s"
+                             % (jr.jump_range_ly, mass_kw, sco_note))
+                if cargo_t is not None:
+                    jrl = jump_range.compute_jump_range(
+                        str(ship.get("id") or ""),
+                        mass_override_t=mass_kw + cargo_t)
+                    lines.append("Дальность прыжка с грузом [ОЦЕНКА]: %.1f ly (масса %.1f т, "
+                                 "Cargo.json)." % (jrl.jump_range_ly, mass_kw + cargo_t))
+            except Exception:  # noqa: BLE001 — нет данных корабля/FSD
+                lines.append("Дальность прыжка: данных FSD в каталоге нет — не считается.")
+        else:
+            lines.append("Дальность прыжка: масса неизвестна — не считается.")
+        # Трюм и топливо (ed.db)
+        hold = None
+        fuel = ship.get("fuel_tank_t")
+        try:
+            edb2 = jump_range.ship_edb_info(str(ship.get("id") or ""))
+            if edb2.found:
+                if edb2.cargo_max_t:
+                    hold = int(edb2.cargo_max_t)
+                if edb2.fuel_tank_t:
+                    fuel = edb2.fuel_tank_t
+        except Exception:  # noqa: BLE001
+            pass
+        hold_s = ""
+        if hold:
+            hold_s = "Трюм (ed.db): %d т." % hold
+            if cargo_t is not None:
+                hold_s += " Сейчас в трюме (Cargo.json): %g т." % cargo_t
+        elif cargo_t is not None:
+            hold_s = "Ёмкость трюма в ed.db нет; сейчас в трюме (Cargo.json): %g т." % cargo_t
+        else:
+            hold_s = "Ёмкость трюма в ed.db отсутствует, Cargo.json не найден."
+        lines.append(hold_s)
+        if isinstance(fuel, (int, float)) and fuel > 0:
+            lines.append("Топливный бак (ed.db): %g т." % fuel)
+        lines.append("")
+        # Живучесть [ОЦЕНКА] — по фиту ЭТОГО корабля (если он построен)
+        res = self._fit_result
+        if res and res.get("ship_id") == ship.get("id"):
+            lines += self._survivability_text(res, ship)
+        else:
+            lines.append("Живучесть: не считается для этого корабля — постройте фит на вкладке")
+            lines.append("«Оснащение (фит)» для него и нажмите «Живучесть: оценка» [ОЦЕНКА].")
+        # Установленные модули RU+EN (Loadout журнала)
+        if ld and ld.get("items_detail"):
+            lines.append("")
+            lines.append("Установленные модули (журнал Loadout; RU+EN):")
+            for d in ld.get("items_detail") or []:
+                sym = str(d.get("item") or "").strip().lower()
+                rec = info_by_sym.get(sym)
+                en = (rec or {}).get("name") or sym
+                ru = i18n.module_name_ru(sym)
+                name_s = "%s [RU: %s]" % (en, ru) if ru else "%s (RU-имя не найдено)" % en
+                lines.append("  • %s%s" % (name_s, self._ship_card_status(d)))
+        _show_text_dialog(self, "Карточка корабля — %s" % (ship.get("name") or ""),
+                          "\n".join(lines))
 
     def show_fit_notes(self):
         if not self._fit_result:
@@ -9111,6 +9670,80 @@ class MainWindow(QMainWindow):
             "дальность в игре зависит от SCO-режима, энергобаланса и веса "
             "лимпетов; сверяйтесь с игрой перед длинными перелётами."
         ))
+        # Волна 4 (пункты 2/15/7/8/6/14/9): новые кнопки и строки — реальные имена
+        self._help_topics.append((
+            "23. «Мой корабль: подтянуть Loadout» — фит из установленного на корабль",
+            "Кнопка «Мой корабль: подтянуть Loadout» (вкладка «Оснащение (фит)», "
+            "подвкладка «1. Состав фита») берёт ПОСЛЕДНЕЕ событие Loadout журнала "
+            "игры (какие модули реально установлены на ваш корабль) и подтягивает "
+            "его как basis фита: позиции пресета, совпавшие с установленными, "
+            "получают статус «Уже стоит» (с суффиксами ВЫКЛЮЧЕН/повреждён), "
+            "комбо «Корабль» переключается на корабль журнала, пресет НЕ меняется. "
+            "Несовпавшие модули и расхождение корабля — честный список под "
+            "кнопкой. Если Loadout в журнале не найден — честное сообщение, "
+            "экран не меняется. Только чтение журнала — без сети."
+        ))
+        self._help_topics.append((
+            "24. «Карточка корабля» — масса, прыжок, трюм, живучесть, модули",
+            "Кнопки «Карточка корабля» есть в двух местах: «Настройки» → «Игрок» "
+            "и вкладка «Оснащение (фит)», подвкладка «1. Состав фита». Диалог "
+            "показывает по последнему событию Loadout журнала игры: массу без "
+            "груза и с грузом, дальность прыжка без груза и с грузом, трюм и "
+            "живучесть — ВСЁ с пометкой [ОЦЕНКА] (модель временная, сверяйтесь с "
+            "игрой), плюс список установленных модулей с русскими именами и "
+            "статусами (ВКЛ/ВЫКЛ/повреждён). Если Loadout в журнале не найден — "
+            "честное сообщение. Только чтение журнала и каталога ed.db — без сети."
+        ))
+        self._help_topics.append((
+            "25. «Маршрут поездок», «Экспорт фита…» и «Экспорт плана…»",
+            "Кнопка «Маршрут поездок» (вкладка «Оснащение (фит)», подвкладка "
+            "«2. План закупки») считает порядок объезда остановок плана закупки "
+            "от якоря (позиция журнала, fallback — комбо «Точка отсчёта»): "
+            "колонка «Порядок» в таблице плана и текст плеч с проверкой дальности "
+            "прыжка. Это эвристика порядка («ближайший сосед»), НЕ оптимум. "
+            "Кнопки «Экспорт фита…» (подвкладка 1) и «Экспорт плана…» "
+            "(подвкладка 2) сохраняют текст фита/плана в файл .txt в папку "
+            "exports пользовательского каталога программы; к экспорту плана "
+            "добавляются строки маршрута, если он посчитан. Пустой фит/план не "
+            "экспортируются — честное сообщение. Всё — только локальные данные, "
+            "без сети."
+        ))
+        self._help_topics.append((
+            "26. Строка «Цена фита / Rebuy» под сводкой фита",
+            "Под сводкой вкладки «Оснащение (фит)» показывается цена фита по "
+            "КАТАЛОЖНЫМ ценам ed.db (корпус + размещённые модули) и Rebuy "
+            "(повторная покупка) [ОЦЕНКА] — стоимость страховки по уровням 95.0% "
+            "(Стандарт), 96.3% (Beta тестер) и 97.5% (Alpha тестер). Терминология "
+            "уровней — по дампу русской локализации EDSY (lang-ru.json, Crowdin, "
+            "обращение 28.12.2026). Формула rebuy — доля от (корпус + модули); "
+            "расчёт может отличаться от игры. Это НЕ цены станции покупки — для "
+            "покупок смотрите план закупки."
+        ))
+        self._help_topics.append((
+            "27. «Куда продать товар» — блок «От текущей точки» вкладки «Поиск контрактов»",
+            "В блоке «От текущей точки» есть комбо «Продать товар» (заполняется из "
+            "Cargo.json трюма, спроса рынка станции Market.json, рынка якоря из "
+            "кэша региона и добычи) и спинбокс объёма. Кнопка «Куда продать товар» "
+            "ищет станции с лучшим спросом от точки отсчёта (журнал игры, fallback "
+            "— комбо/настройки) и открывает страницу результатов с честным "
+            "дисклеймером: если нет данных о спросе — только выручка, если есть "
+            "данные о закупке — чистая прибыль. Все цены — из локальных кэшей/базы "
+            "с указанием возраста; без сети, если выбран режим «Только сохранённые "
+            "данные»."
+        ))
+        self._help_topics.append((
+            "28. Разбивка заработка сессии: торговля / добыча / миссии",
+            "В диалоге «Фактический заработок сессии из журнала» (кнопка «Фактический "
+            "заработок этой сессии» в блоке «Временные модели [ОЦЕНКА]» вкладки "
+            "«Настройки») после разделов «Торговля» и «Награды за "
+            "задания» добавляется разбивка по корзинам: торговля, добыча "
+            "(минералы — категория ed.db 'Minerals'), миссии, а также ЧЕСТНЫЙ "
+            "счётчик событий вне расчёта заработка (неизвестные символы "
+            "commodity не гонятся ни в одну корзину) и сделок без AvgPricePaid. "
+            "Тоннаж добычи (MiningRefined и пр.) пока не парсится — имена событий "
+            "с живым журналом не сверены. Классификация — по каталогу commodity "
+            "ed.db; ничего не выдумывается."
+        ))
         self.help_list.currentRowChanged.connect(self._show_help_row)
         self.help_tab = page
         self.tabs.addTab(page, "Помощь")
@@ -9542,24 +10175,30 @@ class MainWindow(QMainWindow):
                 "догрузки неизвестно. Синхронизируйте регион/систему или введите "
                 "название системы вручную." % (dname, did64))
 
-    def run_cargo_sell(self):
-        """Кнопка «Продать груз из трюма (Cargo.json)» — сбыт реально лежащего груза."""
+    def _sell_core(self, items, origin_pref: str | None = None):
+        """Обобщённая machinery сбыта (пункт 14, волна 4 — общая для
+        «Продать груз из трюма» и «Куда продать товар», НЕ дублирование).
+
+        items = [{"token", "name", "count_t"}]; точка отсчёта: позиция
+        журнала -> origin_pref (якорь поиска) -> комбо системы -> настройки;
+        охват — радиус/прыжки панели «От текущей точки». Возврат
+        (offers, dmap, origin_sys_name, scope_txt) или None (честное
+        сообщение уже показано)."""
         if self._data is None:
-            QMessageBox.information(self, "Сбыт груза из трюма",
+            QMessageBox.information(self, "Сбыт товара",
                                     "Локальная база данных недоступна — выполните синхронизацию.")
-            return
-        inv = game_session.read_cargo_inventory()
+            return None
         loc = journal_tracker.read_current_location()
         origin_sys_name = ((loc or {}).get("system")
+                           or (origin_pref or "").strip()
                            or self.system_combo.currentText().strip()
                            or self._settings.player_system or "").strip()
-        if not inv.get("items"):
-            msg = ("По файлу Cargo.json в вашем трюме сейчас нет груза "
-                   "(Count=%s, файл от %s). Файл Cargo.json игра перезаписывает при "
-                   "покупке/продаже/сбросе груза — купите или загрузите товар и повторите."
-                   % (inv.get("count_t"), inv.get("timestamp") or "—"))
-            QMessageBox.information(self, "Сбыт груза из трюма", msg)
-            return
+        if not origin_sys_name:
+            QMessageBox.information(
+                self, "Сбыт товара",
+                "Точка отсчёта не определена: позиция журнала не прочитана, "
+                "якорь пуст — укажите систему-якорь «От текущей точки».")
+            return None
         origin_id64 = self.system_combo.currentData()
         origin_coords = None
         try:
@@ -9573,29 +10212,49 @@ class MainWindow(QMainWindow):
             pass
         cfg = self._v2_cfg_from_form(float(self.region_radius_spin.value()))
         if cfg is None:
-            QMessageBox.information(self, "Сбыт груза из трюма",
+            QMessageBox.information(self, "Сбыт товара",
                                     "Проверьте корабль и фильтры на панели поиска.")
-            return
+            return None
         max_rad = float(self.region_radius_spin.value()) \
             if not self.region_only_anchor_chk.isChecked() else None
         max_j = int(self.region_max_hops_spin.value()) \
             if self.region_max_hops_spin.value() > 0 else None
         prices = game_session.read_last_buy_prices()
         offers, dmap = game_session.evaluate_cargo_offers(
-            inv["items"], prices,
+            items, prices,
             lambda tok, ru: (self._data.commodity_symbol_for_token(tok, ru)
                              if hasattr(self._data, "commodity_symbol_for_token") else None),
             self._mining_market_lookup,
             origin_coords, origin_sys_name, int(origin_id64 or 0), cfg,
             max_radius_ly=max_rad, max_jumps=max_j)
+        scope_txt = ("только текущая система «%s» (галочка «Только система якоря»)" % origin_sys_name
+                     if max_rad is None else "радиус %g ly от вашей системы%s" % (
+                         max_rad, (" и до %d прыжков до рынка" % max_j) if max_j else ""))
+        return offers, dmap, origin_sys_name, scope_txt
+
+    def run_cargo_sell(self):
+        """Кнопка «Продать груз из трюма (Cargo.json)» — сбыт реально лежащего груза."""
+        if self._data is None:
+            QMessageBox.information(self, "Сбыт груза из трюма",
+                                    "Локальная база данных недоступна — выполните синхронизацию.")
+            return
+        inv = game_session.read_cargo_inventory()
+        if not inv.get("items"):
+            msg = ("По файлу Cargo.json в вашем трюме сейчас нет груза "
+                   "(Count=%s, файл от %s). Файл Cargo.json игра перезаписывает при "
+                   "покупке/продаже/сбросе груза — купите или загрузите товар и повторите."
+                   % (inv.get("count_t"), inv.get("timestamp") or "—"))
+            QMessageBox.information(self, "Сбыт груза из трюма", msg)
+            return
+        res = self._sell_core(inv["items"])
+        if res is None:
+            return
+        offers, dmap, origin_sys_name, scope_txt = res
         self._cargo_detail_map = dmap
         self._offers = offers
         self.tabs.setCurrentWidget(self.search_tab)
         self._populate_results(offers)
         self.states.setCurrentWidget(self._results_page)
-        scope_txt = ("только текущая система «%s» (галочка «Только система якоря»)" % origin_sys_name
-                     if max_rad is None else "радиус %g ly от вашей системы%s" % (
-                         max_rad, (" и до %d прыжков до рынка" % max_j) if max_j else ""))
         known_n = sum(1 for o in offers if o.source == "cargo_sell")
         self.disclaimer.setText(
             "СБЫТ ГРУЗА ИЗ ТРЮМА (Cargo.json от %s, в трюме %s т): показано %d вариантов "
@@ -9606,6 +10265,174 @@ class MainWindow(QMainWindow):
             % (inv.get("timestamp") or "—", inv.get("count_t"), len(offers),
                len(inv["items"]), scope_txt, known_n))
         log.info("Сбыт груза из трюма: %d позиций Cargo.json -> %d вариантов", len(inv["items"]), len(offers))
+
+    # ------------------------------------------- п.14: «Куда продать товар X»
+
+    def _refresh_sell_commodities(self):
+        """Пункт 14 (волна 4): комбо «Продать товар» — из ТЕХ ЖЕ источников,
+        что и machinery сбыта: Cargo.json (трюм, реальные тонны), Market.json
+        (рынок текущей станции, спрос>0), кэш региона (рынок системы-якоря,
+        спрос>0), минералы «Добычи». Данные комбо: {symbol, name, source,
+        count_t}."""
+        combo = getattr(self, "sell_commodity_combo", None)
+        if combo is None:
+            return
+        was = getattr(self, "_loading_filters", False)
+        self._loading_filters = True
+        try:
+            combo.clear()
+            seen: set = set()
+
+            def _add(symbol, name, source, count_t=None):
+                sym = str(symbol or "").strip()
+                if not sym or sym.lower() in seen:
+                    return
+                seen.add(sym.lower())
+                combo.addItem("%s — %s" % (name or sym, source),
+                              {"symbol": sym, "name": name or sym,
+                               "source": source, "count_t": count_t})
+
+            def _sym_of(token, ru_name=None):
+                if self._data is not None and hasattr(
+                        self._data, "commodity_symbol_for_token"):
+                    try:
+                        return self._data.commodity_symbol_for_token(token, ru_name)
+                    except Exception:  # noqa: BLE001
+                        return None
+                return None
+
+            # 1. Трюм (Cargo.json) — реальные тонны
+            cargo_count = None
+            try:
+                inv = game_session.read_cargo_inventory()
+            except Exception:  # noqa: BLE001
+                inv = {"found": False, "items": []}
+            items = (inv or {}).get("items") or []
+            for it in items:
+                tok = str(it.get("token") or "")
+                _add(_sym_of(tok, it.get("name")) or tok,
+                     it.get("name") or tok,
+                     "трюм (Cargo.json, %s т)" % it.get("count_t"),
+                     it.get("count_t"))
+            if items:
+                tot = (inv or {}).get("count_t")
+                if isinstance(tot, (int, float)) and tot > 0:
+                    cargo_count = tot
+            # 2. Рынок текущей станции (Market.json) — позиции со спросом
+            try:
+                market = market_import.load_market_json()
+            except Exception:  # noqa: BLE001
+                market = None
+            if isinstance(market, dict):
+                n_mj = 0
+                for it in market.get("Items") or []:
+                    if not isinstance(it, dict):
+                        continue
+                    if int(it.get("Demand") or 0) <= 0:
+                        continue  # без спроса продавать некуда
+                    fid = it.get("id")
+                    entry = i18n.by_fdev_id(int(fid)) if isinstance(fid, int) else None
+                    if not entry:
+                        continue
+                    _add(entry.get("symbol"), entry.get("en") or entry.get("symbol"),
+                         "рынок станции (Market.json)")
+                    n_mj += 1
+                if n_mj:
+                    log.debug("Комбо сбыта: +%d позиций Market.json", n_mj)
+            # 3. Рынок системы-якоря из кэша региона (спрос>0)
+            anchor = (self.region_anchor_combo.currentText() or "").strip()
+            cache = (self._last_region or {}).get("cache") or {}
+            if anchor and cache:
+                for srec in cache.get("systems") or []:
+                    if not isinstance(srec, dict):
+                        continue
+                    if str(srec.get("name") or "").strip().lower() != anchor.lower():
+                        continue
+                    for stn in srec.get("stations") or []:
+                        if not isinstance(stn, dict):
+                            continue
+                        for c in stn.get("commodities") or []:
+                            if not isinstance(c, dict):
+                                continue
+                            if int(c.get("demand") or 0) <= 0:
+                                continue
+                            _add(c.get("symbol"), c.get("name") or c.get("symbol"),
+                                 "рынок якоря (кэш региона)")
+                    break
+            # 4. Минералы «Добычи»
+            for o in getattr(self, "_mining_offers", None) or []:
+                mineral = str(getattr(o, "target_mineral", "") or "").strip()
+                if not mineral:
+                    continue
+                _add(getattr(o, "symbol", None) or mineral, mineral,
+                     "добыча (%s)" % (getattr(o, "system_name", "") or "—"))
+            # Дефолтный объём: тонна первого товара трюма, иначе трюм из комбо поиска
+            if cargo_count is not None:
+                self.sell_volume_spin.setValue(
+                    int(min(max(cargo_count, 1), self.sell_volume_spin.maximum())))
+            elif self.sell_volume_spin.value() <= 1:
+                try:
+                    self.sell_volume_spin.setValue(
+                        int(self.search_cargo_spin.value()))
+                except Exception:  # noqa: BLE001
+                    pass
+        finally:
+            self._loading_filters = was
+
+    def _on_sell_commodity_changed(self, _idx: int = -1):
+        """Для товара из Cargo.json объём = реальные тонны этого товара."""
+        spin = getattr(self, "sell_volume_spin", None)
+        combo = getattr(self, "sell_commodity_combo", None)
+        if spin is None or combo is None:
+            return
+        data = combo.currentData()
+        if isinstance(data, dict) and isinstance(data.get("count_t"), (int, float)) \
+                and data["count_t"] > 0:
+            spin.setValue(int(min(max(data["count_t"], 1), spin.maximum())))
+
+    def _sell_commodity_clicked(self):
+        """Пункт 14 (волна 4): «Куда продать товар» — таблица станций сбыта
+        выбранного товара в охвате панели «От текущей точки» (общая machinery
+        _sell_core; результат — на странице результатов, как сбыт трюма)."""
+        data = self.sell_commodity_combo.currentData()
+        if not isinstance(data, dict) or not data.get("symbol"):
+            QMessageBox.information(
+                self, "Куда продать товар",
+                "В комбе нет товара: трюм (Cargo.json) пуст, рынок станции и "
+                "якоря не загружены, минералы добычи не найдены. Купите "
+                "товар, откройте экран рынка в игре (Market.json) или "
+                "синхронизируйте регион — и повторите.")
+            return
+        if self._data is None:
+            QMessageBox.information(self, "Куда продать товар",
+                                    "Локальная база данных недоступна — выполните синхронизацию.")
+            return
+        vol = int(self.sell_volume_spin.value())
+        items = [{"token": data["symbol"], "name": data["name"], "count_t": vol}]
+        origin_pref = (self.region_anchor_combo.currentText() or "").strip()
+        res = self._sell_core(items, origin_pref=origin_pref)
+        if res is None:
+            return
+        offers, dmap, origin_sys_name, scope_txt = res
+        self._cargo_detail_map = dmap
+        self._offers = offers
+        self.tabs.setCurrentWidget(self.search_tab)
+        self._populate_results(offers)
+        self.states.setCurrentWidget(self._results_page)
+        known_n = sum(1 for o in offers if o.source == "cargo_sell")
+        src = data.get("source") or "—"
+        self.disclaimer.setText(
+            "КУДА ПРОДАТЬ ТОВАР: «%s» (%s), объём %d т — показано %d вариантов "
+            "сбыта в охвате %s (точка отсчёта: %s). Объём в строке ограничен "
+            "спросом рынка. %s"
+            % (data["name"], src, vol, len(offers), scope_txt, origin_sys_name,
+               ("Вариантов с известной ценой вашей закупки из журнала "
+                "(чистая прибыль) — %d; остальные показывают ВЫРУЧКУ." % known_n)
+               if known_n else
+               "Цены закупки этого товара в журнале не найдены — в колонке "
+               "прибыли показана ВЫРУЧКА (не маржа)."))
+        log.info("Куда продать товар «%s» (%d т): %d вариантов",
+                 data["name"], vol, len(offers))
 
     def _calibrate_times_from_journal(self):
         data = game_session.read_session_events()
@@ -9680,6 +10507,27 @@ class MainWindow(QMainWindow):
             "между сделками — это честная скорость заработка за время жизни сессии, а не "
             "идеализированный цикл «купил-продал».",
         ]
+        # Пункт 9 (волна 4): разбивка сессии торговля/добыча/миссии + честный
+        # счётчик событий вне расчёта (app/session_stats.py, модуль волны 4A).
+        # Модуль не готов или ошибка расчёта — честная строка, итог не роняется.
+        breakdown: list = []
+        try:
+            from app import session_stats as _session_stats
+            try:
+                _stats = _session_stats.compute_session_stats(data["events"])
+                breakdown = _session_stats.stats_text(_stats).split("\n")
+            except Exception as exc:  # noqa: BLE001
+                breakdown = ["Разбивка торговля/добыча/миссии: ошибка расчёта — %s" % exc]
+        except ImportError:
+            breakdown = ["Разбивка торговля/добыча/миссии: модуль app/session_stats.py "
+                         "ещё не готов — появится после интеграции волной 4A."]
+        if breakdown:
+            try:
+                _i3 = next(i for i, x in enumerate(lines) if x.startswith("3. Итого"))
+            except StopIteration:
+                _i3 = len(lines) - 1
+            lines[_i3 + 1:_i3 + 1] = (
+                ["", "4. Разбивка сессии (торговля / добыча / миссии):"] + breakdown)
         lines = [x for x in lines if x != ""]
         # Сравнение с прогнозом — медиана прогнозных CR/ч сейчас показанной таблицы
         preds = [o.cr_per_h for o in (self._offers or [])]
@@ -10417,6 +11265,8 @@ class MainWindow(QMainWindow):
                         item.setToolTip("Минерал, под который посчитан сбыт: «%s»"
                                         % (o.target_mineral or "—"))
                 self.mining_table.setItem(row, col, item)
+        # Пункт 14 (волна 4): минералы добычи — источник комбо «Продать товар»
+        self._refresh_sell_commodities()
 
     def _open_mining_details(self, row: int):
         if row < 0 or row >= len(self._mining_offers):
