@@ -33,6 +33,8 @@ from PySide6.QtWidgets import (
 from app import i18n, journal_tracker, market_import, sync_service
 from app.chain_engine import ChainConfig, build_chains
 from app.data_layer import DataLayerError
+from app.mining_engine import (MiningConfig, evaluate_sites,
+                               mining_offer_details_text)
 from app.settings import AppSettings, save_settings, to_trade_config
 # CR-13/ж: пороги свежести — ЕДИНЫЙ источник (trade_engine); хардкод 6 ч в UI
 # рассинхронизировался бы при изменении порогов движка.
@@ -181,6 +183,23 @@ REGION_HEADER_HINTS = {
 }
 
 # Колонки таблицы лег «Сложных маршрутов» (complex-routes-spec §3.4).
+MINING_COLUMNS = ("Система", "Планета / кольцо", "От точки, ly", "Запасы",
+                  "Хотспотов минерала", "Цена сбыта, CR/т", "Рынок сбыта",
+                  "Цикл, мин", "CR/ч [ОЦЕНКА]", "Дата сканов / цен")
+MINING_COL_WIDTHS = {0: 120, 1: 230, 2: 95, 3: 95, 4: 115, 5: 115,
+                     6: 260, 7: 90, 8: 135, 9: 180}
+# Названия минералов хотспотов — проверены в живых ответах сигналов Spansh
+# 2026-12-27 (остальные можно ввести вручную: список редактируемый)
+MINING_MINERALS = (
+    ("Low Temperature Diamonds (ЛТА)", "Low Temperature Diamonds"),
+    ("Void Opal (войд опалы)", "Void Opal"),
+    ("Painite (пейнит)", "Painite"),
+    ("Platinum (платина)", "Platinum"),
+    ("Alexandrite (александрит)", "Alexandrite"),
+    ("Monazite (монацит)", "Monazite"),
+    ("Tritium (тритий)", "Tritium"),
+)
+
 CHAIN_COLUMNS = ("Шаг", "Система", "Станция", "Товар", "Купил по",
                  "Продал по", "Объём, т", "Прибыль за лег", "Перелёт",
                  "Время, мин")
@@ -704,6 +723,35 @@ class DbRebuildWorker(QRunnable, QObject):
             self.finished.emit({"status": "error", "detail": str(exc)})
 
 
+class MiningWorker(QRunnable, QObject):
+    """Загрузка сканов колец через sync_service.fetch_mining_data (сеть — только
+    в подпроцессе tools/sync/fetch_mining.py; UI не блокируется)."""
+
+    finished = Signal(object)
+
+    def __init__(self, anchor, radius_ly, mineral, ring_type, reserves,
+                 refresh=False):
+        super().__init__()
+        QObject.__init__(self)
+        self.anchor = anchor
+        self.radius_ly = radius_ly
+        self.mineral = mineral
+        self.ring_type = ring_type
+        self.reserves = reserves
+        self.refresh = refresh
+
+    def run(self):
+        try:
+            res = sync_service.fetch_mining_data(
+                self.anchor, radius_ly=self.radius_ly, mineral=self.mineral,
+                ring_type=self.ring_type, reserves=self.reserves,
+                refresh=self.refresh)
+        except Exception as exc:  # noqa: BLE001
+            log.exception("MiningWorker: ошибка загрузки сканов")
+            res = {"status": "error", "data": None, "detail": str(exc)}
+        self.finished.emit(res)
+
+
 class ChainWorker(QRunnable, QObject):
     """Построение цепочек лег (chain_engine.build_chains) в пуле потоков.
 
@@ -1013,6 +1061,7 @@ class MainWindow(QMainWindow):
         self._build_sync_tab()
         self._build_settings_tab()
         self._build_chains_tab()
+        self._build_mining_tab()
 
         if bridge is not None:
             bridge.sync_finished.connect(self._on_sync_finished)
@@ -1281,8 +1330,9 @@ class MainWindow(QMainWindow):
         hdr = self.results_table.horizontalHeader()
         hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         hdr.setStretchLastSection(False)
-        # D2/U1: «Маршрут» — приоритет ширины (тянется вместе с окном)
-        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        hdr.setMinimumSectionSize(48)
+        # Все колонки — Interactive (запрос пользователя: ширину можно двигать
+        # у каждой колонки, без Stretch, который перекрывает ручную ширину)
         for col, width in COL_WIDTHS.items():
             self.results_table.setColumnWidth(col, width)
         # U14: номера строк убраны
@@ -1314,7 +1364,7 @@ class MainWindow(QMainWindow):
         rhdr = self.region_table.horizontalHeader()
         rhdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         rhdr.setStretchLastSection(False)
-        rhdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        rhdr.setMinimumSectionSize(48)
         for col, width in REGION_COL_WIDTHS.items():
             self.region_table.setColumnWidth(col, width)
         self.region_table.verticalHeader().setVisible(False)
@@ -2062,6 +2112,7 @@ class MainWindow(QMainWindow):
                 if not strec:
                     continue
                 out[pkey + "_updated"] = strec.get("market_update_time")
+                out[pkey + "_body"] = strec.get("body_name")
                 out[pkey + "_type"] = strec.get("station_type") or strec.get("type")
                 coms = strec.get("commodities") or []
                 crow = next((c for c in coms
@@ -2159,6 +2210,10 @@ class MainWindow(QMainWindow):
                          o.sell_station_name, o.sell_system_name))
         lines += [
             route_line,
+            "  Планета/тело покупки: %s" % (
+                extra.get("buy_body") or "нет в данных кэша (обновите регион)"),
+            "  Планета/тело продажи: %s" % (
+                extra.get("sell_body") or "нет в данных кэша (обновите регион)"),
             ("  Вид перелёта: внутри одной системы (без прыжков, дистанция %.1f ly)"
              % o.distance_ly) if same_sys else
             ("  Расстояние до системы продажи от якоря: %.1f ly" % o.distance_ly),
@@ -2607,7 +2662,7 @@ class MainWindow(QMainWindow):
         text = QTextEdit(dlg)
         text.setReadOnly(True)
         text.setFont(QFont("Consolas"))
-        text.setPlainText(self._offer_details_text(o))
+        text.setPlainText(self._offer_details_text(o, self._v1_body_extra(o)))
         # D3: рамка блока и фокус — в палитре приложения (серый + зелёный
         # акцент), а не системный акцентный цвет
         text.setStyleSheet("QTextEdit { background-color: #2b2e33; "
@@ -2634,9 +2689,28 @@ class MainWindow(QMainWindow):
         dlg.exec()
 
     @staticmethod
-    def _offer_details_text(o) -> str:
+    def _v1_body_extra(self, o) -> dict:
+        """Планета/тело станций покупки и продажи из кэшей регионов (кэш
+        индекса станций по mtime, без повторного разбора файлов)."""
+        out: dict = {}
+        for st_name, sys_id64, key in ((o.buy_station_name, o.buy_system_id64, "buy"),
+                                       (o.sell_station_name, o.sell_system_id64, "sell")):
+            sys_name = self._system_name_by_id64(sys_id64)
+            if not sys_name:
+                continue
+            try:
+                for rec in sync_service.stations_from_region_caches(sys_name):
+                    if str(rec.get("name") or "").lower() == str(st_name or "").lower():
+                        out[key + "_body"] = rec.get("body_name")
+                        break
+            except Exception:  # noqa: BLE001
+                continue
+        return out
+
+    def _offer_details_text(o, extra: dict | None = None) -> str:
         """Формула расчёта с подстановкой чисел + источник данных (D9/U10:
         без жаргона «Provenance»/«hop'ов»/sell_B/buy_A)."""
+        extra = extra or {}
         dist_txt = ("%.1f ly" % o.distance_ly if o.distance_ly is not None
                     else "— (маршрут внутри одной системы)")
         lines = []
@@ -2648,6 +2722,10 @@ class MainWindow(QMainWindow):
             "Маршрут: %s → %s%s" % (
                 o.buy_station_name, o.sell_station_name,
                 " → %s (петля A→B→A)" % o.buy_station_name if o.legs == 2 else ""),
+            "Планета/тело покупки: %s" % (
+                extra.get("buy_body") or "нет в данных кэша (обновите регион)"),
+            "Планета/тело продажи: %s" % (
+                extra.get("sell_body") or "нет в данных кэша (обновите регион)"),
             _commodity_full_line(o.commodity_name, o.category, o.symbol),
             "",
             "Формула расчёта (подстановка чисел):",
@@ -2757,7 +2835,7 @@ class MainWindow(QMainWindow):
         chdr = self.chain_table.horizontalHeader()
         chdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         chdr.setStretchLastSection(False)
-        chdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        chdr.setMinimumSectionSize(48)
         for col, width in CHAIN_COL_WIDTHS.items():
             self.chain_table.setColumnWidth(col, width)
         self.chain_table.verticalHeader().setVisible(False)
@@ -3186,7 +3264,8 @@ class MainWindow(QMainWindow):
         # «Детали» — stretch; заголовки по левому краю (D5).
         self.sync_table.setColumnWidth(0, 200)
         self.sync_table.setColumnWidth(2, 180)
-        hdr.setStretchLastSection(True)
+        hdr.setStretchLastSection(False)
+        hdr.setMinimumSectionSize(48)
         self.sync_table.setEditTriggers(
             QTableWidget.EditTrigger.NoEditTriggers)
         # D5/U13: высота таблицы — по содержимому (без пустоты), кнопки —
@@ -3818,9 +3897,12 @@ class MainWindow(QMainWindow):
     def _on_main_tab_changed(self, index: int):
         """При открытии вкладки «Настройки» перечитываем поля из settings —
         список кораблей всегда актуален из ship_combo (после пересборок БД)."""
-        if 0 <= index < self.tabs.count() \
-                and self.tabs.widget(index) is self.settings_tab:
-            self._load_settings_tab()
+        if 0 <= index < self.tabs.count():
+            w = self.tabs.widget(index)
+            if w is self.settings_tab:
+                self._load_settings_tab()
+            elif w is getattr(self, "mining_tab", None):
+                self._refresh_mining_anchor_items()
 
     def _load_settings_tab(self):
         s = self._settings
@@ -3883,6 +3965,350 @@ class MainWindow(QMainWindow):
         # Пересчитываем фоново и при сохранении с вкладки «Настройки», иначе
         # пользователь при возврате видел таблицу со СТАРЫМ кораблём/капиталом
         self.run_search()
+
+    # ------------------------------------------------------------------ добыча
+
+    def _build_mining_tab(self):
+        self._mining_running = False
+        self._mining_offers = []
+        self._mining_meta = {}
+        self._mining_sort_col = 8
+        self._mining_sort_order = Qt.DescendingOrder
+        self._mining_last_cfg = MiningConfig()
+
+        page = QWidget()
+        root = QVBoxLayout(page)
+
+        grp_scan = QGroupBox("Поиск мест добычи — сканы колец (данные Spansh)")
+        f = QFormLayout(grp_scan)
+        row_a = QHBoxLayout()
+        self.mining_anchor_combo = QComboBox()
+        self.mining_anchor_combo.setEditable(True)
+        self.mining_anchor_combo.setToolTip(
+            "Система-точка отсчёта расстояний до колец: выберите из списка, "
+            "нажмите «Из игры» для вашей текущей позиции или введите вручную")
+        self.mining_from_journal_btn = QPushButton("Из игры")
+        self.mining_from_journal_btn.setToolTip(
+            "Подставить в точку отсчёта фактическую систему игрока из журнала игры")
+        self.mining_from_journal_btn.clicked.connect(self._mining_anchor_from_journal)
+        self.mining_radius_spin = QSpinBox()
+        self.mining_radius_spin.setRange(5, 500)
+        self.mining_radius_spin.setSuffix(" ly")
+        self.mining_radius_spin.setValue(60)
+        row_a.addWidget(QLabel("Точка отсчёта"))
+        row_a.addWidget(self.mining_anchor_combo, 1)
+        row_a.addWidget(self.mining_from_journal_btn)
+        row_a.addWidget(QLabel("Радиус колец"))
+        row_a.addWidget(self.mining_radius_spin)
+        f.addRow(row_a)
+
+        row_b = QHBoxLayout()
+        self.mining_mineral_combo = QComboBox()
+        self.mining_mineral_combo.setEditable(True)
+        self.mining_mineral_combo.setToolTip(
+            "Минерал хотспота: список проверенных названий или ручной ввод "
+            "английского названия минерала, как на кольце в сканере")
+        self.mining_mineral_combo.addItem("Любой минерал (без фильтра)", None)
+        for label, val in MINING_MINERALS:
+            self.mining_mineral_combo.addItem(label, val)
+        idx_def = self.mining_mineral_combo.findData("Low Temperature Diamonds")
+        self.mining_mineral_combo.setCurrentIndex(idx_def if idx_def >= 0 else 0)
+        self.mining_ring_type_combo = QComboBox()
+        self.mining_ring_type_combo.addItem("Любой тип кольца", None)
+        self.mining_ring_type_combo.addItem("Ледяное (Icy)", "Icy")
+        self.mining_ring_type_combo.addItem("Металлическое (Metal Rich)", "Metal Rich")
+        self.mining_reserves_combo = QComboBox()
+        self.mining_reserves_combo.addItem(
+            "Запасы: без Depleted", ["Pristine", "Common", "Low"])
+        self.mining_reserves_combo.addItem("Только Pristine", ["Pristine"])
+        self.mining_reserves_combo.addItem("Любые запасы (даже Depleted)", None)
+        row_b.addWidget(QLabel("Минерал"))
+        row_b.addWidget(self.mining_mineral_combo, 1)
+        row_b.addWidget(self.mining_ring_type_combo)
+        row_b.addWidget(self.mining_reserves_combo)
+        f.addRow(row_b)
+        root.addWidget(grp_scan)
+
+        grp_econ = QGroupBox("Модель прибыли цикла [ОЦЕНКА] — цены сбыта только из локальной БД")
+        fe = QFormLayout(grp_econ)
+        row_e = QHBoxLayout()
+        self.mining_cargo_spin = QDoubleSpinBox()
+        self.mining_cargo_spin.setRange(1.0, 2000.0)
+        self.mining_cargo_spin.setSuffix(" т")
+        self.mining_cargo_spin.setValue(60.0)
+        self.mining_yield_spin = QDoubleSpinBox()
+        self.mining_yield_spin.setRange(1.0, 1000.0)
+        self.mining_yield_spin.setSuffix(" т/ч")
+        self.mining_yield_spin.setValue(50.0)
+        self.mining_yield_spin.setToolTip(
+            "[ОЦЕНКА] Это ваш допуск скорости добычи, а НЕ факт игры: реальная "
+            "добыча зависит от лазеров/буров, проспектора и навыка. Задайте свою "
+            "среднюю скорость получения очищенного минерала в тоннах в час — "
+            "по ней считается время добычи трюма и CR/ч.")
+        row_e.addWidget(QLabel("Трюм"))
+        row_e.addWidget(self.mining_cargo_spin)
+        row_e.addWidget(QLabel("Скорость добычи [ОЦЕНКА]"))
+        row_e.addWidget(self.mining_yield_spin)
+        row_e.addStretch()
+        fe.addRow(row_e)
+        row_btn = QHBoxLayout()
+        self.mining_search_btn = QPushButton("Найти места добычи")
+        self.mining_search_btn.setToolTip(
+            "Ищет по кэшу сканов (свежий кэш 24 ч — без сети; если кэша нет или "
+            "он старше 24 ч, идёт загрузка через sync-модуль Spansh с паузами)")
+        self.mining_search_btn.clicked.connect(
+            lambda: self.run_mining_search(refresh=False))
+        self.mining_force_btn = QPushButton("Обновить сканы из Spansh (сеть)")
+        self.mining_force_btn.setToolTip(
+            "Принудительно загрузить свежие сканы колец Spansh через сетевой "
+            "sync-модуль (с паузой ≥2 с между запросами), затем пересчитать цены")
+        self.mining_force_btn.clicked.connect(
+            lambda: self.run_mining_search(refresh=True))
+        self.mining_details_btn = QPushButton("Детали выбранного места")
+        self.mining_details_btn.clicked.connect(self._open_selected_mining_details)
+        row_btn.addWidget(self.mining_search_btn)
+        row_btn.addWidget(self.mining_force_btn)
+        row_btn.addWidget(self.mining_details_btn)
+        row_btn.addStretch()
+        fe.addRow(row_btn)
+        root.addWidget(grp_econ)
+
+        self.mining_status_label = QLabel(
+            "Данные сканов колец: Spansh (загрузка только через кнопки поиска; "
+            "повторный запрос тех же параметров за 24 ч идёт из кэша без сети). "
+            "Цены сбыта — только из локальной базы проекта. Двойной клик по "
+            "строке — подробный расчёт.")
+        self.mining_status_label.setWordWrap(True)
+        self.mining_status_label.setStyleSheet("color: #b0b8bf;")
+        root.addWidget(self.mining_status_label)
+
+        self.mining_table = QTableWidget(0, len(MINING_COLUMNS))
+        _set_left_headers(self.mining_table, MINING_COLUMNS)
+        mhdr = self.mining_table.horizontalHeader()
+        mhdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        mhdr.setStretchLastSection(False)
+        mhdr.setMinimumSectionSize(48)
+        for col, width in MINING_COL_WIDTHS.items():
+            self.mining_table.setColumnWidth(col, width)
+        self.mining_table.verticalHeader().setVisible(False)
+        self.mining_table.setSelectionBehavior(
+            QTableWidget.SelectionBehavior.SelectRows)
+        self.mining_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.mining_table.doubleClicked.connect(
+            lambda index: self._open_mining_details(index.row()))
+        mhdr.sectionClicked.connect(self._on_mining_header_clicked)
+        root.addWidget(self.mining_table, 1)
+
+        self.mining_tab = page
+        self.tabs.addTab(page, "Добыча")
+        self._refresh_mining_anchor_items()
+        init_j = None
+        try:
+            loc = journal_tracker.read_current_location()
+            init_j = (loc or {}).get("system")
+        except Exception:  # noqa: BLE001
+            init_j = None
+        anchor0 = (init_j or self._settings.player_system or "Sol")
+        self.mining_anchor_combo.setCurrentText(anchor0)
+
+    def _refresh_mining_anchor_items(self):
+        if not hasattr(self, "mining_anchor_combo"):
+            return
+        cur = self.mining_anchor_combo.currentText()
+        names = []
+        if self._data is not None:
+            try:
+                names = [s.name for s in self._data.get_systems()]
+            except DataLayerError:
+                names = []
+        for i in range(self.region_anchor_combo.count()):
+            t = self.region_anchor_combo.itemText(i)
+            if t and t not in names:
+                names.append(t)
+        self.mining_anchor_combo.blockSignals(True)
+        self.mining_anchor_combo.clear()
+        self.mining_anchor_combo.addItems(names)
+        if cur:
+            self.mining_anchor_combo.setCurrentText(cur)
+        self.mining_anchor_combo.blockSignals(False)
+
+    def _mining_anchor_from_journal(self):
+        loc = journal_tracker.read_current_location()
+        sname = str((loc or {}).get("system") or "").strip()
+        if not sname:
+            self.mining_status_label.setText(
+                "Журнал игры не найден или в нём нет событий положения — "
+                "введите систему отсчёта вручную.")
+            return
+        self.mining_anchor_combo.setCurrentText(sname)
+        st = (loc or {}).get("station")
+        self.mining_status_label.setText(
+            "Точка отсчёта взята из журнала игры: %s%s"
+            % (sname, (" (станция %s)" % st) if st else ""))
+
+    def _mining_symbol_lookup(self, name: str):
+        if self._data is not None and hasattr(self._data, "commodity_symbol_for_name"):
+            try:
+                return self._data.commodity_symbol_for_name(name)
+            except DataLayerError:
+                return None
+        return None
+
+    def _mining_market_lookup(self, symbol: str):
+        if self._data is not None and hasattr(self._data, "sell_markets_for_symbol"):
+            try:
+                return self._data.sell_markets_for_symbol(symbol)
+            except DataLayerError:
+                return []
+        return []
+
+    def _mining_config_from_ui(self) -> MiningConfig:
+        s = self._settings
+        return MiningConfig(
+            cargo_max_t=float(self.mining_cargo_spin.value()),
+            yield_t_per_h=float(self.mining_yield_spin.value()),
+            t_jump_min=float(s.t_jump_min), t_intra_min=float(s.t_intra_min),
+            t_dock_min=float(s.t_dock_min), jump_range_ly=float(s.jump_range_ly))
+
+    def run_mining_search(self, refresh: bool = False):
+        if self._mining_running:
+            self.mining_status_label.setText("Поиск мест добычи уже выполняется — подождите.")
+            return
+        anchor = self.mining_anchor_combo.currentText().strip()
+        if not anchor:
+            self.mining_status_label.setText("Укажите систему-точку отсчёта.")
+            return
+        mineral = self.mining_mineral_combo.currentData()
+        if mineral is None:
+            txt = self.mining_mineral_combo.currentText().strip()
+            # индекс 0 — пункт «Любой минерал»: для него фильтр пустой
+            mineral = None if self.mining_mineral_combo.currentIndex() == 0 else (txt or None)
+        ring_type = self.mining_ring_type_combo.currentData()
+        reserves = self.mining_reserves_combo.currentData()
+        radius = float(self.mining_radius_spin.value())
+        self._mining_running = True
+        self.mining_search_btn.setEnabled(False)
+        self.mining_force_btn.setEnabled(False)
+        self.mining_status_label.setText(
+            "Запрашиваю сканы колец Spansh через sync-модуль (точка «%s», радиус "
+            "%g ly)%s. Если кэш этих параметров свежий — сеть не вызывается…"
+            % (anchor, radius, " [принудительное обновление]" if refresh else ""))
+        worker = MiningWorker(anchor, radius, mineral, ring_type, reserves,
+                              refresh=refresh)
+        worker.finished.connect(self._on_mining_finished)
+        self._active_workers.append(worker)
+        worker.finished.connect(lambda *a: self._active_workers.remove(worker))
+        from PySide6.QtCore import QThreadPool
+        QThreadPool.globalInstance().start(worker)
+
+    def _on_mining_finished(self, result: dict):
+        self._mining_running = False
+        self.mining_search_btn.setEnabled(True)
+        self.mining_force_btn.setEnabled(True)
+        status = (result or {}).get("status", "error")
+        if status == "error" or not result.get("data"):
+            self._mining_offers = []
+            self.mining_table.setRowCount(0)
+            self.mining_status_label.setText(
+                "Ошибка получения сканов колец: %s"
+                % ((result or {}).get("detail") or "неизвестная ошибка")[:400])
+            return
+        data = result["data"]
+        self._mining_meta = data.get("meta") or {}
+        cfg = self._mining_config_from_ui()
+        self._mining_last_cfg = cfg
+        offers, stats = evaluate_sites(
+            data.get("sites") or [], cfg,
+            self._mining_symbol_lookup, self._mining_market_lookup)
+        self._mining_offers = offers
+        self._sort_mining_offers()
+        self._populate_mining_results()
+        src_word = ("из локального кэша сканов (без сети)" if status == "cache_hit"
+                    else "загружены через сеть из Spansh")
+        hint_db = ""
+        if offers and stats["no_local_market"] > stats["offers"] * 2:
+            hint_db = (" Много колец без цены сбыта — локальная БД пока не покрывает "
+                       "станции около этих колец; синхронизируйте регион экономики "
+                       "около нужного района добычи на вкладке «Синхронизация».")
+        self.mining_status_label.setText(
+            "Сканы колец (%s): подходящих колец в ответе — %d; с рынком сбыта в "
+            "локальной БД — %d (ранжир по CR/ч [ОЦЕНКА]). Без символа в справочнике: "
+            "%d; без цены сбыта в локальной БД: %d. Дата формирования данных: %s. "
+            "Данные сканов: Spansh. Цены: локальная ed.db.%s"
+            % (src_word, stats["input_sites"], stats["offers"],
+               stats["unmapped_symbol"], stats["no_local_market"],
+               self._mining_meta.get("generated_at") or "—", hint_db))
+
+    def _mining_sort_key(self, o):
+        col = self._mining_sort_col
+        rmap = {"Pristine": 0, "Common": 1, "Low": 2, "Depleted": 3}
+        keys = {
+            0: o.system_name.lower(), 1: o.ring_name.lower(), 2: o.distance_ly,
+            3: rmap.get(o.reserve_level, 9), 4: o.hotspot_count or 0,
+            5: o.sell_price, 6: o.sell_station_name.lower(), 7: o.time_min,
+            8: o.cr_per_h, 9: o.signals_updated_at or "",
+        }
+        return keys.get(col, o.cr_per_h)
+
+    def _sort_mining_offers(self):
+        self._mining_offers.sort(key=self._mining_sort_key,
+                                 reverse=(self._mining_sort_order == Qt.DescendingOrder))
+
+    def _on_mining_header_clicked(self, col: int):
+        if col == self._mining_sort_col:
+            self._mining_sort_order = (
+                Qt.AscendingOrder if self._mining_sort_order == Qt.DescendingOrder
+                else Qt.DescendingOrder)
+        else:
+            self._mining_sort_col = col
+            self._mining_sort_order = (Qt.AscendingOrder if col in (0, 1, 3, 6, 9)
+                                       else Qt.DescendingOrder)
+        self._sort_mining_offers()
+        self._populate_mining_results()
+
+    def _populate_mining_results(self):
+        self.mining_table.setRowCount(len(self._mining_offers))
+        for row, o in enumerate(self._mining_offers):
+            ring_cell = "%s (%s)" % (o.ring_name, o.ring_type)
+            vals = (
+                o.system_name, ring_cell, "%.1f" % o.distance_ly,
+                o.reserve_level,
+                (str(o.hotspot_count) if o.hotspot_count is not None else "—"),
+                "{:,}".format(o.sell_price).replace(",", " "),
+                "%s (%s)" % (o.sell_station_name, o.sell_system_name),
+                "%.1f" % o.time_min,
+                "{:,.0f}".format(o.cr_per_h).replace(",", " "),
+                "%s / %s" % (fmt_data_date(o.signals_updated_at)
+                             if o.signals_updated_at else "—",
+                             fmt_data_date(o.price_data_date)
+                             if o.price_data_date else "—"),
+            )
+            for col, text in enumerate(vals):
+                item = QTableWidgetItem(text)
+                if col == 1:
+                    item.setToolTip("Кольцо: %s; планета/тело: %s (%s)" % (
+                        o.ring_name, o.planet_name, o.ring_type))
+                elif col == 5 or col == 6:
+                    item.setToolTip("Рынок сбыта: станция «%s», система «%s» — цены "
+                                    "из локальной БД на %s" % (
+                                        o.sell_station_name, o.sell_system_name,
+                                        o.price_data_date or "—"))
+                self.mining_table.setItem(row, col, item)
+
+    def _open_mining_details(self, row: int):
+        if row < 0 or row >= len(self._mining_offers):
+            return
+        o = self._mining_offers[row]
+        _show_text_dialog(self, "Детали места добычи — %s" % o.ring_name,
+                          mining_offer_details_text(
+                              o, self._mining_last_cfg,
+                              attribution="Spansh (spansh.co.uk) — сканы колец; цены — локальная БД проекта"))
+
+    def _open_selected_mining_details(self):
+        row = self.mining_table.currentRow()
+        if row < 0 and self._mining_offers:
+            row = 0
+        self._open_mining_details(row)
 
     # ------------------------------------------------------------------ misc
 

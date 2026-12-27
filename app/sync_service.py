@@ -24,6 +24,8 @@ from pathlib import Path
 
 from app.paths import project_root, python_executable, user_data_root
 
+import hashlib
+
 ROOT = project_root()
 _ORIG_ROOT = ROOT
 STATE_FILE = ROOT / "data" / "sync_state.json"
@@ -471,6 +473,94 @@ def region_cache_path(anchor: str, radius_ly: float,
 _REGION_STATIONS_CACHE: dict = {}
 
 
+MINING_SCRIPT = "fetch_mining.py"
+MINING_TIMEOUT_S = 600
+
+
+def mining_cache_dir() -> Path:
+    """Каталог кэша сканов колец (пользовательский; в тестах при подмене ROOT —
+    <ROOT>/data/mining)."""
+    if ROOT != _ORIG_ROOT:
+        return Path(ROOT) / "data" / "mining"
+    return region_cache_dir().parent / "mining"
+
+
+def _mining_params_key(anchor: str, radius_ly: float, mineral: str | None,
+                       ring_type: str | None, reserves: list | None,
+                       size: int, max_pages: int) -> dict:
+    return {"anchor": anchor.strip(), "radius_ly": float(radius_ly),
+            "mineral": mineral or None, "ring_type": ring_type or None,
+            "reserves": list(reserves) if reserves else None,
+            "size": min(50, max(1, int(size))),
+            "max_pages": max(1, min(10, int(max_pages)))}
+
+
+def mining_cache_path(anchor: str, radius_ly: float, mineral: str | None = None,
+                      ring_type: str | None = None, reserves: list | None = None,
+                      size: int = 50, max_pages: int = 2) -> Path:
+    """Тот же sha1[:12] параметров, что fetch_mining._query_hash — путь кэша."""
+    p = _mining_params_key(anchor, radius_ly, mineral, ring_type, reserves,
+                           size, max_pages)
+    blob = json.dumps(p, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    h = hashlib.sha1(blob).hexdigest()[:12]
+    return mining_cache_dir() / ("mining_%s.json" % h)
+
+
+def fetch_mining_data(anchor: str, radius_ly: float = 60.0,
+                      mineral: str | None = None, ring_type: str | None = None,
+                      reserves: list | None = None, size: int = 50,
+                      max_pages: int = 2, refresh: bool = False,
+                      timeout_s: float = MINING_TIMEOUT_S) -> dict:
+    """Запуск fetch_mining.py подпроцессом (сеть только в sync-скрипте).
+    refresh=True добавляет --force (обход 24-ч кэша сканов); при refresh=False
+    скрипт сам вернёт свежий кэш без сети. Возвращает {status, data, detail}."""
+    log = _logger("mining")
+    path = mining_cache_path(anchor, radius_ly, mineral, ring_type, reserves,
+                             size, max_pages)
+    script = SYNC_DIR / MINING_SCRIPT
+    cmd = [python_executable(), str(script), "--anchor", anchor,
+           "--radius", "%g" % float(radius_ly), "--size", str(min(50, int(size))),
+           "--pages", str(min(10, int(max_pages))), "--out", str(path)]
+    if mineral:
+        cmd += ["--mineral", mineral]
+    if ring_type:
+        cmd += ["--ring-type", ring_type]
+    if reserves:
+        cmd += ["--reserves", ",".join(reserves)]
+    if refresh:
+        cmd.append("--force")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    log.info("fetch_mining_data: запуск %s --anchor '%s' --radius %g (refresh=%s)",
+             script.name, anchor, radius_ly, refresh)
+    try:
+        proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True,
+                              text=True, encoding="utf-8", errors="replace",
+                              timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        return {"status": "error", "data": None,
+                "detail": "таймаут загрузки сканов колец (%g с)" % timeout_s}
+    out_s, err_s = proc.stdout or "", proc.stderr or ""
+    if proc.returncode != 0:
+        detail = _tail(out_s + "\n" + err_s)
+        log.error("fetch_mining_data: rc=%d — %s", proc.returncode, detail[-300:])
+        return {"status": "error", "data": None, "detail": detail}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return {"status": "error", "data": None,
+                "detail": "кэш сканов колец не прочитан после прогона: %s" % exc}
+    log.info("fetch_mining_data: ok — %s колец в кэше",
+             (data.get("meta") or {}).get("candidates_rings"))
+    status = "ok"
+    for line in out_s.splitlines():
+        if line.startswith("RESULT_JSON "):
+            try:
+                status = json.loads(line[len("RESULT_JSON "):]).get("status") or "ok"
+            except json.JSONDecodeError:
+                pass
+    return {"status": status, "data": data, "detail": _tail(out_s + "\n" + err_s)}
+
+
 def stations_from_region_caches(system_name: str,
                                 economy_dir: Path | None = None) -> list[dict]:
     """Станции системы из JSON-кэшей региона (data/economy/region_*.json).
@@ -527,6 +617,7 @@ def stations_from_region_caches(system_name: str,
                     slot[st_name.lower()] = {
                         "id": sid if isinstance(sid, int) else None,
                         "name": st_name,
+                        "body_name": st.get("body_name"),
                     }
         _REGION_STATIONS_CACHE.clear()
         _REGION_STATIONS_CACHE.update({"sig": key, "by_sys": by_sys})

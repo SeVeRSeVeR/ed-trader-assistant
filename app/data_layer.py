@@ -271,6 +271,40 @@ class DataLayer:
                 return ship
         return None
 
+    def commodity_symbol_for_name(self, name: str) -> str | None:
+        """FDEV symbol по ТОЧНОМУ английскому названию товара (fdev_commodity.name).
+
+        Нужно для сигналов хотспотов Spansh (напр. 'Low Temperature Diamonds' ->
+        'LowTemperatureDiamond', 'Void Opal' -> 'Opal'): совпадение только по
+        name (без учёта регистра), наивная склейка пробелов запрещена. Карта
+        строится один раз из закэшированного запроса _query (без SQL-инъекций)."""
+        key = "SELECT symbol, name FROM fdev_commodity"
+        rows = self._query(key)
+        if not hasattr(self, "_symbol_by_cname"):
+            self._symbol_by_cname = {}
+            for sym, cname in rows:
+                if cname and sym and str(cname).lower() not in self._symbol_by_cname:
+                    self._symbol_by_cname[str(cname).lower()] = str(sym)
+        return self._symbol_by_cname.get((name or "").strip().lower())
+
+    def sell_markets_for_symbol(self, symbol: str) -> list[dict]:
+        """Рынки скупки товара (sell_price>0) с координатами систем из локальной
+        ed.db — для выбора рынка сбыта кольца добычи офлайн (без сети)."""
+        safe = str(symbol or "").replace("'", "''")
+        if not safe:
+            return []
+        rows = self._query(
+            "SELECT s.name, s.id64, s.x, s.y, s.z, m.station_name, m.station_id, "
+            "c.sell_price, c.demand, c.data_date FROM econ_commodities c "
+            "JOIN econ_markets m ON m.system_id64 = c.system_id64 "
+            " AND m.station_id = c.station_id "
+            "JOIN econ_systems s ON s.id64 = c.system_id64 "
+            f"WHERE c.symbol = '{safe}' AND c.sell_price > 0")
+        return [{"system_name": r[0], "system_id64": r[1], "x": r[2], "y": r[3],
+                 "z": r[4], "station_name": r[5], "station_id": r[6],
+                 "sell_price": r[7], "demand": r[8], "data_date": r[9]}
+                for r in rows]
+
     def get_commodity_categories(self) -> list[str]:
         return [r[0] for r in self._query(
             "SELECT DISTINCT category FROM fdev_commodity "

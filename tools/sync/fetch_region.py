@@ -536,6 +536,8 @@ def _fetch_edsm_station(st, sys_name, counted, pacer, log, now_str):
         "market_update_time": ts,
         "data_date": ts,
         "distance_to_arrival_ls": _dist_ls(st),
+        "body_name": ((st.get("body") or {}).get("name")
+                      if isinstance(st.get("body"), dict) else None),
         "prohibited_commodities": None,
         "source": "edsm",
         "commodities": _edsm_market_commodities(coms),
@@ -550,7 +552,7 @@ def _is_carrier(st):
     return "carrier" in str((st or {}).get("type") or "").lower()
 
 
-def map_spansh_dump(payload, carrier_skipped=None):
+def map_spansh_dump(payload, carrier_skipped=None, body_by_name=None):
     """Список станций СХЕМЫ кэша из дампа Spansh /api/dump/{id64}.
 
     Формат дампа (снимок data/economy/snapshots/2026-12-27/sol_10477373803.json,
@@ -600,6 +602,8 @@ def map_spansh_dump(payload, carrier_skipped=None):
             "market_update_time": st.get("updateTime") or updated,
             "data_date": updated or sys_date,
             "distance_to_arrival_ls": _dist_ls(st),
+            "body_name": ((body_by_name or {}).get(str(st.get("name") or "")
+                                                .strip().lower())),
             "prohibited_commodities": ([str(c) for c in prohibited]
                                        if isinstance(prohibited, list) else None),
             "source": "spansh",
@@ -806,6 +810,10 @@ def fetch_region(anchor, radius_ly, *, http=None, sleep=time.sleep,
                     counted, stations_url, "stations/%s" % name, pacer, log)
                 sys_id64 = parse_system_id64(stations_raw)
                 stations = parse_stations(stations_raw)
+                body_by_name = {
+                    str(s.get("name")).strip().lower(): (s.get("body") or {}).get("name")
+                    for s in stations if isinstance(s, dict) and s.get("name")
+                    and isinstance(s.get("body"), dict)}
                 # основной источник: дамп ВСЕЙ системы одним Spansh-запросом
                 station_out = None
                 if sys_id64 is not None:
@@ -816,7 +824,8 @@ def fetch_region(anchor, radius_ly, *, http=None, sleep=time.sleep,
                             counted, dump_url, "spansh-dump/%s" % name,
                             pacer, log)
                         carriers_sys = []
-                        station_out = map_spansh_dump(dump, carriers_sys)
+                        station_out = map_spansh_dump(
+                            dump, carriers_sys, body_by_name)
                         carrier_n += len(carriers_sys)
                         dump_ok = True
                     except RegionFetchError as e:

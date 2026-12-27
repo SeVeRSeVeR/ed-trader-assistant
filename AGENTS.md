@@ -770,3 +770,101 @@ fail-fast; time-зависимые данные — снимками `knowledge/
   Важно для тестовой дисциплины: гонять тесты через `set -o pipefail`, не параллельно
   с Edit в одном пакете. run_all 15/15 зелёные, CJK чист; make_dist пересобран
   PyInstaller, новый exe запущен (PID 42356), лог чист.
+- 2026-12-27 (ресайз колонок + планета в деталях + вкладка «Добыча» и анализ баз
+  добычи — ГА сам, без сабагентов):
+  1) Ручная ширина колонок: в results_table (col 0), region_table (col 0),
+     chain_table (col 1) стоял ResizeMode.Stretch на одной колонке, а в sync_table
+     stretchLastSection=True — Stretch перекрывал ручную ширину. Переведены ВСЕ
+     4 таблицы (+ новая mining_table) в sectionResizeMode=Interactive на каждую
+     колонку, setStretchLastSection(False), setMinimumSectionSize(48), начальные
+     ширины сохранены (при выходе за ширину окна работает горизонтальный скролл).
+     Тест в test_mining проверяет sectionResizeMode(c)==Interactive для всех колонок
+     всех 5 таблиц и что hdr.resizeSection(2,333) удерживает ширину 333.
+     (Примечание PySide6 6.12: метод называется header.sectionResizeMode(c),
+     НЕ resizeMode — проверено hasattr.)
+  2) Планета/тело в деталях: EDSM /stations содержит body.name (проверено на 5
+     станциях HIP 97950: Chamberlain's -> HIP 97950 ABC 2 k, Hausdorff/Hoffman/
+     Sellings -> HIP 97950 A 5, Ross Silo -> HIP 97950 ABC 1 h); дамп Spansh поля
+     body НЕ содержит, но fetch_region УЖЕ запрашивает /stations до дампа — поэтому
+     строим body_by_name из уже скачанного ответа и передаём в map_spansh_dump
+     (опц. 3-й параметр body_by_name=None — старые вызовы не ломаются) и в
+     _fetch_edsm_station без дополнительных сетевых запросов. Станция кэша получает
+     поле body_name; market_import сохраняет прежний body_name; индекс
+     sync_service.stations_from_region_caches кладёт body_name в кэшированный
+     словарь. Детали v2 (_offer_cache_extra -> buy_body/sell_body) и детали v1
+     (_offer_details_text(o, extra=None), _v1_body_extra через кэшированный индекс
+     и _system_name_by_id64) выводят строки «Планета/тело покупки/продажи» (при
+     отсутствии в старом кэше — честный текст «нет в данных кэша (обновите регион)»).
+     Живой --force пересинк HIP 97950 выполнен — у всех 5 станций body_name есть.
+  3) Анализ баз мест добычи — новый knowledge/mining_data_sources.md. Проверены
+     живыми запросами 2026-12-27: EDSM /api-system-v1/bodies?systemName=Borann (31
+     тело, 200) отдаёт кольца только с ключами innerRadius/mass/name/outerRadius/
+     type — БЕЗ хотспотов. EliteMining GitHub (Viper-Dude/EliteMining, 815 файлов,
+     лицензия GPL-3.0 — НЕ копируем их БД/код во избежание лицензионного связывания;
+     заявленные 80k локаций по Codex/README). Spansh веб-фильтр /bodies: точный путь
+     взят из JS-бандла сайта (не публичный OpenAPI — в docs.spansh.co.uk/api.openapi.json
+     24 пути, /api/bodies/search там НЕТ) — POST https://spansh.co.uk/api/bodies/search,
+     плюс официальный GET /api/bodies/searchable_fields (поля ring_signals value_struct
+     rings.signals, rings special, reserve_level group) и официальный OpenAPI
+     GET /api/search/systems?q= (results[{name,x,y,z}] — выбирать ТОЛЬКО точное
+     совпадение name без регистра, т.к. fuzzy выдаёт соседние Barann/Boann).
+     Живые пробы Spansh 200: LTD r=100 от Sol count=2110 тел; Platinum r=60 sort
+     [{"distance":{"direction":"asc"}}] count=312; Pristine+Icy+LTD count=19 (первый
+     WISE J004945 Icy кольцо LTD count=2 — двойной хотспот одного минерала!).
+     Ключевые ограничения фактов: кольца тела в `rings` приходят ВСЕ (нельзя брать
+     rings[0] — нужное кольцо отбирается по типу/минералу); в сигнале только
+     {name, count} — НЕТ координат контуров, поэтому count>=2 = N хотспотов одного
+     минерала в кольце, а пересечение контуров РАЗНЫХ минералов не утверждается;
+     у каждого кольца есть signals_updated_at (дата скана — бывает месяцы назад);
+     типы колец проверены 'Icy' и 'Metal Rich', запасы в ответах 'Pristine', 'Common',
+     'Low', 'Depleted'. В журналах игрока сейчас 0 событий сканов колец
+     (SAAScanComplete/FSSBodySignals) — личный кэш пуст, формат не выдуман.
+  4) Вкладка «Добыча» (5-я в конец — индексы вкладок 0–3 прежние, тест test_ui_smoke
+     обновлён на список из 5 вкладок):
+     - tools/sync/fetch_mining.py (сеть ТОЛЬКО здесь): CLI --anchor/--radius/--mineral/
+       --ring-type/--reserves/--size/--pages/--force/--out; резолв координат через
+       официальный /api/search/systems с exact-name match; POST /api/bodies/search с
+       паузой PAUSE_S=2.0 между страницами и ретраями (400 без ретрая); из тел берёт
+       ТОЛЬКО кольца, удовлетворяющие mineral/ring_type; сохраняет meta.attribution
+       («Данные сканов колец: Spansh») и caveat о контурах; кэш по sha1[:12] параметров
+       в пользовательском data/mining (TTL 24 ч, повтор без сети -> status cache_hit);
+       mark в sync_state под ОТДЕЛЬНЫМ ключом mining_spansh (чужие ключи не трогает);
+       машинная строка stdout `RESULT_JSON {"status":...}` (ASCII — фикс определения
+       cache_hit, т.к. кириллица stdout дочернего процесса в cp1251 искажалась при
+       чтении UTF-8). Живой прогон --anchor Borann --radius 80 LTD Icy: 100 колец
+       кандидатов (570 тел в выдаче Spansh), повтор через sync_service дал status
+       'cache_hit' БЕЗ сети. Файл есть и в dist/tools/sync (проверено).
+     - sync_service: mining_cache_dir / mining_cache_path (тот же sha1[:12]) /
+       fetch_mining_data — вызов подпроцесса через python_executable() (offline
+       grep-тест проходит: в sync_service/window нет import urllib/requests/socket).
+     - data_layer (только локальная ed.db): commodity_symbol_for_name(name) — точный
+       маппинг по fdev_commodity.name (проверено: 'Low Temperature Diamonds' ->
+       'LowTemperatureDiamond', 'Void Opal' -> 'Opal', наивная склейка пробелов дала
+       бы неверный символ); sell_markets_for_symbol(symbol) — SQL JOIN с ценами
+       sell_price>0 и координатами систем (без SQL-инъекций — экранирование ').
+     - app/mining_engine.py (без Qt/сети): MiningConfig (трюм, yield_t_per_h
+       [ОЦЕНКА] пользователя, t_jump/t_intra/t_dock/jump_range из настроек), выбор
+       рынка сбыта не по макс. цене, а по макс. CR/ч цикла «кольцо↔рынок» (близкий
+       дешёвый может обыгрывать дальний дорогой — тест подтверждает), дедуп по
+       (кольцо, symbol), stats честных потерь (unmapped_symbol / no_local_market),
+       текст деталей mining_offer_details_text со списком всех минералов кольца и
+       явными пометками [ОЦЕНКА]/«топливо не учтено»/«нет координат контуров».
+     - UI вкладка «Добыча» (5-я, tabText(4)=='Добыча', индексы 0–3 прежние): точка
+       отсчёта (комбо редактируемое + кнопка «Из игры»; при старте префилл из журнала/
+       player_system), радиус 5–500 ly (дефолт 60), минерал (проверенный список из
+       сигналов Spansh + ручной ввод; дефолт LTD), тип кольца (любой/Icy/Metal Rich),
+       запасы (без Depleted дефолт / только Pristine / любые — значения только
+       проверенные), трюм и «Скорость добычи [ОЦЕНКА]» (тултип прямо говорит, что это
+       допуск игрока, не факт). Кнопки «Найти места добычи» (TTL 24 ч кэш, сеть через
+       sync-подпроцесс только при старом/нет кэша) и «Обновить сканы из Spansh (сеть)»
+       (refresh=True -> --force). Таблица из 10 колонок со своими ширинами Interactive,
+       сортировкой кликом по заголовкам, двойным кликом детали + кнопка «Детали
+       выбранного места». При фолбэке цен не выдумывает — пишет сколько колец не
+       получило цену сбыта в локальной БД. Проверка на живом кэше Borann LTD: 100 из
+       100 колец получили локальные цены сбыта (ед.дБ уже покрывает 290 систем).
+  5) Финал: новый app/tests/test_mining.py автоматически discover'ится run_all
+     (реальный DataLayer маппинг символов, мок http fetch_mining, мок subprocess
+     sync_service, Qt-тесты ресайза/планет/5-й вкладки и сквозного поиска добычи).
+     run_all 16/16 файлов зелёные с set -o pipefail, CJK чист; ed.db пересобран;
+     make_dist пересобран PyInstaller, fetch_mining.py проверен в dist, новый exe
+     запущен (PID 44976), лог «Поиск: 8092 контрактов».
