@@ -271,6 +271,7 @@ def main() -> int:
 
             # память ширин в новом окне из сохранённых настроек
             s2 = default_settings()
+            s2.layout_version = 2
             s2.table_widths = {"results_table": {"2": 214}}
             win2 = wm.MainWindow(FakeDataLayer(), s2, None)
             try:
@@ -278,6 +279,16 @@ def main() -> int:
                    "новое окно восстанавливает сохранённую ширину колонки 2 = 214")
             finally:
                 win2.close()
+            # а старый слепок layout_version=0 разово игнорируется (миграция на новые дефолты)
+            s_old = default_settings()
+            s_old.layout_version = 0
+            s_old.table_widths = {"results_table": {"2": 55}}
+            win3 = wm.MainWindow(FakeDataLayer(), s_old, None)
+            try:
+                ok(win3.results_table.columnWidth(2) != 55 and win3._settings.layout_version == 2,
+                   "старый слепок ширин (layout_version=0) разово заменяется выверенными дефолтами")
+            finally:
+                win3.close()
 
             # дождаться завершения фоновых воркеров поиска, запущенных после калибровки
             import time as _time

@@ -152,8 +152,8 @@ RESULT_COLUMNS = ("Маршрут", "Товар", "Маржа/т, CR", "Марж
 # Ширины колонок (D2/U1/U14): «Маршрут» — приоритет (Stretch), «Товар» и
 # числовые — компактные, «Возраст данных» — сжатая; номера строк убраны
 # (vertical header скрыт).
-COL_WIDTHS = {1: 150, 2: 100, 3: 90, 4: 80, 5: 110, 6: 100, 7: 90, 8: 40,
-              9: 120}
+COL_WIDTHS = {0: 275, 1: 140, 2: 95, 3: 80, 4: 70, 5: 105, 6: 100, 7: 80,
+              8: 48, 9: 115}
 
 # Тултипы заголовков колонок (U11/U2/U3).
 HEADER_HINTS = {
@@ -189,10 +189,18 @@ REGION_HEADER_HINTS = {
 
 # Колонки таблицы лег «Сложных маршрутов» (complex-routes-spec §3.4).
 MINING_COLUMNS = ("Система", "Планета / кольцо", "От точки, ly", "Запасы",
-                  "Хотспотов минерала", "Цена сбыта, CR/т", "Рынок сбыта",
+                  "Хотспотов", "Сбыт, CR/т", "Рынок сбыта",
                   "Цикл, мин", "CR/ч [ОЦЕНКА]", "Дата сканов / цен")
-MINING_COL_WIDTHS = {0: 120, 1: 230, 2: 95, 3: 95, 4: 115, 5: 115,
-                     6: 260, 7: 90, 8: 135, 9: 180}
+MINING_HEADER_HINTS = {
+    2: "Расстояние кольца от выбранной точки отсчёта, световых лет",
+    4: "Число хотспотов выбранного минерала в кольце (по базе сканов Spansh)",
+    5: "Цена скупки минерала на выбранном рынке сбыта, CR/т (из локальной ed.db)",
+    8: "Доходность цикла добычи и продажи, CR/час — модель [ОЦЕНКА]",
+}
+# Ширины подобраны так, чтобы главный столбец CR/ч (индекс 8) попадал в видимую
+# область окна ~1100 px БЕЗ горизонтальной прокрутки (сумма 0..7 = 885 px).
+MINING_COL_WIDTHS = {0: 100, 1: 175, 2: 80, 3: 80, 4: 85, 5: 100, 6: 190,
+                     7: 75, 8: 115, 9: 140}
 # Названия минералов хотспотов — проверены в живых ответах сигналов Spansh
 # 2026-12-27 (остальные можно ввести вручную: список редактируемый)
 MINING_MINERALS = (
@@ -215,7 +223,7 @@ CHAIN_COL_WIDTHS = {0: 60, 1: 150, 2: 160, 3: 150, 4: 100, 5: 100, 6: 80,
 # Статусы синхронизации — человеческий вид (U10); внутренние значения
 # (ok/partial/error) остаются в коде и логах.
 SYNC_STATUS_LABELS = {"ok": "готово", "partial": "частично", "error": "ошибка"}
-SYNC_STATUS_COLORS = {"ok": "#4caf50", "partial": "#b07d00", "error": "#b00020"}
+SYNC_STATUS_COLORS = {"ok": "#2e7d32", "partial": "#b07d00", "error": "#b00020"}
 
 
 def sync_status_label(status: str) -> str:
@@ -941,7 +949,7 @@ class ChainDialog(QDialog):
                                                         radius)) + text
             self.limit_label.setStyleSheet("color: #b07d00;")
         else:
-            self.limit_label.setStyleSheet("color: #b0b8bf;")
+            self.limit_label.setStyleSheet("color: #5b6570;")
         self.limit_label.setText(text)
 
     def _apply_template(self):
@@ -1088,6 +1096,7 @@ class MainWindow(QMainWindow):
         self._build_mining_tab()
         self._build_help_tab()
         self._ensure_button_tooltips()
+        self._tune_tables_compact()
 
         if bridge is not None:
             bridge.sync_finished.connect(self._on_sync_finished)
@@ -1267,7 +1276,7 @@ class MainWindow(QMainWindow):
             "капитал сразу в эти поля и в Настройки. А ещё поля позиции сами "
             "обновляются при каждом вашем перелёте/посадке (каждые 15 с).")
         self.search_pos_now_btn.clicked.connect(self._apply_full_game_snapshot)
-        grid.addWidget(self.search_pos_now_btn, 7, 2, 1, 2)
+        grid.addWidget(self.search_pos_now_btn, 7, 2, 1, 2, Qt.AlignmentFlag.AlignLeft)
         self.cargo_sell_btn = QPushButton("Продать груз из трюма (Cargo.json)")
         self.cargo_sell_btn.setToolTip(
             "Оценить сбыт УЖЕ ЛЕЖАЩЕГО в вашем трюме груза по файлу Cargo.json: "
@@ -1277,7 +1286,7 @@ class MainWindow(QMainWindow):
             "нет — честно считается только выручка с подписью. Охват поиска сбыта "
             "берёт радиус (ly) и лимит прыжков из блока «От текущей точки».")
         self.cargo_sell_btn.clicked.connect(self.run_cargo_sell)
-        grid.addWidget(self.cargo_sell_btn, 8, 0, 1, 4)
+        grid.addWidget(self.cargo_sell_btn, 8, 0, 1, 2, Qt.AlignmentFlag.AlignLeft)
         self.capital_edit.textChanged.connect(self._schedule_recalc_if_ready)
         root.addWidget(filters)
 
@@ -1309,7 +1318,7 @@ class MainWindow(QMainWindow):
         self.region_radius_spin.valueChanged.connect(
             self._update_region_cache_label)
         self.region_radius_hint = QLabel("")
-        self.region_radius_hint.setStyleSheet("color: #b0b8bf;")
+        self.region_radius_hint.setStyleSheet("color: #5b6570;")
         self.region_search_btn = QPushButton("Лучшие контракты отсюда")
         self.region_search_btn.setToolTip(
             "Межзвёздный поиск: кэш региона от якоря (TTL 6 ч) + ранжир CR/час")
@@ -1359,7 +1368,7 @@ class MainWindow(QMainWindow):
         # Возраст кэша региона per-system (§6.4 п. «г»): «X из N систем свежи»
         self.region_cache_label = QLabel("")
         self.region_cache_label.setWordWrap(True)
-        self.region_cache_label.setStyleSheet("color: #b0b8bf;")
+        self.region_cache_label.setStyleSheet("color: #5b6570;")
         reg_labels = QVBoxLayout()
         reg_labels.setContentsMargins(0, 0, 0, 0)
         reg_labels.setSpacing(3)
@@ -1393,7 +1402,7 @@ class MainWindow(QMainWindow):
             "находит по точному id64 (Destination.System) в базе/кэшах — если "
             "система неизвестна локально, честно покажет id64, ничего не выдумывая.")
         self.nav_dest_btn.clicked.connect(self._anchor_from_nav_dest)
-        reg.addWidget(self.nav_dest_btn, 3, 2, 1, 4)
+        reg.addWidget(self.nav_dest_btn, 3, 2, 1, 4, Qt.AlignmentFlag.AlignLeft)
         self.area_mode_combo = QComboBox()
         self.area_mode_combo.addItem(
             "Покупка в системе-якоре (от текущей точки)", "anchor")
@@ -1427,7 +1436,7 @@ class MainWindow(QMainWindow):
         reg.addWidget(self.area_jumps_spin, 4, 3)
         self.area_hint_label = QLabel("")
         self.area_hint_label.setWordWrap(True)
-        self.area_hint_label.setStyleSheet("color: #b0b8bf;")
+        self.area_hint_label.setStyleSheet("color: #5b6570;")
         reg.addWidget(self.area_hint_label, 5, 0, 1, 6)
         self._on_area_mode_changed(0)
         reg.setVerticalSpacing(6)
@@ -1568,11 +1577,11 @@ class MainWindow(QMainWindow):
         # U7: постоянная подсказка, как открыть детали расчёта
         hint = QLabel("Двойной клик или Enter по строке — формула расчёта; "
                       "правый клик — контекстное меню.")
-        hint.setStyleSheet("color: #b0b8bf;")
+        hint.setStyleSheet("color: #5b6570;")
         root.addWidget(hint)
         self.disclaimer = QLabel("")
         self.disclaimer.setWordWrap(True)
-        self.disclaimer.setStyleSheet("color: #b0b8bf;")  # D11: светлее серый
+        self.disclaimer.setStyleSheet("color: #5b6570;")  # читаемый серый на светлом фоне
         root.addWidget(self.disclaimer)
         self._update_disclaimer()
         self.search_tab = page
@@ -2376,6 +2385,7 @@ class MainWindow(QMainWindow):
                 if not strec:
                     continue
                 out[pkey + "_updated"] = strec.get("market_update_time")
+                out[pkey + "_data_date"] = strec.get("data_date")
                 out[pkey + "_body"] = strec.get("body_name")
                 out[pkey + "_type"] = strec.get("station_type") or strec.get("type")
                 coms = strec.get("commodities") or []
@@ -2494,9 +2504,9 @@ class MainWindow(QMainWindow):
                 "{:,}".format(r.buy_price).replace(",", " ") if r.buy_price else "—",
                 "{:,}".format(r.sell_price).replace(",", " ") if r.sell_price else "—"))
         lines += [
-            "  маржа/т     = %s − %s = %d\u00A0CR" % (
-                "{:,}".format(r.buy_price).replace(",", " ") if r.buy_price else "—",
+            "  маржа/т     = цена продажи %s − цена покупки %s = %d\u00A0CR" % (
                 "{:,}".format(r.sell_price).replace(",", " ") if r.sell_price else "—",
+                "{:,}".format(r.buy_price).replace(",", " ") if r.buy_price else "—",
                 o.unit_margin_cr),
             "  маржа, %%   = %.1f\u00A0%% (спред к цене покупки)" % o.margin_pct,
         ]
@@ -2540,17 +2550,19 @@ class MainWindow(QMainWindow):
             "Источник и свежесть данных:",
             "  источник: %s" % o.source,
         ]
-        if extra.get("buy_updated") or extra.get("sell_updated"):
-            lines.append("  рынок покупки обновлён: %s" % fmt_data_date(extra.get("buy_updated")))
-            lines.append("  рынок продажи обновлён: %s" % fmt_data_date(extra.get("sell_updated")))
-        lines += [
-            "  дата данных пары: %s" % fmt_data_date(o.data_date),
-            "  возраст данных: %.1f ч (%s)" % (o.data_age_h,
-                                               AGE_LABELS.get(o.age_flag, o.age_flag)),
+        upd_buy = extra.get("buy_updated") or extra.get("buy_data_date") or o.data_date
+        upd_sell = extra.get("sell_updated") or extra.get("sell_data_date")
+        if upd_sell:
+            lines.append("  рынок покупки обновлён: %s" % fmt_data_date(upd_buy))
+            lines.append("  рынок продажи обновлён: %s" % fmt_data_date(upd_sell))
+        else:
+            lines.append("  рынок продажи обновлён (дата цен): %s" % fmt_data_date(upd_buy))
+        lines.append("  возраст пары — берётся СТАРШИЙ из двух рынков: %.1f ч (%s)" % (
+            o.data_age_h, AGE_LABELS.get(o.age_flag, o.age_flag)))
+        lines.append(
             ("  прыжков на плече покупка → продажа: %d (не от якоря)" % o.hops)
             if extra.get("area_mode", "anchor") != "anchor"
-            else ("  переходов между системами: %d" % o.hops),
-        ]
+            else ("  переходов между системами: %d" % o.hops))
         if extra.get("status_footer"):
             lines += ["", extra["status_footer"]]
         return "\n".join(lines)
@@ -2883,7 +2895,7 @@ class MainWindow(QMainWindow):
             # колонки «Маршрут» (не дедуплицируются — станции легитимны).
             route = "%s → %s" % (o.buy_station_name, o.sell_station_name)
             if o.legs == 2:
-                route += " → %s (петля)" % o.buy_station_name
+                route += " (петля)"
             age_txt = age_flag_label(o.data_age_h, o.age_flag)
             values = (route,
                       _commodity_cell(o.commodity_name, o.category,
@@ -3278,7 +3290,7 @@ class MainWindow(QMainWindow):
         self.chain_copy_btn.clicked.connect(self._copy_best_chain)
         rl.addWidget(self.chain_copy_btn, 0, Qt.AlignmentFlag.AlignLeft)
         hint = QLabel("Двойной клик по легу — формула расчёта.")
-        hint.setStyleSheet("color: #b0b8bf;")
+        hint.setStyleSheet("color: #5b6570;")
         rl.addWidget(hint)
         # Дисклеймеры (spec §3.5): без ссылок на внутренние документы
         self.chain_disclaimer = QLabel(
@@ -3288,7 +3300,7 @@ class MainWindow(QMainWindow):
             "ограничена синхронизированным регионом (кэш «От текущей "
             "точки», TTL 6 ч). Время — модель [ОЦЕНКА].")
         self.chain_disclaimer.setWordWrap(True)
-        self.chain_disclaimer.setStyleSheet("color: #b0b8bf;")
+        self.chain_disclaimer.setStyleSheet("color: #5b6570;")
         rl.addWidget(self.chain_disclaimer)
         self._chain_results_page = res
 
@@ -3687,7 +3699,10 @@ class MainWindow(QMainWindow):
         # D1/U13: «Модуль» ~200 px, «Последняя синхронизация» ~180 px,
         # «Детали» — stretch; заголовки по левому краю (D5).
         self.sync_table.setColumnWidth(0, 200)
+        self.sync_table.setColumnWidth(1, 105)
         self.sync_table.setColumnWidth(2, 180)
+        self.sync_table.setColumnWidth(3, 560)
+        self.sync_table.verticalHeader().setVisible(False)
         hdr.setStretchLastSection(False)
         hdr.setMinimumSectionSize(48)
         self.sync_table.setEditTriggers(
@@ -3770,12 +3785,13 @@ class MainWindow(QMainWindow):
             lambda checked: self.sync_region_radius_spin.setEnabled(not checked))
         form_reg.addRow(self.sync_region_only_anchor_chk)
         self.sync_region_tab_hint = QLabel(
-            "Загружает станции и цены областей в JSON-кэш региона (таблица "
-            "«Регион «от текущей точки»» выше). Системы и станции в ed.db для "
-            "классического поиска заполняет отдельно кнопка «Синхронизировать "
-            "экономику» (пока только Sol).")
+            "Загружает станции и цены областей в локальный кэш региона (хранится "
+            "в БД local_cache.db — питает поиск «От текущей точки», охваты по "
+            "области и «Сложные маршруты»). После успешного синка регион "
+            "автоматически пересобирает ed.db и добавляет новые станции в таблицу "
+            "выше — поэтому отдельной кнопки «только Sol» здесь больше не нужно.")
         self.sync_region_tab_hint.setWordWrap(True)
-        self.sync_region_tab_hint.setStyleSheet("color: #b0b8bf;")
+        self.sync_region_tab_hint.setStyleSheet("color: #5b6570;")
         form_reg.addRow(self.sync_region_tab_hint)
         self.econ_from_pos_btn = QPushButton(
             "Экономика от текущей точки (по позиции из игры)")
@@ -3798,7 +3814,7 @@ class MainWindow(QMainWindow):
         root.addWidget(self.economy_age_label)
         self.bg_status_label = QLabel("")
         self.bg_status_label.setWordWrap(True)
-        self.bg_status_label.setStyleSheet("color: #b0b8bf;")
+        self.bg_status_label.setStyleSheet("color: #5b6570;")
         root.addWidget(self.bg_status_label)
         root.addStretch(1)
         self._refresh_sync_tab()
@@ -4078,7 +4094,7 @@ class MainWindow(QMainWindow):
         self.set_station_combo = QComboBox()
         self.set_station_hint = QLabel("")
         self.set_station_hint.setWordWrap(True)
-        self.set_station_hint.setStyleSheet("color: #b0b8bf;")
+        self.set_station_hint.setStyleSheet("color: #5b6570;")
         form_player.addRow("Система игрока", self.set_system_edit)
         form_player.addRow("Станция игрока", self.set_station_combo)
         form_player.addRow(self.set_station_hint)
@@ -4100,9 +4116,12 @@ class MainWindow(QMainWindow):
             lambda: self._read_and_apply_journal(manual=True, save=True))
         self.journal_status_label = QLabel("")
         self.journal_status_label.setWordWrap(True)
-        self.journal_status_label.setStyleSheet("color: #b0b8bf;")
+        self.journal_status_label.setStyleSheet("color: #5b6570;")
         form_player.addRow(self.journal_auto_chk)
-        form_player.addRow(self.journal_refresh_btn)
+        jr_row = QHBoxLayout()
+        jr_row.addWidget(self.journal_refresh_btn)
+        jr_row.addStretch()
+        form_player.addRow(jr_row)
         form_player.addRow(self.journal_status_label)
         root.addWidget(grp_player)
 
@@ -4174,7 +4193,10 @@ class MainWindow(QMainWindow):
             "меняется только если найдено ≥3 замеров; значения сразу подставляются "
             "и сохраняются с пересчётом поиска.")
         self.calib_time_btn.clicked.connect(self._calibrate_times_from_journal)
-        form_time.addRow(self.calib_time_btn)
+        ct_row = QHBoxLayout()
+        ct_row.addWidget(self.calib_time_btn)
+        ct_row.addStretch()
+        form_time.addRow(ct_row)
         self.session_profit_btn = QPushButton("Фактический заработок этой сессии")
         self.session_profit_btn.setToolTip(
             "Считает реальный финансовый результат текущей игровой сессии по "
@@ -4183,7 +4205,10 @@ class MainWindow(QMainWindow):
             "реальный CR/ч за сессию и сравнивает его с прогнозом последних "
             "результатов в окне. Только чтение файла — настройки не меняет.")
         self.session_profit_btn.clicked.connect(self._show_session_profit)
-        form_time.addRow(self.session_profit_btn)
+        sp_row = QHBoxLayout()
+        sp_row.addWidget(self.session_profit_btn)
+        sp_row.addStretch()
+        form_time.addRow(sp_row)
         root.addWidget(grp_time)
 
         grp_notify = QGroupBox("Уведомления")
@@ -4217,7 +4242,7 @@ class MainWindow(QMainWindow):
         note = QLabel("Временные параметры — оценки; изменение пересчитывает "
                       "CR/час.")
         note.setWordWrap(True)
-        note.setStyleSheet("color: #b0b8bf;")
+        note.setStyleSheet("color: #5b6570;")
         root.addWidget(note)
         root.addStretch(1)
         self.settings_tab = page
@@ -4520,6 +4545,8 @@ class MainWindow(QMainWindow):
         self.help_list.setMinimumWidth(270)
         self.help_list.setMaximumWidth(360)
         self.help_list.setToolTip("Выберите тему слева — её описание откроется справа.")
+        self.help_list.setWordWrap(True)
+        self.help_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.help_browser = QTextEdit()
         self.help_browser.setReadOnly(True)
         self.help_browser.setLineWrapMode(QTextEdit.LineWrapMode.WidgetWidth)
@@ -4942,6 +4969,18 @@ class MainWindow(QMainWindow):
         if isinstance(t_idx, int) and 0 <= t_idx < len(self._help_topics):
             self.help_browser.setPlainText(self._help_topics[t_idx][1])
 
+    def _tune_tables_compact(self):
+        """Однострочные ячейки и заголовки без переноса (длинный текст — многоточие
+        и тултип, вместо раздувания высоты строк до 3–4 линий и сжатия таблицы до
+        нескольких видимых строк на вкладке поиска)."""
+        for name in self._LAYOUT_TABLES:
+            tbl = getattr(self, name, None)
+            if tbl is None:
+                continue
+            tbl.setWordWrap(False)
+            tbl.setTextElideMode(Qt.TextElideMode.ElideRight)
+            tbl.verticalHeader().setDefaultSectionSize(26)
+
     def _ensure_button_tooltips(self):
         """Контроль UX: ни одна кнопка окна не остаётся без подсказки при наведении."""
         by_label = {
@@ -4975,6 +5014,13 @@ class MainWindow(QMainWindow):
 
     def _restore_layout_from_settings(self):
         s = self._settings
+        if int(getattr(s, "layout_version", 0) or 0) < 2:
+            # Разовая миграция: в settings.json остался авто-слепок СТАРЫХ дефолтных
+            # ширин (Маршрут 100 px, Детали синка 100 px) — не перекрываем им новые
+            # выверенные ширины. При закрытии окна layout_version=2 и новые ширины
+            # сохранятся, и дальнейшие ручные правки пользователя восстанавливаются.
+            s.layout_version = 2
+            return
         tmap = s.table_widths if isinstance(s.table_widths, dict) else {}
         for name, cmap in tmap.items():
             tbl = getattr(self, name, None)
@@ -5560,7 +5606,7 @@ class MainWindow(QMainWindow):
         row_j.addWidget(self.mining_sell_dist_spin)
         jnote = QLabel("Оба предела ограничивают перелёт от кольца до рынка "
                        "продажи в одну сторону; «без лимита» = фильтр выключен.")
-        jnote.setStyleSheet("color: #b0b8bf;")
+        jnote.setStyleSheet("color: #5b6570;")
         jnote.setWordWrap(True)
         row_j.addWidget(jnote, 1)
         fe.addRow(row_j)
@@ -5613,11 +5659,11 @@ class MainWindow(QMainWindow):
             "Цены сбыта — только из локальной базы проекта. Двойной клик по "
             "строке — подробный расчёт.")
         self.mining_status_label.setWordWrap(True)
-        self.mining_status_label.setStyleSheet("color: #b0b8bf;")
+        self.mining_status_label.setStyleSheet("color: #5b6570;")
         root.addWidget(self.mining_status_label)
 
         self.mining_table = QTableWidget(0, len(MINING_COLUMNS))
-        _set_left_headers(self.mining_table, MINING_COLUMNS)
+        _set_left_headers(self.mining_table, MINING_COLUMNS, MINING_HEADER_HINTS)
         mhdr = self.mining_table.horizontalHeader()
         mhdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         mhdr.setStretchLastSection(False)
