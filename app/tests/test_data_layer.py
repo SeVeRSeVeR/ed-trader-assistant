@@ -9,6 +9,7 @@ from __future__ import annotations
 import sqlite3
 import sys
 import tempfile
+from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -108,8 +109,13 @@ def main() -> int:
     # --- meta / sync-состояние ---
     state = dl.get_sync_state()
     ok("ed_db" in state, "get_sync_state содержит ключ 'ed_db'")
-    ok(state.get("spansh_economy", {}).get("data_date", "").startswith("2026-12-26T"),
-       "spansh_economy.data_date — снимок 2026-12-26")
+    _dd = state.get("spansh_economy", {}).get("data_date", "")
+    try:
+        datetime.fromisoformat(_dd.replace("Z", "+00:00"))
+        _dd_ok = True
+    except ValueError:
+        _dd_ok = False
+    ok(_dd_ok and _dd, f"spansh_economy.data_date — валидный ISO ({_dd!r})")
     ok(dl.get_economy_data_date() is not None
        and dl.get_economy_data_date().startswith("2026-12-"),
        f"economy data_date начинается с '2026-12-' "

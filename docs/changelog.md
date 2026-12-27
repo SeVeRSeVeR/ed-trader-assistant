@@ -59,3 +59,24 @@
   покупки лега 1; (10) частичная догрузка/смена товара на месте — не v1. Алгоритм: chain-
   builder (beam search) по кэшу региона — чистый слой поверх части A бэкенда v2 (в работе);
   порядок: A → проверка ГА → C (chain_engine) → D (UI) → ревью + личная проверка.
+- 2026-12-27 (часть A бэкенда v2 — проверка и приёмка ГА): исполнитель (basalt/qwen4)
+  создал `app/jump_range.py` (калькулятор дальности: формула coriolis, defaults-конфигурации
+  49 кораблей, бустеры, override массы, [оценка] для internal-модулей),
+  `tools/sync/fetch_region.py` (EDSM sphere-systems → рынки EDSM api-system-v1 по именам →
+  кэш `data/economy/region_<anchor>_<radius>.json`, TTL 6 ч, REGION_TIMEOUT_S=5400,
+  REGION_CONFIRM_LY=60, ключ sync_state `edsm_region`; latest.txt/systems.json не тронуты),
+  аддитивное v2 в `app/trade_engine.py` (InterstellarOffer, find_interstellar_offers,
+  rank_interstellar_offers; v1 не тронут) + 3 файла тестов (144 check'а). Личная проверка ГА:
+  run_all 10/10 зелёные; калькулятор Adder → 12.06 ly (сверено), override массы, ошибки
+  бустеров; CJK-скан чист. РЕШЕНИЯ ГА по вопросам исполнителя: (1) время v2 — петля
+  A→B→A через estimate_time_min([dist,dist],3,cfg) — принято (честнее CR/час); (2) источник
+  рынков региона — EDSM api-system-v1 по именам принято для v1 (id64-резолв Spansh отклонён
+  живой проверкой: батч api-v1/systems не отдаёт id64); Spansh search+dump — улучшение на
+  будущее; (3) палы: нет данных → станция допущена с warning — принято; (4) инкрементальный
+  timeout-прогон — предложение на будущее. ОТКЛОНЕНИЕ ОТ §6 (зафиксировано): красные
+  test_data_layer/test_trade_engine (предшествующие, подтверждено git-stash) починил ГА
+  напрямую: golden-секция «реальные данные Sol» была привязана к ценам снимка 26.12 и ломалась
+  на легитимном ресинке 27.12 (спред платины исчез) — переведена на data-driven инварианты
+  (margin==sell-buy, profit==margin*volume, CR/ч==profit/time*60, best-spread пара из данных,
+  age_flag/фильтр возраста — динамически); точные формулы закреплены синтетическими
+  микротестами; data_date golden → валидность ISO. Отчёт: `_expert_reports/night-12-exec-A.md`.

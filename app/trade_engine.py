@@ -39,7 +39,8 @@ import math
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-from app.data_layer import MarketRow, StationInfo, _parse_ts
+from app.data_layer import (MarketRow, StationInfo, _is_update_time_valid,
+                            _parse_ts)
 
 # --- пороги возраста данных (M2; economy_update_cadence §4) ---
 FRESH_LIMIT_H = 6.0    # > 6 ч — «возможно устарело» (aged)
@@ -333,10 +334,344 @@ def find_trades(rows: list[MarketRow], cfg: TradeConfig,
 
 def rank_offers(offers: list[TradeOffer]) -> list[TradeOffer]:
     """Сортировка (S1 + M1): distance_ly ASC (None — в конце),
-    cr_per_h DESC, profit_cr DESC. Ранжируем по CR/час, НЕ по absolute profit."""
+    cr_per_h DESC, profit_cr DESC. Ранжируем по CR/час, НЕ по absolute profit.
+
+    ВНИМАНИЕ: ранжир ТОЛЬКО для v1 (intra-system). Для межзвёздной выдачи v2
+    («Лучшие контракты от текущей точки») есть отдельный ранжир
+    rank_interstellar_offers — risk R16 night-11: 'distance first' похоронил
+    бы выгодные дальние маршруты под дешёвыми соседними."""
     return sorted(offers, key=lambda o: (
         o.distance_ly is None,
         o.distance_ly if o.distance_ly is not None else 0.0,
         -o.cr_per_h,
         -o.profit_cr,
+    ))
+
+
+# ============================================================================
+# v2 — межзвёздный ранжиг (спека v2 «Лучшие контракты от текущей точки»,
+# docs/interstellar-spec.md §2 слой 2/§3.2; дизайн night-11 D3).
+#
+# Контракт модуля НЕ меняется: без IO/сети/Qt, чистая логика над структурами.
+# Вход — РАСПАРСЕННЫЙ региональный кэш tools/sync/fetch_region.py (схема — в
+# его docstring): {"meta": {...}, "anchor": {"name","coords"},
+# "systems": [{"name","coords","distance_ly","stations":[{...commodities}]}]}.
+# Файл на диск не читается — загрузка/парсинг зона ответственности вызывающей
+# стороны (интеграция — задача B).
+#
+# Отличия от v1 (осознанные, D3.1–D3.3):
+#   - пары ТОЛЬКО межзвёздные: покупка в системе якоря, продажа в другой
+#     системе радиуса; intra-пары остаются зоной v1 (find_trades);
+#   - время — петля A→B→A через estimate_time_min([dist, dist], 3, cfg)
+#     (функция v1 уже поддерживает межзвёздные ноги: hops=ceil(dist/jump),
+#     SCO-множитель на плечах ≤ sco_threshold_ly, t_dock/scouting);
+#     обратняя нога пустая — прибыль одной прибыльной ноги (семантика loops);
+#   - ранжир — отдельный rank_interstellar_offers (cr_per_h DESC; R16);
+#   - возраст данных — из региональных снимков (data_date/market_update_time
+#     станций кэша), НЕ из latest.txt (R6);
+#   - палы: если данных о палах станции НЕТ (landing_pads=None — EDSM-кэш
+#     их не отдаёт) — станция НЕ исключается (постановка A3: «pad, если
+#     данные есть»), а-warning'ится; если данные есть — can_land v1;
+#   - система якоря/координаты: distance берётся из кэша (distance_ly) или
+#     считается 3D-евклидом по coords якоря и системы; координат нет —
+#     система пропускается с warning (не делить на ноль);
+#   - входные структуры НЕ мутируются (D3.4 п.10).
+# distanceToArrival станций в v2.0 НЕ используется (риск R5 night-11:
+# расширение схемы ed.db — отдельная задача; в кэше EDSM его нет).
+# ============================================================================
+
+@dataclass(frozen=True)
+class InterstellarOffer:
+    """Offer межзвёздного контракта v2. Поля системы НЕсут в TradeOffer v1 —
+    здесь обязательны (постановка A3): buy/sell_system_name; id64 может быть
+    None (вариант (б) EDSM-кэша id64 не содержит)."""
+    buy_station_id: int | None
+    buy_station_name: str
+    buy_system_name: str
+    buy_system_id64: int | None
+    sell_station_id: int | None
+    sell_station_name: str
+    sell_system_name: str
+    sell_system_id64: int | None
+    symbol: str
+    commodity_name: str
+    category: str
+    unit_margin_cr: int
+    margin_pct: float
+    volume_t: int
+    profit_cr: int
+    hops: int
+    distance_ly: float
+    time_min: float
+    cr_per_h: float
+    legs: int                # 2 — петля якорь→система→якорь
+    data_age_h: float
+    data_date: str
+    source: str
+    age_flag: str            # 'fresh' | 'aged' | 'stale' | 'unknown'
+
+
+def _v2_station_info(st: dict, system_id64: int | None, source_tag: str,
+                     now: datetime) -> StationInfo:
+    """Станция регионального кэша -> StationInfo (переиспользование can_land
+    и _age_flag v1). Палы: landing_pads dict {large/medium/small: bool|None}
+    или None (нет данных)."""
+    pads = st.get("landing_pads")
+    if isinstance(pads, dict):
+        p_large, p_medium, p_small = (pads.get("large"), pads.get("medium"),
+                                      pads.get("small"))
+    else:
+        p_large = p_medium = p_small = None
+    mkt_upd = st.get("market_update_time")
+    data_date = st.get("data_date") or ""
+    sid = st.get("id")
+    return StationInfo(
+        station_id=sid if isinstance(sid, int) else 0,
+        system_id64=system_id64 if isinstance(system_id64, int) else 0,
+        station_name=str(st.get("name") or "?"),
+        station_type=st.get("type") if isinstance(st.get("type"), str) else None,
+        pads_large=p_large, pads_medium=p_medium, pads_small=p_small,
+        market_update_time=mkt_upd if isinstance(mkt_upd, str) else None,
+        update_time_valid=_is_update_time_valid(
+            mkt_upd if isinstance(mkt_upd, str) else None,
+            data_date or None, now),
+        data_date=data_date, source=source_tag,
+        verified_at="",
+    )
+
+
+def _v2_distance(anchor_coords, sysrec) -> float | None:
+    """Дистанция якорь→система, ly: distance_ly кэша или 3D-евклид coords.
+    None — не вычислима (нет координат)."""
+    d = sysrec.get("distance_ly")
+    if isinstance(d, (int, float)):
+        return float(d)
+    coords = sysrec.get("coords")
+    if anchor_coords and isinstance(coords, dict) \
+            and all(isinstance(coords.get(k), (int, float))
+                    for k in ("x", "y", "z")):
+        return math.sqrt(sum((anchor_coords[k] - coords[k]) ** 2
+                             for k in ("x", "y", "z")))
+    return None
+
+
+def find_interstellar_offers(region_cache: dict, cfg: TradeConfig,
+                             now: datetime | None = None,
+                             on_warning=None) -> list[InterstellarOffer]:
+    """Межзвёздный ранжиг v2: лучшие продажи из системы якоря в системы
+    радиуса. now=None -> datetime.now(timezone.utc); в тестах — фиксированное.
+
+    Вход — региональный кэш (см. заголовок секции). Алгоритм:
+      1) guard: cfg.jump_range_ly <= 0 -> ValueError; пустой кэш/systems -> [];
+      2) якорь: cache["anchor"] (name/coords); система якоря из systems —
+         источники покупки. cfg.home_station_id: если задан и совпадает со
+         station id кэша — только эта станция; если не совпадает — warning и
+         покупка из ВСЕХ станций якоря (id-пространства кэша и ed.db могут
+         не совпадать — вариант (б) EDSM);
+      3) палы buy/sell-станций: данные есть -> can_land(cfg.pad_size);
+         данных нет -> пропуск + warning (один на станцию);
+      4) целевые системы: name != имя якоря; distance (distance_ly или 3D
+         coords); нет координат -> warning (один на систему) + пропуск;
+         радиус: cfg.horizon_radius_ly (если задан) — dist <= радиус;
+      5) hops = ceil(dist / jump_range_ly); cfg.max_hops — фильтр по hops;
+      6) время петли: estimate_time_min([dist, dist], 3, cfg) — v1-функция
+         (SCO-множитель на коротких плечах включён, как в v1);
+      7) пары commodity: buy_price>0 на buy-станции, sell_price>0 на
+         sell-станции; volume = min(cargo_max, capital//buy, supply_A|инф,
+         demand_B|инф) — семантика v1 (0 = «инф/неизвестно», НЕ «нет»);
+         unit_margin = sell - buy > 0; фильтры min_margin_pct/min_profit_cr/
+         forbidden_symbols (по symbol)/categories (по category; пустая
+         категория при активном фильтре не проходит);
+      8) возраст: data_age_h = now - min(data_date buy/sell станций)
+         (консервативно, как CR-7); cfg.max_price_age_h — жёсткий фильтр;
+         age_flag — пороги 6/24 ч + market_update_time станций (_age_flag v1);
+      9) возврат — НЕотсортированный список; ранжир — rank_interstellar_offers.
+    """
+    if now is None:
+        now = datetime.now(timezone.utc)
+    if cfg.jump_range_ly <= 0:
+        raise ValueError("jump_range_ly должен быть > 0 (получено %s)"
+                         % cfg.jump_range_ly)
+    if not isinstance(region_cache, dict):
+        raise ValueError("region_cache должен быть словарём (схема кэша "
+                         "fetch_region)")
+    systems = region_cache.get("systems")
+    if not isinstance(systems, list) or not systems:
+        return []
+    anchor = region_cache.get("anchor") or {}
+    anchor_name = anchor.get("name")
+    anchor_coords = anchor.get("coords")
+    if not isinstance(anchor_coords, dict):
+        anchor_coords = None
+    meta = region_cache.get("meta") or {}
+    source_tag = "region:%s" % (meta.get("source") or "cache")
+
+    if not anchor_name:
+        if on_warning is not None:
+            on_warning("региональный кэш без имени якоря — поиск невозможен")
+        return []
+
+    def warn(msg: str) -> None:
+        if on_warning is not None:
+            on_warning(msg)
+
+    # 2) система якоря + станции покупки
+    anchor_sys = next((s for s in systems
+                       if isinstance(s, dict) and s.get("name") == anchor_name),
+                      None)
+    if anchor_sys is None:
+        warn("система якоря '%s' отсутствует в кэше региона — станций "
+             "покупки нет" % anchor_name)
+        return []
+    anchor_id64 = anchor_sys.get("id64")
+    buys_by_station: dict[str, tuple[StationInfo, dict[str, dict]]] = {}
+    pads_warned: set[str] = set()
+    for st in anchor_sys.get("stations") or []:
+        if not isinstance(st, dict) or not st.get("name"):
+            continue
+        info = _v2_station_info(st, anchor_id64, source_tag, now)
+        pads = st.get("landing_pads")
+        if not isinstance(pads, dict):
+            if st["name"] not in pads_warned:
+                pads_warned.add(st["name"])
+                warn("Станция '%s' (якорь): нет данных о палах — допущена "
+                     "без проверки палы" % st["name"])
+        elif not can_land(cfg.pad_size, info):
+            continue
+        coms = {}
+        for c in st.get("commodities") or []:
+            if isinstance(c, dict):
+                coms[str(c.get("symbol") or c.get("name") or "")] = c
+        buys_by_station[str(st["name"])] = (info, coms)
+    if cfg.home_station_id is not None:
+        picked = {k: v for k, v in buys_by_station.items()
+                  if v[0].station_id == cfg.home_station_id}
+        if not picked:
+            warn("домашняя станция id=%s не найдена в кэше региона — "
+                 "покупка из всех станций якоря '%s'"
+                 % (cfg.home_station_id, anchor_name))
+        else:
+            buys_by_station = picked
+    if not buys_by_station:
+        return []
+
+    offers: list[InterstellarOffer] = []
+    coord_warned: set[str] = set()
+    for sysrec in systems:
+        if not isinstance(sysrec, dict):
+            continue
+        s_name = sysrec.get("name")
+        if not s_name or s_name == anchor_name:
+            continue  # intra-пары якоря — зона v1 (find_trades)
+        dist = _v2_distance(anchor_coords, sysrec)
+        if dist is None:
+            if s_name not in coord_warned:
+                coord_warned.add(s_name)
+                warn("Система '%s': координаты отсутствуют — нога не "
+                     "считается, пара пропущена" % s_name)
+            continue
+        if cfg.horizon_radius_ly is not None and dist > cfg.horizon_radius_ly:
+            continue
+        if dist <= 1e-9:
+            legs: list[float | None] = [None, None]
+            hops = 0
+        else:
+            hops = math.ceil(dist / cfg.jump_range_ly)
+            legs = [dist, dist]
+        if cfg.max_hops is not None and hops > cfg.max_hops:
+            continue
+        time_min = estimate_time_min(legs, 3, cfg)
+        s_id64 = sysrec.get("id64")
+        for st in sysrec.get("stations") or []:
+            if not isinstance(st, dict) or not st.get("name"):
+                continue
+            sell_info = _v2_station_info(st, s_id64, source_tag, now)
+            pads = st.get("landing_pads")
+            if isinstance(pads, dict) and not can_land(cfg.pad_size, sell_info):
+                continue
+            sells = {}
+            for c in st.get("commodities") or []:
+                if isinstance(c, dict):
+                    sells[str(c.get("symbol") or c.get("name") or "")] = c
+            for b_name, (buy_info, buy_coms) in buys_by_station.items():
+                for symbol, bc in buy_coms.items():
+                    sc_row = sells.get(symbol)
+                    if sc_row is None:
+                        continue
+                    buy_price = int(bc.get("buy_price") or 0)
+                    sell_price = int(sc_row.get("sell_price") or 0)
+                    if buy_price <= 0 or sell_price <= 0:
+                        continue  # семантика v1: 0 = не продаётся/не покупается
+                    if symbol in cfg.forbidden_symbols:
+                        continue
+                    category = str(bc.get("category") or "")
+                    if cfg.categories is not None and category not in cfg.categories:
+                        continue
+                    supply = int(bc.get("supply") or 0)
+                    demand = int(sc_row.get("demand") or 0)
+                    volume = cfg.cargo_max_t
+                    volume = min(volume, cfg.capital_cr // buy_price)
+                    if supply > 0:
+                        volume = min(volume, supply)
+                    if demand > 0:
+                        volume = min(volume, demand)
+                    if volume <= 0:
+                        continue
+                    unit_margin = sell_price - buy_price
+                    if unit_margin <= 0:
+                        continue
+                    margin_pct = unit_margin / buy_price * 100.0
+                    if margin_pct < cfg.min_margin_pct:
+                        continue
+                    profit_cr = volume * unit_margin
+                    if profit_cr < cfg.min_profit_cr:
+                        continue
+                    dates = [_parse_ts(buy_info.data_date or None),
+                             _parse_ts(sell_info.data_date or None)]
+                    oldest = min(d for d in dates if d is not None) if any(
+                        d is not None for d in dates) else now
+                    data_age_h = max(0.0, (now - oldest).total_seconds() / 3600.0)
+                    if cfg.max_price_age_h is not None \
+                            and data_age_h > cfg.max_price_age_h:
+                        continue
+                    offers.append(InterstellarOffer(
+                        buy_station_id=buy_info.station_id or None,
+                        buy_station_name=buy_info.station_name,
+                        buy_system_name=anchor_name,
+                        buy_system_id64=anchor_id64
+                        if isinstance(anchor_id64, int) else None,
+                        sell_station_id=sell_info.station_id or None,
+                        sell_station_name=sell_info.station_name,
+                        sell_system_name=s_name,
+                        sell_system_id64=s_id64 if isinstance(s_id64, int)
+                        else None,
+                        symbol=symbol,
+                        commodity_name=str(bc.get("name") or symbol),
+                        category=category,
+                        unit_margin_cr=unit_margin, margin_pct=margin_pct,
+                        volume_t=volume, profit_cr=profit_cr,
+                        hops=hops, distance_ly=dist,
+                        time_min=time_min,
+                        cr_per_h=profit_cr / time_min * 60.0
+                        if time_min > 0 else 0.0,
+                        legs=2,
+                        data_age_h=data_age_h,
+                        data_date=buy_info.data_date or "",
+                        source=source_tag,
+                        age_flag=_age_flag(data_age_h, buy_info, sell_info,
+                                           now),
+                    ))
+    return offers
+
+
+def rank_interstellar_offers(offers: list[InterstellarOffer]
+                             ) -> list[InterstellarOffer]:
+    """Ранжир v2 (R16 night-11): cr_per_h DESC, profit_cr DESC, hops ASC,
+    distance_ly ASC. Ранжир v1 rank_offers ('distance first') здесь НЕ
+    применяется — похоронил бы выгодные дальние маршруты."""
+    return sorted(offers, key=lambda o: (
+        -o.cr_per_h,
+        -o.profit_cr,
+        o.hops,
+        o.distance_ly,
     ))

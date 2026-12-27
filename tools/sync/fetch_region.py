@@ -1,0 +1,543 @@
+"""Синхронизация региона от якоря: EDSM -> data/economy/region_<anchor>_<radius>.json.
+
+Основание: спека v2 «Лучшие контракты от текущей точки» (docs/interstellar-spec.md
+§2 слой 2, §3.1, §4 решения Q1/Q4) + дизайн-ревью night-11 (D2, риски R1–R8).
+
+Цепочка (выбор id64-варианта — живой бюджет ≤3 запроса, 2026-12-27, исполнитель A):
+  1. EDSM GET api-v1/sphere-systems?systemName=<якорь>&radius=<ly>&showCoordinates=1
+     — ОДИН запрос, радиус ≤100 ly (жёстко отклоняется >100); ответ: системы с
+     name/coords/distance, БЕЗ id64 (сверено лично ГА 2026-12-27).
+  2. Резолв id64 — ЖИВЫЕ ПРОВЕРКИ (pacing ≥2 с между запросами):
+     Q1 POST api-v1/systems {"systemName": ["Sol","Alpha Centauri"]} -> 200,
+        элементы ТОЛЬКО {"name": ...} — id64 НЕТ;
+     Q2 тот же батч с showCoordinates=1&showPrimaryKey=1 -> 200,
+        {"name","coords","coordsLocked"} — id64 ВСЁ ЕЩЁ НЕТ => вариант (а) ОТКЛОНЁН;
+     Q3 GET api-system-v1/stations/market?systemName=Alpha%20Centauri (без
+        stationName) -> 200, тело "{}" (2 байта) — рынок по ОДНОЙ строке
+        systemName не отдаётся => рынки запрашиваются ПОСТАНЦИОННО с stationName
+        (формат подтверждён night-10a: 41 commodity с buy/sell/demand/stock,
+        docs/sources.md №41). ВЫБРАН ВАРИАНТ (б) — EDSM-рынки, id64 не нужен.
+     Альтернатива вне списка задачи (в отчёте как предложение): Spansh
+     /api/search/systems + /api/dump/{id64} (метод v1 fetch_economy) — даёт id64
+     и более богатые данные (pads/category/updateTime), но 2 запроса/систему.
+  3. Догрузка экономик: api-system-v1/stations?systemName=X (список станций;
+     если в ответе есть поле marketId — станции без него пропускаются) +
+     api-system-v1/stations/market?systemName=X&stationName=Y по каждой станции;
+     пустой ответ рынка "{}" -> у станции нет данных рынка (пропуск, не ошибка).
+     Pacing ≥2 с (PAUSE_S) между запросами, backoff 2/4/8 с на 429/5xx
+     (образец fetch_coords.py; ED-8 — rate-limit не документирован).
+  4. ЗАПИСЬ — ТОЛЬКО в отдельный кэш data/economy/region_<anchor>_<radius>.json
+     (имя нормализуется slug'ом fetch_economy). НЕ трогает: systems.json,
+     latest.txt, snapshots/, существующие ключи sync_state (риски R3/R5–R7).
+     Статус — НОВЫЙ ключ sync_state "edsm_region" (имя отражает источник EDSM;
+     дизайн-ревью предлагало "spansh_region" под вариант (а) — он не выбран).
+     TTL-кэш 6 ч (REGION_TTL_S, sources.md №28): повторный запуск при свежем
+     кэше того же якоря/радиуса — без сети (--force — игнорировать кэш).
+  5. Логирование в logs/sync.log (sc.log) + прогресс каждые PROGRESS_EVERY
+     систем; строка "estimated: N systems" до экономики (D2.4/R8).
+  6. Таймаут: REGION_TIMEOUT_S по умолчанию — оценка r=100 ly (~2000+ систем
+     × ~2.2 с ≈ 45–75 мин + запас); при исчерпании soft-deadline пишется
+     ЧАСТИЧНЫЙ кэш со статусом timeout (R2), код возврата 2.
+
+Схема кэша (контракт для trade_engine v2 — find_interstellar_offers):
+  {"meta": {"anchor", "radius_ly", "generated_at", "source": "edsm",
+            "endpoints": {...}, "ttl_h", "timeout_s",
+            "stats": {"systems_total", "systems_ok", "systems_empty",
+                      "errors": [...], "requests", "elapsed_s"}},
+   "anchor": {"name", "coords": {"x","y","z"}, "distance_ly": 0.0},
+   "systems": [{"name", "id64": None, "coords": {...}|None, "distance_ly": float|None,
+                "stations": [{"id", "name", "type", "landing_pads": dict|None,
+                              "market_update_time": str|None, "data_date": str|None,
+                              "commodities": [{"symbol","name","category",
+                                               "buy_price","sell_price",
+                                               "supply","demand"}]}]}]}
+Поля id64/landing_pads/category могут отсутствовать в источнике (вариант (б)) —
+тогда None/""; consumer'ы обязаны это терпеть.
+
+Тестируемость: все IO — через инъекции http(url, timeout)->JSON, sleep(s),
+monotonic(), log(msg, level), mark(status, **details); живых запросов в тестах нет.
+Коды возврата: 0 — ok/cache_hit; 2 — partial/timeout; 1 — error (ни одна
+система не загружена / параметры).
+"""
+import argparse
+import json
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import sync_common as sc
+from fetch_economy import slug
+
+SOURCE = "edsm_region"          # НОВЫЙ ключ sync_state; существующие НЕ трогаем
+EDSM_V1 = "https://www.edsm.net/api-v1"
+EDSM_SYS_V1 = "https://www.edsm.net/api-system-v1"
+CACHE_DIR = sc.DATA / "economy"
+
+MAX_RADIUS_LY = 100.0           # лимит EDSM sphere-systems (спека Q4)
+DEFAULT_RADIUS_LY = 30.0        # спека Q4: дефолт 2 прыжка (~15 ly/прыжок)
+PAUSE_S = 2.0                   # pacing между запросами (ED-8)
+RETRIES = 3                     # попыток на запрос при 429/5xx/сетевых
+BACKOFF_BASE = 2.0              # backoff: 2, 4, 8 с (образец fetch_coords.py)
+REQUEST_TIMEOUT = 40            # сек на один HTTP-запрос
+PROGRESS_EVERY = 10             # прогресс в лог каждые N систем
+REGION_TTL_S = 6 * 3600         # TTL кэша региона (sources.md №28: ~6 ч порог)
+# Оценка прогона: N систем × ~2.2 с + запас; r=100 (~2000+ систем) => 45–75 мин.
+REGION_TIMEOUT_S = 5400.0       # 90 мин — покрывает худший случай r=100
+REGION_CONFIRM_LY = 60.0        # порог диалога подтверждения в UI (спека Q4;
+#                                константа для задачи B — здесь только значение)
+
+
+class RegionFetchError(RuntimeError):
+    """Сетевая/парсинговая ошибка региона (текст — для лога и статуса)."""
+
+
+def _default_http(url, timeout=REQUEST_TIMEOUT):
+    req = urllib.request.Request(url, headers={"User-Agent": sc.UA})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+class _Pacer:
+    """Пауза PAUSE_S между последовательными запросами (перед каждым, кроме
+    первого). Backoff-паузы — дополнительно, поверх пейсинга."""
+
+    def __init__(self, sleep):
+        self._sleep = sleep
+        self._first = True
+
+    def wait(self):
+        if not self._first:
+            self._sleep(PAUSE_S)
+        self._first = False
+
+
+def _get_with_backoff(http, url, label, pacer, logfn):
+    """Один GET с backoff на 429/5xx/сетевые ошибки (стиль fetch_coords.py):
+    остальные 4xx — сразу наружу (повтор бессмысленен)."""
+    pacer.wait()
+    last = None
+    for attempt in range(RETRIES):
+        try:
+            return http(url, timeout=REQUEST_TIMEOUT)
+        except urllib.error.HTTPError as e:
+            last = e
+            if e.code != 429 and e.code < 500:
+                raise RegionFetchError("%s: HTTP %d — повтор не выполняется"
+                                       % (label, e.code)) from e
+            if attempt < RETRIES - 1:
+                pause = BACKOFF_BASE * (2 ** attempt)
+                logfn("%s: HTTP %d — backoff %.0f с" % (label, e.code, pause),
+                      "WARN")
+                pacer._sleep(pause)
+        except Exception as e:  # URLError, timeout, битый JSON — ретраим
+            last = e
+            if attempt < RETRIES - 1:
+                pause = BACKOFF_BASE * (2 ** attempt)
+                logfn("%s: %s — backoff %.0f с" % (label, e, pause), "WARN")
+                pacer._sleep(pause)
+    raise RegionFetchError("%s: %s (после %d попыток)" % (label, last, RETRIES)) \
+        from last
+
+
+def validate_radius(radius_ly):
+    """Радиус (0, 100] ly; >100 — жёсткий отказ (лимит EDSM sphere, спека Q4)."""
+    if not isinstance(radius_ly, (int, float)) or isinstance(radius_ly, bool):
+        raise RegionFetchError("radius-ly должен быть числом, получено %r"
+                               % (radius_ly,))
+    if radius_ly <= 0:
+        raise RegionFetchError("радиус должен быть > 0 ly (получено %s)"
+                               % radius_ly)
+    if radius_ly > MAX_RADIUS_LY:
+        raise RegionFetchError(
+            "радиус %s ly превышает лимит EDSM sphere-systems %.0f ly — "
+            "уменьшите радиус (спека v2 Q4: верхняя граница 100 ly)"
+            % (radius_ly, MAX_RADIUS_LY))
+    return float(radius_ly)
+
+
+def cache_path(anchor, radius_ly, out=None):
+    """data/economy/region_<anchor>_<radius>.json (имя нормализуется slug'ом);
+    out — явный путь (CLI --out / тесты)."""
+    if out is not None:
+        return Path(out)
+    return CACHE_DIR / ("region_%s_%s.json" % (slug(anchor), ("%g" % radius_ly)))
+
+
+def _parse_ts_iso(value):
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def load_fresh_cache(path, anchor, radius_ly, now, logfn):
+    """TTL-кэш: файл есть, якорь/радиус совпадают, generated_at свежее TTL —
+    вернуть распарсенный кэш; иначе None (нужен сетевой прогон)."""
+    if not path.exists():
+        return None
+    try:
+        cache = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as e:
+        logfn("кэш %s не разобран (%s) — перезаписываю" % (path.name, e), "WARN")
+        return None
+    meta = cache.get("meta") or {}
+    if meta.get("anchor") != anchor or float(meta.get("radius_ly", -1)) \
+            != float(radius_ly):
+        return None
+    generated = _parse_ts_iso(meta.get("generated_at"))
+    if generated is None:
+        return None
+    age_s = (now - generated).total_seconds()
+    if age_s < 0 or age_s >= REGION_TTL_S:
+        logfn("кэш %s устарел (возраст %.1f ч ≥ TTL %.0f ч) — перезаписываю"
+              % (path.name, age_s / 3600.0, REGION_TTL_S / 3600.0))
+        return None
+    logfn("кэш %s свежий (возраст %.1f ч < TTL %.0f ч) — сеть не дёргается"
+          % (path.name, age_s / 3600.0, REGION_TTL_S / 3600.0))
+    return cache
+# ---------------------------------------------------------------- парсинг
+
+import math
+
+
+def parse_sphere(payload):
+    """Ответ sphere-systems -> список систем {name, coords, distance_ly}.
+    Формат (сверено night-10a/ГА): массив объектов name/coords/coordsLocked/
+    distance/bodyCount; id64 НЕТ. Невалидный ответ -> RegionFetchError."""
+    if not isinstance(payload, list):
+        raise RegionFetchError("sphere-systems вернул не массив (%s)"
+                               % type(payload).__name__)
+    out = []
+    seen = set()
+    for entry in payload:
+        if not isinstance(entry, dict):
+            continue
+        name = entry.get("name")
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        coords = entry.get("coords") or {}
+        coords_out = None
+        if all(isinstance(coords.get(k), (int, float)) for k in ("x", "y", "z")):
+            coords_out = {"x": float(coords["x"]), "y": float(coords["y"]),
+                          "z": float(coords["z"])}
+        dist = entry.get("distance")
+        out.append({"name": name, "coords": coords_out,
+                    "distance_ly": float(dist) if isinstance(dist, (int, float))
+                    else None})
+    return out
+
+
+def parse_stations(payload):
+    """Ответ api-system-v1/stations -> список словарей станций (defensive:
+    не массив/пусто -> [])."""
+    if not isinstance(payload, list):
+        return []
+    return [st for st in payload if isinstance(st, dict) and st.get("name")]
+
+
+def parse_market(payload):
+    """Ответ api-system-v1/stations/market -> (commodities, updated_at) или
+    None, если данных рынка нет ("{}" — тихий ответ EDSM, sources №41;
+    живой проверкой Q3 2026-12-27 установлено: без stationName ответ пустой)."""
+    if not isinstance(payload, dict) or not payload:
+        return None
+    coms = payload.get("commodities")
+    if not isinstance(coms, list) or not coms:
+        return None
+    updated = None
+    for key in ("updatedAt", "updateTime", "lastUpdated", "date"):
+        if payload.get(key):
+            updated = str(payload[key])
+            break
+    return coms, updated
+
+
+def normalize_commodity(raw):
+    """Commodity EDSM -> схема кэша. Поля источника defensive: symbol может
+    отсутствовать (тогда имя), supply — из 'stock' (семантика EDSM/EDDN:
+    stock = запас станции), category может отсутствовать."""
+    name = str(raw.get("name") or raw.get("symbol") or "")
+    symbol = str(raw.get("symbol") or name)
+
+    def _int(v):
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            return 0
+    supply = raw.get("supply")
+    if supply is None:
+        supply = raw.get("stock")
+    return {"symbol": symbol, "name": name,
+            "category": str(raw.get("category") or ""),
+            "buy_price": _int(raw.get("buyPrice") or raw.get("buy_price")),
+            "sell_price": _int(raw.get("sellPrice") or raw.get("sell_price")),
+            "supply": _int(supply), "demand": _int(raw.get("demand"))}
+
+
+def normalize_pads(raw):
+    """Палы станции -> {"large","medium","small": bool|None} или None (нет
+    данных). EDSM /stations палы, как правило, НЕ отдаёт (sources №41) —
+    consumer фильтрует по палам только когда данные есть (постановка A3)."""
+    pads = raw.get("landingPads") or raw.get("pads")
+    if not isinstance(pads, dict):
+        return None
+    out = {}
+    for size in ("large", "medium", "small"):
+        v = pads.get(size)
+        if isinstance(v, bool):
+            out[size] = v
+        elif isinstance(v, (int, float)):
+            out[size] = bool(v > 0)
+        else:
+            out[size] = None
+    return out or None
+
+
+def _station_id(raw):
+    for key in ("id", "marketId", "stationId"):
+        v = raw.get(key)
+        if isinstance(v, int):
+            return v
+        if isinstance(v, str) and v.isdigit():
+            return int(v)
+    return None
+
+
+def _euclid(a, b):
+    return math.sqrt(sum((a[k] - b[k]) ** 2 for k in ("x", "y", "z")))# ---------------------------------------------------------------- основной поток
+
+def fetch_region(anchor, radius_ly, *, http=None, sleep=time.sleep,
+                 monotonic=time.monotonic, log=None, mark=None, out=None,
+                 force=False, timeout_s=REGION_TIMEOUT_S, now=None):
+    """Загрузка региона. Возвращает dict:
+    {"status": ok|cache_hit|partial|timeout|error, "cache": dict|None,
+     "path": Path|None, "stats": dict}. Сетевые ошибки отдельной системы не
+    фатальны — фиксируются в stats.errors; фатальны ошибки sphere/якоря и
+    ситуация «ни одна система не загружена»."""
+    http = http or _default_http
+    if log is None:
+        def log(msg, level="INFO"):
+            sc.log(SOURCE, msg, level)
+    if mark is None:
+        def mark(status, **details):
+            sc.mark(SOURCE, status, **details)
+    if now is None:
+        now = datetime.now(timezone.utc)
+    radius_ly = validate_radius(radius_ly)
+    path = cache_path(anchor, radius_ly, out)
+    t0 = monotonic()
+    stats = {"requests": 0}
+
+    if not force:
+        cached = load_fresh_cache(path, anchor, radius_ly, now, log)
+        if cached is not None:
+            return {"status": "cache_hit", "cache": cached, "path": path,
+                    "stats": dict((cached.get("meta") or {}).get("stats") or {})}
+
+    pacer = _Pacer(sleep)
+
+    def counted(url, timeout=REQUEST_TIMEOUT):
+        stats["requests"] += 1
+        return http(url, timeout=timeout)
+
+    # 1) sphere — ОДИН запрос на регион
+    sphere_url = ("%s/sphere-systems?systemName=%s&radius=%s&showCoordinates=1"
+                  % (EDSM_V1, urllib.parse.quote(anchor), ("%g" % radius_ly)))
+    try:
+        systems = parse_sphere(
+            _get_with_backoff(counted, sphere_url, "sphere-systems", pacer, log))
+    except RegionFetchError as e:
+        log("sphere-systems: %s" % e, "ERROR")
+        mark("error", anchor=anchor, radius_ly=radius_ly, error=str(e))
+        return {"status": "error", "cache": None, "path": path, "stats": stats}
+    log("sphere: %d систем в радиусе %.4g ly от '%s'"
+        % (len(systems), radius_ly, anchor))
+
+    # 2) якорь: coords из sphere-ответа или один дополнительный запрос
+    anchor_entry = next((s for s in systems if s["name"] == anchor), None)
+    anchor_coords = anchor_entry["coords"] if anchor_entry else None
+    if anchor_coords is None:
+        try:
+            coords_url = ("%s/system?systemName=%s&showCoordinates=1"
+                          % (EDSM_V1, urllib.parse.quote(anchor)))
+            data = _get_with_backoff(counted, coords_url, "anchor-system",
+                                     pacer, log)
+            coords = (data or {}).get("coords") or {}
+            if all(isinstance(coords.get(k), (int, float))
+                   for k in ("x", "y", "z")):
+                anchor_coords = {"x": float(coords["x"]),
+                                 "y": float(coords["y"]),
+                                 "z": float(coords["z"])}
+            else:
+                log("якорь '%s': coords не получены" % anchor, "WARN")
+        except RegionFetchError as e:
+            log("якорь '%s': %s" % (anchor, e), "WARN")
+    if anchor_entry is None:
+        anchor_entry = {"name": anchor, "coords": anchor_coords,
+                        "distance_ly": 0.0}
+        systems.append(anchor_entry)
+    else:
+        anchor_entry["coords"] = anchor_coords
+        anchor_entry["distance_ly"] = 0.0
+    if anchor_coords is None:
+        log("координаты якоря недоступны — дистанции систем не вычислить",
+            "ERROR")
+
+    # оценка до экономической фазы (D2.4/R8)
+    est_min = len(systems) * (PAUSE_S + 0.2) / 60.0
+    log("estimated: %d systems, оценка ~%.0f мин (pacing %.1f с/запрос)"
+        % (len(systems), est_min, PAUSE_S))
+
+    # 3) экономики по системам (вариант (б): EDSM-рынки по именам)
+    ok_n = empty_n = 0
+    errors = []
+    out_systems = []
+    timed_out = False
+    for i, sysrec in enumerate(systems, 1):
+        if monotonic() - t0 > timeout_s:
+            timed_out = True
+            log("таймаут %.0f с — прерываю на системе %d/%d (частичный кэш)"
+                % (timeout_s, i, len(systems)), "WARN")
+            break
+        name = sysrec["name"]
+        try:
+            stations_url = ("%s/stations?systemName=%s"
+                            % (EDSM_SYS_V1, urllib.parse.quote(name)))
+            stations = parse_stations(_get_with_backoff(
+                counted, stations_url, "stations/%s" % name, pacer, log))
+            has_market_field = any("marketId" in st for st in stations)
+            station_out = []
+            for st in stations:
+                if has_market_field and not st.get("marketId"):
+                    continue  # станция без рынка (поле присутствует и пусто)
+                sname = st["name"]
+                market_url = ("%s/stations/market?systemName=%s&stationName=%s"
+                              % (EDSM_SYS_V1, urllib.parse.quote(name),
+                                 urllib.parse.quote(sname)))
+                parsed = parse_market(_get_with_backoff(
+                    counted, market_url, "market/%s/%s" % (name, sname),
+                    pacer, log))
+                if parsed is None:
+                    continue  # "{}" — у станции нет данных рынка
+                coms, updated = parsed
+                station_out.append({
+                    "id": _station_id(st), "name": sname,
+                    "type": st.get("type"),
+                    "landing_pads": normalize_pads(st),
+                    "market_update_time": st.get("updateTime") or updated,
+                    "data_date": updated,
+                    "commodities": [normalize_commodity(c) for c in coms
+                                    if isinstance(c, dict)],
+                })
+            dist = sysrec.get("distance_ly")
+            if dist is None and anchor_coords and sysrec.get("coords"):
+                dist = _euclid(anchor_coords, sysrec["coords"])
+            if name == anchor:
+                dist = 0.0
+            n_com = sum(len(s["commodities"]) for s in station_out)
+            if station_out and n_com > 0:
+                ok_n += 1
+            else:
+                empty_n += 1  # Q4(в): системы без рынков отбрасывает ранжир
+            out_systems.append({
+                "name": name, "id64": None,  # вариант (б): id64 не требуется
+                "coords": sysrec.get("coords"),
+                "distance_ly": dist,
+                "stations": station_out,
+            })
+        except RegionFetchError as e:
+            errors.append(name)
+            log("%s: error %s" % (name, e), "ERROR")
+        if i % PROGRESS_EVERY == 0 or i == len(systems):
+            log("прогресс: %d/%d систем (ok=%d empty=%d errors=%d, запросов=%d)"
+                % (i, len(systems), ok_n, empty_n, len(errors),
+                   stats["requests"]))
+
+    if ok_n == 0:
+        mark("error", anchor=anchor, radius_ly=radius_ly,
+             error="ни одна система не загружена (errors=%d)" % len(errors),
+             systems_total=len(systems))
+        log("error: не загружена ни одна система из %d" % len(systems),
+            "ERROR")
+        return {"status": "error", "cache": None, "path": path,
+                "stats": dict(stats, systems_total=len(systems),
+                              errors=errors)}
+
+    status = "timeout" if timed_out else ("partial" if errors else "ok")
+    cache = {
+        "meta": {
+            "anchor": anchor, "radius_ly": radius_ly,
+            "generated_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "source": "edsm",
+            "endpoints": {"sphere": EDSM_V1 + "/sphere-systems",
+                          "stations": EDSM_SYS_V1 + "/stations",
+                          "market": EDSM_SYS_V1 + "/stations/market"},
+            "ttl_h": REGION_TTL_S / 3600.0,
+            "timeout_s": timeout_s,
+            "pacing_s": PAUSE_S,
+            "retries": RETRIES,
+            "backoff_base_s": BACKOFF_BASE,
+            "stats": {"systems_total": len(systems), "systems_ok": ok_n,
+                      "systems_empty": empty_n, "errors": errors,
+                      "requests": stats["requests"],
+                      "elapsed_s": round(monotonic() - t0, 1)},
+        },
+        "anchor": {"name": anchor, "coords": anchor_coords,
+                   "distance_ly": 0.0},
+        "systems": out_systems,
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(cache, ensure_ascii=False,
+                               separators=(",", ":")), encoding="utf-8")
+    mark(status, anchor=anchor, radius_ly=radius_ly, systems_ok=ok_n,
+         systems_empty=empty_n, errors=errors, path=str(path),
+         ttl_h=cache["meta"]["ttl_h"])
+    log("%s: %d/%d систем ok (empty=%d, errors=%d) -> %s"
+        % (status, ok_n, len(systems), empty_n, len(errors), path))
+    return {"status": status, "cache": cache, "path": path,
+            "stats": cache["meta"]["stats"]}
+
+
+def build_arg_parser():
+    p = argparse.ArgumentParser(
+        description="Загрузка региона экономик от якоря (EDSM; спека v2, слой 2)")
+    p.add_argument("--anchor", required=True, help="система-якорь (напр. Sol)")
+    p.add_argument("--radius-ly", type=float, default=DEFAULT_RADIUS_LY,
+                   help="радиус в ly (0 < r <= %.0f; дефолт %.0f — спека Q4: "
+                        "2 прыжка)" % (MAX_RADIUS_LY, DEFAULT_RADIUS_LY))
+    p.add_argument("--timeout", type=float, default=REGION_TIMEOUT_S,
+                   help="soft-deadline прогона, с (дефолт %.0f — "
+                        "REGION_TIMEOUT_S)" % REGION_TIMEOUT_S)
+    p.add_argument("--out", default=None,
+                   help="путь кэша (дефолт data/economy/"
+                        "region_<anchor>_<radius>.json)")
+    p.add_argument("--force", action="store_true",
+                   help="игнорировать свежий TTL-кэш (по умолчанию < %.0f ч — "
+                        "cache hit без сети)" % (REGION_TTL_S / 3600.0))
+    return p
+
+
+def main(argv=None):
+    args = build_arg_parser().parse_args(argv)
+    try:
+        result = fetch_region(args.anchor, args.radius_ly, force=args.force,
+                              timeout_s=args.timeout, out=args.out)
+    except RegionFetchError as e:
+        sc.log(SOURCE, "error: %s" % e, "ERROR")
+        sc.mark(SOURCE, "error", error=str(e))
+        return 1
+    return {"ok": 0, "cache_hit": 0, "partial": 2, "timeout": 2}.get(
+        result["status"], 1)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

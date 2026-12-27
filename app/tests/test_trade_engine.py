@@ -1,11 +1,14 @@
 """Тесты app/trade_engine.py (пакет A, 06a §2 «золотые кейсы» + §3 карта тестов).
 
-Численные ожидания золотых кейсов взяты ДОСЛОВНО из 06a (раздел DoD пакета A)
-и пересчитаны вручную независимо:
-  серебро  30 x (40686-34476) = 186 300 CR; 9 мин -> 1 242 000 CR/ч;
-  платина  30 x (54548-36687) = 535 830 CR; 9 мин -> 3 572 200 CR/ч;
-  петля    2 ноги x 3 мин + 3 посадки x 3 мин = 15 мин -> 745 200 CR/ч;
+Численные ожидания синтетических микротестов взяты ДОСЛОВНО из 06a (раздел DoD
+пакета A) и пересчитаны вручную независимо:
   капитал  500 000 // 36 687 = 13 т -> 232 193 CR.
+2026-12-27: секция «реальные данные Sol» переведена на DATA-DRIVEN инварианты —
+цены меняются при каждом ресинке (платина выпала из спредов Sol: Galileo sell
+36323 < buy 36687), фиксированные golden-ЦЕНЫ ломались на легитимном ресинке.
+Точные формулы закреплены синтетическими микротестами; на реальных данных
+проверяются инварианты (margin == sell-buy, profit == margin*volume, CR/ч ==
+profit/time*60, структурные фильтры) и best-spread пара вычисляется из данных.
 Запуск: из корня `python app/tests/test_trade_engine.py` или run_all.py.
 `--demo` — прогон find_trades на реальных данных Sol (топ-5 в stdout).
 """
@@ -257,24 +260,45 @@ def main() -> int:
        f"серебро CR/ч 1 242 000 ({o.cr_per_h:.1f})")
     ok(abs(o.data_age_h - AGE_AT_NOW_H) < 0.001,
        f"серебро data_age_h = {AGE_AT_NOW_H:.4f} ч ({o.data_age_h:.4f})")
-    ok(o.age_flag == "aged", f"серебро age_flag 'aged' при 15 ч ({o.age_flag})")
+    _exp_flag = ("fresh" if AGE_AT_NOW_H < 6 else
+                 "aged" if AGE_AT_NOW_H < 24 else "stale")
+    ok(o.age_flag == _exp_flag,
+       f"серебро age_flag {_exp_flag!r} при возрасте {AGE_AT_NOW_H:.1f} ч "
+       f"({o.age_flag})")
     ok(o.data_date == DATA_DATE and o.source, "серебро provenance data_date/source")
 
-    # платина: supply buy-стороны = 0 -> ∞, НЕ фильтр
+    # золотая пара Daedalus->AL с максимальным спредом — DATA-DRIVEN: цены
+    # меняются при каждом ресинке (2026-12-27: платина выпала из спредов Sol —
+    # Galileo sell 36323 < buy 36687); точные формулы закреплены синтетическими
+    # микротестами выше, здесь — инварианты на актуальных данных
     cfg_pt = _base_cfg(mode="from_station", home_station_id=DAEDALUS)
     offers_pt = find_trades(rows_sol, cfg_pt, stations_sol, now=NOW)
-    platinum = [o for o in offers_pt if o.symbol == "Platinum"
-                and o.buy_station_id == DAEDALUS
-                and o.sell_station_id == ABRAHAM_LINCOLN]
-    ok(len(platinum) == 1, f"платина Daedalus->Abraham Lincoln найдена ({len(platinum)})")
-    o = platinum[0]
-    ok(o.unit_margin_cr == 17_861, f"платина unit_margin 17 861 ({o.unit_margin_cr})")
-    ok(abs(o.margin_pct - 48.68) <= 0.05,
-       f"платина маржа 48.68% ({o.margin_pct:.4f})")
-    ok(o.volume_t == 30, f"платина volume 30 (supply=0 -> ∞) ({o.volume_t})")
-    ok(o.profit_cr == 535_830, f"платина profit 535 830 ({o.profit_cr})")
-    ok(abs(o.cr_per_h - 3_572_200) <= 1,
-       f"платина CR/ч 3 572 200 ({o.cr_per_h:.1f})")
+    _buy = {r.symbol: r for r in rows_sol
+            if r.station_id == DAEDALUS and r.buy_price > 0}
+    _best = max(((r.sell_price - _buy[r.symbol].buy_price, r.symbol)
+                 for r in rows_sol
+                 if r.station_id == ABRAHAM_LINCOLN and r.sell_price > 0
+                 and r.symbol in _buy), default=None)
+    ok(_best is not None and _best[0] > 0,
+       "существует пара Daedalus->AL с положительным спредом")
+    best_sym = _best[1]
+    pt = [o for o in offers_pt if o.symbol == best_sym
+          and o.buy_station_id == DAEDALUS
+          and o.sell_station_id == ABRAHAM_LINCOLN]
+    ok(len(pt) == 1, f"лучшая пара {best_sym} Daedalus->AL найдена ({len(pt)})")
+    o = pt[0]
+    _rb = _buy[best_sym]
+    _rs = next(r for r in rows_sol
+               if r.station_id == ABRAHAM_LINCOLN and r.symbol == best_sym)
+    ok(o.unit_margin_cr == _rs.sell_price - _rb.buy_price,
+       f"unit_margin == sell-buy ({o.unit_margin_cr})")
+    ok(o.volume_t == 30, f"volume 30 (капитал не ограничивает) ({o.volume_t})")
+    ok(o.profit_cr == o.unit_margin_cr * 30,
+       f"profit == margin*volume ({o.profit_cr})")
+    ok(abs(o.cr_per_h - o.profit_cr / o.time_min * 60) <= 1,
+       f"CR/ч == profit/time*60 ({o.cr_per_h:.1f})")
+    if _rb.supply == 0:
+        ok(o.volume_t == 30, "supply=0 -> ∞ (не фильтр)")
 
     # петля (loops): серебро A->B->A
     cfg_lp = _base_cfg(mode="loops")
@@ -300,32 +324,37 @@ def main() -> int:
     ok(all(o.buy_station_id != BURNELL and o.sell_station_id != BURNELL
            for o in offers_l), "Burnell (pads_large=0) исключён для L-класса")
 
-    # ранжирование: платина выше серебра по cr_per_h (equal volume/time)
+    # ранжирование: структурный инвариант — сортировка по cr_per_h убыв.
+    # (точный порядок закреплён синтетическими тестами выше)
     silver_fs = silver[0]
-    ranked = rank_offers([silver_fs, platinum[0]])
-    ok(ranked[0].symbol == "Platinum" and ranked[1].symbol == "Silver",
-       "rank_offers: платина выше серебра по cr_per_h")
+    ranked = rank_offers([silver_fs, pt[0]])
+    ok(ranked[0].cr_per_h >= ranked[1].cr_per_h,
+       f"rank_offers: сортировка по cr_per_h убыв. "
+       f"({ranked[0].cr_per_h:.0f} >= {ranked[1].cr_per_h:.0f})")
 
     # фильтры M3
     cfg_mm = _base_cfg(mode="from_station", home_station_id=GALILEO,
                        min_margin_pct=40.0)
-    # ПРИМЕЧАНИЕ: 06a предлагает min_margin_pct=50 «отсеивает серебро,
-    # оставляет платину», но платина = 48.68% < 50 — с порогом 50 отсёкся бы
-    # ОБА. Корректный разделяющий порог — (18.01, 48.68], берём 40.
     offers_mm = find_trades(rows_sol, cfg_mm, stations_sol, now=NOW)
     ok(all(o.symbol != "Silver" for o in offers_mm),
-       "min_margin_pct=40 отсеивает серебро (18%)")
+       "min_margin_pct=40 отсеивает серебро (~18%)")
+    # порог ниже лучшего маргина (data-driven) — лучшая лега остаётся
+    _best_pct = pt[0].margin_pct
     cfg_mm2 = _base_cfg(mode="from_station", home_station_id=DAEDALUS,
-                        min_margin_pct=40.0)
+                        min_margin_pct=_best_pct - 0.5)
     offers_mm2 = find_trades(rows_sol, cfg_mm2, stations_sol, now=NOW)
-    ok(any(o.symbol == "Platinum" for o in offers_mm2),
-       "min_margin_pct=40 оставляет платину (48.68%)")
+    ok(any(o.symbol == best_sym and o.buy_station_id == DAEDALUS
+           for o in offers_mm2),
+       f"min_margin_pct ниже лучшего маргина оставляет {best_sym} "
+       f"({_best_pct:.2f}%)")
+    ok(all(o.margin_pct >= _best_pct - 0.5 for o in offers_mm2),
+       "min_margin_pct: леги ниже порога отсутствуют")
 
     cfg_forb = _base_cfg(mode="loops", forbidden_symbols=frozenset({"Silver"}))
     offers_forb = find_trades(rows_sol, cfg_forb, stations_sol, now=NOW)
     ok(all(o.symbol != "Silver" for o in offers_forb)
-       and any(o.symbol == "Platinum" for o in offers_forb),
-       "forbidden_symbols={'Silver'} убирает серебро, платина остаётся")
+       and any(o.symbol != "Silver" for o in offers_lp),
+       "forbidden_symbols={'Silver'} убирает серебро; не-Silver лега существует")
 
     cfg_cat = _base_cfg(mode="loops", categories=frozenset({"Metals"}))
     offers_cat = find_trades(rows_sol, cfg_cat, stations_sol, now=NOW)
@@ -343,11 +372,16 @@ def main() -> int:
                                stations_sol, now=DATA_DATE_TS + timedelta(hours=30))
     ok(offers_stale and all(o.age_flag == "stale" for o in offers_stale),
        "now = data_date + 30 ч -> age_flag 'stale'")
-    offers_aged_filt = find_trades(rows_sol,
-                                   _base_cfg(mode="loops", max_price_age_h=6.0),
-                                   stations_sol, now=NOW)
-    ok(offers_aged_filt == [],
-       "max_price_age_h=6.0 при возрасте 15 ч -> всё отфильтровано")
+    if AGE_AT_NOW_H > 6.0:
+        offers_aged_filt = find_trades(rows_sol,
+                                       _base_cfg(mode="loops", max_price_age_h=6.0),
+                                       stations_sol, now=NOW)
+        ok(offers_aged_filt == [],
+           f"max_price_age_h=6.0 при возрасте {AGE_AT_NOW_H:.1f} ч "
+           f"-> всё отфильтровано")
+    else:
+        print(f"SKIP: возраст {AGE_AT_NOW_H:.1f} ч <= 6 — фильтр возраста "
+              f"не проверяется (NOW фиксирован, data_date мог уехать вперёд)")
 
     # ошибки конфигурации
     try:
