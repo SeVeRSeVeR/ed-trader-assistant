@@ -1616,6 +1616,61 @@ def test_journal_position_apply(bridge):
         win.close()
 
 
+def test_ship_from_settings_and_no_label_overlap(bridge):
+    """Регресс: корабль из настроек выбирался findData(строка) против itemData
+    ShipInfo (всегда idx=-1 -> корабль по умолчанию); _load_filters дублировал
+    пункты; сохранение с вкладки Настройки не пересчитывало поиск; метки
+    game_pos_label и region_cache_label стояли в одной ячейке сетки."""
+    from PySide6.QtWidgets import QApplication
+    from app.settings import default_settings
+    from app.window import MainWindow
+    import app.window as window_module
+    from test_ui_smoke import FakeDataLayer
+
+    s = default_settings()
+    s.ship_name = "Type-6 Transporter"
+    s.capital_cr = 555_000_000
+    orig_save = window_module.save_settings
+    window_module.save_settings = lambda s_, path=None: None
+    win = MainWindow(FakeDataLayer(), s, bridge)
+    try:
+        check(win.ship_combo.currentText() == "Type-6 Transporter"
+              and win.ship_combo.currentData().cargo_max_t == 34,
+              "корабль на вкладке поиска взят из настроек: %s"
+              % win.ship_combo.currentText())
+        check(win.capital_edit.text() == "555000000",
+              "капитал на вкладке поиска взят из настроек: %s" % win.capital_edit.text())
+
+        n_ships = win.ship_combo.count()
+        n_sys = win.system_combo.count()
+        win._load_filters()
+        check(win.ship_combo.count() == n_ships and win.system_combo.count() == n_sys,
+              "повторный _load_filters не дублирует списки кораблей и систем")
+
+        win.tabs.setCurrentWidget(win.settings_tab)
+        win.set_ship_combo.setCurrentText("Adder")
+        win.set_capital_edit.setText("123456789")
+        win._save_settings()
+        check(wait_until(lambda: not win._search_running), "фоновый поиск после сохранения завершён")
+        check(win.ship_combo.currentText() == "Adder"
+              and win.capital_edit.text() == "123456789",
+              "после сохранения в настройках поисковые поля корабля и капитала обновились: "
+              "%s / %s" % (win.ship_combo.currentText(), win.capital_edit.text()))
+
+        win.show()
+        parent = win.game_pos_label.parentWidget()
+        parent.layout().activate()
+        QApplication.processEvents()
+        g_cache = win.region_cache_label.geometry()
+        g_game = win.game_pos_label.geometry()
+        check(not g_cache.intersects(g_game) and g_game.y() >= g_cache.y(),
+              "метки кэша региона и позиции игры идут друг под другом без наложения: "
+              "%s vs %s" % (g_cache, g_game))
+    finally:
+        window_module.save_settings = orig_save
+        win.close()
+
+
 # ------------------------------------------------------------------ запуск
 
 
@@ -1651,6 +1706,7 @@ def main():
     test_db_rebuild_after_region_sync(bridge)
     test_force_refresh_button(bridge)
     test_journal_position_apply(bridge)
+    test_ship_from_settings_and_no_label_overlap(bridge)
 
     # offline-first: в UI/мост-файлах нет сетевых импортов (сеть — только
     # в подпроцессах tools/sync)

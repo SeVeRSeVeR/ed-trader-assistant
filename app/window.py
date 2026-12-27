@@ -1145,12 +1145,17 @@ class MainWindow(QMainWindow):
         self.game_pos_label = QLabel(self._initial_game_pos_text())
         self.game_pos_label.setStyleSheet("color: #8fb8d8;")
         self.game_pos_label.setWordWrap(True)
-        reg.addWidget(self.game_pos_label, 2, 0, 1, 6)
         # Возраст кэша региона per-system (§6.4 п. «г»): «X из N систем свежи»
         self.region_cache_label = QLabel("")
         self.region_cache_label.setWordWrap(True)
         self.region_cache_label.setStyleSheet("color: #b0b8bf;")
-        reg.addWidget(self.region_cache_label, 2, 0, 1, 4)
+        reg_labels = QVBoxLayout()
+        reg_labels.setContentsMargins(0, 0, 0, 0)
+        reg_labels.setSpacing(3)
+        reg_labels.addWidget(self.region_cache_label)
+        reg_labels.addWidget(self.game_pos_label)
+        reg.addLayout(reg_labels, 2, 0, 1, 6)
+        reg.setVerticalSpacing(6)
         root.addWidget(grp_region)
 
         # Состояния: busy (loading) / error / empty / results.
@@ -2042,6 +2047,7 @@ class MainWindow(QMainWindow):
             systems = self._data.get_systems()
         except DataLayerError:
             systems = []
+        self.system_combo.clear()
         for sys_info in systems:
             self.system_combo.addItem(sys_info.name, sys_info.id64)
         # v2: система-якорь — синхронизированные системы (комбо редактируемое:
@@ -2057,11 +2063,15 @@ class MainWindow(QMainWindow):
             ships = self._data.get_ships()
         except DataLayerError:
             ships = []
+        self.ship_combo.clear()
         for ship in ships:
             self.ship_combo.addItem(ship.name, ship)
         self._populate_stations()
         s = self._settings
-        idx = self.ship_combo.findData(s.ship_name)
+        # itemData у ship_combo — объект ShipInfo, поэтому ищем по ТЕКСТУ
+        # (itemText = ship.name); findData(s.ship_name) строку с объектом не
+        # сравнивал и оставлял индекс 0 (первый корабль вместо корабля настроек)
+        idx = self.ship_combo.findText(s.ship_name)
         if idx >= 0:
             self.ship_combo.setCurrentIndex(idx)
         sys_idx = self.system_combo.findText(s.player_system)
@@ -3604,8 +3614,10 @@ class MainWindow(QMainWindow):
             "Настройки сохранены (%LOCALAPPDATA%\\EDTraderAssistant\\settings.json).")
         log.info("Настройки сохранены")
         self._load_filters()
-        if self.tabs.currentWidget() is self.search_tab:
-            self.run_search()
+        self._load_settings_tab()
+        # Пересчитываем фоново и при сохранении с вкладки «Настройки», иначе
+        # пользователь при возврате видел таблицу со СТАРЫМ кораблём/капиталом
+        self.run_search()
 
     # ------------------------------------------------------------------ misc
 
