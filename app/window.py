@@ -281,10 +281,16 @@ SORT_COLUMNS = ("buy_station_name", "commodity_name", "unit_margin_cr",
 # InterstellarOffer их нет — воркер обогащает строку _price_index по кэшу).
 REGION_COLUMNS = ("Система", "Станция", "Товар", "Купил по, CR",
                   "Продал по, CR", "Маржа, %", "Объём, т", "Прибыль, CR",
-                  "Хопов", "Distance, ly", "Время, мин", "CR/час", "Возраст данных")
+                  "Хопов", "Distance, ly", "Время, мин", "CR/час",
+                  "Возраст данных", "Покупка: система/станция")
 
-REGION_COL_WIDTHS = {0: 130, 1: 140, 2: 135, 3: 90, 4: 90, 5: 85, 6: 75,
-                     7: 105, 8: 65, 9: 80, 10: 80, 11: 105, 12: 115}
+# Ширины пересчитаны под F-TR-1 (волна 1, 06B): добавлена колонка покупки
+# (индекс 13 — СУЩЕСТВУЮЩИЕ индексы 0–12 не сдвинуты), ширины 0–12 урезаны так,
+# чтобы колонка «Возраст данных» (12) полностью помещалась в окно 1100 px без
+# горизонтального скролла (сумма 0–12 = 1079 px), а вся таблица (1254 px) —
+# в окно 1366 px. Колонки интерактивные: пользователь может двигать границы.
+REGION_COL_WIDTHS = {0: 104, 1: 112, 2: 108, 3: 82, 4: 82, 5: 70, 6: 58,
+                     7: 85, 8: 50, 9: 64, 10: 64, 11: 85, 12: 115, 13: 175}
 
 REGION_HEADER_HINTS = {
     5: "Маржа в процентах: (цена продажи − цена покупки) / цена покупки × 100 %",
@@ -293,6 +299,9 @@ REGION_HEADER_HINTS = {
     9: "Дистанция в световых годах (в режиме охвата области — плечо A→B)",
     12: "Возраст данных рынка: свежий <6 ч, возможно устарело 6–24 ч, "
         "устарело >24 ч",
+    13: "F-TR-1: где покупается товар — система и станция покупки. Колонки "
+        "«Система»/«Станция» — точка ПРОДАЖИ; строки с одинаковой продажей "
+        "различаются станцией покупки.",
 }
 
 # Колонки таблицы лег «Сложных маршрутов» (complex-routes-spec §3.4).
@@ -475,6 +484,8 @@ def _region_sort_key(col: int):
         lambda r: r.offer.time_min,                      # 10 Время, мин
         lambda r: r.offer.cr_per_h,                      # 11 CR/час
         lambda r: r.offer.data_age_h,                    # 12 Возраст
+        lambda r: ("%s %s" % (r.offer.buy_system_name,
+                              r.offer.buy_station_name)).lower(),  # 13 Покупка
     )[col]
 
 
@@ -1359,6 +1370,9 @@ class MainWindow(QMainWindow):
         self._region_sort_order = Qt.DescendingOrder
         self._last_region: dict | None = None  # {"anchor","radius","cache"}
         self._last_region_params: tuple | None = None  # (anchor, radius_ly)
+        # F-JT-8 (06B волна 1): якоря/радиусы с повреждённым кэшем региона,
+        # уже записанные в logs/app.log — не дублировать запись при каждом вызове
+        self._corrupt_cache_logged: set = set()
         # Быстрые режимы экономики (этап 02, вердикт §1.5/§1.7)
         self._quick_last: dict | None = None   # {"loops_items","prohibited_map","anchor_coords"}
         self._quick_running = False
@@ -1856,6 +1870,21 @@ class MainWindow(QMainWindow):
             "поиск — строки старше порога вернутся в выдачу с пометкой возраста.")
         self._empty_age_btn.clicked.connect(self._clear_age_filter_and_search)
         empty_btns.addWidget(self._empty_age_btn)
+        # F-JT-1 (06B волна 1, вердикт 01 §1.5): мост к region-кэшу в пустом
+        # состоянии hybrid. Показываем ТОЛЬКО когда на диске ЕСТЬ региональный
+        # кэш того же якоря/радиуса; возраст кэша — в тултипе (ЧЕСТНЫЙ,
+        # region_cache.generated_at). АВТОСМЕНА режима ЗАПРЕЩЕНА — переключение
+        # в offline-режим происходит только по явному клику игрока.
+        self._empty_bridge_btn = QPushButton(
+            "Регион синхронизирован — искать в офлайн-режиме")
+        self._empty_bridge_btn.setToolTip(
+            "На диске есть региональный кэш этого якоря. Кнопка переключит "
+            "режим экономики на «Только сохранённые данные (без сети)» и "
+            "повторит поиск по нему — только по вашему клику; автоматически "
+            "режим экономики не меняется.")
+        self._empty_bridge_btn.setVisible(False)
+        self._empty_bridge_btn.clicked.connect(self._empty_region_bridge_clicked)
+        empty_btns.addWidget(self._empty_bridge_btn)
         empty_btns.addStretch()
         empty_layout.addLayout(empty_btns)
         empty_layout.addStretch()
@@ -2352,16 +2381,32 @@ class MainWindow(QMainWindow):
             self._region_running = False
             self.region_search_btn.setEnabled(True)  # инвариант 6: ВСЕГДА
             self._empty_mode = "region_thin"
-            self._empty_label.setText(
-                "Нет сохранённых данных: режим экономики «Только сохранённые "
-                "данные (без сети)» — регион «%s» ещё не синхронизирован.\n"
-                "Нажмите «Синхронизировать регион» (или «Экономика от текущей "
-                "точки») на вкладке «Синхронизация», затем повторите поиск."
-                % anchor)
+            if self._region_cache_corrupt(anchor, radius, only_anchor):
+                # F-JT-8: битый кэш — статус о повреждении, НЕ «не
+                # синхронизирован»
+                self._empty_label.setText(
+                    "Кэш региона «%s» повреждён — файл кэша не читается.\n"
+                    "Перезапустите синхронизацию региона (вкладка "
+                    "«Синхронизация»)." % anchor)
+            else:
+                self._empty_label.setText(
+                    "Нет сохранённых данных: режим экономики «Только "
+                    "сохранённые данные (без сети)» — регион «%s» ещё не "
+                    "синхронизирован.\n"
+                    "Нажмите «Синхронизировать регион» (или «Экономика от "
+                    "текущей точки») на вкладке «Синхронизация», затем "
+                    "повторите поиск." % anchor)
             self._empty_age_btn.setVisible(False)
+            self._empty_bridge_btn.setVisible(False)
             self._empty_sync_btn.setText("Синхронизировать регион «%s»" % anchor)
             self.states.setCurrentWidget(self._empty_page)
             return
+        # F-TR-2 (06B волна 1): offline-поиск сохраняет прочитанный кэш в
+        # _last_region — дебаунс-пересчёт фильтров работает по нему (раньше
+        # сразу после offline-поиска срабатывала ветка «кэш недоступен» и
+        # честная метка возраста ЗАМЕНЯЛась на «пересчёт невозможен»)
+        self._last_region = {"anchor": anchor, "radius": radius,
+                             "cache": cache}
         self._quick_age_note = self._offline_age_note(anchor, radius,
                                                       only_anchor)
         worker = FastLocalWorker(cache, anchor, radius, cfg,
@@ -2493,13 +2538,17 @@ class MainWindow(QMainWindow):
             QThreadPool.globalInstance().start(worker)
         else:
             # N-12 (§1.7/§1.9): ноль сохранённых данных — честное пустое
-            # состояние; онлайн-фаза при этом продолжает работу
+            # состояние; онлайн-фаза при этом продолжает работу.
+            # F-JT-1 (06B): если на диске ЕСТЬ region-кэш этого якоря —
+            # кнопка-мост «искать в офлайн-режиме» (автосмена режима
+            # ЗАПРЕЩЕНА, только явный клик).
             self._empty_mode = "region_thin"
             self._empty_label.setText(
                 "Сохранённых данных нет — синхронизируйте регион или "
                 "дождитесь онлайн-проверки (быстрый режим через несколько "
                 "секунд запросит свежие цены у сервера).")
             self._empty_age_btn.setVisible(False)
+            self._maybe_show_region_bridge(anchor, radius, only_anchor)
             self._empty_sync_btn.setText("Синхронизировать регион «%s»" % anchor)
             self.states.setCurrentWidget(self._empty_page)
         # Фаза 1 — онлайн-проверка: метка вместо busy-страницы (§1.7).
@@ -2541,6 +2590,9 @@ class MainWindow(QMainWindow):
         radius = float(result.get("radius_ly") or 0.0)
         self._last_region_params = (anchor, radius)
         self._region_area_mode = result.get("area_mode") or "anchor"
+        # F-TR-3 (06B волна 1): offline/фаза-0 regional-поиск завершён —
+        # метка кэша «От текущей точки» обновляется (иначе отстает от выдачи)
+        self._update_region_cache_label()
         # Плашку здесь НЕ гасим: если онлайн-фаза уже завершилась (ошибка/
         # thin), её плашка должна остаться над строками фазы 0; скрытие —
         # в начале proceed и в фазах 1/2 обработчика quick-check
@@ -2605,12 +2657,19 @@ class MainWindow(QMainWindow):
                              ("Полная синхронизация региона",
                               self._quick_full_sync_clicked)])
             else:
-                # сохранённых данных нет вовсе — честное пустое состояние с мостом
+                # F-TR-4 (06B волна 1): сохранённых данных НЕТ вовсе —
+                # отдельный честный текст. Прежняя формулировка «Показаны
+                # сохранённые данные» вводила в заблуждение на пустой
+                # странице (данных не показано никаких).
                 self._empty_mode = "region_thin"
                 self._empty_label.setText(
-                    "%s\nНажмите «Синхронизировать регион», чтобы обновить "
-                    "цены." % text)
+                    "Онлайн-проверка не удалась (%s), и сохранённых данных "
+                    "нет. Синхронизируйте регион, чтобы получить цены."
+                    % _quick_fail_reason(detail))
                 self._empty_age_btn.setVisible(False)
+                self._maybe_show_region_bridge(
+                    (self.region_anchor_combo.currentText() or "").strip(),
+                    radius, self.region_only_anchor_chk.isChecked())
                 self._empty_sync_btn.setText("Синхронизировать регион")
                 self.states.setCurrentWidget(self._empty_page)
             return
@@ -2643,10 +2702,12 @@ class MainWindow(QMainWindow):
         if not rendered:
             # Плашка 3 (правка B, QA-plan-r1 §2): thin-выдача — онлайн не дал
             # петель; показаны результаты сохранённых данных + реальные действия
+            # F-JT-9(г) (06B волна 1): внутренней константы «max_price_age=
+            # 86400» в тексте для игрока нет — порог назван по-человечески
             thin_text = ("В радиусе %g ly онлайн-петель не найдено (возраст "
-                         "серверных данных фиксирован: 24 ч — константа "
-                         "max_price_age=86400, настраивается не будет). "
-                         "Показаны результаты сохранённых данных." % radius)
+                         "серверных данных фиксирован: 24 ч — настраивается "
+                         "не будет). Показаны результаты сохранённых "
+                         "данных." % radius)
             # R3-2 (ревью 05): короткие подписи (плашка 2×2 влезает в ширину
             # окна) + полные тексты действий в тултипах
             radius_target = min(float(sync_service.REGION_MAX_RADIUS_LY),
@@ -2675,9 +2736,18 @@ class MainWindow(QMainWindow):
             if on_results_page and self._region_offers:
                 self._show_quick_plate("warn", thin_text, buttons=buttons)
             else:
+                # F-JT-2 (06B волна 1): данных нет вовсе — НЕ «показаны
+                # результаты сохранённых данных» (таблицы на экране нет);
+                # честная причина + мост к region-кэшу (F-JT-1)
                 self._empty_mode = "region_thin"
-                self._empty_label.setText(thin_text)
+                self._empty_label.setText(
+                    "В радиусе %g ly онлайн-петель не найдено, и сохранённых "
+                    "данных нет. Синхронизируйте регион или попробуйте "
+                    "позже." % radius)
                 self._empty_age_btn.setVisible(False)
+                self._maybe_show_region_bridge(
+                    (self.region_anchor_combo.currentText() or "").strip(),
+                    radius, self.region_only_anchor_chk.isChecked())
                 self._empty_sync_btn.setText("Синхронизировать регион")
                 self.states.setCurrentWidget(self._empty_page)
             return
@@ -2780,6 +2850,41 @@ class MainWindow(QMainWindow):
         _clear_age_filter_and_search)."""
         self.age_check.setChecked(False)
         self._hide_quick_plate()
+        self.run_region_search()
+
+    # ------------------------------- F-JT-1: мост к region-кэшу (06B волна 1)
+
+    def _maybe_show_region_bridge(self, anchor: str, radius: float,
+                                  only_anchor: bool = False) -> bool:
+        """Показать кнопку-мост в пустом состоянии, если на диске ЕСТЬ
+        региональный кэш того же якоря/радиуса (любой возраст — данные есть).
+        ЧЕСТНЫЙ возраст кэша (region_cache.generated_at) — в тултипе."""
+        try:
+            head = sync_service.region_cache_head(anchor, radius,
+                                                  only_anchor=only_anchor)
+        except Exception:  # noqa: BLE001 — проверка не критична
+            head = None
+        if not head or not head.get("generated_at"):
+            self._empty_bridge_btn.setVisible(False)
+            return False
+        gen_txt = fmt_data_date(head["generated_at"])
+        self._empty_bridge_btn.setToolTip(
+            "На диске есть региональный кэш «%s» r=%g: собран %s. Кнопка "
+            "переключит режим экономики на «Только сохранённые данные (без "
+            "сети)» и повторит поиск по нему — только по вашему клику "
+            "(автоматически режим не меняется)." % (anchor, radius, gen_txt))
+        self._empty_bridge_btn.setVisible(True)
+        return True
+
+    @Slot()
+    def _empty_region_bridge_clicked(self):
+        """F-JT-1: ЯВНЫЙ клик игрока — переключение режима экономики на
+        «Только сохранённые данные (без сети)» и повторный поиск по
+        region-кэшу. Автосмена режима ЗАПРЕЩЕНА (вердикт 01 §1.5) — режим
+        меняется только здесь, по действию пользователя."""
+        self._empty_bridge_btn.setVisible(False)
+        self._hide_quick_plate()
+        self._quick_switch_offline_clicked()
         self.run_region_search()
 
     # ------------------------------------------------- свежесть (§6, night-18)
@@ -2909,6 +3014,41 @@ class MainWindow(QMainWindow):
         elif clicked is not None:
             on_search()
 
+    def _region_cache_corrupt(self, anchor: str, radius: float,
+                              only_anchor: bool = False) -> bool:
+        """F-JT-8 (06B волна 1): файл кэша региона ЕСТЬ на диске, но голова
+        (meta) не читается — битый JSON/нечитаемый файл. Это НЕ
+        «никогда не синхронизирован»: статус отдельный, факт дублируется
+        в logs/app.log (один раз на якорь/радиус)."""
+        if not anchor:
+            return False
+        try:
+            path = sync_service.region_cache_path(anchor, radius,
+                                                  only_anchor=only_anchor)
+            if not path.exists():
+                return False
+            head = sync_service.region_cache_head(anchor, radius,
+                                                  only_anchor=only_anchor)
+        except Exception:  # noqa: BLE001 — проверка статуса не критична
+            return False
+        if head is not None:
+            return False
+        key = (anchor, float(radius), bool(only_anchor))
+        if key not in self._corrupt_cache_logged:
+            self._corrupt_cache_logged.add(key)
+            log.error("Кэш региона повреждён: %s — файл есть на диске, но "
+                      "meta не читается (битый JSON?). Перезапустите "
+                      "синхронизацию региона.", path)
+        return True
+
+    def _append_region_note(self, text: str):
+        """F-TR-2 (06B волна 1, N4-6): дописать честную метку к
+        region_note_label, НЕ заменяя существующий текст возраста (§1.7)."""
+        prev = (self.region_note_label.text() or "").strip()
+        self.region_note_label.setText(
+            (prev + "\n" + text) if prev else text)
+        self.region_note_label.setVisible(True)
+
     def _update_region_cache_label(self):
         """Возраст кэша региона в блоке «От текущей точки» (спека §6.4
         п. «г»): per-system «X из N систем свежи». Чтение ЛЁГКОЕ для кэша
@@ -2925,6 +3065,12 @@ class MainWindow(QMainWindow):
             fresh, total = sync_service.region_fresh_systems_count(cache)
             text = "Кэш региона «%s» r=%g: %s свежи" % (
                 anchor, radius, "%d из %d систем" % (fresh, total))
+            color = ""
+        elif self._region_cache_corrupt(anchor, radius):
+            # F-JT-8: битый кэш — отдельный статус, НЕ «нет данных»
+            text = ("Кэш региона «%s» r=%g: ПОВРЕЖДЁН — перезапустите "
+                    "синхронизацию региона" % (anchor, radius))
+            color = AGE_COLORS["stale"]
         else:
             head = sync_service.region_cache_head(anchor, radius)
             if head and head.get("generated_at"):
@@ -2936,7 +3082,10 @@ class MainWindow(QMainWindow):
             else:
                 text = ("Кэш региона «%s» r=%g: нет данных — поиск выполнит "
                         "загрузку" % (anchor, radius))
+            color = ""
         self.region_cache_label.setText(text)
+        self.region_cache_label.setStyleSheet(
+            "color: %s;" % color if color else _muted_style())
 
     @Slot(object)
     def _on_region_search_finished(self, result):
@@ -2950,6 +3099,9 @@ class MainWindow(QMainWindow):
         if result.get("cache") is not None:
             self._last_region = {"anchor": anchor, "radius": radius,
                                  "cache": result["cache"]}
+        # F-TR-3 (06B волна 1): после regional-поиска метка кэша актуальна
+        # (поиск мог догрузить кэш региона с диска/сети)
+        self._update_region_cache_label()
         if result["error"]:
             self._set_error("Межзвёздный поиск завершился ошибкой: %s"
                             % result["error"])
@@ -3053,6 +3205,9 @@ class MainWindow(QMainWindow):
                          "другую систему-якорь.")
         self._empty_label.setText("\n".join(lines))
         self._empty_age_btn.setVisible(False)
+        # F-JT-1: полный regional-поиск уже прочитал этот же кэш и не нашёл
+        # сделок — мост в offline-режим бессмысленен (тот же кэш)
+        self._empty_bridge_btn.setVisible(False)
         self._empty_sync_btn.setText("Повторить поиск от «%s»"
                                      % result.get("anchor", ""))
         self.states.setCurrentWidget(self._empty_page)
@@ -3152,6 +3307,10 @@ class MainWindow(QMainWindow):
         log.info("Синхронизация региона завершена: статус %s (%.0f с)",
                  status, float(result.get("duration_s") or 0.0))
         self._refresh_sync_tab()
+        # F-TR-3 (06B волна 1): метка кэша в блоке «От текущей точки»
+        # обновляется СРАЗУ после синка — иначе она обещает «догрузку»
+        # свежему кэшу и противоречит плашке «Регион синхронизирован»
+        self._update_region_cache_label()
         anchor = result.get("anchor") or ""
         radius = float(result.get("radius_ly") or 0.0)
         if status == "error":
@@ -3280,7 +3439,8 @@ class MainWindow(QMainWindow):
             order = (Qt.AscendingOrder if self._region_sort_order == Qt.DescendingOrder
                      else Qt.DescendingOrder)
         else:
-            order = (Qt.AscendingOrder if col in (0, 1, 2)
+            # F-TR-1: колонка 13 «Покупка: система/станция» — текстовая
+            order = (Qt.AscendingOrder if col in (0, 1, 2, 13)
                      else Qt.DescendingOrder)
         self._region_sort_col, self._region_sort_order = col, order
         self._region_offers = sorted(
@@ -3312,10 +3472,13 @@ class MainWindow(QMainWindow):
                       "%.1f" % o.distance_ly,
                       "%.1f" % o.time_min,
                       "{:,.0f}".format(o.cr_per_h).replace(",", " "),
-                      age_flag_label(o.data_age_h, o.age_flag))
+                      age_flag_label(o.data_age_h, o.age_flag),
+                      # F-TR-1: станция покупки видна в строке — дубли
+                      # выдачи различимы (0–12 индексы не сдвинуты)
+                      "%s — %s" % (o.buy_system_name, o.buy_station_name))
             for col, text in enumerate(values):
                 item = QTableWidgetItem(text)
-                if col in (0, 1):
+                if col in (0, 1, 13):
                     item.setToolTip(text)
                 elif col == 2:
                     tip = _commodity_tooltip(o.commodity_name, o.symbol,
@@ -3477,10 +3640,15 @@ class MainWindow(QMainWindow):
                          o.sell_station_name, o.sell_system_name))
         lines += [
             route_line,
-            "  Планета/тело покупки: %s" % (
-                extra.get("buy_body") or "нет в данных кэша (обновите регион)"),
-            "  Планета/тело продажи: %s" % (
-                extra.get("sell_body") or "нет в данных кэша (обновите регион)"),
+        ]
+        # F-TR-5 (06B волна 1, арбитраж 9): не обещать данных, которых не
+        # будет, — строка «Планета/тело» печатается ТОЛЬКО когда поле реально
+        # есть в кэше; сверка коллектора body_name — в CLIENT_CHECKS.md
+        if extra.get("buy_body"):
+            lines.append("  Планета/тело покупки: %s" % extra["buy_body"])
+        if extra.get("sell_body"):
+            lines.append("  Планета/тело продажи: %s" % extra["sell_body"])
+        lines += [
             ("  Вид перелёта: внутри одной системы (без прыжков)"
              if extra.get("area_mode", "anchor") != "anchor" else
              ("  Вид перелёта: внутри одной системы (без прыжков, дистанция %.1f ly)"
@@ -3982,6 +4150,7 @@ class MainWindow(QMainWindow):
                          "и добавьте системы в список синхронизации.")
         self._empty_label.setText("\n".join(lines))
         self._empty_age_btn.setVisible(age_on)
+        self._empty_bridge_btn.setVisible(False)  # F-JT-1: мост — только для региональных веток
         self._empty_sync_btn.setText("Синхронизировать экономику/системы")
         self.states.setCurrentWidget(self._empty_page)
 
@@ -4116,7 +4285,11 @@ class MainWindow(QMainWindow):
                 "РЕЖИМ: продажа груза, который УЖЕ лежит в вашем трюме (Cargo.json)",
                 "  станция сбыта: %s (система %s)" % (
                     o.sell_station_name, cd.get("sell_system_name") or o.sell_system_id64),
-                "  планета/тело продажи: %s" % (extra.get("sell_body") or "нет в данных кэша"),
+            ]
+            # F-TR-5 (06B волна 1): без обещания данных — строка только при наличии поля
+            if extra.get("sell_body"):
+                lines.append("  планета/тело продажи: %s" % extra["sell_body"])
+            lines += [
                 "  товар: %s (символ %s)" % (o.commodity_name, o.symbol),
                 "",
             ]
@@ -4170,10 +4343,14 @@ class MainWindow(QMainWindow):
             "Маршрут: %s → %s%s" % (
                 o.buy_station_name, o.sell_station_name,
                 " → %s (петля A→B→A)" % o.buy_station_name if o.legs == 2 else ""),
-            "Планета/тело покупки: %s" % (
-                extra.get("buy_body") or "нет в данных кэша (обновите регион)"),
-            "Планета/тело продажи: %s" % (
-                extra.get("sell_body") or "нет в данных кэша (обновите регион)"),
+        ]
+        # F-TR-5 (06B волна 1, арбитраж 9): строка «Планета/тело» — только
+        # при реально существующих данных в кэше
+        if extra.get("buy_body"):
+            lines.append("Планета/тело покупки: %s" % extra["buy_body"])
+        if extra.get("sell_body"):
+            lines.append("Планета/тело продажи: %s" % extra["sell_body"])
+        lines += [
             _commodity_full_line(o.commodity_name, o.category, o.symbol),
             "",
             "Формула расчёта (подстановка чисел):",
@@ -4521,6 +4698,23 @@ class MainWindow(QMainWindow):
         noted = ["лег %d: %s" % (l.step, l.note) for l in best.legs if l.note]
         if noted:
             lines.append("Пометки лег: %s." % "; ".join(noted))
+        # F-JT-6 (06B волна 1, ФАКТ ГЧ): цепочки не флагировали аномальную
+        # маржу (≥100 %), хотя путь контрактов флагует. Маржа лега вычислима
+        # из ChainLeg.buy_price/sell_price в UI — движок НЕ трогаем; порог —
+        # тот же is_anomalous_margin (trade_engine), что у контрактов/v2.
+        anomalous_legs = []
+        for l in best.legs:
+            if l.buy_price and l.sell_price and l.buy_price > 0:
+                m_pct = ((l.sell_price - l.buy_price)
+                         / l.buy_price * 100.0)
+                if is_anomalous_margin(m_pct):
+                    anomalous_legs.append((l, m_pct))
+        if anomalous_legs:
+            lines.append(
+                "⚠ Аномальная маржа (≥100 %%): лега %s — сверьте цены и "
+                "спрос на рынке в игре перед закупкой."
+                % "; ".join("лега %d («%s», %.0f %%)" % (l.step,
+                           l.system_name, m) for l, m in anomalous_legs))
         self.chain_summary.setText("\n".join(lines))
         # «Возраст цепочки» = худший (макс.) возраст лег, AGE_COLORS (M2)
         age = best.chain_age_h
@@ -4565,7 +4759,20 @@ class MainWindow(QMainWindow):
                          transfer,
                          "%.1f" % leg.time_min))
         self.chain_table.setRowCount(len(rows))
+        # F-JT-6 (06B волна 1): янтарная подсветка лега с аномальной маржой
+        # (≥100 %) — пара warn из _cell_contrast_colors (контраст WCAG
+        # 6.7–10.9 в обеих темах); маркер «⚠ » в колонке «Шаг»
+        warn_bg, warn_fg = _cell_contrast_colors("warn")
         for row, values in enumerate(rows):
+            anom_pct = None
+            if row > 0:
+                leg_r = best.legs[row - 1]
+                if (leg_r.buy_price and leg_r.sell_price
+                        and leg_r.buy_price > 0):
+                    m_pct = ((leg_r.sell_price - leg_r.buy_price)
+                             / leg_r.buy_price * 100.0)
+                    if is_anomalous_margin(m_pct):
+                        anom_pct = m_pct
             for col, text in enumerate(values):
                 item = QTableWidgetItem(text)
                 if col in (1, 2, 3):
@@ -4574,6 +4781,17 @@ class MainWindow(QMainWindow):
                     leg = best.legs[row - 1]
                     if col == 0 and leg.note:
                         item.setToolTip(leg.note)
+                    if anom_pct is not None:
+                        item.setBackground(warn_bg)
+                        item.setForeground(warn_fg)
+                        if col == 0:
+                            item.setText("⚠ " + text)
+                            tip = ("Аномальная маржа лега: %.0f %% (≥100 %%) — "
+                                   "сверьте цены и спрос на рынке в игре "
+                                   "перед закупкой" % anom_pct)
+                            cur_tip = item.toolTip()
+                            item.setToolTip(
+                                (cur_tip + "\n" + tip) if cur_tip else tip)
                     if col == 3:
                         # R2-02: пояснение пометки контрабанды в тултипе
                         cb_note = _contraband_note(
@@ -5096,6 +5314,14 @@ class MainWindow(QMainWindow):
                 "Возраст данных экономики вашего региона «%s»: снимок обновлён %s назад — %s."
                 % (ra_anchor, fmt_hours(reg_age), note))
             self.economy_age_label.setStyleSheet("color: %s;" % color)
+        elif ra_anchor and self._region_cache_corrupt(ra_anchor, ra_rad, ra_only):
+            # F-JT-8 (06B волна 1): битый кэш — статус о повреждении,
+            # НЕ «ещё не синхронизирован»
+            self.economy_age_label.setText(
+                "Возраст данных экономики вашего региона «%s»: кэш региона "
+                "повреждён — перезапустите синхронизацию." % ra_anchor)
+            self.economy_age_label.setStyleSheet(
+                "color: %s;" % AGE_COLORS["stale"])
         else:
             self.economy_age_label.setText(
                 "Возраст данных экономики вашего региона: регион «%s» ещё не синхронизирован — "
@@ -8431,6 +8657,15 @@ class MainWindow(QMainWindow):
             s.layout_version = 2
             return
         tmap = s.table_widths if isinstance(s.table_widths, dict) else {}
+        if int(getattr(s, "layout_version", 0) or 0) < 3:
+            # Разовая миграция (F-TR-1, волна 1 06B): в region_table добавлена
+            # колонка покупки — сохранённые ширины привязаны к СТАРЫМ индексам
+            # и больше не соответствуют колонкам. Сбрасываем ТОЛЬКО
+            # region_table на дефолтные ширины; остальные таблицы — как
+            # сохранены.
+            tmap = dict(tmap)
+            tmap.pop("region_table", None)
+            s.layout_version = 3
         for name, cmap in tmap.items():
             tbl = getattr(self, name, None)
             if tbl is None or not isinstance(cmap, dict):
@@ -8538,13 +8773,18 @@ class MainWindow(QMainWindow):
         elif page is self._region_results_page and self._region_offers:
             cache = (self._last_region or {}).get("cache")
             anchor = (self._last_region or {}).get("anchor")
-            if not cache or not anchor or not _region_cache_fresh(cache):
-                # §1.8 п.4 (E3-r2 §5): честная метка вместо молчаливого выхода
-                self.region_note_label.setText(
-                    "Кэш региона устарел — пересчёт по нему невозможен; "
-                    "запустите поиск или синхронизируйте регион.")
-                self.region_note_label.setVisible(True)
+            if not cache or not anchor:
+                # F-TR-2 (06B волна 1, N4-6): метку возраста НЕ заменяем —
+                # дописываем (§1.7: честный возраст остаётся на экране)
+                self._append_region_note(
+                    "Фильтры не пересчитаны: кэш региона недоступнён; возраст "
+                    "данных — в колонке «Возраст данных».")
                 return
+            # F-TR-2 (06B волна 1, N4-6): устаревший кэш — пересчёт возможен
+            # (строки на экране и были посчитаны по этому же кэшу); метка
+            # честная («по устаревшему кэшу») и ДОПИСЫВАЕТСЯ к метке возраста
+            # из поиска, а не заменяет её
+            stale_cache = not _region_cache_fresh(cache)
             cfg = self._v2_cfg_from_form(float(self.region_radius_spin.value()))
             if cfg is None:
                 return
@@ -8571,7 +8811,13 @@ class MainWindow(QMainWindow):
                                          "only_anchor": self.region_only_anchor_chk.isChecked(),
                                          "area_mode": amode,
                                          "area_jumps": int(self.area_jumps_spin.value())})
-            log.info("Офлайн-пересчёт региона после правки фильтров: %d строк", len(rows))
+            if stale_cache:
+                # F-TR-2 (06B волна 1): возраст ДОПИСЫВАЕТСЯ, не заменяется
+                self._append_region_note(
+                    "Фильтры пересчитаны по устаревшему кэшу региона; возраст "
+                    "данных — в колонке «Возраст данных».")
+            log.info("Офлайн-пересчёт региона после правки фильтров: %d строк "
+                     "(устаревший кэш: %s)", len(rows), stale_cache)
 
     def _recalc_chains_from_form(self):
         """§1.8 п.3 (арбитраж E): автопересчёт цепочек при смене

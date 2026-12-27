@@ -50,14 +50,24 @@ mass_is_estimate=True в результате и warnings. mass_override_t — �
 Инженерные множители (Increased Range G5 и т.п., knowledge/engineers.md §5.1)
 в расчёт НЕ включаются (решение night-11 D1.4: не вводить псевдоточность).
 
-Контракт модуля: без сети/Qt; IO — только чтение data/. Ошибки —
+Контракт модуля: без сети/Qt; IO — только чтение data/, knowledge/ed.db
+(mode=ro) и игровых файлов журнала через game_session.read_cargo_inventory
+(раздел «Laden-вариант + SCO-маркер», 06B волна 2A пункт 5). Ошибки —
 JumpRangeError (подкласс ValueError) с понятным текстом.
+
+Laden-вариант дальности (compute_laden_jump_range): масса пустого корабля +
+фактический груз из Cargo.json (или максимальный груз ships.cargo_max_t
+ed.db, если Cargo.json пуст). SCO — ТОЛЬКО маркер по флагу
+ships.native_sco_optimised (ed.db); расчётной модели SCO нет (модель не
+подтверждена — R2/N5 карточки 06B). Возраст Cargo.json показывается в
+результате (age_hours/age_text); при отсутствии Cargo.json — только пустой
+вариант (laden=None).
 """
 from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from app.paths import project_root
@@ -413,4 +423,198 @@ def compute_jump_range(ship: str, fsd=None, boosters=(), mass_override_t=None,
         fuel_available_t=fuel_available,
         boosters=tuple(boost_sizes), booster_boost_ly=boost_ly,
         warnings=tuple(warnings), module_masses_t=module_masses,
+    )
+
+
+# ------------------------------------------------- laden-вариант + SCO-маркер
+# (06B волна 2A, пункт 5). SCO — ТОЛЬКО маркер по флагу ed.db
+# ships.native_sco_optimised; расчётной модели SCO нет (модель не подтверждена
+# — R2/N5 карточки 06B): дальность SCO НЕ пересчитывается.
+
+DEFAULT_DB_PATH = project_root() / "knowledge" / "ed.db"
+SCO_MARKER_TEXT = "FSD SCO-оптимизирован"
+
+
+@dataclass(frozen=True)
+class ShipEdDbInfo:
+    """Строка ed.db ships (подключение mode=ro). found=False — нет БД/нет
+    строки: честно «данных нет», маркеры не выдумываются."""
+    found: bool
+    cargo_max_t: int | None
+    fuel_tank_t: float | None
+    native_sco_optimised: bool | None
+
+
+@dataclass(frozen=True)
+class LadenJumpRange:
+    """Пустой и laden-вариант дальности + груз/SCO-метаданные для карточки.
+
+    laden — результат при массе «пустой корабль + груз» или None, если груза
+    нет (Cargo.json отсутствует/пуст и cargo_max_t неизвестен) — тогда
+    показывается только пустой вариант. cargo_age_hours — возраст файла
+    Cargo.json (честность: старый файл -> пометка в warnings)."""
+    ship: str
+    ship_name: str
+    empty: JumpRangeResult
+    laden: JumpRangeResult | None
+    cargo_t: float | None          # тонны, учтённые в laden-варианте
+    cargo_source: str | None       # 'cargo_json' | 'cargo_max' | 'user' | None
+    cargo_timestamp: str | None    # timestamp из Cargo.json
+    cargo_age_hours: float | None  # возраст Cargo.json, ч (None — нет метки)
+    cargo_age_text: str | None     # «возраст Cargo.json: N ч назад» / ...
+    sco_optimised: bool | None     # флаг ed.db; None — данных нет
+    sco_marker: str | None         # SCO_MARKER_TEXT если True, иначе None
+    warnings: tuple[str, ...] = ()
+
+
+def _ed_commons_journal_symbols(data_root: Path) -> dict[str, str]:
+    """отображаемое имя -> journal_symbol (data/ed_commons/ships.json).
+    Нужен для сверки с ed.db ships.journal_symbol: написания id расходятся
+    (coriolis 'cobra_mk_v' против ed.db 'cobramkv'), journal_symbol едина."""
+    obj = _load_json(Path(data_root) / "ed_commons" / "ships.json")
+    out: dict[str, str] = {}
+    if isinstance(obj, list):
+        for e in obj:
+            if not isinstance(e, dict):
+                continue
+            name, jsym = e.get("name"), e.get("journal_symbol")
+            if isinstance(name, str) and isinstance(jsym, str):
+                out[name] = jsym
+    return out
+
+
+def ship_edb_info(ship: str, db_path=None, data_root: Path | None = None,
+                  ) -> ShipEdDbInfo:
+    """cargo_max_t / fuel_tank_t / native_sco_optimised корабля из ed.db ships
+    (mode=ro; запись в БД невозможна на уровне URI). Матчинг: coriolis-ключ
+    по ships.id ИЛИ journal_symbol ed_commons по ships.journal_symbol.
+    БД/строки нет -> found=False без исключения (маркеры не показываются)."""
+    root = Path(data_root) if data_root else DEFAULT_DATA_ROOT
+    db = Path(db_path) if db_path else DEFAULT_DB_PATH
+    key, _data, display = resolve_ship(ship, root)
+    jsym = _ed_commons_journal_symbols(root).get(display)
+    empty = ShipEdDbInfo(False, None, None, None)
+    if not db.is_file():
+        return empty
+    try:
+        import sqlite3
+        con = sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro",
+                              uri=True)
+    except sqlite3.Error:
+        return empty
+    try:
+        rows = con.execute(
+            "SELECT cargo_max_t, fuel_tank_t, native_sco_optimised "
+            "FROM ships WHERE lower(id) = lower(?) "
+            "OR (lower(journal_symbol) = lower(?)) LIMIT 1",
+            (key, jsym or "\x00")).fetchall()
+    except sqlite3.Error:
+        rows = []
+    finally:
+        con.close()
+    if not rows:
+        return empty
+    r = rows[0]
+
+    def _num(v):
+        return float(v) if isinstance(v, (int, float)) else None
+
+    cargo_max = _num(r[0])
+    return ShipEdDbInfo(
+        found=True,
+        cargo_max_t=int(cargo_max) if cargo_max is not None else None,
+        fuel_tank_t=_num(r[1]),
+        native_sco_optimised=(bool(r[2]) if r[2] is not None else None),
+    )
+
+
+def compute_laden_jump_range(ship: str, fsd=None, boosters=(),
+                             cargo_t=None, journal_dir=None,
+                             data_root: Path | None = None,
+                             db_path=None, now=None) -> LadenJumpRange:
+    """Две дальности прыжка: пустой корабль и полный трюм (06B пункт 5).
+
+    cargo_t — явный груз, т (пользователь задал сам; > 0). Иначе груз берётся
+    из Cargo.json (game_session.read_cargo_inventory, возраст файла
+    показывается): фактический Count; если Cargo.json есть, но груз пуст —
+    максимальный груз ships.cargo_max_t (ed.db, помечается в warnings).
+    При отсутствии Cargo.json и без cargo_t — только пустой вариант
+    (laden=None). Laden-масса = масса пустого корабля + груз; та же формула
+    и тот же FSD, поэтому laden дальность ВСЕГДА <= пустой.
+
+    sco_marker — «FSD SCO-оптимизирован» только по флагу ed.db
+    ships.native_sco_optimised (None — данных нет, маркера нет)."""
+    root = Path(data_root) if data_root else DEFAULT_DATA_ROOT
+    from app.equipment_engine import age_hours_from_iso, format_age_ru
+    from app.game_session import read_cargo_inventory
+
+    empty = compute_jump_range(ship, fsd, boosters, data_root=root)
+    info = ship_edb_info(ship, db_path=db_path, data_root=root)
+    sco = info.native_sco_optimised if info.found else None
+    marker = SCO_MARKER_TEXT if sco else None
+
+    warnings: list[str] = list(empty.warnings)
+    cargo_timestamp = None
+    cargo_age_hours = None
+    cargo_age_text = None
+
+    if cargo_t is not None:
+        if not isinstance(cargo_t, (int, float)) \
+                or isinstance(cargo_t, bool) or cargo_t <= 0:
+            raise JumpRangeError("cargo_t должен быть числом > 0 т "
+                                 "(получено %r)" % (cargo_t,))
+        cargo_source = "user"
+        cargo_t = float(cargo_t)
+        warnings.append("груз задан пользователем (%.1f т)" % cargo_t)
+    else:
+        inv = read_cargo_inventory(journal_dir)
+        cargo_source = None
+        if inv.get("found"):
+            cargo_timestamp = inv.get("timestamp")
+            cargo_age_hours = age_hours_from_iso(cargo_timestamp, now)
+            cargo_age_text = ("возраст Cargo.json: %s назад"
+                              % format_age_ru(cargo_age_hours)
+                              if cargo_age_hours is not None
+                              else "возраст Cargo.json: метка времени отсутствует")
+            count = inv.get("count_t")
+            if isinstance(count, (int, float)) and count > 0:
+                cargo_source = "cargo_json"
+                cargo_t = float(count)
+            elif info.found and info.cargo_max_t:
+                cargo_source = "cargo_max"
+                cargo_t = float(info.cargo_max_t)
+                warnings.append("[ОЦЕНКА] груз пуст в Cargo.json — laden "
+                                "посчитан по МАКСИМАЛЬНОМУ грузу трюма "
+                                "(%d т, ed.db ships.cargo_max_t)"
+                                % info.cargo_max_t)
+        # нет Cargo.json -> cargo_t остаётся None: только пустой вариант
+
+    laden = None
+    if cargo_t is not None and cargo_t > 0:
+        laden_mass = empty.mass_t + cargo_t
+        laden = compute_jump_range(ship, fsd, boosters,
+                                   mass_override_t=laden_mass, data_root=root)
+        laden_warnings = [w for w in laden.warnings
+                          if not w.startswith("масса задана пользователем")]
+        note = ("laden-вариант: масса пустого корабля %.1f т + груз %.1f т "
+                "= %.1f т%s" % (empty.mass_t, cargo_t, laden_mass,
+                                " [ОЦЕНКА] — internal-модули не учтены"
+                                if empty.mass_is_estimate else ""))
+        if cargo_source == "cargo_json":
+            note += " (фактический груз из Cargo.json)"
+        elif cargo_source == "cargo_max":
+            note += " (максимальный груз, Cargo.json пуст)"
+        laden_warnings.append(note)
+        if cargo_age_text:
+            laden_warnings.append(cargo_age_text)
+        laden = replace(laden, mass_is_estimate=laden.mass_is_estimate
+                        or empty.mass_is_estimate,
+                        warnings=tuple(laden_warnings))
+
+    return LadenJumpRange(
+        ship=empty.ship, ship_name=empty.ship_name, empty=empty, laden=laden,
+        cargo_t=cargo_t, cargo_source=cargo_source,
+        cargo_timestamp=cargo_timestamp, cargo_age_hours=cargo_age_hours,
+        cargo_age_text=cargo_age_text, sco_optimised=sco, sco_marker=marker,
+        warnings=tuple(warnings),
     )

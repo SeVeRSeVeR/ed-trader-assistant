@@ -1579,3 +1579,113 @@ def fetch_economy_fast(near_market_id, within_ly: float = 25.0,
     log.info("fetch_economy_fast: %s (%.1f с)", status, duration)
     return {"status": status, "result": result, "duration_s": duration,
             "detail": str(result.get("detail") or detail or "")}
+
+
+# --- Точечное обновление цен леги маршрута (волна 2B, N4-4/P1; арбитраж
+# ГЧ п.1 — decision-log 2026-12-28). Сеть — ТОЛЬКО в подпроцессе
+# tools/sync/fetch_route_prices.py (тот же принцип, что у fetch_economy_fast:
+# из app/ прямых http-вызовов нет). Оркестрация слияния в region-кэш —
+# app/refresh_service.py; fetch_region.py здесь НЕ запускается (инвариант 2).
+# UI-слой дёргает fetch_route_prices() из QThreadPool/QRunnable; защита от
+# двойного запуска — модульный флаг под.lock(); разблокировка в finally.
+
+ROUTE_SCRIPT = "fetch_route_prices.py"
+# [ОЦЕНКА] таймаут: худший случай — 10 MarketID × (запрос ~1.7 с + PAUSE_S 2 с
+# + ретраи 3 с backoff 2/4/8) ≈ 10 × 13 с ≈ 130 с + старт интерпретатора и
+# разбор JSON; 180 с — с запасом.
+ROUTE_TIMEOUT_S = 180.0
+ROUTE_MAX_MARKETS = 10     # кап — синхронно с fetch_route_prices.MAX_MARKETS
+_ROUTE_REFRESH_LOCK = threading.Lock()
+_ROUTE_REFRESH_RUNNING = False
+
+
+def fetch_route_prices(market_ids, timeout_s: float = ROUTE_TIMEOUT_S,
+                       economy_mode: str | None = None) -> dict:
+    """Запускает tools/sync/fetch_route_prices.py подпроцессом (точечное
+    обновление цен рынков маршрута, волна 2B/N4-4).
+
+    {"status": "ok"|"partial"|"error"|"offline", "result": dict|None,
+     "detail": str, "duration_s": float} — result — разобранный JSON-выход
+    скрипта {"status","detail","markets":{...},"errors","meta"} (схема — шапка
+    fetch_route_prices.py); слияние в region-кэш делает app/refresh_service.py.
+
+    economy_mode == "offline" — 0 запусков подпроцессов (инвариант 0 сети).
+    Двойной запуск защищён модульным флагом (второй вызов -> status "error",
+    подпроцесс не запускается); флаг освобождается в finally — после
+    таймаута/ошибки запуска новый вызов проходит. rc подпроцесса: 0 -> ok,
+    2 -> partial, прочее/таймаут -> error. UI-слой дёргает ТОЛЬКО из
+    QThreadPool/QRunnable."""
+    global _ROUTE_REFRESH_RUNNING
+    log = _logger("route_prices")
+    t0 = time.monotonic()
+    mode = str(economy_mode or "").strip().lower()
+    if mode == "offline":
+        log.info("fetch_route_prices: режим 'offline' — сеть не используется")
+        return {"status": "offline", "result": None, "duration_s": 0.0,
+                "detail": "режим экономики 'offline': сетевые запросы "
+                          "не выполняются"}
+    ids = [m for m in (_fast_market_id(v) for v in (market_ids or []))
+           if m is not None]
+    if not ids:
+        return {"status": "error", "result": None, "duration_s": 0.0,
+                "detail": "не передано ни одного корректного MarketID"}
+    if len(ids) > ROUTE_MAX_MARKETS:
+        return {"status": "error", "result": None, "duration_s": 0.0,
+                "detail": "MarketID %d шт. — больше капа %d"
+                          % (len(ids), ROUTE_MAX_MARKETS)}
+    with _ROUTE_REFRESH_LOCK:
+        if _ROUTE_REFRESH_RUNNING:
+            return {"status": "error", "result": None,
+                    "duration_s": time.monotonic() - t0,
+                    "detail": "обновление цен маршрута уже идёт — дождитесь "
+                              "завершения"}
+        _ROUTE_REFRESH_RUNNING = True
+    try:
+        cmd = [python_executable(), str(SYNC_DIR / ROUTE_SCRIPT),
+               "--market-ids", ",".join(str(v) for v in ids)]
+        log.info("fetch_route_prices: запуск %s markets=%d (timeout=%g с)",
+                 ROUTE_SCRIPT, len(ids), timeout_s)
+        try:
+            proc = _run_tracked(cmd, timeout_s)
+            rc, out, err = (proc.returncode, proc.stdout or "",
+                            proc.stderr or "")
+        except subprocess.TimeoutExpired:
+            rc, out, err = -1, "", "fetch_route_prices: таймаут %g с" % timeout_s
+        except OSError as exc:
+            # Образец fetch_economy_fast: интерпретатор не найден / подпроцесс
+            # не запускается — атрибутируем в detail.
+            rc, out = -1, ""
+            if isinstance(exc, (SyncInterpreterMissing, FileNotFoundError)):
+                err = PYTHON_NOT_FOUND_DETAIL
+            else:
+                err = "fetch_route_prices: ошибка запуска подпроцесса: %s" % exc
+            log.error("fetch_route_prices: %s", err)
+    finally:
+        with _ROUTE_REFRESH_LOCK:
+            _ROUTE_REFRESH_RUNNING = False
+    for line in (out or "").splitlines():
+        log.info("[stdout:route_prices] %s", line)
+    for line in (err or "").splitlines():
+        log.error("[stderr:route_prices] %s", line)
+    duration = time.monotonic() - t0
+    detail = _tail((out or "") + "\n" + (err or ""))
+    if rc not in (0, 2):
+        log.error("fetch_route_prices: rc=%d — обновление не выполнено", rc)
+        return {"status": "error", "result": None, "duration_s": duration,
+                "detail": detail or "подпроцесс завершился с rc=%d" % rc}
+    result = None
+    try:
+        parsed = json.loads(out or "")
+        if isinstance(parsed, dict):
+            result = parsed
+    except ValueError:
+        result = None
+    if result is None:
+        return {"status": "error", "result": None, "duration_s": duration,
+                "detail": detail or "скрипт не вернул JSON-результат"}
+    status = str(result.get("status") or ("ok" if rc == 0 else "partial"))
+    if status not in ("ok", "partial", "error"):
+        status = "ok" if rc == 0 else "partial"
+    log.info("fetch_route_prices: %s (%.1f с)", status, duration)
+    return {"status": status, "result": result, "duration_s": duration,
+            "detail": str(result.get("detail") or detail or "")}
