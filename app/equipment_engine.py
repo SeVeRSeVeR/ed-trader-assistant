@@ -71,8 +71,10 @@ def format_age_ru(hours: float | None) -> str:
 
 def module_label(m: dict) -> str:
     """Подпись модуля для списков и таблиц: англ. название из БД + класс/рейтинг
-    (+ турель) + русская категория (официальный RU-словарь модулей в БД не
-    выдумываем — см. docs/equipment_market_and_fits.md §6)."""
+    (+ турель/гимбал) + русская КАТЕГОРИЯ группы. Перевод названий модулей здесь
+    НЕ подмешивается: RU-имя конкретного модуля берётся отдельно через
+    i18n.module_name_ru(symbol) из data/fdevids/module_ru.json (детали фита,
+    «Помощь» §18; см. docs/equipment_market_and_fits.md §6)."""
     name = str(m.get("name") or m.get("item_name") or m.get("symbol") or "—")
     cls = m.get("cls") if m.get("cls") is not None else m.get("item_cls")
     rating = m.get("rating") or m.get("item_rating") or ""

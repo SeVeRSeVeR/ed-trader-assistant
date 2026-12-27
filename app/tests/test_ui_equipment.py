@@ -25,7 +25,7 @@ from PySide6.QtGui import QFont, QFontDatabase, QGuiApplication  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
 import app.window as wm  # noqa: E402
-from app import cache_db, equipment_engine as ee, sync_service  # noqa: E402
+from app import cache_db, equipment_engine as ee, i18n, sync_service  # noqa: E402
 from app.data_layer import DataLayer  # noqa: E402
 from app.settings import AppSettings  # noqa: E402
 
@@ -378,6 +378,57 @@ def main():
         win.show_fit_power_details()
         ok(captured and "Расчёт энергии" in captured[-1][0] and "WEP" in captured[-1][1] and "МАССА" in captured[-1][1],
            "кнопка «Энергия и масса: расчёт» открывает полную расшифровку с базовыми модулями, WEP/ENG/SYS и массой")
+
+        # Детали позиции фита (двойной клик): RU-название из словаря + EN и символ рядом
+        fitted_rows = [i for i, p in enumerate(win._fit_result["positions"]) if p["fitted"]]
+        ok(bool(fitted_rows), "фит Python имеет поставленные позиции для проверки деталей RU/EN")
+        captured.clear()
+        for r in fitted_rows:
+            win.ft_table.cellDoubleClicked.emit(r, 0)
+        details_ok = len(captured) == len(fitted_rows)
+        for r, (_title, txt) in zip(fitted_rows, captured):
+            p = win._fit_result["positions"][r]
+            sym = p.get("symbol") or ""
+            exp_ru = i18n.module_name_ru(sym)
+            m = p.get("module") or {}
+            exp_en = m.get("name") or m.get("item_name") or sym
+            if ("Модуль (EN): %s" % exp_en) not in txt or ("Системный символ: %s" % sym) not in txt:
+                details_ok = False
+            if exp_ru and ("Модуль (RU): %s" % exp_ru) not in txt:
+                details_ok = False
+        ok(details_ok, "двойной клик по КАЖДОЙ поставленной позиции: в текст диалога попадают "
+                       "'Модуль (RU)' из словаря, 'Модуль (EN)' и системный символ")
+        ok(any("Проходочный лазер" in t for _t, t in captured),
+           "Mining Laser лазерного фита показывает RU «Проходочный лазер» (реальный data/fdevids/module_ru.json)")
+        saved_mod_cache = i18n._MODULE_CACHE
+        try:
+            i18n._MODULE_CACHE = {}
+            captured.clear()
+            win._open_ft_position_details(fitted_rows[0])
+            ok(captured and "в локальном словаре не найден" in captured[0][1]
+               and "Модуль (EN):" in captured[0][1],
+               "позиция без RU-перевода (пустой словарь) -> честный fallback, EN-имя рядом остаётся")
+        finally:
+            i18n._MODULE_CACHE = saved_mod_cache
+        captured.clear()
+        saved_plan = win._fit_plan
+        try:
+            sym0 = (win._fit_result["positions"][fitted_rows[0]] or {}).get("symbol") or ""
+            ru0 = i18n.module_name_ru(sym0)
+            win._fit_plan = {"stops": [{
+                "station_name": "RU Test Depot", "system_name": "TestAnchor", "body_name": None,
+                "station_type": "Outpost", "max_pad": None, "distance_ly": 0.0, "distance_ls": None,
+                "jumps": None, "age_text": "нет даты", "age_basis": "нет", "data_source": "тест",
+                "stop_cost": 100,
+                "items": [{"label": "TestModule [1 D]", "symbol": sym0, "qty": 1,
+                          "unit_price": 100, "line_cost": 100, "price_kind": "catalog"}]}]}
+            win._open_ft_stop_details(0)
+            ok(captured and ("[RU: %s]" % ru0 in captured[-1][1] if ru0 else "[RU:" not in captured[-1][1]),
+               "диалог «Покупка на станции»: [RU: ...] добавляется к позиции, когда перевод найден "
+               "(и не добавляется, когда перевода нет)")
+        finally:
+            win._fit_plan = saved_plan
+        captured.clear()
 
         # Подвкладка «3. Корабли под метод»: фильтры, переход к фиту и к верфям, плашка ранга Navy
         win.ft_subtabs.setCurrentIndex(2)

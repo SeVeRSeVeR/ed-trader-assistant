@@ -6775,7 +6775,18 @@ class MainWindow(QMainWindow):
         m = p.get("module") or {}
         lines = ["Позиция шаблона: %s" % p["label"], "Назначение (почему в шаблоне): %s" % p.get("why"), ""]
         if p["fitted"]:
-            lines += ["Модуль: %s" % equipment_engine.module_label(m),
+            sym = p.get("symbol") or m.get("symbol") or ""
+            ru = i18n.module_name_ru(sym)
+            mount = m.get("mount") or ""
+            spec = "%s %s" % (p["cls"], p["rating"] or "")
+            if mount == "T":
+                spec += ", турель"
+            elif mount == "G":
+                spec += ", гимбал"
+            en = m.get("name") or m.get("item_name") or sym or "—"
+            lines += (["Модуль (RU): %s [%s]" % (ru, spec.strip())] if ru
+                      else ["Модуль (RU): в локальном словаре не найден (ниже английское название)"])
+            lines += ["Модуль (EN): %s" % en,
                       "Системный символ: %s" % p["symbol"],
                       "Класс/рейтинг: %s / %s" % (p["cls"], p["rating"]),
                       "Слот размещения: %s (размер слота %d)" % (p["slot_label"], p["slot_size"]),
@@ -7085,8 +7096,12 @@ class MainWindow(QMainWindow):
                  "Возраст данных outfitting: %s (%s)" % (st.get("age_text"), st.get("age_basis")),
                  "Источник записи: %s" % st.get("data_source"), "", "Купить на этой станции:"]
         for it in st.get("items") or []:
+            lbl = it["label"]
+            ru = i18n.module_name_ru(it.get("symbol") or "")
+            if ru and ru.lower() not in str(lbl).lower():
+                lbl = "%s [RU: %s]" % (lbl, ru)
             lines.append("  • %s — %d шт. × %s = %s (цена: %s)" % (
-                it["label"], it["qty"], self._fmt_cr(it["unit_price"]), self._fmt_cr(it["line_cost"]),
+                lbl, it["qty"], self._fmt_cr(it["unit_price"]), self._fmt_cr(it["line_cost"]),
                 "станция" if it["price_kind"] == "station" else ("каталожная — уточните в игре" if it["price_kind"] == "catalog" else "неизвестна")))
         lines.append("Итого на остановке: %s" % self._fmt_cr(st["stop_cost"]))
         _show_text_dialog(self, "Покупка на станции %s" % st["station_name"], "\n".join(lines))
@@ -7734,6 +7749,24 @@ class MainWindow(QMainWindow):
             "Смена режима НЕ сбрасывает корабль, трюм, капитал и позицию "
             "игрока. Сортировка и фильтры вкладки поиска (возраст, мин. "
             "маржа/прибыль, капитал) работают во всех режимах одинаково."
+        ))
+        self._help_topics.append((
+            "18. Русские названия модулей в деталях фита",
+            "Двойной клик по позиции фита («Оснащение (фит)» → «1. Состав фита») "
+            "показывает «Модуль (RU)» и рядом «Модуль (EN)» с системным символом. "
+            "Русские названия берутся из локального словаря "
+            "data/fdevids/module_ru.json (948 из 958 модулей каталога). Источник — "
+            "НЕ официальный перевод Frontier: это RU-локализация, извлечённая из "
+            "файлов русской версии клиента игры сообществом (репозиторий "
+            "Cybertveu/ed-localization-fix, тег v1.2.1, лицензия GPL-3.0), поэтому "
+            "в «Помощи» указываем происхождение честно.\n"
+            "Почему часть позиций остаётся английской: (а) в словаре нет строки — "
+            "обычно это служебные плейсхолдеры «Unrecognised X» (10 символов), для "
+            "них показывается надпись «в локальном словаре не найден» и точное "
+            "английское имя из БД — без выдуманных переводов; (б) в диалоге покупки "
+            "на станции RU добавляется в скобках [RU: ...] только когда перевод "
+            "найден. Английское имя и системный символ всегда остаются рядом: по "
+            "ним модуль сверяется с гайдами, Coriolis/Inara и Journal Loadout игры."
         ))
         self.help_list.currentRowChanged.connect(self._show_help_row)
         self.help_tab = page
