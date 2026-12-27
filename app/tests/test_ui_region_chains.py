@@ -1,0 +1,1078 @@
+"""Тесты UI-частей B и D: радиус-поиск «От текущей точки» (v2) и «Сложные
+маршруты» (цепочки лег). Запуск из корня проекта:
+    QT_QPA_PLATFORM=offscreen python app/tests/test_ui_region_chains.py
+(тест сам выставляет QT_QPA_PLATFORM=offscreen до импорта PySide6).
+
+Покрытие (night-15, задачи B/D):
+  B: sync_service — региональный блок (slug/путь кэша, TTL 6 ч, оценка
+     загрузки, fetch_region_data с фейковым подпроцессом — БЕЗ сети);
+     блок «От текущей точки» на вкладке поиска (якорь, радиус 1..100,
+     дефолт 2×jump_range, подсказка «≈ N прыжков», settings.region_radius_ly);
+     воркер RegionWorker с мок- fetch_region_data; диалог подтверждения
+     радиуса >60 ly (Q4b: Yes — догрузка, No — отказ).
+  D: ChainDialog — параметры по спеке §2/§3.2 (дефолты, диапазон лег 2–10,
+     критерий, бюджет, оценка ограничения N·r vs радиус, шаблон-prefill);
+     ChainWorker на синтетическом кэше (якорь по имени, build_chains,
+     ошибка «якорь не найден»); вкладка «Сложные маршруты» (строка старта,
+     лега возврата «(возврат)», возраст цепочки, итоговая панель);
+     D3 — нет кэша -> предложение синка + автопостроение после регион-
+     поиска; D5 — шаблоны в settings.saved_searches (round-trip).
+
+Регрессии правок после ревью night-16 (исполнение night-17):
+  BD-1 pending-цепочка после ПУСТОГО результата регион-поиска;
+  BD-6 fallback якоря — чужая одноимённая станция не подставляется;
+  BD-3 нейтральное начальное состояние вкладки «Сложные маршруты»;
+  BD-4 лёгкая оценка кэша по голове файла (region_cache_head/
+       region_cache_fresh — UI-поток не парсит полный JSON);
+  BD-5 in-memory кэш региона — TTL 6 ч;
+  решения ГА 2026-12-27: строка edsm_region на вкладке «Синхронизация» +
+  sync_region (пункт меню трея «Синхронизировать регион…»);
+  prune — newest-5 region_*.json (protect — только что записанный).
+
+Данные — синтетический региональный кэш (схема fetch_region) + FakeDataLayer
+из test_ui_smoke. Живых HTTP-запросов нет: fetch_region_data и подпроцесс
+--fake'ятся; sync_service.ROOT подменяется на временный каталог.
+"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+CHECKS = 0
+
+
+def check(cond, msg):
+    global CHECKS
+    assert cond, "FAIL: %s" % msg
+    CHECKS += 1
+
+
+def wait_until(cond, timeout=10.0):
+    """Прокачиваем событийный цикл до cond или таймаута (воркеры в пуле)."""
+    from PySide6.QtWidgets import QApplication
+    t0 = time.time()
+    while not cond() and time.time() - t0 < timeout:
+        QApplication.processEvents()
+        time.sleep(0.01)
+    return cond()
+
+
+# --- синтетический региональный кэш (схема tools/sync/fetch_region.py) ---
+
+_ISO_FMT = "%Y-%m-%dT%H:%M:%SZ"
+
+
+def _com(symbol, name, buy=0, sell=0, supply=0, demand=0):
+    return {"symbol": symbol, "name": name, "category": "Metals",
+            "buy_price": buy, "sell_price": sell, "supply": supply,
+            "demand": demand}
+
+
+def _pads():
+    return {"large": True, "medium": True, "small": True}
+
+
+def synth_cache(age_h: float = 1.0) -> dict:
+    """Кэш «Sol r=30»: якорь Abraham Station (покупка Platinum 30000,
+    Silver 10000/продажа 12500, Gold 5000); Alpha Centauri 4.4 ly —
+    Daedalus (продажа Platinum 40000/Silver 12000/Gold 6500, покупка
+    Silver 10500 для обратного плеча петли)."""
+    date = (datetime.now(timezone.utc)
+            - timedelta(hours=age_h)).strftime(_ISO_FMT)
+    return {
+        "meta": {"anchor": "Sol", "radius_ly": 30.0, "generated_at": date,
+                 "source": "edsm",
+                 "stats": {"systems_total": 2, "systems_ok": 2}},
+        "anchor": {"name": "Sol",
+                   "coords": {"x": 0.0, "y": 0.0, "z": 0.0},
+                   "distance_ly": 0.0},
+        "systems": [
+            {"name": "Sol", "id64": None,
+             "coords": {"x": 0.0, "y": 0.0, "z": 0.0}, "distance_ly": 0.0,
+             "stations": [{"id": 1, "name": "Abraham Station",
+                           "type": "Orbis", "landing_pads": _pads(),
+                           "market_update_time": date, "data_date": date,
+                           "commodities": [_com("platinum", "Platinum",
+                                                buy=30000),
+                                           _com("silver", "Silver",
+                                                buy=10000, sell=12500),
+                                           _com("gold", "Gold", buy=5000)]}]},
+            {"name": "Alpha Centauri", "id64": None,
+             "coords": {"x": 4.4, "y": 0.0, "z": 0.0},
+             "distance_ly": 4.4,
+             "stations": [{"id": 2, "name": "Daedalus",
+                           "type": "Coriolis", "landing_pads": _pads(),
+                           "market_update_time": date, "data_date": date,
+                           "commodities": [
+                               _com("platinum", "Platinum",
+                                    sell=40000, demand=100),
+                               _com("silver", "Silver", buy=10500,
+                                    sell=12000, demand=100),
+                               _com("gold", "Gold", sell=6500, demand=50)]}]},
+        ],
+    }
+
+
+# ------------------------------------------------------- B: sync_service
+
+
+def test_region_cache_helpers():
+    from app import sync_service
+    with tempfile.TemporaryDirectory() as td:
+        orig_root = sync_service.ROOT
+        sync_service.ROOT = Path(td)
+        try:
+            p = sync_service.region_cache_path("Alpha Centauri", 30.0)
+            check(p == Path(td) / "data" / "economy"
+                  / "region_alpha_centauri_30.json",
+                  "путь кэша: slug + радиус: %s" % p.name)
+            check(sync_service.load_region_cache("Alpha Centauri", 30.0)
+                  is None, "кэша нет -> None")
+            now = datetime.now(timezone.utc)
+            cache = {"meta": {"anchor": "Alpha Centauri", "radius_ly": 30.0,
+                              "generated_at": now.strftime(_ISO_FMT),
+                              "stats": {"systems_total": 123}},
+                     "systems": []}
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps(cache), encoding="utf-8")
+            check(sync_service.load_region_cache("Alpha Centauri", 30.0)
+                  is not None, "свежий кэш (<6 ч) прочитан")
+            check(sync_service.load_region_cache("Alpha Centauri", 25.0)
+                  is None, "другой радиус -> None")
+            check(sync_service.load_region_cache("Sol", 30.0) is None,
+                  "другой якорь -> None")
+            # BD-4: ЛЁГКАЯ оценка — голова файла (regex по meta), без полного
+            # парсинга JSON; те же условия свежести, что у load_region_cache
+            head = sync_service.region_cache_head("Alpha Centauri", 30.0)
+            check(head is not None
+                  and head["anchor"] == "Alpha Centauri"
+                  and head["radius_ly"] == 30.0
+                  and head["generated_at"]
+                  and head["systems_total"] == 123,
+                  "region_cache_head: поля meta из головы файла: %s" % head)
+            check(sync_service.region_cache_head("Sol", 30.0) is None,
+                  "BD-4: файла кэша нет -> голова None")
+            check(sync_service.region_cache_fresh("Alpha Centauri", 30.0)
+                  is True, "BD-4: свежий кэш — голова говорит «fresh»")
+            check(sync_service.region_cache_fresh("Alpha Centauri", 25.0)
+                  is False, "BD-4: другой радиус — не fresh")
+            check(sync_service.region_cache_fresh("Sol", 30.0) is False,
+                  "BD-4: кэша нет — не fresh")
+            cache["meta"]["generated_at"] = (now - timedelta(hours=7)) \
+                .strftime(_ISO_FMT)
+            p.write_text(json.dumps(cache), encoding="utf-8")
+            check(sync_service.load_region_cache("Alpha Centauri", 30.0)
+                  is None, "устарел (7 ч > TTL 6 ч) -> None")
+            check(sync_service.region_cache_fresh("Alpha Centauri", 30.0)
+                  is False, "BD-4: устаревший кэш (7 ч) — голова: не fresh")
+            n, sec = sync_service.estimate_region_load("Alpha Centauri", 30.0)
+            check(n == 123
+                  and abs(sec - 123 * sync_service.REGION_SEC_PER_SYSTEM)
+                  < 1e-9,
+                  "оценка из stats кэша: %d систем, %.0f с" % (n, sec))
+            p.unlink()
+            n, _ = sync_service.estimate_region_load("X", 25.0)
+            check(n == 177, "плотностная оценка r=25 -> 177 систем")
+            n, _ = sync_service.estimate_region_load("X", 50.0)
+            check(n == int(round(177 * (50.0 / 25.0) ** 3)),
+                  "плотностная оценка r=50 -> 177*(50/25)^3 = %d" % n)
+        finally:
+            sync_service.ROOT = orig_root
+
+
+def test_fetch_region_data_mocked():
+    """fetch_region_data: свежий кэш — без подпроцесса; иначе подпроцесс
+    (фейк subprocess.run пишет кэш); rc=1 -> error; пустой якорь -> error."""
+    from app import sync_service
+    calls = []
+
+    class FakeSubprocessModule:
+        rc = 0
+        TimeoutExpired = subprocess.TimeoutExpired
+
+        @staticmethod
+        def run(cmd, **kw):
+            calls.append(list(cmd))
+            anchor = cmd[cmd.index("--anchor") + 1]
+            radius = float(cmd[cmd.index("--radius-ly") + 1])
+            now = datetime.now(timezone.utc)
+            cache = {"meta": {"anchor": anchor, "radius_ly": radius,
+                              "generated_at": now.strftime(_ISO_FMT),
+                              "stats": {"systems_total": 5}},
+                     "anchor": {"name": anchor, "coords": None,
+                                "distance_ly": 0.0},
+                     "systems": []}
+            path = sync_service.region_cache_path(anchor, radius)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(cache), encoding="utf-8")
+
+            class P:
+                returncode = FakeSubprocessModule.rc
+                stdout = ""
+                stderr = ""
+            return P()
+
+    with tempfile.TemporaryDirectory() as td:
+        orig_root = sync_service.ROOT
+        orig_sub = sync_service.subprocess
+        sync_service.ROOT = Path(td)
+        sync_service.subprocess = FakeSubprocessModule
+        # GA-2: prune перехватываем — проверяем вызов после успешных прогонов
+        prune_calls = []
+        orig_prune = sync_service.prune_region_caches
+        sync_service.prune_region_caches = \
+            lambda *a, **k: prune_calls.append((a, k)) or 0
+        try:
+            res = sync_service.fetch_region_data("Sol", 30.0)
+            check(res["status"] == "ok" and res["cache"] is not None,
+                  "прогон без кэша -> ok: %s" % res["status"])
+            check(len(calls) == 1 and "--anchor" in calls[0]
+                  and "Sol" in calls[0],
+                  "подпроцесс вызван с --anchor/--radius-ly: %s" % calls)
+            res2 = sync_service.fetch_region_data("Sol", 30.0)
+            check(res2["status"] == "cache_hit" and len(calls) == 1,
+                  "свежий кэш -> cache_hit, подпроцесс НЕ вызван")
+            # устаревший кэш -> новый прогон
+            p = sync_service.region_cache_path("Sirius", 30.0)
+            old = (datetime.now(timezone.utc)
+                   - timedelta(hours=8)).strftime(_ISO_FMT)
+            p.write_text(json.dumps({"meta": {"anchor": "Sirius",
+                                              "radius_ly": 30.0,
+                                              "generated_at": old}}),
+                         encoding="utf-8")
+            FakeSubprocessModule.rc = 2
+            res3 = sync_service.fetch_region_data("Sirius", 30.0)
+            check(res3["status"] == "partial" and res3["cache"] is not None
+                  and len(calls) == 2,
+                  "устаревший кэш перезаписан; rc=2 -> partial")
+            FakeSubprocessModule.rc = 1
+            res4 = sync_service.fetch_region_data("Hyades", 30.0)
+            check(res4["status"] == "error" and res4["cache"] is None,
+                  "rc=1 -> error")
+            res5 = sync_service.fetch_region_data("", 30.0)
+            check(res5["status"] == "error", "пустой якорь -> error")
+            # GA-2: prune вызван после успешных прогонов (Sol ok, Sirius
+            # partial); на error-прогонах (rc=1, пустой якорь) — НЕ вызван
+            check(len(prune_calls) == 2,
+                  "GA-2: prune после ok/partial прогонов: %d вызов(ов)"
+                  % len(prune_calls))
+            protects = [kw.get("protect") for _, kw in prune_calls]
+            check(protects[0] == sync_service.region_cache_path("Sol", 30.0)
+                  and protects[1]
+                  == sync_service.region_cache_path("Sirius", 30.0),
+                  "GA-2: protect = путь только что записанного кэша: %s"
+                  % protects)
+        finally:
+            sync_service.prune_region_caches = orig_prune
+            sync_service.subprocess = orig_sub
+            sync_service.ROOT = orig_root
+
+
+def test_settings_region_field():
+    from app.settings import default_settings, load_settings
+    s = default_settings()
+    check(s.region_radius_ly is None,
+          "дефолт region_radius_ly = None (= 2×jump_range)")
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "settings.json"
+        p.write_text(json.dumps({"region_radius_ly": 25}), encoding="utf-8")
+        s, warns = load_settings(p)
+        check(s.region_radius_ly == 25 and not warns,
+              "typed-мап: int принят: %r" % s.region_radius_ly)
+        p.write_text(json.dumps({"region_radius_ly": "много"}),
+                     encoding="utf-8")
+        s, warns = load_settings(p)
+        check(s.region_radius_ly is None and warns,
+              "typed-мап: строка -> default None + warning")
+        p.write_text(json.dumps({"region_radius_ly": None}),
+                     encoding="utf-8")
+        s, warns = load_settings(p)
+        check(s.region_radius_ly is None and not warns,
+              "null легален (_NULLABLE_FIELDS)")
+
+
+# ------------------------------------------------------- B: UI-блок и воркер
+
+
+def test_ui_region_block(bridge):
+    from app import sync_service
+    from app.settings import default_settings
+    from app.window import MainWindow
+    from test_ui_smoke import FakeDataLayer
+
+    settings = default_settings()
+    win = MainWindow(FakeDataLayer(), settings, bridge)
+    # B1: блок «От текущей точки»
+    check(win.region_anchor_combo.currentText() == "Sol",
+          "якорь дефолт — player_system: %s" % win.region_anchor_combo.currentText())
+    check([win.region_anchor_combo.itemText(i)
+           for i in range(win.region_anchor_combo.count())] == ["Sol"],
+          "якорь — синхронизированные системы")
+    check(win.region_radius_spin.minimum() == 1
+          and win.region_radius_spin.maximum() == 100,
+          "радиус 1..100 ly (лимит источника)")
+    check(win.region_radius_spin.value() == 30,
+          "радиус дефолт = 2×jump_range(15) = 30: %d"
+          % win.region_radius_spin.value())
+    check("2 прыжка" in win.region_radius_hint.text()
+          and "15.0 ly" in win.region_radius_hint.text(),
+          "подсказка «≈ N прыжков»: %s" % win.region_radius_hint.text())
+    check(win.region_search_btn.text() == "Лучшие контракты отсюда",
+          "кнопка «Лучшие контракты отсюда»")
+    check(win.search_btn.text() == "Найти контракты",
+          "кнопка поиска v1 не тронута")
+    # Дефолты радиуса: settings.region_radius_ly — override; jump_range — 2×
+    win_s2 = MainWindow(FakeDataLayer(), _with_region_radius(25), bridge)
+    check(win_s2.region_radius_spin.value() == 25,
+          "settings.region_radius_ly=25 -> спинбокс 25")
+    win_s3 = MainWindow(FakeDataLayer(), _with_jump_range(20.0), bridge)
+    check(win_s3.region_radius_spin.value() == 40
+          and "2 прыжка" in win_s3.region_radius_hint.text(),
+          "jump_range=20 -> радиус 40, подсказка 2 прыжка")
+    win_s2.close()
+    win_s3.close()
+
+    # B3: воркер-контракт с мок- fetch_region_data (БЕЗ сети)
+    captured = {}
+    orig_fetch = sync_service.fetch_region_data
+
+    def fake_fetch(anchor, radius_ly,
+                   timeout_s=sync_service.REGION_TIMEOUT_S):
+        captured["anchor"] = anchor
+        captured["radius"] = radius_ly
+        return {"status": "ok", "cache": synth_cache(), "detail": "",
+                "duration_s": 0.0}
+
+    sync_service.fetch_region_data = fake_fetch
+    try:
+        win.show()
+        check(wait_until(lambda: not win._search_running),
+              "первичный поиск v1 завершился")
+        win.run_region_search()
+        check(wait_until(lambda: not win._region_running),
+              "региональный поиск в QThreadPool завершился")
+        check(captured == {"anchor": "Sol", "radius": 30.0},
+              "воркер вызван с якорем/радиусом формы: %s" % captured)
+        check(win.states.currentWidget() is win._region_results_page,
+              "страница результатов v2")
+        check(win.region_table.rowCount() == 3,
+              "3 межзвёздных контракта: %d" % win.region_table.rowCount())
+        check(win.region_table.item(0, 0).text() == "Alpha Centauri",
+              "ранжир CR/час: Platinum-пара первая (система): %s"
+              % win.region_table.item(0, 0).text())
+        check(win.region_table.item(0, 1).text() == "Daedalus",
+              "станция продажи: %s" % win.region_table.item(0, 1).text())
+        check("Platinum" in win.region_table.item(0, 2).text(),
+              "товар: %s" % win.region_table.item(0, 2).text())
+        check(win.region_table.item(0, 3).text() == "30 000",
+              "цена покупки из кэша: %s" % win.region_table.item(0, 3).text())
+        check(win.region_table.item(0, 4).text() == "40 000",
+              "цена продажи из кэша: %s" % win.region_table.item(0, 4).text())
+        check(win.region_table.item(0, 7).text() == "1",
+              "хопы = ceil(4.4/15) = 1: %s" % win.region_table.item(0, 7).text())
+        check("свежие" in win.region_table.item(0, 11).text(),
+              "возраст данных fresh (1 ч): %s"
+              % win.region_table.item(0, 11).text())
+        check(win._last_region is not None
+              and win._last_region["cache"] is not None,
+              "кэш региона сохранён для цепочек")
+        check(win._last_region_params == ("Sol", 30.0),
+              "параметры региона сохранены: %s" % (win._last_region_params,))
+
+        # B2: радиус > 60 ly — QDialog-question с оценкой (Q4b)
+        box_calls = []
+        fetch_calls = []
+
+        class FakeBox:
+            class StandardButton:
+                Yes = 1
+                No = 0
+            answer = 0
+
+            @staticmethod
+            def question(parent, title, text, buttons=None, default=None):
+                box_calls.append((title, text))
+                return FakeBox.answer
+
+            @staticmethod
+            def warning(*a, **k):
+                box_calls.append(("warning", a))
+
+            @staticmethod
+            def information(*a, **k):
+                pass
+
+        def fake_fetch2(anchor, radius_ly,
+                        timeout_s=sync_service.REGION_TIMEOUT_S):
+            fetch_calls.append((anchor, radius_ly))
+            return {"status": "cache_hit", "cache": synth_cache(),
+                    "detail": "", "duration_s": 0.0}
+
+        import app.window as window_module
+        orig_box = window_module.QMessageBox
+        orig_fresh = sync_service.region_cache_fresh
+        orig_save = window_module.save_settings
+        window_module.QMessageBox = FakeBox
+        # BD-8 persist: setValue в spin -> save_settings; реальный
+        # app/settings.json тесты НЕ трогают
+        window_module.save_settings = lambda s, path=None: None
+        sync_service.fetch_region_data = fake_fetch2
+        # BD-4: подтверждение >60 ly опирается на ЛЁГКУЮ проверку головы
+        # кэша (region_cache_fresh), а не на полный парсинг load_region_cache
+        sync_service.region_cache_fresh = lambda *a, **k: False  # кэш не свежий
+        try:
+            win.region_radius_spin.setValue(70)
+            FakeBox.answer = FakeBox.StandardButton.No
+            win.run_region_search()
+            check(len(box_calls) == 1 and not fetch_calls
+                  and not win._region_running,
+                  "r=70, ответ «Нет» — догрузки нет")
+            check("систем" in box_calls[0][1] and "мин" in box_calls[0][1],
+                  "диалог содержит оценку (системы/минуты): %s"
+                  % box_calls[0][1][:120])
+            box_calls.clear()
+            FakeBox.answer = FakeBox.StandardButton.Yes
+            win.run_region_search()
+            check(wait_until(lambda: not win._region_running),
+                  "r=70, «Да» — поиск завершился")
+            check(len(box_calls) == 1 and fetch_calls == [("Sol", 70.0)],
+                  "«Да» — догрузка выполнена: %s" % fetch_calls)
+            # Радиус <= 60 — подтверждение НЕ показывается
+            box_calls.clear()
+            fetch_calls.clear()
+            win.region_radius_spin.setValue(30)
+            win.run_region_search()
+            check(wait_until(lambda: not win._region_running)
+                  and not box_calls and fetch_calls == [("Sol", 30.0)],
+                  "r=30 <= 60 — без диалога подтверждения")
+        finally:
+            window_module.QMessageBox = orig_box
+            window_module.save_settings = orig_save
+            sync_service.region_cache_fresh = orig_fresh
+    finally:
+        sync_service.fetch_region_data = orig_fetch
+    win.close()
+
+
+def _with_region_radius(value):
+    from app.settings import default_settings
+    s = default_settings()
+    s.region_radius_ly = value
+    return s
+
+
+def _with_jump_range(value):
+    from app.settings import default_settings
+    s = default_settings()
+    s.jump_range_ly = value
+    return s
+
+
+# ------------------------------------------------------- D: диалог/воркер
+
+
+def test_chain_dialog():
+    from app.chain_engine import ChainConfig
+    from app.window import ChainDialog
+
+    dlg = ChainDialog(None, "Sol", "Abraham Station", 15.0, 30.0,
+                      "Adder (трюм 30 т)", "1 000 000 CR")
+    check(dlg.n_legs_spin.value() == 2, "N лег дефолт 2 (решение 1)")
+    check(dlg.n_legs_spin.minimum() == 2 and dlg.n_legs_spin.maximum() == 10,
+          "диапазон лег 2–10")
+    check(dlg.closed_btn.isChecked() and not dlg.open_btn.isChecked(),
+          "завершение дефолт — петля (решение 2)")
+    check(dlg.criterion_combo.currentData() == "cr_per_h",
+          "критерий дефолт — CR/час (решение 4)")
+    check(not dlg.budget_spin.isEnabled(),
+          "бюджет неактивен, пока критерий не «Бюджет времени»")
+    check(not dlg.age_check.isChecked(),
+          "чекбокс «фильтровать по возрасту» выкл (как v1)")
+    check(not dlg.continue_best_check.isChecked(),
+          "чекбокс «продолжать с лучшим доступным» выкл (решение 7)")
+    check("Внимание" not in dlg.limit_label.text(),
+          "2 лега × 15 ly = 30 <= радиус 30 — предупреждения нет")
+    p = dlg.chain_params()
+    check(p["n_legs"] == 2 and p["closed"] is True
+          and p["criterion"] == "cr_per_h" and p["time_budget_min"] is None,
+          "chain_params дефолты: %s" % p)
+    # Оценка ограничения N·r (spec §3.2): 3 лега × 15 = 45 > 30 — внимание
+    dlg.n_legs_spin.setValue(3)
+    check("Внимание" in dlg.limit_label.text(),
+          "N·r > радиуса — предупреждение: %s" % dlg.limit_label.text()[:80])
+    # Бюджет времени
+    dlg.criterion_combo.setCurrentIndex(
+        dlg.criterion_combo.findData("time_budget"))
+    check(dlg.budget_spin.isEnabled(), "бюджет активирован выбором критерия")
+    dlg.budget_spin.setValue(90)
+    p = dlg.chain_params()
+    check(p["criterion"] == "time_budget" and p["time_budget_min"] == 90.0,
+          "budget-параметры: %s" % p)
+    cfg = ChainConfig(anchor_station_id=1, n_legs=p["n_legs"],
+                      closed=p["closed"], criterion=p["criterion"],
+                      time_budget_min=p["time_budget_min"])
+    check(cfg.n_legs == 3 and cfg.criterion == "time_budget",
+          "параметры диалога валидны для ChainConfig")
+    # Шаблон-prefill (решение 8)
+    tpl = {"n_legs": 5, "closed": False, "criterion": "profit",
+           "time_budget_min": None, "pad_size": "M", "age_filter": True,
+           "age_h": 12, "continue_with_best": True}
+    dlg2 = ChainDialog(None, "Sol", "X Station", 15.0, 30.0, "s", "c",
+                       template=tpl)
+    check(dlg2.n_legs_spin.value() == 5
+          and not dlg2.closed_btn.isChecked(),
+          "шаблон: N=5, открытая цепочка")
+    check(dlg2.criterion_combo.currentData() == "profit", "шаблон: критерий")
+    check(dlg2.pad_combo.currentData() == "M", "шаблон: палы")
+    check(dlg2.age_check.isChecked() and dlg2.age_spin.value() == 12,
+          "шаблон: возраст-фильтр")
+    check(dlg2.continue_best_check.isChecked(), "шаблон: лучший доступный")
+
+
+def test_chain_worker():
+    from app.window import ChainWorker, _resolve_anchor_station_id
+    from app.chain_engine import ChainConfig
+
+    cache = synth_cache()
+    check(_resolve_anchor_station_id(cache, "Sol", "Abraham Station") == 1,
+          "якорь резолвится по имени в кэше")
+    check(_resolve_anchor_station_id(cache, "Sol", "Нет Такого") is None,
+          "нет станции -> None")
+    # BD-6 (ревью night-16): тихая подмена ЧУЖОЙ станции запрещена
+    cache_dup = {"meta": {}, "systems": [
+        {"name": "Sol", "stations": [{"id": 1, "name": "Abraham Station"}]},
+        {"name": "Alpha Centauri",
+         "stations": [{"id": 2, "name": "Ocellus Starport"}]},
+        {"name": "Sirius",
+         "stations": [{"id": 3, "name": "Ocellus Starport"}]}]}
+    check(_resolve_anchor_station_id(cache_dup, "Alpha Centauri",
+                                     "Abraham Station") is None,
+          "BD-6: система якоря в кэше, станции там нет -> None "
+          "(одноимённая из чужой системы НЕ берётся)")
+    check(_resolve_anchor_station_id(cache_dup, "Hip 11831",
+                                     "Ocellus Starport") is None,
+          "BD-6: системы нет в кэше, одноимённые станции в ДВУХ системах -> None")
+    cache_uniq = {"meta": {}, "systems": [
+        {"name": "Alpha Centauri",
+         "stations": [{"id": 2, "name": "Daedalus"}]}]}
+    check(_resolve_anchor_station_id(cache_uniq, "Hip 11831", "Daedalus") == 2,
+          "BD-6: системы нет в кэше, имя станции УНИКАЛЬНО по карте -> id взят")
+    cfg = ChainConfig(anchor_station_id=0, n_legs=2, closed=True,
+                      criterion="cr_per_h", cargo_max_t=30.0,
+                      capital_cr=1_000_000.0, jump_range_ly=15.0)
+    got = []
+    w = ChainWorker(cache, cfg, "Sol", "Abraham Station", {"n_legs": 2})
+    w.finished.connect(got.append)
+    w.run()
+    check(len(got) == 1 and got[0]["error"] == "",
+          "ChainWorker: цепочки построены без ошибки: %s" % got[0]["error"])
+    chains = got[0]["chains"]
+    check(chains, "цепочки найдены")
+    best = chains[0]
+    check(best.finished_at_anchor, "петля замкнута в якорь")
+    check(best.legs[-1].station_name == "Abraham Station"
+          and best.legs[-1].system_name == "Sol",
+          "последняя лега — возврат в якорь")
+    check(best.total_profit_cr > 0 and best.total_time_min > 0
+          and best.cr_per_h > 0,
+          "итог: %d CR / %.0f мин" % (best.total_profit_cr,
+                                      best.total_time_min))
+    check(got[0]["anchor"] == ("Sol", "Abraham Station")
+          and got[0]["params"] == {"n_legs": 2},
+          "сигнал несёт якорь и параметры")
+    # Якорь не найден в кэше — ошибка, не падение
+    got2 = []
+    w2 = ChainWorker(cache, cfg, "Sol", "Нет Такого", {"n_legs": 2})
+    w2.finished.connect(got2.append)
+    w2.run()
+    check(got2[0]["error"] and not got2[0]["chains"],
+          "якорь не найден -> error-текст: %s" % got2[0]["error"][:80])
+
+
+# ------------------------------------------------- D: вкладка и шаблоны
+
+
+def test_chains_tab(bridge):
+    from app import sync_service
+    from app.settings import default_settings
+    from app.window import CHAIN_COLUMNS, MainWindow
+    from test_ui_smoke import FakeDataLayer
+
+    win = MainWindow(FakeDataLayer(), default_settings(), bridge)
+    check(win.tabs.tabText(3) == "Сложные маршруты",
+          "4-я вкладка «Сложные маршруты»")
+    check(win.chain_table.columnCount() == len(CHAIN_COLUMNS),
+          "таблица лег: %d колонок" % win.chain_table.columnCount())
+    check(win.chain_template_combo.count() == 0,
+          "список шаблонов пуст на старте")
+    # BD-3 (ревью night-16): ПЕРВОЕ открытие вкладки — нейтральное empty
+    # с подсказкой; busy «Строим цепочку лег…» — только во время построения
+    check(win.chain_states.currentWidget() is win._chain_empty_page,
+          "BD-3: начальное состояние вкладки — empty (не busy)")
+    check("Построить сложный маршрут" in win._chain_empty_label.text(),
+          "BD-3: empty-страница содержит подсказку запуска: %s"
+          % win._chain_empty_label.text()[:80])
+    win.show()
+    check(wait_until(lambda: not win._search_running), "поиск v1 завершился")
+
+    # D3: кэша региона нет — предложение синка + params запоминаются
+    params = {"n_legs": 2, "closed": True, "criterion": "cr_per_h",
+              "time_budget_min": None, "pad_size": None, "age_filter": False,
+              "age_h": None, "continue_with_best": False,
+              "anchor_system": "Sol", "anchor_station": "Abraham Station",
+              "anchor_station_id": None, "cargo_max_t": 30,
+              "capital_cr": 1_000_000}
+    win._last_region = None
+    win._last_region_params = None
+    win._start_chain_build(dict(params))
+    check(win.chain_states.currentWidget() is win._chain_error_page,
+          "нет кэша -> error-состояние с предложением синка")
+    check("Синхронизируйте регион" in win._chain_error_label.text(),
+          "текст предлагает синк региона")
+    check(win._pending_chain == params, "параметры цепочки запомнены")
+
+    # Регион-синк (мок) — цепочки строятся АВТОМАТИЧЕСКИ после поиска
+    orig_fetch = sync_service.fetch_region_data
+    sync_service.fetch_region_data = \
+        lambda anchor, radius_ly, timeout_s=sync_service.REGION_TIMEOUT_S: {
+            "status": "ok", "cache": synth_cache(), "detail": "",
+            "duration_s": 0.0}
+    try:
+        win.run_region_search()
+        check(wait_until(lambda: not win._region_running
+                         and not win._chain_running),
+              "регион-синк + автопостроение цепочек завершились")
+        check(win.chain_states.currentWidget() is win._chain_results_page,
+              "страница результатов цепочек")
+        best = win._chains[0]
+        check(win.chain_table.rowCount() == 1 + len(best.legs),
+              "таблица: строка старта + леги (%d)"
+              % win.chain_table.rowCount())
+        check(win.chain_table.item(0, 0).text() == "Старт",
+              "первая строка — станция старта (без сделки)")
+        check(win.chain_table.item(0, 2).text() == "Abraham Station",
+              "стартовая строка — якорная станция")
+        last = win.chain_table.rowCount() - 1
+        check("(возврат)" in win.chain_table.item(last, 0).text(),
+              "лега возврата помечена «(возврат)» (closed)")
+        summary = win.chain_summary.text()
+        check("Суммарная прибыль" in summary
+              and "лучший одиночный контракт" in summary,
+              "итоговая панель: прибыль + сравнение CR/час")
+        check("петля" in summary.lower() or "возвращает" in summary,
+              "петля отражена в сводке: %s" % summary[:120])
+        check("Возраст цепочки" in win.chain_age_label.text(),
+              "возраст цепочки (худшая лега): %s"
+              % win.chain_age_label.text())
+        check(best.total_profit_cr > 0, "прибыль цепочки > 0")
+
+        # D5: шаблон — сохранение в settings.saved_searches + round-trip
+        import app.window as window_module
+        saved = {}
+        orig_save = window_module.save_settings
+        window_module.save_settings = \
+            lambda s, path=None: saved.update(searches=dict(s.saved_searches))
+        try:
+            win._save_chain_template()
+        finally:
+            window_module.save_settings = orig_save
+        check(saved.get("searches"), "шаблон сохранён в saved_searches")
+        name = next(iter(saved["searches"]))
+        check(name.startswith("Abraham Station — 2 лег"),
+              "имя шаблона (якорь+N+тип+критерий): %s" % name)
+        tpl = saved["searches"][name]
+        check(tpl["anchor_station"] == "Abraham Station"
+              and tpl["anchor_system"] == "Sol" and tpl["n_legs"] == 2
+              and tpl["closed"] is True and tpl["criterion"] == "cr_per_h",
+              "состав шаблона (решение 8): %s" % tpl)
+        with tempfile.TemporaryDirectory() as td:
+            from app.settings import load_settings, save_settings
+            p = Path(td) / "settings.json"
+            s = default_settings()
+            s.saved_searches = saved["searches"]
+            save_settings(s, p)
+            s2, warns = load_settings(p)
+            check(s2.saved_searches == saved["searches"] and not warns,
+                  "шаблон round-trip через settings.json")
+
+        # Применение шаблона — диалог замокан (модальный exec не гоняем)
+        opened = {}
+
+        class FakeDlg:
+            def __init__(self, parent, anchor_system, anchor_station,
+                         jump_range, region_radius, ship_label, capital_label,
+                         template=None):
+                opened["anchor"] = (anchor_system, anchor_station)
+                opened["template"] = template
+
+            def exec(self):
+                from PySide6.QtWidgets import QDialog
+                return int(QDialog.DialogCode.Rejected)
+
+        win.chain_template_combo.addItem(name)
+        orig_dlg = window_module.ChainDialog
+        window_module.ChainDialog = FakeDlg
+        try:
+            win._apply_chain_template()
+        finally:
+            window_module.ChainDialog = orig_dlg
+        check(opened.get("anchor") == ("Sol", "Abraham Station"),
+              "шаблон -> якорь диалога: %r" % (opened.get("anchor"),))
+        check(isinstance(opened.get("template"), dict)
+              and opened["template"]["n_legs"] == 2,
+              "шаблон передан в диалог")
+    finally:
+        sync_service.fetch_region_data = orig_fetch
+    win.close()
+
+
+def _chain_params(anchor_station: str = "Abraham Station",
+                  anchor_system: str = "Sol") -> dict:
+    """Параметры диалога цепочки (как ChainDialog.chain_params + якорь)."""
+    return {"n_legs": 2, "closed": True, "criterion": "cr_per_h",
+            "time_budget_min": None, "pad_size": None, "age_filter": False,
+            "age_h": None, "continue_with_best": False,
+            "anchor_system": anchor_system, "anchor_station": anchor_station,
+            "anchor_station_id": None, "cargo_max_t": 30,
+            "capital_cr": 1_000_000}
+
+
+def test_pending_chain_after_empty_region(bridge):
+    """BD-1 (ревью night-16, регресс): регион-поиск вернул ПУСТОЙ результат
+    (одиночных контрактов нет) + есть pending-цепочка — цепочки ВСЁ РАВНО
+    строятся автоматически: критерии цепочки ≠ критерии одиночного поиска,
+    свежий кэш для цепочек пригоден."""
+    from app import sync_service
+    from app.settings import default_settings
+    from app.window import MainWindow
+    import app.window as window_module
+    from test_ui_smoke import FakeDataLayer
+
+    win = MainWindow(FakeDataLayer(), default_settings(), bridge)
+    win.show()
+    check(wait_until(lambda: not win._search_running), "поиск v1 завершился")
+    # Кэша нет: запрос сохранён как pending (error-страница обещает автопостроение)
+    params = _chain_params()
+    win._last_region = None
+    win._last_region_params = None
+    win._start_chain_build(dict(params))
+    check(win._pending_chain == params
+          and win.chain_states.currentWidget() is win._chain_error_page,
+          "нет кэша -> pending сохранён, error-страница")
+
+    orig_fetch = sync_service.fetch_region_data
+    orig_find = window_module.find_interstellar_offers
+    sync_service.fetch_region_data = \
+        lambda anchor, radius_ly, timeout_s=sync_service.REGION_TIMEOUT_S: {
+            "status": "ok", "cache": synth_cache(), "detail": "",
+            "duration_s": 0.0}
+    # Одиночный поиск пуст (фильтры/радиус) — но кэш региона свежий
+    window_module.find_interstellar_offers = \
+        lambda cache, cfg, on_warning=None: []
+    try:
+        win.run_region_search()
+        check(wait_until(lambda: not win._region_running
+                         and not win._chain_running),
+              "регион-поиск (пустой) + автопостроение цепочек завершились")
+        check(win._pending_chain is None,
+              "BD-1: pending-цепочка обработан (не завис)")
+        check(win.chain_states.currentWidget() is win._chain_results_page,
+              "BD-1: цепочки построены после ПУСТОГО результата поиска")
+        check(win.states.currentWidget() is win._empty_page,
+              "вкладка поиска — empty-состояние (0 одиночных контрактов)")
+        check(len(win._region_offers) == 0, "одиночных контрактов нет")
+    finally:
+        sync_service.fetch_region_data = orig_fetch
+        window_module.find_interstellar_offers = orig_find
+    win.close()
+
+
+def test_stale_memory_cache_not_used(bridge):
+    """BD-5 (ревью night-16): in-memory кэш региона старше TTL 6 ч — НЕ
+    передаётся цепочкам (та же проверка, что у disk-кэша)."""
+    from app.settings import default_settings
+    from app.window import MainWindow
+    from test_ui_smoke import FakeDataLayer
+
+    win = MainWindow(FakeDataLayer(), default_settings(), bridge)
+    win.show()
+    check(wait_until(lambda: not win._search_running), "поиск v1 завершился")
+    params = _chain_params()
+    # Устаревший in-memory кэш (7 ч > TTL 6 ч), disk-параметров нет
+    win._last_region = {"anchor": "Sol", "radius": 30.0,
+                        "cache": synth_cache(age_h=7.0)}
+    win._last_region_params = None
+    win._start_chain_build(dict(params))
+    check(win.chain_states.currentWidget() is win._chain_error_page
+          and win._pending_chain == params,
+          "BD-5: устаревший in-memory кэш не используется (pending/error)")
+    # Свежий in-memory кэш — цепочки строятся
+    win._pending_chain = None
+    win._last_region = {"anchor": "Sol", "radius": 30.0,
+                        "cache": synth_cache(age_h=1.0)}
+    win._start_chain_build(dict(params))
+    check(wait_until(lambda: not win._chain_running),
+          "свежий кэш — цепочки построены")
+    check(win.chain_states.currentWidget() is win._chain_results_page,
+          "BD-5: свежий in-memory кэш допущен")
+    win.close()
+
+
+def test_prune_region_caches():
+    """Решение ГА 2026-12-27: хранятся НОВЕЙШИЕ 5 region_*.json (по mtime);
+    только что записанный файл (protect) не удаляется; чужие файлы не трогаются."""
+    from app import sync_service
+    with tempfile.TemporaryDirectory() as td:
+        orig_root = sync_service.ROOT
+        sync_service.ROOT = Path(td)
+        eco = Path(td) / "data" / "economy"
+        eco.mkdir(parents=True)
+        try:
+            names = ["region_a_30.json", "region_b_30.json", "region_c_30.json",
+                     "region_d_30.json", "region_e_30.json", "region_f_30.json",
+                     "region_g_30.json"]
+            for i, name in enumerate(names):
+                p = eco / name
+                p.write_text("{}", encoding="utf-8")
+                os.utime(p, (1_000_000 + i, 1_000_000 + i))  # a самый старый
+            other = eco / "systems.json"
+            other.write_text("{}", encoding="utf-8")
+            removed = sync_service.prune_region_caches()
+            check(removed == 2,
+                  "7 файлов, keep newest 5 -> удалено 2: %d" % removed)
+            left = sorted(p.name for p in eco.glob("region_*.json"))
+            check(left == ["region_c_30.json", "region_d_30.json",
+                           "region_e_30.json", "region_f_30.json",
+                           "region_g_30.json"],
+                  "сохранены newest-5 по mtime: %s" % left)
+            check(other.exists(), "файлы вне region_*.json не тронуты")
+            # protect: только что записанный файл переживает устаревший mtime
+            a = eco / "region_a_30.json"
+            a.write_text("{}", encoding="utf-8")
+            os.utime(a, (1_000_000, 1_000_000))   # аномалия часов: mtime старый
+            removed2 = sync_service.prune_region_caches(protect=a)
+            check(removed2 == 0 and a.exists(),
+                  "GA-2: protect-файл не удалён даже при старом mtime")
+            # Меньше keep-лимита — ничего не удаляется
+            removed3 = sync_service.prune_region_caches(keep=10)
+            check(removed3 == 0, "keep=10 > числа файлов — удаление не требуется")
+        finally:
+            sync_service.ROOT = orig_root
+
+
+def test_sync_tab_edsm_region_row(bridge):
+    """Решение ГА 2026-12-27 (вопрос 1): строка edsm_region на вкладке
+    «Синхронизация» — статус/время из sync_state, человеческие детали."""
+    from app import sync_service
+    from app.settings import default_settings
+    from app.window import MainWindow
+    from test_ui_smoke import FakeDataLayer
+
+    last = datetime.now(timezone.utc).strftime(_ISO_FMT)
+    orig_get = sync_service.get_status
+    sync_service.get_status = lambda: {
+        "edsm_region": {"status": "ok", "last_sync": last, "anchor": "Sol",
+                        "radius_ly": 30.0, "systems_ok": 12}}
+    try:
+        win = MainWindow(FakeDataLayer(), default_settings(), bridge)
+        row = None
+        for r in range(win.sync_table.rowCount()):
+            if win.sync_table.item(r, 0).text() == "Регион «от текущей точки»":
+                row = r
+                break
+        check(row is not None,
+              "строка edsm_region на вкладке «Синхронизация» присутствует")
+        check(win.sync_table.item(row, 1).text() == "готово",
+              "статус человеческий: %s" % win.sync_table.item(row, 1).text())
+        check("<1" in win.sync_table.item(row, 2).text(),
+              "время последней синхронизации: %s"
+              % win.sync_table.item(row, 2).text())
+        detail = win.sync_table.item(row, 3).text()
+        check("Sol" in detail and "30 ly" in detail and "12 систем" in detail,
+              "детали — якорь/радиус/число систем: %s" % detail)
+    finally:
+        sync_service.get_status = orig_get
+    win.close()
+
+
+def test_window_sync_region(bridge):
+    """Решение ГА 2026-12-27 (вопрос 1): sync_region окна — якорь/радиус из
+    UI-полей (fallback — player_system/Sol), подтверждение >REGION_CONFIRM_LY
+    (та же логика Q4b, что у поиска), fetch_region_data — QThreadPool-воркер.
+    Живых HTTP-запросов нет (fetch_region_data замокан)."""
+    from app import sync_service
+    from app.settings import default_settings
+    from app.window import MainWindow
+    import app.window as window_module
+    from test_ui_smoke import FakeDataLayer
+
+    calls = []
+    orig_fetch = sync_service.fetch_region_data
+
+    def fake_fetch(anchor, radius_ly,
+                   timeout_s=sync_service.REGION_TIMEOUT_S):
+        calls.append((anchor, radius_ly))
+        return {"status": "ok", "cache": synth_cache(), "detail": "",
+                "duration_s": 0.1}
+
+    win = MainWindow(FakeDataLayer(), default_settings(), bridge)
+    win.show()
+    check(wait_until(lambda: not win._search_running), "поиск v1 завершился")
+    orig_save = window_module.save_settings
+    window_module.save_settings = lambda s, path=None: None  # BD-8 persist
+    sync_service.fetch_region_data = fake_fetch
+    try:
+        # Якорь — из комбо, радиус — из спинбокса
+        win.region_anchor_combo.setCurrentText("Alpha Centauri")
+        win.region_radius_spin.setValue(25)
+        check(win.sync_region() is True, "sync_region запущен")
+        check(wait_until(lambda: not win._region_sync_running),
+              "RegionSyncWorker завершился")
+        check(calls == [("Alpha Centauri", 25.0)],
+              "воркер вызван с полями UI: %s" % calls)
+        # Пустой якорь -> player_system (Sol)
+        calls.clear()
+        win.region_anchor_combo.setCurrentText("")
+        win.sync_region()
+        check(wait_until(lambda: not win._region_sync_running),
+              "синк с fallback-якорем завершился")
+        check(calls == [("Sol", 25.0)],
+              "пустой якорь -> player_system: %s" % calls)
+        # r > 60 ly — подтверждение с оценкой (логика блока B)
+        calls.clear()
+        win.region_radius_spin.setValue(70)
+        box_calls = []
+
+        class FakeBox:
+            class StandardButton:
+                Yes = 1
+                No = 0
+            answer = 0
+
+            @staticmethod
+            def question(parent, title, text, buttons=None, default=None):
+                box_calls.append(text)
+                return FakeBox.answer
+
+            @staticmethod
+            def warning(*a, **k):
+                box_calls.append(("warning", a))
+
+        orig_box = window_module.QMessageBox
+        orig_fresh = sync_service.region_cache_fresh
+        window_module.QMessageBox = FakeBox
+        sync_service.region_cache_fresh = lambda *a, **k: False
+        try:
+            FakeBox.answer = FakeBox.StandardButton.No
+            check(win.sync_region() is False and not calls,
+                  "r=70, «Нет» — синк НЕ запущен")
+            check(box_calls and "систем" in box_calls[0]
+                  and "мин" in box_calls[0],
+                  "диалог содержит оценку (системы/минуты): %s"
+                  % box_calls[0][:120])
+            box_calls.clear()
+            FakeBox.answer = FakeBox.StandardButton.Yes
+            check(win.sync_region() is True, "r=70, «Да» — синк запущен")
+            check(wait_until(lambda: not win._region_sync_running),
+              "синк r=70 завершился")
+            check(calls == [("Sol", 70.0)],
+                  "«Да» — fetch с r=70: %s" % calls)
+        finally:
+            window_module.QMessageBox = orig_box
+            sync_service.region_cache_fresh = orig_fresh
+    finally:
+        window_module.save_settings = orig_save
+        sync_service.fetch_region_data = orig_fetch
+    win.close()
+
+
+def test_tray_region_sync_builds_pending_chain(bridge):
+    """Согласованность GA-1 с D3: pending-цепочка + «Синхронизировать
+    регион…» (трея) — после успешного синка цепочки строятся АВТОМАТИЧЕСКИ
+    (обещание D3 не зависит от пути синка)."""
+    from app import sync_service
+    from app.settings import default_settings
+    from app.window import MainWindow
+    from test_ui_smoke import FakeDataLayer
+
+    win = MainWindow(FakeDataLayer(), default_settings(), bridge)
+    win.show()
+    check(wait_until(lambda: not win._search_running), "поиск v1 завершился")
+    params = _chain_params()
+    win._last_region = None
+    win._last_region_params = None
+    win._start_chain_build(dict(params))
+    check(win._pending_chain == params, "pending-цепочка сохранена")
+
+    orig_fetch = sync_service.fetch_region_data
+    import app.window as window_module
+    orig_save = window_module.save_settings
+    window_module.save_settings = lambda s, path=None: None  # BD-8 persist
+    sync_service.fetch_region_data = \
+        lambda anchor, radius_ly, timeout_s=sync_service.REGION_TIMEOUT_S: {
+            "status": "ok", "cache": synth_cache(), "detail": "",
+            "duration_s": 0.0}
+    try:
+        check(win.sync_region() is True, "синк региона из трея запущен")
+        check(wait_until(lambda: not win._region_sync_running
+                         and not win._chain_running),
+              "синк региона + автопостроение цепочек завершились")
+        check(win._pending_chain is None, "pending-цепочка обработан")
+        check(win.chain_states.currentWidget() is win._chain_results_page,
+              "цепочки построены после синка из трея")
+    finally:
+        sync_service.fetch_region_data = orig_fetch
+        window_module.save_settings = orig_save
+    win.close()
+
+
+# ------------------------------------------------------------------ запуск
+
+
+def main():
+    from PySide6.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication([])
+
+    test_region_cache_helpers()
+    test_fetch_region_data_mocked()
+    test_settings_region_field()
+    test_prune_region_caches()
+
+    from app.main import SyncBridge
+    bridge = SyncBridge(app)
+    test_ui_region_block(bridge)
+    test_chain_dialog()
+    test_chain_worker()
+    test_chains_tab(bridge)
+    # Правки после ревью night-16 (BD-1/BD-3/BD-5/BD-6 + решения ГА)
+    test_pending_chain_after_empty_region(bridge)
+    test_stale_memory_cache_not_used(bridge)
+    test_sync_tab_edsm_region_row(bridge)
+    test_window_sync_region(bridge)
+    test_tray_region_sync_builds_pending_chain(bridge)
+
+    # offline-first: в UI/мост-файлах нет сетевых импортов (сеть — только
+    # в подпроцессах tools/sync)
+    for name in ("window.py", "sync_service.py"):
+        src = (ROOT / "app" / name).read_text(encoding="utf-8")
+        for banned in ("import urllib", "import requests", "import socket",
+                       "import http.client"):
+            check(banned not in src,
+                  "%s: нет «%s» (offline-first)" % (name, banned))
+
+    print("OK test_ui_region_chains: %d checks" % CHECKS)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

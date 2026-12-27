@@ -237,8 +237,12 @@ def parse_sphere(payload):
 
 
 def parse_stations(payload):
-    """Ответ api-system-v1/stations -> список словарей станций (defensive:
-    не массив/пусто -> [])."""
+    """Ответ api-system-v1/stations -> список словарей станций.
+    РЕАЛЬНАЯ форма (живая проверка 2026-12-27, Alpha Centauri): dict
+    {id, id64, name, url, stations: [...]} — НЕ массив; defensive: список
+    станций (старые моки) -> как есть; не dict/нет stations -> []."""
+    if isinstance(payload, dict):
+        payload = payload.get("stations")
     if not isinstance(payload, list):
         return []
     return [st for st in payload if isinstance(st, dict) and st.get("name")]

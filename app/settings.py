@@ -45,6 +45,10 @@ class AppSettings:
     forbidden_commodities: list[str] = field(default_factory=list)
     categories: list[str] = field(default_factory=list)   # пусто = все
     horizon_radius_ly: float | None = None
+    # v2 «От текущей точки» (interstellar-spec §4 Q4): радиус регионального
+    # поиска, ly. None = авто 2×jump_range_ly (дефолт 30 ly при дальности 15);
+    # целое — фиксированный радиус (спинбокс на вкладке поиска).
+    region_radius_ly: int | None = None
     notify_threshold_cr_per_h: float | None = None   # S4, опц.
     # templates (S3)
     saved_searches: dict = field(default_factory=dict)
@@ -64,6 +68,7 @@ _NULLABLE_FIELDS = {
     "max_hops": (int,),
     "max_price_age_h": (int, float),
     "horizon_radius_ly": (int, float),
+    "region_radius_ly": (int,),
     "notify_threshold_cr_per_h": (int, float),
 }
 

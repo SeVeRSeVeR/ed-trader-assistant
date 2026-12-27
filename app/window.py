@@ -16,6 +16,8 @@ UI-тексты — на русском. Цветовая маркировка �
 from __future__ import annotations
 
 import logging
+import math
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 
 from PySide6.QtCore import QEvent, QObject, QRunnable, Qt, QTimer, Signal, Slot
@@ -23,17 +25,20 @@ from PySide6.QtGui import QColor, QFont, QIntValidator
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFormLayout, QGridLayout,
     QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
-    QMenu, QMessageBox, QPushButton, QSpinBox, QStackedWidget, QTabWidget,
-    QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget,
+    QMenu, QMessageBox, QPushButton, QRadioButton, QSpinBox, QStackedWidget,
+    QTabWidget, QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout,
+    QWidget,
 )
 
 from app import sync_service
+from app.chain_engine import ChainConfig, build_chains
 from app.data_layer import DataLayerError
 from app.settings import AppSettings, save_settings, to_trade_config
 # CR-13/ж: пороги свежести — ЕДИНЫЙ источник (trade_engine); хардкод 6 ч в UI
 # рассинхронизировался бы при изменении порогов движка.
 from app.trade_engine import (FRESH_LIMIT_H, STALE_LIMIT_H, TradeConfig,
-                              find_trades, rank_offers)
+                              find_interstellar_offers, find_trades,
+                              rank_interstellar_offers, rank_offers)
 
 log = logging.getLogger("app.ui")
 
@@ -45,6 +50,7 @@ MODULE_LABELS = {
     "fdevids_csv": "Реестры ID",
     "spansh_economy": "Экономика",
     "system_coords": "Координаты",
+    "edsm_region": "Регион «от текущей точки»",
     "ed_db": "База данных",
 }
 
@@ -54,6 +60,7 @@ MODULE_SOURCES = {
     "fdevids_csv": "FDevIDs",
     "spansh_economy": "Spansh",
     "system_coords": "EDSM",
+    "edsm_region": "EDSM",
     "ed_db": "локальная БД проекта",
     "ships": "Корабли",
     "modules": "Модули",
@@ -86,6 +93,31 @@ SORT_COLUMNS = ("buy_station_name", "commodity_name", "unit_margin_cr",
                 "margin_pct", "volume_t", "profit_cr", "cr_per_h", "hops",
                 None, "data_age_h")
 
+# Колонки таблицы межзвёздного поиска v2 «От текущей точки» (interstellar-
+# spec §4). «Купил по/Продал по» — цены станций из кэша региона (в
+# InterstellarOffer их нет — воркер обогащает строку _price_index по кэшу).
+REGION_COLUMNS = ("Система", "Станция", "Товар", "Купил по, CR",
+                  "Продал по, CR", "Объём, т", "Прибыль, CR", "Хопов",
+                  "Distance, ly", "Время, мин", "CR/час", "Возраст данных")
+
+REGION_COL_WIDTHS = {0: 150, 1: 150, 2: 150, 3: 100, 4: 100, 5: 80, 6: 110,
+                     7: 70, 8: 90, 9: 90, 10: 100, 11: 120}
+
+REGION_HEADER_HINTS = {
+    7: "Число прыжков от системы-якоря (дистанция / дальность прыжка)",
+    8: "Дистанция от системы-якоря в световых годах",
+    11: "Возраст данных рынка: свежий <6 ч, возможно устарело 6–24 ч, "
+        "устарело >24 ч",
+}
+
+# Колонки таблицы лег «Сложных маршрутов» (complex-routes-spec §3.4).
+CHAIN_COLUMNS = ("Шаг", "Система", "Станция", "Товар", "Купил по",
+                 "Продал по", "Объём, т", "Прибыль за лег", "Перелёт",
+                 "Время, мин")
+
+CHAIN_COL_WIDTHS = {0: 60, 1: 150, 2: 160, 3: 150, 4: 100, 5: 100, 6: 80,
+                    7: 110, 8: 140, 9: 90}
+
 # Статусы синхронизации — человеческий вид (U10); внутренние значения
 # (ok/partial/error) остаются в коде и логах.
 SYNC_STATUS_LABELS = {"ok": "готово", "partial": "частично", "error": "ошибка"}
@@ -105,6 +137,14 @@ def plural(n: int, one: str, few: str, many: str) -> str:
     if n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14):
         return "%d %s" % (n, few)
     return "%d %s" % (n, many)
+
+
+def _fmt_cr(value) -> str:
+    """CR с разделителями пробелов: 1234567 -> '1 234 567'."""
+    try:
+        return "{:,}".format(int(round(float(value)))).replace(",", " ")
+    except (TypeError, ValueError):
+        return str(value)
 
 
 def _set_left_headers(table: QTableWidget, labels, hints: dict | None = None):
@@ -194,6 +234,55 @@ def _hops_text(o) -> str:
     return str(o.hops)
 
 
+def _region_sort_key(col: int):
+    """Ключ сортировки колонки таблицы v2 (строка — _RegionRow)."""
+    return (
+        lambda r: r.offer.sell_system_name.lower(),      # 0 Система
+        lambda r: r.offer.sell_station_name.lower(),     # 1 Станция
+        lambda r: r.offer.commodity_name.lower(),        # 2 Товар
+        lambda r: r.buy_price,                           # 3 Купил по
+        lambda r: r.sell_price,                          # 4 Продал по
+        lambda r: r.offer.volume_t,                      # 5 Объём
+        lambda r: r.offer.profit_cr,                     # 6 Прибыль
+        lambda r: r.offer.hops,                          # 7 Хопов
+        lambda r: r.offer.distance_ly,                   # 8 Distance, ly
+        lambda r: r.offer.time_min,                      # 9 Время, мин
+        lambda r: r.offer.cr_per_h,                      # 10 CR/час
+        lambda r: r.offer.data_age_h,                    # 11 Возраст
+    )[col]
+
+
+def _show_text_dialog(parent, title: str, text: str):
+    """Модальный просмотрщик текста (образец _open_details: моноширинный
+    шрифт, высота по содержимому с учётом переносов, кнопка «Закрыть»)."""
+    dlg = QDialog(parent)
+    dlg.setWindowTitle(title)
+    layout = QVBoxLayout(dlg)
+    text_edit = QTextEdit(dlg)
+    text_edit.setReadOnly(True)
+    text_edit.setFont(QFont("Consolas"))
+    text_edit.setPlainText(text)
+    text_edit.setStyleSheet("QTextEdit { background-color: #2b2e33; "
+                            "border: 1px solid #565c63; }")
+    text_edit.setMinimumWidth(640)
+    text_edit.document().setDocumentMargin(6)
+    fm = text_edit.fontMetrics()
+    per_line = max(20, int(620 / max(1, fm.averageCharWidth())))
+    n_visual = 0
+    for ln in text.split("\n"):
+        n_visual += max(1, -(-len(ln) // per_line))
+    text_edit.setFixedHeight(n_visual * fm.height() + 20)
+    layout.addWidget(text_edit)
+    close_btn = QPushButton("Закрыть")
+    close_btn.setStyleSheet(
+        "QPushButton { border: 1px solid #565c63; padding: 4px 18px; }"
+        " QPushButton:focus { border: 1px solid #4caf50; }")
+    close_btn.clicked.connect(dlg.accept)
+    layout.addWidget(close_btn, 0, Qt.AlignRight)
+    dlg.adjustSize()
+    dlg.exec()
+
+
 class SearchWorker(QRunnable, QObject):
     """Поиск контрактов в пуле потоков (UI не блокируется).
 
@@ -241,6 +330,403 @@ class SearchWorker(QRunnable, QObject):
         except Exception as exc:  # noqa: BLE001 — любая ошибка -> состояние error
             log.exception("SearchWorker: ошибка поиска")
             self.finished.emit([], str(exc), 0)
+
+
+# ------------------------------------------------------------------ v2 / цепи
+
+@dataclass
+class _RegionRow:
+    """Строка таблицы v2: offer + цены покупки/продажи из кэша региона
+    (InterstellarOffer цен не содержит — обогащение в RegionWorker)."""
+    offer: object
+    buy_price: int
+    sell_price: int
+
+
+def _price_index(cache: dict) -> dict:
+    """(система.lower(), станция.lower(), symbol) -> (buy_price, sell_price)
+    из кэша региона; 0 — цена отсутствует в кэше."""
+    idx: dict = {}
+    for sysrec in cache.get("systems") or []:
+        if not isinstance(sysrec, dict):
+            continue
+        s_key = str(sysrec.get("name") or "").lower()
+        for st in sysrec.get("stations") or []:
+            if not isinstance(st, dict):
+                continue
+            st_key = (s_key, str(st.get("name") or "").lower())
+            for c in st.get("commodities") or []:
+                if not isinstance(c, dict):
+                    continue
+                sym = str(c.get("symbol") or c.get("name") or "")
+                if not sym:
+                    continue
+                buy = int(c.get("buy_price") or 0)
+                sell = int(c.get("sell_price") or 0)
+                entry = idx.setdefault((st_key, sym), [0, 0])
+                if buy > 0 and entry[0] == 0:
+                    entry[0] = buy
+                if sell > 0 and entry[1] == 0:
+                    entry[1] = sell
+    return {k: tuple(v) for k, v in idx.items()}
+
+
+def _prices_of(idx: dict, row_offer) -> tuple[int, int]:
+    """(buy_price, sell_price) для offer по индексам систем/станций/символа."""
+    o = row_offer
+    buy = idx.get(((o.buy_system_name.lower(), o.buy_station_name.lower()),
+                   o.symbol), (0, 0))
+    sell = idx.get(((o.sell_system_name.lower(),
+                     o.sell_station_name.lower()), o.symbol), (0, 0))
+    return buy[0], sell[1]
+
+
+def _region_cache_fresh(cache: dict | None) -> bool:
+    """BD-5 (ревью night-16): TTL 6 ч для in-memory кэша региона — та же
+    проверка, что у disk-кэша (sync_service.load_region_cache): generated_at
+    в пределах REGION_TTL_S. Битый кэш без метки — не свежий."""
+    meta = (cache or {}).get("meta") or {}
+    dt = _parse_iso(meta.get("generated_at"))
+    if dt is None:
+        return False
+    age_s = (datetime.now(timezone.utc) - dt).total_seconds()
+    return 0 <= age_s < sync_service.REGION_TTL_S
+
+
+def _resolve_anchor_station_id(cache: dict, system_name: str,
+                               station_name: str) -> int | None:
+    """id станции кэша региона по именам (система+станция) для ChainConfig.
+
+    Id-пространства ed.db (Spansh) и кэша региона (EDSM) могут не совпадать
+    (решение исполнителя A: вариант (б) — id64 в кэше отсутствует), поэтому
+    якорь резолвится по ИМЕНАМ.
+
+    BD-6 (ревью night-16): тихая подмена ЧУЖОЙ станции запрещена.
+    - Система якоря ЕСТЬ в кэше: станция ищется ТОЛЬКО в ней (не найдена —
+      None; одноимённые станции других систем не подставляются).
+    - Системы якоря в кэше НЕТ: fallback по всей карте, но совпадение
+      принимается только если имя станции УНИКАЛЬНО по всей карте
+      (>1 совпадения в разных системах — None: ошибка покажется честно)."""
+    want_sys = system_name.lower()
+    want_st = station_name.lower()
+    systems = [s for s in (cache.get("systems") or [])
+               if isinstance(s, dict)]
+    anchor_sys = next((s for s in systems
+                       if str(s.get("name") or "").lower() == want_sys), None)
+    if anchor_sys is not None:
+        stations = [s for s in (anchor_sys.get("stations") or [])
+                    if isinstance(s, dict)]
+        matches = [s for s in stations
+                   if str(s.get("name") or "").lower() == want_st]
+    else:
+        matches = []
+        for sysrec in systems:
+            matches.extend(s for s in (sysrec.get("stations") or [])
+                           if isinstance(s, dict)
+                           and str(s.get("name") or "").lower() == want_st)
+        if len(matches) != 1:
+            return None   # BD-6: неоднозначное имя — не угадываем
+    for st in matches:
+        sid = st.get("id")
+        if isinstance(sid, int):
+            return sid
+    return None
+
+
+class RegionWorker(QRunnable, QObject):
+    """Межзвёздный поиск v2 в пуле потоков: кэш региона (fetch_region_data —
+    TTL 6 ч, подпроцесс при необходимости) -> find_interstellar_offers +
+    rank_interstellar_offers. UI не блокируется; сеть только в подпроцессе.
+
+    Сигнал — dict {"status", "offers": list[_RegionRow], "error", "stale_hint",
+    "warnings", "cache", "anchor", "radius_ly"}. Ошибки/пусто — как у v1
+    (состояния loading/error/empty на стороне окна)."""
+
+    finished = Signal(object)
+
+    def __init__(self, anchor: str, radius_ly: float, cfg: TradeConfig):
+        super().__init__()
+        QObject.__init__(self)  # PySide6 6.12: база QObject инициализировать явно
+        self.anchor = anchor
+        self.radius_ly = radius_ly
+        self._cfg = cfg
+
+    def _emit(self, **kw):
+        base = {"status": "error", "offers": [], "error": "", "stale_hint": 0,
+                "warnings": [], "cache": None, "anchor": self.anchor,
+                "radius_ly": self.radius_ly}
+        base.update(kw)
+        self.finished.emit(base)
+
+    def run(self):
+        try:
+            res = sync_service.fetch_region_data(self.anchor, self.radius_ly)
+            if res["status"] == "error" or res.get("cache") is None:
+                self._emit(status=res["status"],
+                           error=res.get("detail") or "регион не загружен")
+                return
+            cache = res["cache"]
+            warnings: list = []
+            offers = find_interstellar_offers(cache, self._cfg,
+                                              on_warning=warnings.append)
+            stale_hint = 0
+            if not offers and self._cfg.max_price_age_h is not None:
+                try:
+                    alt = replace(self._cfg, max_price_age_h=None)
+                    stale_hint = len(find_interstellar_offers(cache, alt))
+                except Exception:  # noqa: BLE001 — подсказка не критична
+                    stale_hint = 0
+            ranked = rank_interstellar_offers(offers)
+            idx = _price_index(cache)
+            rows = []
+            for o in ranked:
+                buy_p, sell_p = _prices_of(idx, o)
+                rows.append(_RegionRow(o, buy_p, sell_p))
+            self._emit(status=res["status"], offers=rows,
+                       stale_hint=stale_hint, warnings=warnings, cache=cache)
+        except Exception as exc:  # noqa: BLE001 — любая ошибка -> состояние error
+            log.exception("RegionWorker: ошибка межзвёздного поиска")
+            self._emit(error=str(exc))
+
+
+class RegionSyncWorker(QRunnable, QObject):
+    """Пункт меню трея «Синхронизировать регион…» (решение ГА 2026-12-27):
+    sync_service.fetch_region_data в пуле потоков (UI не блокируется, сеть
+    только в подпроцессе tools/sync). Сигнал — dict-результат
+    fetch_region_data {"status", "cache", "detail", "duration_s"}."""
+
+    finished = Signal(object)
+
+    def __init__(self, anchor: str, radius_ly: float):
+        super().__init__()
+        QObject.__init__(self)  # PySide6 6.12: база QObject инициализировать явно
+        self.anchor = anchor
+        self.radius_ly = radius_ly
+
+    def run(self):
+        try:
+            res = sync_service.fetch_region_data(self.anchor, self.radius_ly)
+        except Exception as exc:  # noqa: BLE001 — любая ошибка -> статус error
+            log.exception("RegionSyncWorker: ошибка синка региона")
+            res = {"status": "error", "cache": None, "duration_s": 0.0,
+                   "detail": str(exc)}
+        res = dict(res or {})
+        # параметры для окна: pending-цепочка (D3) строится после ЛЮБОГО
+        # успешного синка региона — кэш берётся из результата
+        res.setdefault("anchor", self.anchor)
+        res.setdefault("radius_ly", self.radius_ly)
+        self.finished.emit(res)
+
+
+class ChainWorker(QRunnable, QObject):
+    """Построение цепочек лег (chain_engine.build_chains) в пуле потоков.
+
+    Якорь = станция покупки выбранного контракта (решение 9 спеки): id
+    резолвится в кэше региона по именам (id-пространства источников расходятся).
+    Сигнал — dict {"chains": list[ChainOffer], "error", "anchor": (system,
+    station), "params": dict параметров диалога}."""
+
+    finished = Signal(object)
+
+    def __init__(self, cache: dict, cfg: ChainConfig, anchor_system: str,
+                 anchor_station: str, params: dict):
+        super().__init__()
+        QObject.__init__(self)
+        self._cache = cache
+        self._cfg = cfg
+        self._anchor_system = anchor_system
+        self._anchor_station = anchor_station
+        self._params = params
+
+    def _emit(self, chains, error: str):
+        self.finished.emit({"chains": chains, "error": error,
+                            "anchor": (self._anchor_system,
+                                       self._anchor_station),
+                            "params": self._params})
+
+    def run(self):
+        try:
+            anchor_id = _resolve_anchor_station_id(
+                self._cache, self._anchor_system, self._anchor_station)
+            if anchor_id is None:
+                self._emit([], "Якорная станция «%s» (система «%s») не найдена "
+                               "в кэше региона: либо система не входит в "
+                               "синхронизированный регион, либо название "
+                               "станции неоднозначно (одноимённые станции в "
+                               "разных системах не подставляются). "
+                               "Синхронизируйте регион, покрывающий её."
+                               % (self._anchor_station,
+                                  self._anchor_system))
+                return
+            cfg = replace(self._cfg, anchor_station_id=anchor_id)
+            chains = build_chains(self._cache, cfg,
+                                  datetime.now(timezone.utc))
+            self._emit(chains, "")
+        except Exception as exc:  # noqa: BLE001
+            log.exception("ChainWorker: ошибка построения цепочек")
+            self._emit([], str(exc))
+
+
+class ChainDialog(QDialog):
+    """«Построить сложный маршрут» (complex-routes-spec §2 решения 1–10, §3.2).
+
+    Якорь (read-only) — станция покупки выбранного контракта: лега 1 покупает
+    в якоре, петля возвращается сюда (решение 9). Параметры цепочки — по
+    решениям спеки §2: N лег 2–10 (дефолт 2), завершение (петля —
+    дефолт), критерий (CR/час — дефолт), палы/возраст/«лучшим доступным»."""
+
+    def __init__(self, parent, anchor_system: str, anchor_station: str,
+                 jump_range_ly: float, region_radius_ly: float,
+                 ship_label: str, capital_label: str,
+                 template: dict | None = None):
+        super().__init__(parent)
+        self.setWindowTitle("Построить сложный маршрут")
+        layout = QVBoxLayout(self)
+
+        start = QLabel("Начало (якорь): %s — система «%s»\n"
+                       "Лега 1 покупает здесь; петля возвращается сюда."
+                       % (anchor_station, anchor_system))
+        start.setWordWrap(True)
+        layout.addWidget(start)
+
+        form = QFormLayout()
+        self.n_legs_spin = QSpinBox()
+        self.n_legs_spin.setRange(2, 10)          # решение 1: диапазон 2–10
+        self.n_legs_spin.setValue(2)              # решение 1: дефолт 2
+        self.n_legs_spin.setSuffix(" лег")
+        form.addRow("Количество лег", self.n_legs_spin)
+
+        self.closed_btn = QRadioButton("Вернуться в начальную точку")   # решение 2: дефолт
+        self.open_btn = QRadioButton("Конечная остановка не важна")
+        self.closed_btn.setChecked(True)
+        end_row = QHBoxLayout()
+        end_row.addWidget(self.closed_btn)
+        end_row.addWidget(self.open_btn)
+        form.addRow("Завершение", end_row)
+
+        self.criterion_combo = QComboBox()        # решение 4: выбор в программе
+        self.criterion_combo.addItem("CR/час", "cr_per_h")   # дефолт
+        self.criterion_combo.addItem("Прибыль", "profit")
+        self.criterion_combo.addItem("Бюджет времени", "time_budget")
+        form.addRow("Критерий «лучшего»", self.criterion_combo)
+
+        self.budget_spin = QSpinBox()
+        self.budget_spin.setRange(5, 100_000)
+        self.budget_spin.setValue(120)
+        self.budget_spin.setSingleStep(10)
+        self.budget_spin.setSuffix(" мин")
+        self.budget_spin.setEnabled(False)
+        form.addRow("Бюджет времени сессии", self.budget_spin)
+        self.criterion_combo.currentIndexChanged.connect(
+            lambda _i: self.budget_spin.setEnabled(
+                self.criterion_combo.currentData() == "time_budget"))
+
+        form.addRow("Корабль/трюм", QLabel(ship_label))
+        form.addRow("Капитал", QLabel(capital_label))
+
+        self.pad_combo = QComboBox()
+        self.pad_combo.addItem("любая", None)
+        self.pad_combo.addItem("Small (S)", "S")
+        self.pad_combo.addItem("Medium (M)", "M")
+        self.pad_combo.addItem("Large (L)", "L")
+        form.addRow("Класс палы станций", self.pad_combo)
+
+        self.age_check = QCheckBox("фильтровать по возрасту")   # как v1 — выкл
+        self.age_spin = QSpinBox()
+        self.age_spin.setRange(1, 168)
+        self.age_spin.setValue(6)
+        self.age_spin.setSuffix(" ч")
+        age_row = QHBoxLayout()
+        age_row.addWidget(self.age_check)
+        age_row.addWidget(self.age_spin)
+        form.addRow("Макс. возраст данных", age_row)
+
+        self.continue_best_check = QCheckBox(   # решение 7: чекбокс, выкл
+            "Продолжать с лучшим доступным при обрыве")
+        self.continue_best_check.setChecked(False)
+        form.addRow(self.continue_best_check)
+        layout.addLayout(form)
+
+        # Оценка ограничения (решение 6 + spec §3.2): N·r vs радиус региона
+        self._jump_range_ly = float(jump_range_ly)
+        self._region_radius_ly = float(region_radius_ly)
+        self.limit_label = QLabel("")
+        self.limit_label.setWordWrap(True)
+        layout.addWidget(self.limit_label)
+        self.n_legs_spin.valueChanged.connect(lambda _v: self._update_limit())
+        self._update_limit()
+
+        self._template = template or {}
+        if self._template:
+            self._apply_template()
+
+        btns = QHBoxLayout()
+        btns.addStretch()
+        ok = QPushButton("Построить")
+        ok.clicked.connect(self.accept)
+        cancel = QPushButton("Отмена")
+        cancel.clicked.connect(self.reject)
+        btns.addWidget(ok)
+        btns.addWidget(cancel)
+        layout.addLayout(btns)
+
+    def _update_limit(self):
+        n = self.n_legs_spin.value()
+        jr = self._jump_range_ly
+        covered = n * jr
+        radius = self._region_radius_ly
+        text = ("%d лег при дальности %.1f ly покрывают ≈ %d ly от начала; "
+                "радиус синхронизированного региона: %g ly."
+                % (n, jr, round(covered), radius))
+        if covered > radius:
+            text = ("Внимание: %d лег при дальности %.1f ly покрывают ≈ %d ly "
+                    "— больше радиуса региона (%g ly); цепочка ограничена "
+                    "синхронизированным регионом.\n" % (n, jr, round(covered),
+                                                        radius)) + text
+            self.limit_label.setStyleSheet("color: #b07d00;")
+        else:
+            self.limit_label.setStyleSheet("color: #b0b8bf;")
+        self.limit_label.setText(text)
+
+    def _apply_template(self):
+        t = self._template
+        if t.get("n_legs"):
+            self.n_legs_spin.setValue(int(t["n_legs"]))
+        # Qt: setChecked(False) у активной radio-кнопки игнорируется —
+        # переключаем через setChecked(True) на целевой (группа exclusive)
+        if t.get("closed", True):
+            self.closed_btn.setChecked(True)
+        else:
+            self.open_btn.setChecked(True)
+        idx = self.criterion_combo.findData(t.get("criterion", "cr_per_h"))
+        if idx >= 0:
+            self.criterion_combo.setCurrentIndex(idx)
+        if t.get("time_budget_min"):
+            self.budget_spin.setValue(int(t["time_budget_min"]))
+        pad_idx = self.pad_combo.findData(t.get("pad_size"))
+        if pad_idx >= 0:
+            self.pad_combo.setCurrentIndex(pad_idx)
+        self.age_check.setChecked(bool(t.get("age_filter", False)))
+        if t.get("age_h"):
+            self.age_spin.setValue(int(t["age_h"]))
+        self.continue_best_check.setChecked(
+            bool(t.get("continue_with_best", False)))
+
+    def chain_params(self) -> dict:
+        """Параметры диалога -> dict для ChainConfig/шаблона (JSON-безопасный)."""
+        criterion = self.criterion_combo.currentData()
+        return {
+            "n_legs": self.n_legs_spin.value(),
+            "closed": self.closed_btn.isChecked(),
+            "criterion": criterion,
+            "time_budget_min": (float(self.budget_spin.value())
+                                if criterion == "time_budget" else None),
+            "pad_size": self.pad_combo.currentData(),
+            "age_filter": self.age_check.isChecked(),
+            "age_h": float(self.age_spin.value()) if self.age_check.isChecked()
+                       else None,
+            "continue_with_best": self.continue_best_check.isChecked(),
+        }
 
 
 class SyncDialog(QDialog):
@@ -301,6 +787,21 @@ class MainWindow(QMainWindow):
         self._sort_order = Qt.DescendingOrder
         self._last_age_filter = (False, 0.0)   # (фильтр вкл?, значение spins)
         self._last_stale_hint = 0              # U8: причина пустого результата
+        # v2 «От текущей точки» (interstellar-spec §4)
+        self._region_running = False
+        self._region_sync_running = False   # GA-1 2026-12-27: синк региона из трея
+        self._region_offers: list = []         # list[_RegionRow]
+        self._region_sort_col: int | None = None
+        self._region_sort_order = Qt.DescendingOrder
+        self._last_region: dict | None = None  # {"anchor","radius","cache"}
+        self._last_region_params: tuple | None = None  # (anchor, radius_ly)
+        self._empty_mode = "v1"                # диспетч кнопки пустого состояния
+        # «Сложные маршруты» (complex-routes-spec §2–§3)
+        self._chain_running = False
+        self._chains: list = []                # list[ChainOffer] (ранжир)
+        self._chain_anchor: tuple | None = None  # (system, station)
+        self._last_chain_params: dict | None = None
+        self._pending_chain: dict | None = None  # params, ждущие синка региона
 
         self.setWindowTitle("Помощник торговца — Elite Dangerous")
         self.resize(1100, 720)
@@ -311,6 +812,7 @@ class MainWindow(QMainWindow):
         self._build_search_tab()
         self._build_sync_tab()
         self._build_settings_tab()
+        self._build_chains_tab()
 
         if bridge is not None:
             bridge.sync_finished.connect(self._on_sync_finished)
@@ -400,14 +902,53 @@ class MainWindow(QMainWindow):
         grid.addWidget(self.age_check, 5, 1)
         root.addWidget(filters)
 
+        # v2 «От текущей точки» (interstellar-spec §4 Q1/Q4): радиус-поиск
+        # от системы-якоря. Кнопка v1 «Найти контракты» не тронута — режим v1
+        # остаётся доступным параллельно.
+        grp_region = QGroupBox("От текущей точки")
+        reg = QGridLayout(grp_region)
+        self.region_anchor_combo = QComboBox()
+        self.region_anchor_combo.setEditable(True)
+        self.region_anchor_combo.setToolTip(
+            "Система-якорь: синхронизированная или ввод вручную")
+        self.region_radius_spin = QSpinBox()
+        self.region_radius_spin.setRange(
+            1, int(sync_service.REGION_MAX_RADIUS_LY))   # максимум 100 ly (Q4)
+        self.region_radius_spin.setSuffix(" ly")
+        self.region_radius_spin.setValue(self._default_region_radius())
+        self.region_radius_spin.setToolTip(
+            "Радиус поиска от якоря, ly (максимум %.0f — лимит источника)"
+            % sync_service.REGION_MAX_RADIUS_LY)
+        self.region_radius_spin.valueChanged.connect(self._update_region_hint)
+        # NIT (BD-8): радиус из UI переживает перезапуск — spin ->
+        # settings.region_radius_ly; программная установка в _load_filters
+        # идёт через blockSignals (срабатывает только изменение пользователем)
+        self.region_radius_spin.valueChanged.connect(self._persist_region_radius)
+        self.region_radius_hint = QLabel("")
+        self.region_radius_hint.setStyleSheet("color: #b0b8bf;")
+        self.region_search_btn = QPushButton("Лучшие контракты отсюда")
+        self.region_search_btn.setToolTip(
+            "Межзвёздный поиск: кэш региона от якоря (TTL 6 ч) + ранжир CR/час")
+        self.region_search_btn.clicked.connect(self.run_region_search)
+        reg.addWidget(QLabel("Система-якорь"), 0, 0)
+        reg.addWidget(self.region_anchor_combo, 0, 1)
+        reg.addWidget(QLabel("Радиус"), 0, 2)
+        reg.addWidget(self.region_radius_spin, 0, 3)
+        reg_info = QHBoxLayout()
+        reg_info.addWidget(self.region_radius_hint)
+        reg_info.addStretch()
+        reg_info.addWidget(self.region_search_btn)
+        reg.addLayout(reg_info, 1, 0, 1, 4)
+        root.addWidget(grp_region)
+
         # Состояния: busy (loading) / error / empty / results.
         self.states = QStackedWidget()
         busy = QWidget()
         busy_layout = QVBoxLayout(busy)
         busy_layout.addStretch()
-        busy_label = QLabel("Читаем ed.db…")
-        busy_label.setAlignment(Qt.AlignCenter)
-        busy_layout.addWidget(busy_label)
+        self._busy_label = QLabel("Читаем ed.db…")
+        self._busy_label.setAlignment(Qt.AlignCenter)
+        busy_layout.addWidget(self._busy_label)
         busy_layout.addStretch()
         self._busy_page = busy
 
@@ -436,8 +977,9 @@ class MainWindow(QMainWindow):
         empty_btns = QHBoxLayout()
         empty_btns.addStretch()
         self._empty_sync_btn = QPushButton("Синхронизировать экономику/системы")
-        self._empty_sync_btn.clicked.connect(
-            lambda: self._start_sync("economy"))
+        # Диспетчер по режиму последнего поиска: v1 — синк экономики,
+        # v2 «От текущей точки» — повторить региональный поиск.
+        self._empty_sync_btn.clicked.connect(self._empty_sync_clicked)
         empty_btns.addWidget(self._empty_sync_btn)
         self._empty_age_btn = QPushButton("Снять фильтр возраста")
         self._empty_age_btn.clicked.connect(self._clear_age_filter_and_search)
@@ -478,10 +1020,35 @@ class MainWindow(QMainWindow):
         hdr.sectionClicked.connect(self._on_header_clicked)
         self._results_page = self.results_table
 
+        # Страница результатов v2 «От текущей точки» (межзвёздные контракты;
+        # колонки — REGION_COLUMNS; сортировка/детали/контекст — по образцу v1).
+        self.region_table = QTableWidget(0, len(REGION_COLUMNS))
+        _set_left_headers(self.region_table, REGION_COLUMNS, REGION_HEADER_HINTS)
+        rhdr = self.region_table.horizontalHeader()
+        rhdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        rhdr.setStretchLastSection(False)
+        rhdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for col, width in REGION_COL_WIDTHS.items():
+            self.region_table.setColumnWidth(col, width)
+        self.region_table.verticalHeader().setVisible(False)
+        self.region_table.setSelectionBehavior(
+            QTableWidget.SelectionBehavior.SelectRows)
+        self.region_table.setEditTriggers(
+            QTableWidget.EditTrigger.NoEditTriggers)
+        self.region_table.doubleClicked.connect(
+            lambda index: self._open_region_details(index.row()))
+        self.region_table.setContextMenuPolicy(
+            Qt.ContextMenuPolicy.CustomContextMenu)
+        self.region_table.customContextMenuRequested.connect(
+            self._on_region_results_context_menu)
+        rhdr.sectionClicked.connect(self._on_region_header_clicked)
+        self._region_results_page = self.region_table
+
         self.states.addWidget(busy)
         self.states.addWidget(err)
         self.states.addWidget(empty)
         self.states.addWidget(self._results_page)
+        self.states.addWidget(self._region_results_page)
         root.addWidget(self.states, 1)
 
         # U7: постоянная подсказка, как открыть детали расчёта
@@ -508,6 +1075,394 @@ class MainWindow(QMainWindow):
         """U8: действие из пустого состояния — снять фильтр возраста, найти."""
         self.age_check.setChecked(False)
         self.run_search()
+
+    # ------------------------------------------------- v2 «от текущей точки»
+
+    def _default_region_radius(self) -> int:
+        """Дефолт радиуса: settings.region_radius_ly, иначе 2×jump_range_ly
+        (решение Q4: дефолт 2 прыжка; clamp 1..100 — лимит источника)."""
+        s = self._settings
+        value = s.region_radius_ly
+        if value is None:
+            value = int(round(2 * float(s.jump_range_ly)))
+        return max(1, min(int(sync_service.REGION_MAX_RADIUS_LY), int(value)))
+
+    def _update_region_hint(self, _=None):
+        """Подсказка «≈ N прыжков» при текущем радиусе и дальности прыжка."""
+        jr = float(self._settings.jump_range_ly)
+        r = float(self.region_radius_spin.value())
+        if jr <= 0:
+            self.region_radius_hint.setText("")
+            return
+        hops = math.ceil(r / jr)
+        self.region_radius_hint.setText(
+            "≈ %s при дальности прыжка %.1f ly"
+            % (plural(hops, "прыжок", "прыжка", "прыжков"), jr))
+
+    @Slot(int)
+    def _persist_region_radius(self, value: int):
+        """NIT (BD-8): радиус региона из UI -> settings.region_radius_ly —
+        значение переживает перезапуск. Сюда попадают ТОЛЬКО изменения
+        пользователем (программная установка в _load_filters заблокирована
+        blockSignals)."""
+        self._settings.region_radius_ly = int(value)
+        try:
+            save_settings(self._settings)
+        except OSError as exc:
+            log.warning("region_radius_ly: настройки не сохранены: %s", exc)
+
+    def _confirm_region_reload(self, anchor: str, radius: float) -> bool:
+        """Q4b (interstellar-spec §4, решение 2026-12-27): радиус >
+        REGION_CONFIRM_LY — подтверждение с оценкой догрузки, когда кэш не
+        свежий. Общая логика для радиус-поиска и синка региона из трея
+        (GA-1 2026-12-27).
+
+        BD-4 (ревью night-16): оценка ЛЁГКАЯ — sync_service.region_cache_head
+        / region_cache_fresh читают только голову файла (regex по meta),
+        UI-поток НЕ парсит гигабайтные/десятки МБ JSON кэша.
+        True — можно запускать догрузку/поиск."""
+        if radius <= sync_service.REGION_CONFIRM_LY:
+            return True
+        if sync_service.region_cache_fresh(anchor, radius):
+            return True
+        n, sec = sync_service.estimate_region_load(anchor, radius)
+        answer = QMessageBox.question(
+            self, "Догрузка региона",
+            "Радиус %g ly превышает порог подтверждения (%.0f ly).\n"
+            "Оценка догрузки региона «%s»: ≈ %s за ≈ %.0f мин (~%.1f с "
+            "на систему; оценка по предыдущему кэшу или плотности "
+            "систем). Кэш сохраняется на 6 ч — повторные поиски пойдут "
+            "без сети.\n\nДогрузить регион?"
+            % (radius, sync_service.REGION_CONFIRM_LY, anchor,
+               plural(n, "система", "системы", "систем"), sec / 60.0,
+               sync_service.REGION_SEC_PER_SYSTEM),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        return answer == QMessageBox.StandardButton.Yes
+
+    @Slot()
+    def run_region_search(self):
+        """v2 «Лучшие контракты от текущей точки» (interstellar-spec §4):
+        кэш региона (TTL 6 ч, подпроцесс fetch_region при необходимости) ->
+        find_interstellar_offers + rank_interstellar_offers. Воркер —
+        QThreadPool; фильтры вкладны общие с v1 (возраст/прибыль/маржа/
+        запрещёнки/категории/капитал/корабль)."""
+        if self._region_running:
+            return
+        anchor = self.region_anchor_combo.currentText().strip()
+        if not anchor:
+            QMessageBox.warning(self, "Поиск от текущей точки",
+                                "Укажите систему-якорь: выберите из списка "
+                                "или введите название.")
+            return
+        radius = float(self.region_radius_spin.value())
+        if radius <= 0 or radius > sync_service.REGION_MAX_RADIUS_LY:
+            QMessageBox.warning(
+                self, "Поиск от текущей точки",
+                "Радиус должен быть в пределах 1–%.0f ly."
+                % sync_service.REGION_MAX_RADIUS_LY)
+            return
+        if self._data is None:
+            self._set_error("Данные недоступны: выполните синхронизацию.")
+            return
+        ship = self.ship_combo.currentData()
+        if ship is None:
+            self._set_error("Корабль не выбран — уточните данные (вкладка "
+                            "«Синхронизация»).")
+            return
+        # Q4b (решение 2026-12-27): радиус > 60 ly — подтверждение с оценкой
+        # догрузки ПЕРЕД сетевым прогоном (только если кэш не свежий).
+        if not self._confirm_region_reload(anchor, radius):
+            return
+        age_on = self.age_check.isChecked()
+        age_val = float(self.age_edit.value())
+        self._last_age_filter = (age_on, age_val)
+        age_h = age_val if age_on else None
+        try:
+            cfg = to_trade_config(replace(
+                self._settings,
+                ship_name=ship.name,
+                capital_cr=int(self.capital_edit.text() or 0),
+                max_price_age_h=age_h,
+                min_profit_cr=self.min_profit_edit.value(),
+                min_margin_pct=self.min_margin_edit.value(),
+                horizon_radius_ly=radius,
+            ), ship)
+        except Exception as exc:  # noqa: BLE001
+            self._set_error("Настройки поиска некорректны: %s" % exc)
+            return
+        self._region_running = True
+        self.region_search_btn.setEnabled(False)
+        self._busy_label.setText(
+            "Загружаем регион «%s» (радиус %g ly) и ищем контракты…"
+            % (anchor, radius))
+        self.states.setCurrentWidget(self._busy_page)
+        worker = RegionWorker(anchor, radius, cfg)
+        worker.finished.connect(self._on_region_search_finished)
+        self._active_workers.append(worker)
+        worker.finished.connect(lambda *a: self._active_workers.remove(worker))
+        from PySide6.QtCore import QThreadPool
+        QThreadPool.globalInstance().start(worker)
+
+    @Slot(object)
+    def _on_region_search_finished(self, result):
+        self._region_running = False
+        self.region_search_btn.setEnabled(True)
+        self._busy_label.setText("Читаем ed.db…")
+        anchor = result.get("anchor", "")
+        radius = result.get("radius_ly", 0.0)
+        self._last_region_params = (anchor, radius)
+        if result.get("cache") is not None:
+            self._last_region = {"anchor": anchor, "radius": radius,
+                                 "cache": result["cache"]}
+        if result["error"]:
+            self._set_error("Межзвёздный поиск завершился ошибкой: %s"
+                            % result["error"])
+            return
+        for warning in result.get("warnings") or []:
+            log.warning("Регион «%s»: %s", anchor, warning)
+        rows = result["offers"]
+        self._region_offers = rows
+        # BD-1 (ревью night-16): цепочки, ждущие синка региона (D3), строятся
+        # на свежем кэше ВКЛЮЧАЯ случай пустого результата одиночного поиска —
+        # критерии цепочки ≠ критерии одиночного поиска, кэш для цепочек
+        # пригоден. Ранний return по пустым rows больше не блокирует построение.
+        pending = self._pending_chain
+        if pending is not None:
+            self._pending_chain = None
+        if not rows:
+            self._last_stale_hint = result.get("stale_hint", 0)
+            self._show_region_empty(result)
+            if pending is not None:
+                self._start_chain_build(pending)
+            return
+        self._region_sort_col = None
+        self._region_sort_order = Qt.DescendingOrder
+        self._populate_region_results(rows)
+        self.states.setCurrentWidget(self._region_results_page)
+        log.info("Межзвёздный поиск «%s» r=%g: %d контрактов (ранжир CR/час)",
+                 anchor, radius, len(rows))
+        if pending is not None:
+            self._start_chain_build(pending)
+
+    def _show_region_empty(self, result):
+        """Пустой межзвёздный результат: причина + действие (по образцу v1/U8)."""
+        self._empty_mode = "region"
+        lines = ["Межзвёздных контрактов в радиусе %g ly от «%s» не найдено."
+                 % (result.get("radius_ly", 0.0), result.get("anchor", ""))]
+        age_on, age_val = self._last_age_filter
+        if age_on:
+            if self._last_stale_hint:
+                lines.append(
+                    "Возможно, причина — фильтр возраста данных (≤ %g ч): "
+                    "без фильтра нашлось бы %s."
+                    % (age_val, plural(self._last_stale_hint, "контракт",
+                                       "контракта", "контрактов")))
+            else:
+                lines.append(
+                    "Фильтр возраста данных включён (≤ %g ч) — попробуйте "
+                    "выключить." % age_val)
+        lines.append("Кэш региона хранится 6 ч; попробуйте другой радиус или "
+                     "другую систему-якорь.")
+        self._empty_label.setText("\n".join(lines))
+        self._empty_age_btn.setVisible(False)
+        self._empty_sync_btn.setText("Повторить поиск от «%s»"
+                                     % result.get("anchor", ""))
+        self.states.setCurrentWidget(self._empty_page)
+
+    @Slot()
+    def _empty_sync_clicked(self):
+        """Кнопка пустого состояния: v1 — синк экономики, v2 — повторный
+        региональный поиск."""
+        if self._empty_mode == "region":
+            self.run_region_search()
+        else:
+            self._start_sync("economy")
+
+    def sync_region(self) -> bool:
+        """Пункт меню трея «Синхронизировать регион…» (решение ГА
+        2026-12-27): якорь — текущая система-якорь из блока «От текущей
+        точки» (fallback — settings.player_system, затем Sol), радиус —
+        текущее значение спинбокса. Подтверждение >REGION_CONFIRM_LY — та же
+        логика Q4b, что у радиус-поиска (_confirm_region_reload);
+        fetch_region_data — QThreadPool-воркер (UI не блокируется, сеть только
+        в подпроцессе). Возвращает False, если запуск не состоялся."""
+        if self._region_sync_running or self._region_running:
+            log.info("sync_region: пропуск — синхронизация региона или "
+                     "региональный поиск уже идёт")
+            return False
+        anchor = (self.region_anchor_combo.currentText() or "").strip()
+        if not anchor:
+            anchor = (self._settings.player_system or "").strip() or "Sol"
+        radius = float(self.region_radius_spin.value())
+        if not self._confirm_region_reload(anchor, radius):
+            return False
+        self._region_sync_running = True
+        worker = RegionSyncWorker(anchor, radius)
+        worker.finished.connect(self._on_region_sync_finished)
+        self._active_workers.append(worker)
+        worker.finished.connect(lambda *a: self._active_workers.remove(worker))
+        from PySide6.QtCore import QThreadPool
+        QThreadPool.globalInstance().start(worker)
+        log.info("Синхронизация региона запущена: «%s» r=%g ly", anchor, radius)
+        return True
+
+    @Slot(object)
+    def _on_region_sync_finished(self, result):
+        """GA-1: статус-обновление в UI по завершении синка региона — строка
+        edsm_region на вкладке «Синхронизация» (sync_state mark'ит сам
+        fetch_region); ошибка — модальный диалог (пользовательский запуск)."""
+        self._region_sync_running = False
+        status = result.get("status", "error")
+        log.info("Синхронизация региона завершена: статус %s (%.0f с)",
+                 status, float(result.get("duration_s") or 0.0))
+        self._refresh_sync_tab()
+        if status == "error":
+            QMessageBox.warning(
+                self, "Синхронизация региона",
+                "Регион не загружен: %s"
+                % ((result.get("detail") or "неизвестная ошибка")[:400]))
+            return
+        # Согласованность с D3: pending-цепочка строится после ЛЮБОГО
+        # успешного синка региона (не только поиска) — кэш в результате;
+        # свежесть in-memory кэша проверит _start_chain_build (BD-5)
+        if self._pending_chain is not None and result.get("cache") is not None:
+            anchor = result.get("anchor") or ""
+            radius = float(result.get("radius_ly") or 0.0)
+            self._last_region = {"anchor": anchor, "radius": radius,
+                                 "cache": result["cache"]}
+            self._last_region_params = (anchor, radius)
+            params = self._pending_chain
+            self._pending_chain = None
+            self._start_chain_build(params)
+
+    def _on_region_header_clicked(self, col: int):
+        """Сортировка таблицы v2 по образцу v1 (U14): клик — сортировка,
+        повторный клик той же колонки меняет направление."""
+        if col == self._region_sort_col:
+            order = (Qt.AscendingOrder if self._region_sort_order == Qt.DescendingOrder
+                     else Qt.DescendingOrder)
+        else:
+            order = (Qt.AscendingOrder if col in (0, 1, 2)
+                     else Qt.DescendingOrder)
+        self._region_sort_col, self._region_sort_order = col, order
+        self._region_offers = sorted(
+            self._region_offers, key=_region_sort_key(col),
+            reverse=(order == Qt.DescendingOrder))
+        self._populate_region_results(self._region_offers)
+
+    def _populate_region_results(self, rows, sort_headers: bool = True):
+        self.region_table.setRowCount(len(rows))
+        for row, r in enumerate(rows):
+            o = r.offer
+            values = (o.sell_system_name, o.sell_station_name,
+                      "%s (%s)" % (o.commodity_name, o.category),
+                      "{:,}".format(r.buy_price).replace(",", " ")
+                      if r.buy_price else "—",
+                      "{:,}".format(r.sell_price).replace(",", " ")
+                      if r.sell_price else "—",
+                      str(o.volume_t),
+                      "{:,}".format(o.profit_cr).replace(",", " "),
+                      str(o.hops),
+                      "%.1f" % o.distance_ly,
+                      "%.1f" % o.time_min,
+                      "{:,.0f}".format(o.cr_per_h).replace(",", " "),
+                      age_flag_label(o.data_age_h, o.age_flag))
+            for col, text in enumerate(values):
+                item = QTableWidgetItem(text)
+                if col in (0, 1, 2):
+                    item.setToolTip(text)
+                elif col == 11:
+                    item.setForeground(QColor(AGE_COLORS.get(o.age_flag,
+                                                              "#000000")))
+                    item.setToolTip(text)
+                self.region_table.setItem(row, col, item)
+        if sort_headers:
+            self._refresh_region_sort_headers()
+
+    def _refresh_region_sort_headers(self):
+        """Стрелка сортировки таблицы v2 (текстовая, по образцу D16)."""
+        col = 10 if self._region_sort_col is None else self._region_sort_col
+        order = (Qt.DescendingOrder if self._region_sort_col is None
+                 else self._region_sort_order)
+        for i, name in enumerate(REGION_COLUMNS):
+            arrow = ""
+            if i == col:
+                arrow = " ▼" if order == Qt.DescendingOrder else " ▲"
+            item = QTableWidgetItem(name + arrow)
+            item.setTextAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+            if i in REGION_HEADER_HINTS:
+                item.setToolTip(REGION_HEADER_HINTS[i])
+            self.region_table.setHorizontalHeaderItem(i, item)
+
+    def _open_region_details(self, row: int):
+        if row < 0 or row >= len(self._region_offers):
+            return
+        _show_text_dialog(self, "Детали контракта",
+                          self._region_offer_details_text(self._region_offers[row]))
+
+    def _on_region_results_context_menu(self, pos):
+        """Контекстное меню строки v2: «Детали расчёта…» + «Построить сложный
+        маршрут…» (D1 — якорь = станция покупки выбранного контракта)."""
+        index = self.region_table.indexAt(pos)
+        if not index.isValid() or index.row() >= len(self._region_offers):
+            return
+        row = index.row()
+        menu = QMenu(self)
+        act_details = menu.addAction("Детали расчёта…")
+        act_chain = menu.addAction("Построить сложный маршрут…")
+        chosen = menu.exec(self.region_table.viewport().mapToGlobal(pos))
+        if chosen is act_details:
+            self._open_region_details(row)
+        elif chosen is act_chain:
+            o = self._region_offers[row].offer
+            self._open_chain_dialog(o.buy_system_name, o.buy_station_name,
+                                    o.buy_station_id)
+
+    @staticmethod
+    def _region_offer_details_text(r) -> str:
+        """Формула расчёта межзвёздного контракта (образец _offer_details_text:
+        подстановка чисел, человеческие подписи, источник данных)."""
+        o = r.offer
+        lines = [
+            "Маршрут: покупка «%s» (%s) → продажа «%s» (%s), %.1f ly от якоря"
+            % (o.buy_station_name, o.buy_system_name, o.sell_station_name,
+               o.sell_system_name, o.distance_ly),
+            "Товар: %s (%s, символ %s)" % (o.commodity_name, o.category,
+                                            o.symbol),
+            "",
+            "Формула расчёта (подстановка чисел):",
+        ]
+        if r.buy_price or r.sell_price:
+            lines.append(
+                "  цены      = покупка %s CR / продажа %s CR"
+                % ("{:,}".format(r.buy_price).replace(",", " ")
+                   if r.buy_price else "—",
+                   "{:,}".format(r.sell_price).replace(",", " ")
+                   if r.sell_price else "—"))
+        lines += [
+            "  маржа/т  = цена продажи − цена покупки = %d\u00A0CR"
+            % o.unit_margin_cr,
+            "  маржа, %% = %.1f\u00A0%% (спред к цене покупки)" % o.margin_pct,
+            "  объём    = минимум из: трюм, капитал/цена, предложение, "
+            "спрос = %d\u00A0т" % o.volume_t,
+            "  прибыль  = объём × маржа/т = %d × %d = %d\u00A0CR"
+            % (o.volume_t, o.unit_margin_cr, o.profit_cr),
+            "  время    = %.1f\u00A0мин (%d хопов туда-обратно; [ОЦЕНКА] время "
+            "перелёта и посадки — см. «Настройки»)" % (o.time_min, o.hops),
+            "  CR/час   = %d\u00A0CR / %.1f\u00A0мин × 60 = %s\u00A0CR/час"
+            % (o.profit_cr, o.time_min,
+               "{:,.0f}".format(o.cr_per_h).replace(",", " ")),
+            "",
+            "Источник данных:",
+            "  источник: %s" % o.source,
+            "  дата данных: %s" % fmt_data_date(o.data_date),
+            "  возраст данных: %.1f ч (%s)" % (o.data_age_h,
+                                               AGE_LABELS.get(o.age_flag,
+                                                              o.age_flag)),
+            "  переходов: %d; дистанция: %.1f ly" % (o.hops, o.distance_ly),
+        ]
+        return "\n".join(lines)
 
     def _update_disclaimer(self):
         """Дисклеймер M5: данные от <data_date>; цены могут отличаться;
@@ -547,6 +1502,11 @@ class MainWindow(QMainWindow):
             systems = []
         for sys_info in systems:
             self.system_combo.addItem(sys_info.name, sys_info.id64)
+        # v2: система-якорь — синхронизированные системы (комбо редактируемое:
+        # можно ввести любую систему вручную)
+        self.region_anchor_combo.clear()
+        self.region_anchor_combo.addItems(
+            [sys_info.name for sys_info in systems])
         try:
             ships = self._data.get_ships()
         except DataLayerError:
@@ -561,6 +1521,20 @@ class MainWindow(QMainWindow):
         sys_idx = self.system_combo.findText(s.player_system)
         if sys_idx >= 0:
             self.system_combo.setCurrentIndex(sys_idx)
+        # v2: дефолты блока «От текущей точки»: якорь — player_system (или
+        # первая синхронизированная; без данных — Sol), радиус — settings/2×jump
+        if systems:
+            anchor_idx = self.region_anchor_combo.findText(s.player_system)
+            self.region_anchor_combo.setCurrentIndex(
+                anchor_idx if anchor_idx >= 0 else 0)
+        else:
+            self.region_anchor_combo.setCurrentText(s.player_system or "Sol")
+        # Программная установка (NIT/BD-8): без valueChanged — радиус не
+        # «persist-ится» обратно и не перезаписывается при перезаполнении
+        self.region_radius_spin.blockSignals(True)
+        self.region_radius_spin.setValue(self._default_region_radius())
+        self.region_radius_spin.blockSignals(False)
+        self._update_region_hint()
         self.capital_edit.setText(str(s.capital_cr))
         mode_idx = self.mode_combo.findData(s.mode)
         if mode_idx >= 0:
@@ -644,6 +1618,7 @@ class MainWindow(QMainWindow):
             return
         self._search_running = True
         self.search_btn.setEnabled(False)
+        self._busy_label.setText("Читаем ed.db…")
         self.states.setCurrentWidget(self._busy_page)
         worker = SearchWorker(rows, cfg, stations, self.pad_combo.currentData())
         worker.finished.connect(self._on_search_finished)
@@ -751,6 +1726,7 @@ class MainWindow(QMainWindow):
     def _show_empty_state(self):
         """U8: пустой результат — сколько систем синхронизировано, явная
         причина (если возраст) и действия кнопками под текстом."""
+        self._empty_mode = "v1"
         n = 0
         if self._data is not None:
             try:
@@ -778,6 +1754,7 @@ class MainWindow(QMainWindow):
                          "и добавьте системы в список синхронизации.")
         self._empty_label.setText("\n".join(lines))
         self._empty_age_btn.setVisible(age_on)
+        self._empty_sync_btn.setText("Синхронизировать экономику/системы")
         self.states.setCurrentWidget(self._empty_page)
 
     def _set_error(self, message: str):
@@ -785,16 +1762,37 @@ class MainWindow(QMainWindow):
         self.states.setCurrentWidget(self._error_page)
 
     def _on_results_context_menu(self, pos):
-        """U7: контекстное меню строки — «Детали расчёта…»."""
+        """U7/D1: контекстное меню строки — «Детали расчёта…» +
+        «Построить сложный маршрут…» (якорь = станция покупки контракта)."""
         index = self.results_table.indexAt(pos)
         if not index.isValid() or index.row() >= len(self._offers):
             return
         row = index.row()
         menu = QMenu(self)
-        act = menu.addAction("Детали расчёта…")
+        act_details = menu.addAction("Детали расчёта…")
+        act_chain = menu.addAction("Построить сложный маршрут…")
         chosen = menu.exec(self.results_table.viewport().mapToGlobal(pos))
-        if chosen is act:
+        if chosen is act_details:
             self._open_details(row)
+        elif chosen is act_chain:
+            o = self._offers[row]
+            system_name = self._system_name_by_id64(o.buy_system_id64) \
+                or self._settings.player_system or "?"
+            self._open_chain_dialog(system_name, o.buy_station_name,
+                                    o.buy_station_id)
+
+    def _system_name_by_id64(self, id64) -> str | None:
+        """Имя синхронизированной системы по id64 (для якоря цепочки v1)."""
+        if id64 is None or self._data is None:
+            return None
+        try:
+            systems = self._data.get_systems()
+        except DataLayerError:
+            return None
+        for s in systems:
+            if s.id64 == id64:
+                return s.name
+        return None
 
     def eventFilter(self, obj, event):
         """U7: Enter на выбранной строке — то же, что двойной клик."""
@@ -881,6 +1879,482 @@ class MainWindow(QMainWindow):
         ]
         return "\n".join(lines)
 
+    # ------------------------------------------------------ сложные маршруты
+
+    def _build_chains_tab(self):
+        """4-я вкладка «Сложные маршруты» (complex-routes-spec §3.4): шаблоны,
+        состояния loading/error/empty, итоговая панель, таблица лег."""
+        page = QWidget()
+        root = QVBoxLayout(page)
+        # Решение 8: сохраняется только ШАБЛОН (якорь+N+тип+критерий)
+        tpl_row = QHBoxLayout()
+        tpl_row.addWidget(QLabel("Шаблоны:"))
+        self.chain_template_combo = QComboBox()
+        self.chain_template_combo.setMinimumWidth(320)
+        tpl_row.addWidget(self.chain_template_combo)
+        apply_btn = QPushButton("Применить")
+        apply_btn.setToolTip("Открыть диалог параметров по шаблону")
+        apply_btn.clicked.connect(self._apply_chain_template)
+        tpl_row.addWidget(apply_btn)
+        delete_btn = QPushButton("Удалить")
+        delete_btn.clicked.connect(self._delete_chain_template)
+        tpl_row.addWidget(delete_btn)
+        save_btn = QPushButton("Сохранить шаблон")
+        save_btn.setToolTip("Сохранить параметры последнего построенного "
+                            "маршрута (якорь, число лег, тип, критерий)")
+        save_btn.clicked.connect(self._save_chain_template)
+        tpl_row.addWidget(save_btn)
+        tpl_row.addStretch()
+        root.addLayout(tpl_row)
+
+        self.chain_states = QStackedWidget()
+        busy = QWidget()
+        bl = QVBoxLayout(busy)
+        bl.addStretch()
+        busy_label = QLabel("Строим цепочку лег…")
+        busy_label.setAlignment(Qt.AlignCenter)
+        bl.addWidget(busy_label)
+        bl.addStretch()
+        self._chain_busy_page = busy
+
+        err = QWidget()
+        el = QVBoxLayout(err)
+        el.addStretch()
+        self._chain_error_label = QLabel("Ошибка построения цепочек")
+        self._chain_error_label.setAlignment(Qt.AlignCenter)
+        self._chain_error_label.setWordWrap(True)
+        el.addWidget(self._chain_error_label)
+        err_btn = QPushButton("Синхронизировать регион")
+        err_btn.clicked.connect(self._chain_sync_region_clicked)
+        el.addWidget(err_btn, 0, Qt.AlignCenter)
+        el.addStretch()
+        self._chain_error_page = err
+
+        empty = QWidget()
+        empt = QVBoxLayout(empty)
+        empt.addStretch()
+        self._chain_empty_label = QLabel("Цепочки не найдены")
+        self._chain_empty_label.setAlignment(Qt.AlignCenter)
+        self._chain_empty_label.setWordWrap(True)
+        empt.addWidget(self._chain_empty_label)
+        empt.addStretch()
+        self._chain_empty_page = empty
+
+        res = QWidget()
+        rl = QVBoxLayout(res)
+        self.chain_summary = QLabel("")
+        self.chain_summary.setWordWrap(True)
+        rl.addWidget(self.chain_summary)
+        self.chain_age_label = QLabel("")
+        self.chain_age_label.setWordWrap(True)
+        rl.addWidget(self.chain_age_label)
+        self.chain_table = QTableWidget(0, len(CHAIN_COLUMNS))
+        _set_left_headers(self.chain_table, CHAIN_COLUMNS, {
+            8: "Переходы между системами и дистанция; лега внутри одной "
+               "системы — «в системе»",
+            7: "Прибыль леги; у убыточного обратного плеча петли минус "
+               "показан как есть (убыток не скрывается)",
+        })
+        chdr = self.chain_table.horizontalHeader()
+        chdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        chdr.setStretchLastSection(False)
+        chdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        for col, width in CHAIN_COL_WIDTHS.items():
+            self.chain_table.setColumnWidth(col, width)
+        self.chain_table.verticalHeader().setVisible(False)
+        self.chain_table.setSelectionBehavior(
+            QTableWidget.SelectionBehavior.SelectRows)
+        self.chain_table.setEditTriggers(
+            QTableWidget.EditTrigger.NoEditTriggers)
+        self.chain_table.doubleClicked.connect(
+            lambda index: self._open_chain_leg_details(index.row()))
+        rl.addWidget(self.chain_table, 1)
+        hint = QLabel("Двойной клик по легу — формула расчёта.")
+        hint.setStyleSheet("color: #b0b8bf;")
+        rl.addWidget(hint)
+        # Дисклеймеры (spec §3.5): без ссылок на внутренние документы
+        self.chain_disclaimer = QLabel(
+            "«Гарантированной прибыли» нет — оценка по данным на момент "
+            "синхронизации. Разрешения (permits) и репутация фракций "
+            "станций не проверяются — нет данных в проекте. Цепочка "
+            "ограничена синхронизированным регионом (кэш «От текущей "
+            "точки», TTL 6 ч). Время — модель [ОЦЕНКА].")
+        self.chain_disclaimer.setWordWrap(True)
+        self.chain_disclaimer.setStyleSheet("color: #b0b8bf;")
+        rl.addWidget(self.chain_disclaimer)
+        self._chain_results_page = res
+
+        self.chain_states.addWidget(busy)
+        self.chain_states.addWidget(err)
+        self.chain_states.addWidget(empty)
+        self.chain_states.addWidget(res)
+        root.addWidget(self.chain_states, 1)
+        # BD-3 (ревью night-16): начальное состояние — НЕЙТРАЛЬНОЕ (empty с
+        # подсказкой); busy «Строим цепочку лег…» показывается только во время
+        # реального построения (_start_chain_build)
+        self._chain_empty_label.setText(
+            "Цепочки ещё не строились.\nПравый клик по контракту → «Построить "
+            "сложный маршрут…» (вкладка «Поиск контрактов» или результаты "
+            "«От текущей точки»).")
+        self.chain_states.setCurrentWidget(self._chain_empty_page)
+        self._refresh_chain_templates()
+        self.chains_tab = page
+        self.tabs.addTab(page, "Сложные маршруты")
+
+    def _open_chain_dialog(self, anchor_system: str, anchor_station: str,
+                           anchor_id_hint, template: dict | None = None):
+        """Диалог «Построить сложный маршрут…» (spec §3.2): якорь — станция
+        покупки выбранного контракта (решение 9); при применении шаблона
+        якорь берётся из шаблона."""
+        ship = None
+        try:
+            ship = self.ship_combo.currentData()
+        except RuntimeError:
+            ship = None
+        ship_label = ("%s (трюм %s т)" % (ship.name, ship.cargo_max_t)
+                      if ship is not None else self._settings.ship_name)
+        capital_label = "{:,} CR".format(
+            int(self.capital_edit.text() or self._settings.capital_cr)
+        ).replace(",", " ")
+        if self._last_region:
+            region_radius = float(self._last_region["radius"])
+        else:
+            region_radius = float(self.region_radius_spin.value())
+        dlg = ChainDialog(self, anchor_system, anchor_station,
+                          float(self._settings.jump_range_ly), region_radius,
+                          ship_label, capital_label, template=template)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        params = dlg.chain_params()
+        params["anchor_system"] = anchor_system
+        params["anchor_station"] = anchor_station
+        params["anchor_station_id"] = anchor_id_hint
+        params["cargo_max_t"] = (ship.cargo_max_t if ship is not None
+                                 else 30)
+        params["capital_cr"] = int(self.capital_edit.text()
+                                   or self._settings.capital_cr)
+        self._start_chain_build(params)
+
+    def _start_chain_build(self, params: dict):
+        """Воркер ChainWorker (QThreadPool) поверх кэша региона. Кэша нет —
+        D3: предложение синка региона; после успешного регионального поиска
+        цепочки строятся автоматически (_pending_chain)."""
+        if self._chain_running:
+            return
+        cache = None
+        if self._last_region:
+            cache = self._last_region.get("cache")
+            # BD-5 (ревью night-16): in-memory кэш — с TTL-проверкой (6 ч,
+            # как disk): устаревший кэш цепочкам НЕ передаётся
+            if cache is not None and not _region_cache_fresh(cache):
+                log.info("Кэш региона в памяти устарел (TTL 6 ч) — не "
+                         "используется для цепочек")
+                cache = None
+        # BD-4: disk-fallback — сначала ЛЁГКАЯ проверка головы (если кэш за
+        # радиусом TTL, полный парсинг его всё равно отклонил бы)
+        if cache is None and self._last_region_params \
+                and sync_service.region_cache_fresh(*self._last_region_params):
+            cache = sync_service.load_region_cache(*self._last_region_params)
+        self.tabs.setCurrentWidget(self.chains_tab)
+        if cache is None:
+            self._pending_chain = params
+            self._chain_error_label.setText(
+                "Нет данных региона: кэш «От текущей точки» отсутствует или "
+                "устарел (хранится 6 ч).\nСинхронизируйте регион — цепочки "
+                "построятся автоматически после загрузки.")
+            self.chain_states.setCurrentWidget(self._chain_error_page)
+            return
+        s = self._settings
+        cfg = ChainConfig(
+            anchor_station_id=0,   # плейсхолдер: воркер резолвит id по имени
+            n_legs=int(params["n_legs"]),
+            closed=bool(params["closed"]),
+            criterion=params["criterion"],
+            time_budget_min=params.get("time_budget_min"),
+            cargo_max_t=float(params.get("cargo_max_t") or 30),
+            capital_cr=float(params.get("capital_cr") or s.capital_cr),
+            pad_size=params.get("pad_size"),
+            max_price_age_h=params.get("age_h"),
+            forbidden_symbols=frozenset(s.forbidden_commodities),
+            continue_with_best=bool(params.get("continue_with_best")),
+            min_profit_cr=float(s.min_profit_cr),
+            jump_range_ly=float(s.jump_range_ly),
+            t_jump_min=float(s.t_jump_min),
+            t_intra_min=float(s.t_intra_min),
+            t_dock_min=float(s.t_dock_min),
+            top_n=10,
+        )
+        self._chain_running = True
+        self.chain_states.setCurrentWidget(self._chain_busy_page)
+        worker = ChainWorker(cache, cfg, params["anchor_system"],
+                             params["anchor_station"], params)
+        worker.finished.connect(self._on_chain_finished)
+        self._active_workers.append(worker)
+        worker.finished.connect(lambda *a: self._active_workers.remove(worker))
+        from PySide6.QtCore import QThreadPool
+        QThreadPool.globalInstance().start(worker)
+
+    @Slot()
+    def _chain_sync_region_clicked(self):
+        """Кнопка error-состояния цепочек: синк региона на вкладке поиска."""
+        self.tabs.setCurrentWidget(self.search_tab)
+        self.run_region_search()
+
+    @Slot(object)
+    def _on_chain_finished(self, result):
+        self._chain_running = False
+        if result["error"]:
+            self._chain_error_label.setText("Ошибка построения цепочек:\n%s"
+                                            % result["error"])
+            self.chain_states.setCurrentWidget(self._chain_error_page)
+            return
+        chains = result["chains"]
+        self._chain_anchor = result["anchor"]
+        self._last_chain_params = result["params"]
+        anchor_system, anchor_station = result["anchor"]
+        if not chains:
+            self._chain_empty_label.setText(
+                "Цепочки от «%s» (система «%s») не найдены: нет выгодных лег "
+                "в пределах дальности прыжка.\nПопробуйте больше лег, "
+                "больший радиус региона или другой контракт."
+                % (anchor_station, anchor_system))
+            self.chain_states.setCurrentWidget(self._chain_empty_page)
+            return
+        self._chains = chains
+        self._populate_chains()
+        self.chain_states.setCurrentWidget(self._chain_results_page)
+        log.info("Сложные маршруты от «%s»: %d цепочек", anchor_station,
+                 len(chains))
+
+    def _populate_chains(self):
+        """Итоговая панель + таблица лег (spec §3.4): первая строка — станция
+        старта; убыток обратного плеча и обрывы видны явно."""
+        best = self._chains[0]
+        anchor_system, anchor_station = (self._chain_anchor or ("?", "?"))
+        params = self._last_chain_params or {}
+        is_closed = bool(params.get("closed", True))
+        # Лучший одиночный контракт для сравнения CR/час (v1 + v2 результаты)
+        singles = [o.cr_per_h for o in self._offers]
+        singles += [r.offer.cr_per_h for r in self._region_offers]
+        best_single = max(singles) if singles else None
+        lines = [
+            "Суммарная прибыль: %s CR" % _fmt_cr(best.total_profit_cr),
+            "Общее время: %.0f мин" % best.total_time_min,
+            "CR/час цепочки: %s; лучший одиночный контракт: %s"
+            % (_fmt_cr(best.cr_per_h),
+               _fmt_cr(best_single) if best_single is not None else "—"),
+            "Всего прыжков: %d; систем: %d"
+            % (best.jumps_total, best.systems_count),
+        ]
+        if is_closed:
+            lines.append("Петля: последняя лега возвращает в «%s»%s."
+                         % (anchor_station,
+                            " (финиш в якоре)" if best.finished_at_anchor
+                            else ""))
+        else:
+            lines.append("Открытая цепочка: конечная остановка выбрана "
+                         "прибылью, не обратным плечом.")
+        if best.truncated:
+            lines.append("Цепочка оборвана: %s."
+                         % (best.truncation_note or "продолжений нет"))
+        noted = ["лег %d: %s" % (l.step, l.note) for l in best.legs if l.note]
+        if noted:
+            lines.append("Пометки лег: %s." % "; ".join(noted))
+        self.chain_summary.setText("\n".join(lines))
+        # «Возраст цепочки» = худший (макс.) возраст лег, AGE_COLORS (M2)
+        age = best.chain_age_h
+        if age < FRESH_LIMIT_H:
+            flag = "fresh"
+        elif age <= STALE_LIMIT_H:
+            flag = "aged"
+        else:
+            flag = "stale"
+        self.chain_age_label.setText("Возраст цепочки: %s"
+                                     % age_flag_label(age, flag))
+        self.chain_age_label.setStyleSheet(
+            "color: %s;" % AGE_COLORS.get(flag, "#607080"))
+        # Таблица лег: строка старта + леги
+        dash = "—"
+        rows = [("Старт", anchor_system, anchor_station, dash, dash, dash,
+                 dash, dash, dash, dash)]
+        for idx, leg in enumerate(best.legs):
+            is_return = (is_closed and idx == len(best.legs) - 1
+                         and leg.station_name == anchor_station
+                         and leg.system_name == anchor_system)
+            step = str(leg.step) + (" (возврат)" if is_return else "")
+            if leg.note:
+                step += " ★"
+            transfer = ("в системе" if leg.distance_ly is None
+                        else "%d хопов / %.1f ly" % (leg.hops,
+                                                     leg.distance_ly))
+            rows.append((step, leg.system_name, leg.station_name,
+                         leg.commodity_name or dash,
+                         "{:,} CR".format(leg.buy_price).replace(",", " ")
+                         if leg.buy_price else dash,
+                         "{:,} CR".format(leg.sell_price).replace(",", " ")
+                         if leg.sell_price else dash,
+                         "{:g}".format(leg.volume_t),
+                         _fmt_cr(leg.profit_cr),
+                         transfer,
+                         "%.1f" % leg.time_min))
+        self.chain_table.setRowCount(len(rows))
+        for row, values in enumerate(rows):
+            for col, text in enumerate(values):
+                item = QTableWidgetItem(text)
+                if col in (1, 2, 3):
+                    item.setToolTip(text)
+                if row > 0:
+                    leg = best.legs[row - 1]
+                    if col == 0 and leg.note:
+                        item.setToolTip(leg.note)
+                    if col == 7 and leg.profit_cr < 0:
+                        # Убыточное обратное плечо — видно как есть (решение 3)
+                        item.setForeground(QColor(AGE_COLORS["stale"]))
+                self.chain_table.setItem(row, col, item)
+
+    def _open_chain_leg_details(self, row: int):
+        """Двойной клик по легу: детали с подстановкой чисел (образец
+        _offer_details_text). Строка 0 — станция старта, без сделки."""
+        if not self._chains or row < 1 or row > len(self._chains[0].legs):
+            if row == 0 and self._chain_anchor:
+                anchor_system, anchor_station = self._chain_anchor
+                _show_text_dialog(
+                    self, "Начало маршрута",
+                    "Старт цепочки: «%s» (система «%s»).\nЛега 1 покупает "
+                    "здесь; петля возвращается сюда." % (anchor_station,
+                                                         anchor_system))
+            return
+        leg = self._chains[0].legs[row - 1]
+        anchor_system, anchor_station = (self._chain_anchor or ("?", "?"))
+        _show_text_dialog(self, "Детали леги",
+                          self._chain_leg_details_text(
+                              leg, row, anchor_system, anchor_station))
+
+    @staticmethod
+    def _chain_leg_details_text(leg, row: int, anchor_system: str,
+                                anchor_station: str) -> str:
+        """Формула леги цепочки с подстановкой чисел. Покупка лег k — станция
+        предыдущего лега (для лег 1 — якорь); станция продажи — в самой леге."""
+        lines = [
+            "Лега %d: покупка «%s» → продажа «%s» (система «%s»)"
+            % (leg.step, leg.commodity_name or "—", leg.station_name,
+               leg.system_name),
+            "Старт цепочки: «%s» (система «%s»)" % (anchor_station,
+                                                    anchor_system),
+            "",
+            "Расчёт леги (подстановка чисел):",
+            "  покупка = %s\u00A0CR, продажа = %s\u00A0CR"
+            % ("{:,}".format(leg.buy_price).replace(",", " ")
+               if leg.buy_price else "—",
+               "{:,}".format(leg.sell_price).replace(",", " ")
+               if leg.sell_price else "—"),
+            "  маржа/т = %d\u00A0CR" % leg.unit_margin_cr,
+            "  объём   = минимум из: трюм, капитал/цена, предложение, "
+            "спрос = %g\u00A0т" % leg.volume_t,
+            "  прибыль = объём × маржа/т = %s\u00A0CR"
+            % _fmt_cr(leg.profit_cr),
+            "  перелёт = %s" % ("в системе (внутри одной системы)"
+                                if leg.distance_ly is None
+                                else "%d хопов, %.1f ly"
+                                % (leg.hops, leg.distance_ly)),
+            "  время   = %.1f\u00A0мин [ОЦЕНКА] (время перелёта и посадки — "
+            "см. «Настройки»)" % leg.time_min,
+            "",
+            "Источник данных:",
+            "  возраст данных: %.1f ч (%s)"
+            % (leg.data_age_h, AGE_LABELS.get(leg.age_flag, leg.age_flag)),
+            "  источник: %s" % leg.source,
+        ]
+        if leg.note:
+            lines.append("  пометка: %s" % leg.note)
+        if leg.step > 1:
+            lines.append("  покупка предыдущей лег: станция шага %d таблицы"
+                         % (leg.step - 1))
+        return "\n".join(lines)
+
+    # --------------------------------------------------------------- шаблоны
+
+    def _refresh_chain_templates(self):
+        combo = self.chain_template_combo
+        combo.clear()
+        for name in self._settings.saved_searches:
+            combo.addItem(str(name))
+
+    @Slot()
+    def _save_chain_template(self):
+        """Решение 8: сохраняется только шаблон (якорь+N+тип+критерий) в
+        settings.saved_searches; результат цепочки живёт в сессии."""
+        params = self._last_chain_params
+        if not params:
+            QMessageBox.information(
+                self, "Шаблоны",
+                "Сначала постройте маршрут: правый клик по контракту → "
+                "«Построить сложный маршрут…» (вкладка «Поиск контрактов» "
+                "или результаты «От текущей точки»).")
+            return
+        criterion_labels = {"cr_per_h": "CR/час", "profit": "прибыль",
+                            "time_budget": "бюджет времени"}
+        base = "%s — %d лег, %s, %s" % (
+            params.get("anchor_station", "?"), int(params["n_legs"]),
+            "петля" if params.get("closed", True) else "открытая",
+            criterion_labels.get(params.get("criterion"), "?"))
+        name, i = base, 2
+        while name in self._settings.saved_searches:
+            name = "%s (#%d)" % (base, i)
+            i += 1
+        tpl = {
+            "anchor_system": params.get("anchor_system"),
+            "anchor_station": params.get("anchor_station"),
+            "n_legs": int(params["n_legs"]),
+            "closed": bool(params.get("closed", True)),
+            "criterion": params.get("criterion"),
+            "time_budget_min": params.get("time_budget_min"),
+            "pad_size": params.get("pad_size"),
+            "age_filter": bool(params.get("age_h")),
+            "age_h": params.get("age_h"),
+            "continue_with_best": bool(params.get("continue_with_best")),
+            "saved_at": datetime.now(timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"),
+        }
+        self._settings.saved_searches[name] = tpl
+        try:
+            save_settings(self._settings)
+        except OSError as exc:
+            QMessageBox.warning(self, "Шаблоны",
+                                "Не удалось сохранить шаблон: %s" % exc)
+            return
+        self._refresh_chain_templates()
+        self.chain_template_combo.setCurrentText(name)
+        log.info("Шаблон цепочки сохранён: %s", name)
+
+    @Slot()
+    def _apply_chain_template(self):
+        name = self.chain_template_combo.currentText()
+        tpl = self._settings.saved_searches.get(name)
+        if not isinstance(tpl, dict):
+            QMessageBox.information(self, "Шаблоны",
+                                    "Выберите шаблон из списка.")
+            return
+        self._open_chain_dialog(
+            tpl.get("anchor_system") or self._settings.player_system or "?",
+            tpl.get("anchor_station") or "?",
+            tpl.get("anchor_station_id"), template=tpl)
+
+    @Slot()
+    def _delete_chain_template(self):
+        name = self.chain_template_combo.currentText()
+        if name not in self._settings.saved_searches:
+            return
+        del self._settings.saved_searches[name]
+        try:
+            save_settings(self._settings)
+        except OSError as exc:
+            QMessageBox.warning(self, "Шаблоны",
+                                "Не удалось сохранить изменения: %s" % exc)
+            return
+        self._refresh_chain_templates()
+        log.info("Шаблон цепочки удалён: %s", name)
+
     # ------------------------------------------------------------------- sync
 
     def _build_sync_tab(self):
@@ -964,7 +2438,7 @@ class MainWindow(QMainWindow):
             state = {}
         rows = []
         for key in ("ed_commons_ships", "coriolis_modules", "fdevids_csv",
-                    "spansh_economy", "system_coords", "ed_db"):
+                    "spansh_economy", "system_coords", "edsm_region", "ed_db"):
             entry = state.get(key) or {}
             label = MODULE_LABELS.get(key, key)
             status = entry.get("status", "нет данных")
@@ -1001,6 +2475,16 @@ class MainWindow(QMainWindow):
             elif key == "system_coords" and entry.get("systems_ok") is not None:
                 detail_parts.append(plural(entry["systems_ok"], "система",
                                            "системы", "систем"))
+            elif key == "edsm_region":
+                # GA-1 2026-12-27: якорь/радиус последнего прогона fetch_region
+                if entry.get("anchor"):
+                    detail_parts.append("от «%s»" % entry["anchor"])
+                if entry.get("radius_ly") is not None:
+                    detail_parts.append("радиус %g ly"
+                                        % float(entry["radius_ly"]))
+                if entry.get("systems_ok") is not None:
+                    detail_parts.append(plural(entry["systems_ok"], "система",
+                                               "системы", "систем"))
             elif key == "ed_db" and entry.get("rows"):
                 detail_parts.append(plural(len(entry["rows"]), "таблица",
                                            "таблицы", "таблиц"))

@@ -63,7 +63,11 @@ class MockHttp:
                 return self.markets[key]
             return {}
         if path.endswith("/api-system-v1/stations"):
-            return self.stations.get(qs.get("systemName", [""])[0], [])
+            sys_name = qs.get("systemName", [""])[0]
+            # РЕАЛЬНАЯ форма EDSM (живая проверка 2026-12-27): dict со
+            # ключом "stations", а не массив
+            return {"id": 1, "id64": 0, "name": sys_name,
+                    "stations": self.stations.get(sys_name, [])}
         raise AssertionError("неожиданный URL: %s" % url)
 
     def count(self, substr):
@@ -166,6 +170,19 @@ def main() -> int:
     except fr.RegionFetchError:
         ok(True, "sphere не-массив -> RegionFetchError")
     ok(fr.parse_market({}) is None, "parse_market('{}') -> None")
+    # parse_stations: РЕАЛЬНАЯ форма EDSM (dict {stations:[...]}) — регресс
+    # бага «ok=0 empty=200» (личная проверка ГА 2026-12-27: мок кодировал
+    # массив вместо dict; живой ответ Alpha Centauri = dict)
+    st_list = [{"id": 1, "name": "A1", "marketId": 5}]
+    ok(fr.parse_stations({"id": 9, "id64": 123, "name": "X",
+                          "stations": st_list}) == st_list,
+       "parse_stations: dict {stations:[...]} (реальная форма EDSM)")
+    ok(fr.parse_stations({"id": 9, "name": "X"}) == [],
+       "parse_stations: dict без stations -> []")
+    ok(fr.parse_stations(st_list) == st_list,
+       "parse_stations: список станций (fallback) -> как есть")
+    ok(fr.parse_stations({}) == [] and fr.parse_stations(None) == [],
+       "parse_stations: пустой dict/None -> []")
     ok(fr.parse_market({"commodities": []}) is None, "пустые commodities -> None")
     m = fr.parse_market(_market_payload(_com("Gold", 100, 150)))
     ok(m is not None and m[1] == "2026-12-27T10:00:00Z", "parse_market -> (coms, updated)")

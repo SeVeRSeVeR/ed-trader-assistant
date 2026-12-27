@@ -394,3 +394,27 @@
 2026-12-27T03:42:34Z [INFO] [ed_db] econ_markets: 10 строк
 2026-12-27T03:42:34Z [INFO] [ed_db] econ_commodities: 934 строк
 2026-12-27T03:42:34Z [INFO] [ed_db] ok: knowledge/ed.db пересобран, sha256=a2de188c01dfeba5ed69c418c1a530096072da5b4252b5948caf520ee7166dcb
+2026-12-27T05:27:42Z [INFO] [edsm_region] sphere: 289 систем в радиусе 30 ly от 'Sol'
+2026-12-27T05:27:42Z [INFO] [edsm_region] estimated: 289 systems, оценка ~11 мин (pacing 2.0 с/запрос)
+2026-12-27T05:28:07Z [INFO] [edsm_region] прогресс: 10/289 систем (ok=0 empty=10 errors=0, запросов=11)
+2026-12-27T05:28:32Z [INFO] [edsm_region] прогресс: 20/289 систем (ok=0 empty=20 errors=0, запросов=21)
+2026-12-27T05:28:58Z [INFO] [edsm_region] прогресс: 30/289 систем (ok=0 empty=30 errors=0, запросов=31)
+2026-12-27T05:29:23Z [INFO] [edsm_region] прогресс: 40/289 систем (ok=0 empty=40 errors=0, запросов=41)
+2026-12-27T05:29:48Z [INFO] [edsm_region] прогресс: 50/289 систем (ok=0 empty=50 errors=0, запросов=51)
+2026-12-27T05:30:13Z [INFO] [edsm_region] прогресс: 60/289 систем (ok=0 empty=60 errors=0, запросов=61)
+2026-12-27T05:30:38Z [INFO] [edsm_region] прогресс: 70/289 систем (ok=0 empty=70 errors=0, запросов=71)
+2026-12-27T05:31:04Z [INFO] [edsm_region] прогресс: 80/289 систем (ok=0 empty=80 errors=0, запросов=81)
+2026-12-27T05:31:29Z [INFO] [edsm_region] прогресс: 90/289 систем (ok=0 empty=90 errors=0, запросов=91)
+2026-12-27T05:31:54Z [INFO] [edsm_region] прогресс: 100/289 систем (ok=0 empty=100 errors=0, запросов=101)
+2026-12-27T05:32:19Z [INFO] [edsm_region] прогресс: 110/289 систем (ok=0 empty=110 errors=0, запросов=111)
+2026-12-27T05:32:44Z [INFO] [edsm_region] прогресс: 120/289 систем (ok=0 empty=120 errors=0, запросов=121)
+2026-12-27T05:33:09Z [INFO] [edsm_region] прогресс: 130/289 систем (ok=0 empty=130 errors=0, запросов=131)
+2026-12-27T05:33:35Z [INFO] [edsm_region] прогресс: 140/289 систем (ok=0 empty=140 errors=0, запросов=141)
+2026-12-27T05:34:01Z [INFO] [edsm_region] прогресс: 150/289 систем (ok=0 empty=150 errors=0, запросов=151)
+2026-12-27T05:34:26Z [INFO] [edsm_region] прогресс: 160/289 систем (ok=0 empty=160 errors=0, запросов=161)
+2026-12-27T05:34:50Z [INFO] [edsm_region] прогресс: 170/289 систем (ok=0 empty=170 errors=0, запросов=171)
+2026-12-27T05:35:16Z [INFO] [edsm_region] прогресс: 180/289 систем (ok=0 empty=180 errors=0, запросов=181)
+2026-12-27T05:35:41Z [INFO] [edsm_region] прогресс: 190/289 систем (ok=0 empty=190 errors=0, запросов=191)
+2026-12-27T05:36:06Z [INFO] [edsm_region] прогресс: 200/289 систем (ok=0 empty=200 errors=0, запросов=201)
+2026-12-27T05:36:31Z [INFO] [edsm_region] прогресс: 210/289 систем (ok=0 empty=210 errors=0, запросов=211)
+2026-12-27T05:36:56Z [INFO] [edsm_region] прогресс: 220/289 систем (ok=0 empty=220 errors=0, запросов=221)

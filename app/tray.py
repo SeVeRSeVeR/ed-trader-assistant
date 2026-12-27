@@ -2,9 +2,11 @@
 
 Иконка генерируется программно (QPixmap + QPainter) — внешних файлов нет.
 Меню (app-spec §7): статусы sync-модулей (модуль | ok/partial/error |
-«N ч назад»), «Синхронизировать…» (диалог выбора модулей), «Поиск контрактов»
-(показать окно), «Открыть гайд» (guide/beginner-guide.html через
-QDesktopServices; если файла нет — пункт disabled), «Выход».
+«N ч назад»), «Синхронизировать…» (диалог выбора модулей),
+«Синхронизировать регион…» (решение ГА 2026-12-27: якорь/радиус — из полей
+окна, логика в MainWindow.sync_region), «Поиск контрактов» (показать окно),
+«Открыть гайд» (guide/beginner-guide.html через QDesktopServices; если файла
+нет — пункт disabled), «Выход».
 
 Balloon-уведомления (S4, FEATURE_SPEC): по завершении sync (sync_finished)
 и при нахождении контракта выше порога notify_threshold_cr_per_h.
@@ -116,6 +118,11 @@ class TrayController:
         sync_action.setEnabled(not self._sync_running)
         sync_action.triggered.connect(self._open_sync_dialog)
 
+        # Решение ГА 2026-12-27: синк региона «от текущей точки» (якорь/радиус
+        # — из полей окна; логика и подтверждение — в MainWindow.sync_region)
+        region_action = self.menu.addAction("Синхронизировать регион…")
+        region_action.triggered.connect(self._sync_region)
+
         search_action = self.menu.addAction("Поиск контрактов")
         search_action.triggered.connect(self._show_window)
 
@@ -138,6 +145,12 @@ class TrayController:
         dlg = SyncDialog(self._window)
         if dlg.exec() == dlg.DialogCode.Accepted:
             self._launch_modules(dlg.selected())
+
+    def _sync_region(self):
+        """Решение ГА 2026-12-27: синк региона «от текущей точки» — вся
+        логика (якорь/радиус из UI, подтверждение >60 ly, QThreadPool-воркер,
+        статус-обновление) в MainWindow.sync_region()."""
+        self._window.sync_region()
 
     RETRY_DELAY_MS = 30_000  # CR-8: пауза до единого повтора очереди
 

@@ -196,8 +196,9 @@ def main():
     check(win.states.currentWidget() is win._busy_page,
           "начальное состояние — loading (спиннер «Читаем ed.db…»)")
     tabs = [win.tabs.tabText(i) for i in range(win.tabs.count())]
-    check(tabs == ["Поиск контрактов", "Синхронизация", "Настройки"],
-          "три вкладки на месте: %s" % tabs)
+    check(tabs == ["Поиск контрактов", "Синхронизация", "Настройки",
+                   "Сложные маршруты"],
+          "четыре вкладки на месте (v2 + «Сложные маршруты»): %s" % tabs)
     # U6: фильтр возраста по умолчанию ВЫКЛЮЧЕН; U12: спинбокс «6 ч», шаг 1
     check(win.age_check.isChecked() is False,
           "U6: чекбокс «фильтровать по возрасту» по умолчанию выключен")
@@ -307,8 +308,8 @@ def main():
 
     # --- 5. вкладка «Синхронизация» ---
     win.tabs.setCurrentIndex(1)
-    check(win.sync_table.rowCount() == 6,
-          "таблица модулей: 6 строк статусов")
+    check(win.sync_table.rowCount() == 7,
+          "таблица модулей: 7 строк статусов (6 + edsm_region, GA-1 2026-12-27)")
     check("Возраст данных экономики" in win.economy_age_label.text()
           or "синхронизацию" in win.economy_age_label.text(),
           "возраст экономики отображён: %s" % win.economy_age_label.text())
@@ -463,6 +464,7 @@ def main():
     controller = TrayController(app, win2, bridge, tray_settings)
     texts = [a.text() for a in controller.menu.actions()]
     for expected in ("Синхронизация данных", "Синхронизировать…",
+                     "Синхронизировать регион…",
                      "Поиск контрактов", "Открыть гайд", "Выход"):
         check(any(expected in t for t in texts),
               "меню трея содержит «%s»: %s" % (expected, texts))

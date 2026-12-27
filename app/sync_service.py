@@ -14,6 +14,7 @@
 """
 import json
 import logging
+import re
 import subprocess
 import sys
 import time
@@ -383,3 +384,238 @@ class BackgroundEconomySync:
         self.note_launch()
         _logger("bg").info("BackgroundEconomySync: due -> run_sync('economy')")
         return run_sync("economy", data_layer=self._data_layer)
+
+
+# ---------------------------------------------------------------------- регион
+# v2 «Лучшие контракты от текущей точки» (interstellar-spec §4 Q1/Q4).
+# Сеть — ТОЛЬКО в подпроцессе tools/sync/fetch_region.py (тот же принцип,
+# что у run_sync). Контракт кэша: data/economy/region_<slug(якорь)>_<radius>.json
+# (схема — в заголовке fetch_region.py; consumer'ы: trade_engine v2
+# find_interstellar_offers и chain_engine build_chains).
+
+REGION_SCRIPT = "fetch_region.py"
+REGION_TIMEOUT_S = 5400.0      # = fetch_region.REGION_TIMEOUT_S (худший случай r=100 ly)
+REGION_CONFIRM_LY = 60.0       # порог диалога подтверждения в UI (спека Q4)
+REGION_MAX_RADIUS_LY = 100.0   # лимит EDSM sphere-systems за один запрос (спека Q4)
+REGION_TTL_S = 6 * 3600.0      # TTL кэша региона (sources.md №28: порог надёжности ~6 ч)
+REGION_SEC_PER_SYSTEM = 2.2    # ~2.2 с на систему (pacing 2.0 с + накладные, fetch_region)
+REGION_CACHE_KEEP = 5          # решение ГА 2026-12-27: хранить НОВЕЙШИЕ 5 кэшей региона
+REGION_HEAD_BYTES = 64 * 1024  # BD-4: лёгкая оценка — читаем только голову файла
+#                              # (блок meta в схеме fetch_region — первый ключ JSON)
+# Плотностная оценка без сети: Alpha Centauri r=25 -> 177 систем (сверка спеки
+# Q4, живьём 2026-12-27); N(r) ~ N_ref * (r / r_ref)^3.
+REGION_DENSITY_REF_R_LY = 25.0
+REGION_DENSITY_REF_N = 177
+
+
+def _region_slug(name: str) -> str:
+    """Slug имени файла кэша — дубликат fetch_economy.slug (минимальный:
+    sync-скрипты запускаются подпроцессами и в приложении не импортируются)."""
+    return "".join(c if c.isalnum() else "_" for c in name).strip("_").lower()
+
+
+def region_cache_path(anchor: str, radius_ly: float) -> Path:
+    """data/economy/region_<slug>_<%g radius>.json — как в fetch_region.cache_path."""
+    return ROOT / "data" / "economy" / (
+        "region_%s_%s.json" % (_region_slug(anchor), "%g" % float(radius_ly)))
+
+
+def load_region_cache(anchor: str, radius_ly: float,
+                      now: datetime | None = None) -> dict | None:
+    """Свежий TTL-кэш региона того же якоря/радиуса; None — нужен прогон
+    fetch_region (кэша нет / устарел / битый / другой якорь или радиус)."""
+    path = region_cache_path(anchor, radius_ly)
+    if not path.exists():
+        return None
+    try:
+        cache = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    meta = cache.get("meta") or {}
+    if meta.get("anchor") != anchor \
+            or float(meta.get("radius_ly", -1)) != float(radius_ly):
+        return None
+    generated = _parse_iso(meta.get("generated_at"))
+    if generated is None:
+        return None
+    now = now or _utcnow()
+    age_s = (now - generated).total_seconds()
+    if age_s < 0 or age_s >= REGION_TTL_S:
+        return None
+    return cache
+
+
+def region_cache_head(anchor: str, radius_ly: float) -> dict | None:
+    """ЛЁГКОЕ чтение головы кэша региона (BD-4): поля meta (anchor, radius_ly,
+    generated_at, stats.systems_total) извлекаются regex'ом из первых
+    REGION_HEAD_BYTES байт — БЕЗ полного парсинга JSON (кэш r=60–100 ly —
+    десятки МБ; UI-поток их не парсит). Схема fetch_region: «meta» — первый
+    ключ файла, все нужные поля — в первых ~1 КБ. None — файла нет/не читается.
+
+    Regex-извлечение — эвристика: обрезанная/битая голова -> отсутствующие
+    поля (conservative: freshness при этом = False)."""
+    path = region_cache_path(anchor, radius_ly)
+    try:
+        with open(path, "rb") as f:
+            head = f.read(REGION_HEAD_BYTES)
+    except OSError:
+        return None
+    text = head.decode("utf-8", errors="ignore")
+
+    def _str(key: str):
+        m = re.search(r'"%s"\s*:\s*"([^"]*)"' % key, text)
+        return m.group(1) if m else None
+
+    def _num(key: str):
+        m = re.search(r'"%s"\s*:\s*([0-9]+(?:\.[0-9]+)?)' % key, text)
+        if not m:
+            return None
+        try:
+            return float(m.group(1))
+        except ValueError:
+            return None
+
+    total = _num("systems_total")
+    return {"anchor": _str("anchor"),
+            "radius_ly": _num("radius_ly"),
+            "generated_at": _str("generated_at"),
+            "systems_total": int(total) if total is not None else None}
+
+
+def region_cache_fresh(anchor: str, radius_ly: float,
+                       now: datetime | None = None) -> bool:
+    """Лёгкая проверка свежести кэша (BD-4): голова файла (region_cache_head),
+    БЕЗ полного парсинга. Те же условия, что у load_region_cache: якорь/радиус
+    совпадают + generated_at в пределах REGION_TTL_S. False — кэша нет,
+    он устарел или голова не разобрана."""
+    head = region_cache_head(anchor, radius_ly)
+    if head is None:
+        return False
+    if head["anchor"] != anchor:
+        return False
+    if head["radius_ly"] is None \
+            or float(head["radius_ly"]) != float(radius_ly):
+        return False
+    generated = _parse_iso(head["generated_at"])
+    if generated is None:
+        return False
+    now = now or _utcnow()
+    age_s = (now - generated).total_seconds()
+    return 0 <= age_s < REGION_TTL_S
+
+
+def estimate_region_load(anchor: str, radius_ly: float) -> tuple[int, float]:
+    """(оценка числа систем, оценка секунд) — для диалога подтверждения Q4b.
+
+    Источник числа систем: meta.stats.systems_total ЛЮБОГО существующего кэша
+    этого якоря/радиуса (даже устаревшего — порядок тот же); чтение ЛЁГКОЕ
+    (region_cache_head — голова файла, полный JSON не парсится, BD-4);
+    кэша нет — плотностная оценка N(r) = 177 * (r/25)^3 (спека Q4)."""
+    n = None
+    head = region_cache_head(anchor, radius_ly)
+    if head is not None and head["systems_total"]:
+        n = head["systems_total"]
+    if n is None:
+        n = int(round(REGION_DENSITY_REF_N
+                      * (radius_ly / REGION_DENSITY_REF_R_LY) ** 3))
+    return n, n * REGION_SEC_PER_SYSTEM
+
+
+def prune_region_caches(keep: int = REGION_CACHE_KEEP,
+                        protect: Path | None = None) -> int:
+    """Удаление СТАРЫХ кэшей региона (решение ГА 2026-12-27): в data/economy
+    остаются НОВЕЙШИЕ `keep` файлов region_*.json по mtime. protect — путь
+    только что записанного кэша: НЕ удаляется никогда (даже при аномалии
+    часов, когда его mtime не попал в топ-keep). Вызывается из
+    fetch_region_data после успешного прогона (кэш уже записан на диск).
+    Возвращает число удалённых файлов."""
+    eco_dir = ROOT / "data" / "economy"
+    log = _logger("region")
+    try:
+        files = list(eco_dir.glob("region_*.json"))
+    except OSError:
+        return 0
+
+    def _mtime(p: Path) -> float:
+        try:
+            return p.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    files.sort(key=_mtime, reverse=True)
+    keep_names = {p.name for p in files[:keep]}
+    if protect is not None and protect.name not in keep_names:
+        keep_names.add(protect.name)   # только что записанный не удаляем
+    removed = 0
+    for p in files:
+        if p.name in keep_names:
+            continue
+        try:
+            p.unlink()
+            removed += 1
+            log.info("prune_region_caches: удалён старый кэш %s (хранится "
+                     "новейшие %d)", p.name, keep)
+        except OSError as exc:
+            log.warning("prune_region_caches: %s не удалён (%s)", p.name, exc)
+    return removed
+
+
+def fetch_region_data(anchor: str, radius_ly: float,
+                      timeout_s: float = REGION_TIMEOUT_S) -> dict:
+    """Гарантирует актуальный кэш региона «от текущей точки» и возвращает его.
+
+    {"status": "ok"|"cache_hit"|"partial"|"error", "cache": dict|None,
+     "detail": str, "duration_s": float}.
+    Свежий кэш (TTL 6 ч, тот же якорь/радиус) — БЕЗ сети ("cache_hit");
+    иначе подпроцесс fetch_region.py --anchor --radius-ly (таймаут
+    REGION_TIMEOUT_S=5400 с: прогон r=100 ly занимает ~45–75 мин) и чтение
+    кэша с диска. rc=2 подпроцесса — "partial" (кэш частичный, но пригоден);
+    rc=0 — "ok". UI-слой дёргает ТОЛЬКО из QThreadPool/QRunnable."""
+    log = _logger("region")
+    t0 = time.monotonic()
+    anchor = (anchor or "").strip()
+    if not anchor:
+        return {"status": "error", "cache": None, "duration_s": 0.0,
+                "detail": "якорная система не задана"}
+    cached = load_region_cache(anchor, radius_ly)
+    if cached is not None:
+        log.info("fetch_region_data: кэш региона '%s' r=%g свежий — без сети",
+                 anchor, radius_ly)
+        return {"status": "cache_hit", "cache": cached, "duration_s": 0.0,
+                "detail": "кэш региона свежий (TTL 6 ч)"}
+    script = SYNC_DIR / REGION_SCRIPT
+    cmd = [python_executable(), str(script), "--anchor", anchor,
+           "--radius-ly", "%g" % float(radius_ly)]
+    log.info("fetch_region_data: запуск %s --anchor '%s' --radius-ly %g "
+             "(timeout=%g с)", script.name, anchor, radius_ly, timeout_s)
+    try:
+        proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True,
+                              text=True, encoding="utf-8", errors="replace",
+                              timeout=timeout_s)
+        rc, out, err = proc.returncode, proc.stdout or "", proc.stderr or ""
+    except subprocess.TimeoutExpired:
+        rc, out, err = -1, "", "fetch_region_data: таймаут %g с" % timeout_s
+    for line in (out or "").splitlines():
+        log.info("[stdout:region] %s", line)
+    for line in (err or "").splitlines():
+        log.error("[stderr:region] %s", line)
+    duration = time.monotonic() - t0
+    detail = _tail((out or "") + "\n" + (err or ""))
+    if rc not in (0, 2):
+        log.error("fetch_region_data: rc=%d — регион не загружен", rc)
+        return {"status": "error", "cache": None, "duration_s": duration,
+                "detail": detail or "подпроцесс завершился с rc=%d" % rc}
+    cache = load_region_cache(anchor, radius_ly)
+    if cache is None:
+        return {"status": "error", "cache": None, "duration_s": duration,
+                "detail": detail or "кэш региона не найден после прогона"}
+    status = "ok" if rc == 0 else "partial"
+    # Решение ГА 2026-12-27: кэш записан — оставляем НОВЕЙШИЕ REGION_CACHE_KEEP
+    # региональных кэшей (только что записанный защищён от удаления).
+    try:
+        prune_region_caches(protect=region_cache_path(anchor, radius_ly))
+    except Exception:  # noqa: BLE001 — сбой prune не влияет на результат
+        log.exception("prune_region_caches: ошибка")
+    log.info("fetch_region_data: %s (%.1f с)", status, duration)
+    return {"status": status, "cache": cache, "duration_s": duration,
+            "detail": detail}

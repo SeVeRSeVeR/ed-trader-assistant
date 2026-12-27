@@ -12,6 +12,7 @@ kimi-file-history/
 # tools/knowledge/cache/  — раскомментировать при появлении больших кэшей.playwright-mcp/
 
 .app.lock
+app/settings.json
 logs/
 dist/
 build/
