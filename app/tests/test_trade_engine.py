@@ -86,7 +86,8 @@ def main() -> int:
 
     global DATA_DATE, DATA_DATE_TS, AGE_AT_NOW_H
     dl = DataLayer()
-    rows_sol = dl.get_market_rows()
+    sol_id = next(s.id64 for s in dl.get_systems() if s.name == "Sol")
+    rows_sol = dl.get_market_rows(sol_id)
     # data_date берём из БД: параллельные пакеты могут пересинкать экономику,
     # golden-ЦЕНЫ стабильны, data_date — нет (наблюдено в night-06b).
     DATA_DATE = rows_sol[0].data_date
@@ -238,7 +239,7 @@ def main() -> int:
        "pads_*=None -> нельзя проверить -> False")
 
     # ================= золотые кейсы на реальных данных Sol =================
-    stations_sol = dl.get_stations()
+    stations_sol = dl.get_stations(sol_id)
     warnings: list[str] = []
     cfg_fs = _base_cfg(mode="from_station", home_station_id=GALILEO)
     offers = find_trades(rows_sol, cfg_fs, stations_sol, now=NOW,

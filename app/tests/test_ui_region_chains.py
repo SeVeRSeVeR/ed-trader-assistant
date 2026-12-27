@@ -1450,6 +1450,69 @@ def test_only_anchor_sync_mode(bridge):
         win.close()
 
 
+def test_db_rebuild_after_region_sync(bridge):
+    """После синка региона ed.db пересобирается фоном: _schedule_db_rebuild
+    вызывает rebuild_db(data_layer=...) с release/reopen-протоколом и мягко
+    дополняет списки систем без сброса выбранного якоря."""
+    from types import SimpleNamespace
+    from app.settings import default_settings
+    from app.window import MainWindow
+    from test_ui_smoke import FakeDataLayer
+    from app.data_layer import SystemInfo
+
+    sync_service = _ss_region_mod
+
+    class RebuildableFakeData(FakeDataLayer):
+        def __init__(self):
+            super().__init__()
+            self.released = 0
+
+        def release(self):
+            self.released += 1
+
+        def reopen(self):
+            pass
+
+        def get_systems(self):
+            return super().get_systems() + [
+                SystemInfo(999, "NewMergedSys", 1.0, 2.0, 3.0, None, "d",
+                           "region_cache", "2026-12-27")]
+
+    orig_rebuild = sync_service.rebuild_db
+    rebuild_calls = []
+
+    def fake_rebuild(timeout_s=300, data_layer=None):
+        rebuild_calls.append(data_layer)
+        return SimpleNamespace(status="ok", detail="")
+
+    sync_service.rebuild_db = fake_rebuild
+    data = RebuildableFakeData()
+    win = MainWindow(data, default_settings(), bridge)
+    try:
+        # Коалесцирование: пока идёт пересборка — новый запрос помечает pending
+        win._db_rebuild_running = True
+        check(win._schedule_db_rebuild("busy") is False
+              and win._db_rebuild_pending is True,
+              "параллельный вызов не запускает второй build_db, а ставит pending")
+        win._db_rebuild_running = False
+        win._db_rebuild_pending = False
+
+        win.region_anchor_combo.setCurrentText("Sol")
+        check(win._schedule_db_rebuild("test") is True, "пересборка запущена")
+        check(wait_until(lambda: not win._db_rebuild_running),
+              "пересборка завершилась")
+        check(rebuild_calls and rebuild_calls[0] is data,
+              "rebuild_db получил DataLayer приложения для CR-1")
+        items = [win.region_anchor_combo.itemText(i)
+                 for i in range(win.region_anchor_combo.count())]
+        check("NewMergedSys" in items
+              and win.region_anchor_combo.currentText() == "Sol",
+              "новые системы добавлены в список, текущий выбор сохранён: %s" % items)
+    finally:
+        sync_service.rebuild_db = orig_rebuild
+        win.close()
+
+
 # ------------------------------------------------------------------ запуск
 
 
@@ -1482,6 +1545,7 @@ def main():
     test_region_use_player_system_anchor(bridge)
     test_sync_tab_region_sync_button(bridge)
     test_only_anchor_sync_mode(bridge)
+    test_db_rebuild_after_region_sync(bridge)
 
     # offline-first: в UI/мост-файлах нет сетевых импортов (сеть — только
     # в подпроцессах tools/sync)

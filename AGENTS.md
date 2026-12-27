@@ -420,3 +420,36 @@ fail-fast; time-зависимые данные — снимками `knowledge/
   запись edsm_region в sync_state перенесены в dist, stations_from_region_caches
   в папке dist возвращает 2 станции HIP 97950. make_dist пересобран с сохранением
   рантайм-файлов, новый exe запущен (PID 24492).
+- 2026-12-27 (полное объединение экономики в ed.db через build_db.py — решение
+  пользователя): в build_db.py добавлена чистая функция merge_region_caches
+  (systems, markets, commodities, region_dir=None) + вызов в build() сразу
+  после load_economy. Правило ADD-ONLY: строки дампов Spansh (snapshots) НИКОГДА
+  не перезаписываются (инварианты Sol 934 строк/Gold spot-check сохранены); кэши
+  data/economy/region_*.json (включая *_anchor.json) добавляют новые системы и
+  новые станции. Дедуп систем — по имени без регистра (id64: положительный из
+  кэша, иначе стабильный отрицательный zlib.crc32 с probe -1 при коллизии/нуле);
+  дедуп станций — по имени без регистра и station_id внутри системы (не смешиваем
+  id-пространства Spansh/EDSM); commodities только с symbol, дедуп по symbol
+  внутри станции (PK system_id64, station_id, symbol и FK -> econ_markets всегда
+  выполнены). ВАЖНО: fetch_region.py в ed.db напрямую НЕ пишет (только build_db.py).
+  Проверка merge на реальных кэшах: +289 систем (290 с Sol), +582 станции (592
+  всего), +88835 строк commodities, базовые 934 строки Sol нетронуты, FK чист.
+  Полная пересборка build_db.py --skip-fetch — 1.37 с (acceptance прошёл);
+  размер ed.db — 17.7 МБ. В window.py добавлен DbRebuildWorker +
+  _schedule_db_rebuild/_on_db_rebuilt: после успешного синка региона (включая
+  cache_hit — подхватывает кэши, созданные через CLI) и сетевого регион-поиска
+  запускается фоновая пересборка через sync_service.rebuild_db(data_layer=
+  self._data) (протокол CR-1 release/reopen на Windows); параллельные запросы
+  сворачиваются в _db_rebuild_pending. Обновление списков UI мягкое (добавление
+  новых имён с blockSignals, без сброса выбранного якоря/фильтров). Фейки без
+  release() автоматически пропускают пересборку. Обновлены тесты-инварианты под
+  объединённую БД: test_data_layer (Sol явно фильтруется по sol_id — раньше
+  нефильтрованные get_stations()/get_market_rows() и systems[0] считались Sol),
+  test_trade_engine (rows_sol/stations_sol по sol_id). Добавлен
+  test_build_db_region_merge.py (13 checks) и тест _schedule_db_rebuild в
+  test_ui_region_chains (198). docs/db-rules.md дополнен правилом ADD-ONLY и
+  запретом прямой записи в ed.db. run_all 13/13 зелёные, CJK-скан чист.
+  make_dist пересобран (рантайм-файлы и кэши сохранены, sync_state объединён):
+  dist ed.db — 290 систем, HIP 97950 станции в ней запросом находятся. Новый exe
+  запущен (PID 22820): классический поиск v1 теперь даёт «Поиск: 10554 контрактов»
+  (было 180 по одному Sol).

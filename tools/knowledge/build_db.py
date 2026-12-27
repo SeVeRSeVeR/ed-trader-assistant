@@ -20,6 +20,7 @@ import json
 import os
 import sqlite3
 import sys
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -451,6 +452,146 @@ def load_economy(dumps):
     return systems, factions, markets, commodities
 
 
+def _synth_id64(name_key: str, used_ids: set) -> int:
+    """Детерминированный отрицательный id64 (для систем кэша без валидного id64
+    или при коллизии id64 у разных имён); не пересекается с положительными
+    Spansh id64 и не повторяется среди себя (probe -1, -2...)."""
+    cand = -(zlib.crc32(name_key.encode("utf-8")) & 0x7FFFFFFF) - 1
+    while cand in used_ids:
+        cand -= 1
+    return cand
+
+
+def _pad_int(value):
+    return (1 if value else 0) if value is not None else None
+
+
+def merge_region_caches(systems, markets, commodities, region_dir=None):
+    """ADD-ONLY объединение JSON-кэшей региона (data/economy/region_*.json) с
+    econ-таблицами из дампов Spansh.
+
+    Дампы Spansh (снимки в data/economy/snapshots) — приоритетный источник и
+    НИКОГДА не перезаписываются кэшем (существующие инварианты Sol целы); кэши
+    добавляют только НОВЫЕ системы и НОВЫЕ станции уже известных систем.
+    Дедуп станций — по имени без регистра внутри системы (разные id-пространства
+    Spansh/EDSM у одной станции не плодят дубли) и по station_id (PK). Система
+    идентифицируется по нормализованному имени — повторные встречи её в разных
+    кэшах сливаются в один system_id64. Только записи в econ_markets имеют
+    внешний ключ commodities -> markets: commodities добавляются строго для
+    вставленных здесь станций с теми же (system_id64, station_id).
+
+    Чистая функция: на вход и выход — списки кортежей длины схемы (17/16/13).
+    """
+    region_dir = (Path(region_dir) if region_dir is not None
+                  else Path(SNAPSHOTS).parent)
+    systems = list(systems)
+    markets = list(markets)
+    commodities = list(commodities)
+    if not region_dir.is_dir():
+        return systems, markets, commodities
+
+    id64_by_name = {}
+    used_sys_ids = set()
+    st_names_by_sys = {}
+    st_ids_by_sys = {}
+    for row in systems:
+        used_sys_ids.add(row[0])
+        if row[1]:
+            id64_by_name.setdefault(str(row[1]).strip().lower(), row[0])
+    for m in markets:
+        st_names_by_sys.setdefault(m[0], set()).add(str(m[2] or "").strip().lower())
+        st_ids_by_sys.setdefault(m[0], set()).add(m[1])
+
+    add_sys, add_mkts, add_coms = [], [], []
+    for f in sorted(Path(region_dir).glob("region_*.json")):
+        try:
+            payload = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as e:
+            sc.log(SOURCE_TAG, "кэш региона %s пропущен (%s)" % (f.name, e), "WARN")
+            continue
+        if not isinstance(payload, dict):
+            continue
+        meta = payload.get("meta") or {}
+        try:
+            src = _rel(f)
+        except ValueError:
+            src = str(f)
+        file_date = _file_date(f)
+        for sysrec in payload.get("systems") or []:
+            if not isinstance(sysrec, dict):
+                continue
+            name = str(sysrec.get("name") or "").strip()
+            if not name:
+                continue
+            nkey = name.lower()
+            raw_id = sysrec.get("id64")
+            cand_id = raw_id if isinstance(raw_id, int) and raw_id > 0 else None
+            new_sys = nkey not in id64_by_name
+            if new_sys:
+                if cand_id is None or cand_id in used_sys_ids:
+                    cand_id = _synth_id64(nkey, used_sys_ids)
+                id64 = cand_id
+            else:
+                id64 = id64_by_name[nkey]
+            sys_fetched = str(sysrec.get("fetched_at") or
+                              meta.get("generated_at") or "").strip()
+            sys_date = sys_fetched or (file_date or "")
+            sys_ver = sys_date[:10] or file_date or ""
+            if new_sys:
+                coords = sysrec.get("coords") or {}
+                add_sys.append((
+                    id64, name, coords.get("x"), coords.get("y"), coords.get("z"),
+                    None, None, None, None, None, None, None, None, None,
+                    sys_date, src, sys_ver))
+                id64_by_name[nkey] = id64
+                used_sys_ids.add(id64)
+                st_names_by_sys.setdefault(id64, set())
+                st_ids_by_sys.setdefault(id64, set())
+            used_st_ids = st_ids_by_sys.setdefault(id64, set())
+            used_st_names = st_names_by_sys.setdefault(id64, set())
+            for st in sysrec.get("stations") or []:
+                if not isinstance(st, dict):
+                    continue
+                st_id = st.get("id")
+                st_name = str(st.get("name") or "").strip()
+                if not isinstance(st_id, int) or not st_name:
+                    continue
+                skey = st_name.lower()
+                if st_id in used_st_ids or skey in used_st_names:
+                    continue
+                lp = st.get("landing_pads") or {}
+                st_upd = st.get("market_update_time")
+                st_date = str(st.get("data_date") or st_upd or sys_date or "").strip()
+                st_ver = st_date[:10] or sys_ver
+                add_mkts.append((
+                    id64, st_id, st_name, st.get("type"), None, None, None, None,
+                    _pad_int(lp.get("large")), _pad_int(lp.get("medium")),
+                    _pad_int(lp.get("small")), None, st_upd,
+                    st_date, src, st_ver))
+                seen_syms = set()
+                for c in st.get("commodities") or []:
+                    if not isinstance(c, dict):
+                        continue
+                    sym = c.get("symbol")
+                    if not sym or sym in seen_syms:
+                        continue
+                    seen_syms.add(sym)
+                    add_coms.append((
+                        id64, st_id, sym, None, c.get("name"), c.get("category"),
+                        c.get("buy_price"), c.get("sell_price"),
+                        c.get("demand"), c.get("supply"), st_date, src, st_ver))
+                used_st_ids.add(st_id)
+                used_st_names.add(skey)
+
+    out_sys = sorted(systems + add_sys, key=lambda r: r[0])
+    sc.log(SOURCE_TAG,
+           "объединение с кэшами региона: +%d систем, +%d станций, "
+           "+%d строк commodities (всего систем %d, станций %d)"
+           % (len(add_sys), len(add_mkts), len(add_coms), len(out_sys),
+              len(markets) + len(add_mkts)))
+    return out_sys, markets + add_mkts, commodities + add_coms
+
+
 TABLES = ("ships", "modules", "ship_slots", "fdev_outfitting", "fdev_shipyard",
           "fdev_commodity", "fdev_economy", "econ_systems", "econ_factions",
           "econ_markets", "econ_commodities")
@@ -544,6 +685,8 @@ def build(skip_fetch=False):
     fdev_commodity = load_fdev_csv("commodity.csv", ["id", "symbol", "category", "name"])
     fdev_economy = load_fdev_csv("economy.csv", ["id", "name"])
     econ_systems, econ_factions, econ_markets, econ_commodities = load_economy(load_economy_dumps())
+    econ_systems, econ_markets, econ_commodities = merge_region_caches(
+        econ_systems, econ_markets, econ_commodities)
 
     conn = sqlite3.connect(DB_TMP)
     try:

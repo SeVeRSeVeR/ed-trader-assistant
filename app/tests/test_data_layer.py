@@ -49,9 +49,12 @@ def main() -> int:
     ok("Metals" in cats and "Chemicals" in cats,
         f"категории fdev_commodity содержат Metals/Chemicals ({cats[:5]}...)")
 
-    # --- станции Sol ---
-    stations = dl.get_stations()
+    # --- станции Sol (в ed.db объединены и системы региона — фильтруем явно) ---
+    sol_id = next(s.id64 for s in dl.get_systems() if s.name == "Sol")
+    stations = dl.get_stations(sol_id)
     ok(len(stations) == 10, f"станций Sol = 10 (получено {len(stations)})")
+    ok(len(dl.get_stations()) >= len(stations),
+       "get_stations() без фильтра >= станций Sol (объединённая БД)")
     galileo = next(s for s in stations if s.station_id == GALILEO_ID)
     ok(galileo.station_name == "Galileo", "Galileo найден по id")
     ok(galileo.update_time_valid is True,
@@ -88,13 +91,17 @@ def main() -> int:
        "provenance непустой у всех market rows")
     ok(all(r.station_name for r in rows),
        "station_name подтянут из JOIN econ_markets у всех строк")
-    sol_rows = dl.get_market_rows(system_id64=10477373803)
-    ok(len(sol_rows) == len(rows), "фильтр по system_id64 работает")
+    sol_rows = dl.get_market_rows(system_id64=sol_id)
+    sol_sql = dl.connection.execute(
+        "SELECT COUNT(*) FROM econ_commodities WHERE system_id64 = ?",
+        (sol_id,)).fetchone()[0]
+    ok(len(sol_rows) == sol_sql and sol_rows and len(sol_rows) < len(rows),
+       "фильтр get_market_rows(system_id64) работает в объединённой БД")
     # CR-5: StationInfo.system_id64 прокинут из БД и согласован с system_id64
-    # рыночных строк (иначе find_trades не отфильтрует межсистемные пары)
-    ok(all(st.system_id64 == rows[0].system_id64 for st in stations),
-       "CR-5: у всех станций system_id64 == system_id64 рыночных строк")
-    silver_galileo = next(r for r in rows
+    # рыночных строк Sol (иначе find_trades не отфильтрует межсистемные пары)
+    ok(all(st.system_id64 == sol_rows[0].system_id64 for st in stations),
+       "CR-5: у всех станций Sol system_id64 == system_id64 строк Sol")
+    silver_galileo = next(r for r in sol_rows
                           if r.symbol == "Silver" and r.station_id == GALILEO_ID)
     ok(silver_galileo.buy_price == 34476 and silver_galileo.supply == 104611,
        "Silver@Galileo: buy 34476, supply 104611 (сверено 06a §0)")
@@ -124,8 +131,10 @@ def main() -> int:
 
     # --- системы ---
     systems = dl.get_systems()
-    ok(len(systems) == 1 and systems[0].name == "Sol", "econ_systems: 1 строка Sol")
-    ok(systems[0].x is None and systems[0].y is None and systems[0].z is None,
+    sol_sys = next((s for s in systems if s.name == "Sol"), None)
+    ok(len(systems) >= 1 and sol_sys is not None,
+       "econ_systems содержит Sol (объединённая БД может иметь >1 системы)")
+    ok(sol_sys.x is None and sol_sys.y is None and sol_sys.z is None,
        "координаты Sol 0.0/0.0/0.0 -> None (фикция-заглушка, 06a §0)")
 
     # --- ошибки ---

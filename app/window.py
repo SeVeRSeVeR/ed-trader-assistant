@@ -578,6 +578,28 @@ class RegionSyncWorker(QRunnable, QObject):
         self.finished.emit(res)
 
 
+class DbRebuildWorker(QRunnable, QObject):
+    """Фоновая пересборка knowledge/ed.db (build_db.py --skip-fetch) после
+    синка/догрузки региона: объединённые region_*.json попадают в econ_*.
+    data_layer — протокол CR-1 (release/reopen соединения на Windows)."""
+
+    finished = Signal(object)
+
+    def __init__(self, data_layer=None):
+        super().__init__()
+        QObject.__init__(self)
+        self._data_layer = data_layer
+
+    def run(self):
+        try:
+            res = sync_service.rebuild_db(data_layer=self._data_layer)
+            self.finished.emit({"status": getattr(res, "status", "ok"),
+                                "detail": getattr(res, "detail", "")})
+        except Exception as exc:  # noqa: BLE001
+            log.exception("DbRebuildWorker: ошибка пересборки ed.db")
+            self.finished.emit({"status": "error", "detail": str(exc)})
+
+
 class ChainWorker(QRunnable, QObject):
     """Построение цепочек лег (chain_engine.build_chains) в пуле потоков.
 
@@ -851,6 +873,8 @@ class MainWindow(QMainWindow):
         # v2 «От текущей точки» (interstellar-spec §4)
         self._region_running = False
         self._region_sync_running = False   # GA-1 2026-12-27: синк региона из трея
+        self._db_rebuild_running = False
+        self._db_rebuild_pending = False
         self._region_offers: list = []         # list[_RegionRow]
         self._region_sort_col: int | None = None
         self._region_sort_order = Qt.DescendingOrder
@@ -1519,6 +1543,8 @@ class MainWindow(QMainWindow):
             self._set_error("Межзвёздный поиск завершился ошибкой: %s"
                             % result["error"])
             return
+        if result.get("status") not in (None, "cache_hit"):
+            self._schedule_db_rebuild("region_search")
         for warning in result.get("warnings") or []:
             log.warning("Регион «%s»: %s", anchor, warning)
         rows = result["offers"]
@@ -1644,6 +1670,7 @@ class MainWindow(QMainWindow):
             self.region_tray_message.emit("Ошибка синхронизации региона", msg)
             QMessageBox.warning(self, "Синхронизация региона", msg)
             return
+        self._schedule_db_rebuild("sync_region")
         if status == "cache_hit":
             cache = result.get("cache") or {}
             gen = _parse_iso((cache.get("meta") or {}).get("generated_at"))
@@ -1679,6 +1706,60 @@ class MainWindow(QMainWindow):
             params = self._pending_chain
             self._pending_chain = None
             self._start_chain_build(params)
+
+    def _schedule_db_rebuild(self, reason: str) -> bool:
+        """Запуск фоновой пересборки ed.db с региональными кэшами. Для
+        Duck-typed фейков без release() (тесты UI) и data=None — пропуск.
+        Параллельно идёт максимум одна пересборка; повторные запросы в это
+        время сворачиваются в один _db_rebuild_pending."""
+        if self._data is None or not hasattr(self._data, "release"):
+            return False
+        if self._db_rebuild_running:
+            self._db_rebuild_pending = True
+            return False
+        self._db_rebuild_running = True
+        self._db_rebuild_pending = False
+        worker = DbRebuildWorker(self._data)
+        worker.finished.connect(self._on_db_rebuilt)
+        self._active_workers.append(worker)
+        worker.finished.connect(lambda *a: self._active_workers.remove(worker))
+        from PySide6.QtCore import QThreadPool
+        QThreadPool.globalInstance().start(worker)
+        log.info("Пересборка ed.db после региона запущена (%s)", reason)
+        return True
+
+    def _on_db_rebuilt(self, result: dict):
+        self._db_rebuild_running = False
+        status = (result or {}).get("status", "error")
+        log.info("Пересборка ed.db после региона завершена: %s", status)
+        self._refresh_sync_tab()
+        if status == "ok" and self._data is not None:
+            try:
+                names = [s.name for s in self._data.get_systems()]
+            except DataLayerError:
+                names = []
+            # только ДОБАВЛЯЕМ новые системы в списки — выбор пользователя
+            # и фильтры не сбрасываются
+            for combo in (self.region_anchor_combo,
+                          getattr(self, "sync_region_anchor_combo", None)):
+                if combo is None:
+                    continue
+                combo.blockSignals(True)
+                for name in names:
+                    if combo.findText(name) < 0:
+                        combo.addItem(name)
+                combo.blockSignals(False)
+            self._populate_stations()
+            self._refresh_station_combo(self.set_station_combo.currentData())
+        elif status != "ok":
+            log.warning("ed.db не пересобрана: %s", (result or {}).get("detail"))
+            self.region_tray_message.emit(
+                "База ed.db не пересобрана",
+                "Синхронизация региона прошла, но объединение в ed.db дало "
+                "ошибку (старый ed.db сохранён). Подробности — logs/app.log.")
+        if self._db_rebuild_pending:
+            self._db_rebuild_pending = False
+            self._schedule_db_rebuild("pending")
 
     def _on_region_header_clicked(self, col: int):
         """Сортировка таблицы v2 по образцу v1 (U14): клик — сортировка,
