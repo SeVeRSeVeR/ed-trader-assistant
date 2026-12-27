@@ -1116,3 +1116,21 @@
   `dist`). Учтена связка с `app/ship_guide.py` и `window.py`, ссылающимися на §9–10 гайда
   (и ловушка круговой ссылки «гайд = копия вики suggestedships»). Время и итерации не
   ограничены; работа цели пользователем пока не запускается.
+- 2026-12-28 (ночная сессия 2026-12-28: запуск цели и волна A этапа 01): пользователь
+  явно дал команду «запуск цели Kimi Code 2026-12-28» — цель CreateGoal создана
+  (objective/completionCriterion по пакету instructions/2026-12-28/, бюджет НЕ
+  задавался — время не ограничено). Этап 01: запущена волна A панели из 5 экспертов
+  (независимые отчёты r1, файлы _expert_reports/night28-01-E<i>-r1.md):
+  E1 API-источники agent_id=agent-185 (task agent-k7r7cre0), E2 БД/кэш
+  agent_id=agent-184 (task agent-grveubpo), E3 движки agent_id=agent-186
+  (task agent-85h7o4qe), E4 UX/переключатель agent_id=agent-187
+  (task agent-koqu47lr), E5 риски/тесты agent_id=agent-188 (task agent-uf1gh6uw).
+  Все — model="basalt/qwen4" (явно), subagent_type="coder", run_in_background.
+  Id записаны для валидных resume БЕЗ параметра model в раундах C/D. Шаг B главного
+  чата выполнен: _expert_reports/night28-01-main-verification.md — подтверждены TTL
+  6 ч и запуск полного синка на каждый поиск (sync_service.py:405–419, 1136–1205),
+  region_cache без price_ts (cache_db.py:23–34), живые замеры EDSM (market 0.82 с
+  без дат, /stations 0.38 с, dict+массив stations, 70 станций, древние updateTime
+  2024/2025 на месте), MarketID игры 3221821952 = Hoffman Installation (в Market.json;
+  в диалогах якорь назывался Chamberlain's Rest — расхождение зафиксировано, не
+  выдумывать). Грабли: ответ EDSM /stations — dict с ключом stations, не список.
