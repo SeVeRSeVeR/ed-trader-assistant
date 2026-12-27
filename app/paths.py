@@ -44,8 +44,17 @@ def region_cache_dir() -> Path:
     return user_data_root() / "data" / "economy"
 
 
-def python_executable() -> str:
-    """Интерпретатор для subprocess-скриптов (tools/sync, build_db)."""
+def python_executable() -> str | None:
+    """Интерпретатор для subprocess-скриптов (tools/sync, build_db).
+
+    Исходный режим: sys.executable (существует всегда). Packaged-режим
+    (PyInstaller, sys.frozen): sys.executable — наш GUI-exe (скрипты он не
+    исполняет), поэтому ищем python/python3 в PATH. Если не найден НИ ОДИН —
+    возвращаем None ЯВНО: frozen-fallback литералом "python" УБРАН (ревью
+    R3-1, вердикт этапа 05) — при пустом PATH Popen получил бы неатрибутированный
+    FileNotFoundError вместо понятной ошибки. Вызывающий код обязан обработать
+    None: app/sync_service.py поднимает SyncInterpreterMissing в _run_tracked
+    и атрибутирует его в SyncResult.detail воркеров."""
     if is_frozen():
-        return shutil.which("python") or shutil.which("python3") or "python"
+        return shutil.which("python") or shutil.which("python3") or None
     return sys.executable

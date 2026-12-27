@@ -75,6 +75,20 @@ class SyncResult:
     duration_s: float
 
 
+# --- Ревью этапа 05 (вердикт 05-review-verdicts.md): R3-1 (интерпретатор) ---
+
+PYTHON_NOT_FOUND_DETAIL = (
+    "Python не найден в PATH — синхронизация невозможна в собранном приложении; "
+    "установите Python или запускайте из исходников")
+
+
+class SyncInterpreterMissing(OSError):
+    """Явный случай R3-1: интерпретатор Python не найден (frozen-режим без
+    python/python3 в PATH — paths.python_executable() вернул None) либо exe
+    пропал/незапускаем (FileNotFoundError от Popen). Подкласс OSError —
+    воркеры перехватывают единым блоком и атрибутируют в detail."""
+
+
 class _IsoFormatter(logging.Formatter):
     def formatTime(self, record, datefmt=None):
         dt = datetime.fromtimestamp(record.created, tz=timezone.utc)
@@ -228,14 +242,30 @@ def rebuild_db(timeout_s: int = REBUILD_TIMEOUT_S, data_layer=None,
             rc, out, err = _run_build(timeout_s)
     except subprocess.TimeoutExpired:
         rc, out, err = -1, "", "rebuild_db: таймаут %d с" % timeout_s
+    except (SyncInterpreterMissing, FileNotFoundError, OSError) as exc:
+        # Follow-up R3-1 (этап 05): интерпретатор не найден / подпроцесс не
+        # запускается — атрибутируем в detail (раньше исключение уходило
+        # наружу воркера Qt-слоя голым traceback)
+        if isinstance(exc, (SyncInterpreterMissing, FileNotFoundError)):
+            detail = PYTHON_NOT_FOUND_DETAIL
+        else:
+            detail = "rebuild_db: ошибка запуска пересборки: %s" % exc
+        log.error("rebuild_db: %s", detail)
+        rc, out, err = -1, "", detail
     _reopen_data_layer(data_layer, log)
     duration = time.monotonic() - t0
     for line in (out or "").splitlines():
         log.info("[stdout] %s", line)
     for line in (err or "").splitlines():
         log.error("[stderr] %s", line)
-    state = get_status()
-    status = _status_from_state("db", state, rc)
+    if rc == -1 and (QUIT_INTERRUPTED_DETAIL in (err or "")
+                     or PYTHON_NOT_FOUND_DETAIL in (err or "")):
+        # атрибутированная ошибка: sync_state.json НЕ доверяем (устаревшее
+        # состояние могло бы дать 'ok'; тот же guard, что в run_sync)
+        status = "error"
+    else:
+        state = get_status()
+        status = _status_from_state("db", state, rc)
     log.info("rebuild_db: rc=%d status=%s (%.1f с)", rc, status, duration)
     return SyncResult(module="db", rc=rc, status=status,
                       detail=_tail((out or "") + "\n" + (err or "")), duration_s=duration)
@@ -256,10 +286,42 @@ def _run_build(timeout_s: int) -> tuple[int, str, str]:
 
 _ORIG_SUBPROC_RUN = subprocess.run
 _ORIG_SUBPROC_POPEN = subprocess.Popen
+_ORIG_SUBPROC_COMPLETED = subprocess.CompletedProcess
 
 _PROC_REGISTRY_LOCK = threading.Lock()
 _ACTIVE_PROCS: list = []
 TERMINATE_WAIT_S = 5.0
+
+# --- Ревью этапа 05 (вердикт): R1-P2-2 — гонка aboutToQuit × QThreadPool ---
+# Подпроцесс мог стартовать ПОСЛЕ снимка реестра terminate_active() и не быть
+# убитым (пул ждёт таймаут, до 3 ч у fetch_region). Механизм: флаг «приложение
+# закрывается» — UI вызывает mark_app_quitting() в aboutToQuit ПЕРЕД
+# terminate_active(); _run_tracked после флага новые подпроцессы НЕ спавнит.
+
+QUIT_INTERRUPTED_DETAIL = "приложение закрывается — подпроцесс не запускался"
+
+_APP_QUITTING = False
+
+
+def mark_app_quitting() -> None:
+    """Пометить, что приложение закрывается (КОНТРАКТ для UI/E3).
+
+    Вызывается из aboutToQuit ПЕРЕД terminate_active(). Без аргументов,
+    идемпотентна, НЕ бросает исключений (гарантия контракта — обёрнута в
+    try/except). Эффект: (1) новые sync-подпроцессы НЕ спавнятся —
+    _run_tracked возвращает «прерванный» CompletedProcess (rc=-1, пустой
+    stdout, stderr = QUIT_INTERRUPTED_DETAIL); (2) на уже запущенные процессы
+    terminate_active() НЕ влияет (реестр флаг не читает)."""
+    global _APP_QUITTING
+    already = _APP_QUITTING
+    _APP_QUITTING = True
+    if not already:
+        try:
+            _logger("terminate").info(
+                "mark_app_quitting: приложение закрывается — новые "
+                "sync-подпроцессы не запускаются")
+        except Exception:  # noqa: BLE001 — контракт: не бросать
+            pass
 
 
 def _track_proc(proc) -> None:
@@ -290,7 +352,27 @@ def _run_tracked(cmd, timeout_s):
     ss.subprocess.run = ...) — fallback на run с ТЕМИ ЖЕ kwargs; трекинг не
     выполняется (мок-путь не падает). Возврат — CompletedProcess
     (returncode/stdout/stderr). Таймаут: процесс убит, затем повторно
-    бросается subprocess.TimeoutExpired (как у subprocess.run)."""
+    бросается subprocess.TimeoutExpired (как у subprocess.run).
+
+    Ревью этапа 05 (проверки в начале функции, ДО спавна):
+    - R1-P2-2: если mark_app_quitting() уже вызван — спавна НЕТ; возвращается
+      «прерванный» CompletedProcess (rc=-1, stdout пустой, stderr =
+      QUIT_INTERRUPTED_DETAIL) — минимально инвазивный вариант: воркеры
+      run_sync/fetch_economy_fast уже обрабатывают rc=-1 как error, новые
+      пути исключений не добавляются;
+    - R3-1: cmd[0] None/пустой (frozen без python в PATH) — явно
+      SyncInterpreterMissing вместо неатрибутированного FileNotFoundError
+      из недр Popen; FileNotFoundError/OSError от самого Popen здесь НЕ
+      глотаются (перехватываются воркерами run_sync/fetch_economy_fast)."""
+    if _APP_QUITTING:
+        log = _logger("terminate")
+        log.warning("_run_tracked: приложение закрывается — спавн пропущен: %s",
+                    (cmd[0] if cmd else "?"))
+        cp_cls = getattr(subprocess, "CompletedProcess", None) \
+            or _ORIG_SUBPROC_COMPLETED
+        return cp_cls(cmd, -1, "", QUIT_INTERRUPTED_DETAIL)
+    if not cmd or cmd[0] in (None, ""):
+        raise SyncInterpreterMissing(PYTHON_NOT_FOUND_DETAIL)
     sub = subprocess
     popen = getattr(sub, "Popen", None)
     if getattr(sub, "run", None) is not _ORIG_SUBPROC_RUN or popen is None:
@@ -417,10 +499,28 @@ def run_sync(module: str, timeout_s: int = DEFAULT_TIMEOUT_S,
             return SyncResult(module=module, rc=-1, status="error",
                               detail="таймаут %d с" % timeout_s,
                               duration_s=duration)
+        except OSError as exc:
+            # R3-1 (вердикт этапа 05): интерпретатор не найден / подпроцесс
+            # не запускается — атрибутируем в detail (раньше FileNotFoundError/
+            # OSError от Popen наружу не перехватывались вовсе)
+            duration = time.monotonic() - t0
+            if isinstance(exc, (SyncInterpreterMissing, FileNotFoundError)):
+                detail = PYTHON_NOT_FOUND_DETAIL
+            else:
+                detail = "run_sync: ошибка запуска синхронизации: %s" % exc
+            log.error("run_sync: %s — %s", module, detail)
+            return SyncResult(module=module, rc=-1, status="error",
+                              detail=detail, duration_s=duration)
     finally:
         if released:
             _reopen_data_layer(data_layer, log)
     duration = time.monotonic() - t0
+    if rc == -1 and QUIT_INTERRUPTED_DETAIL in (err or ""):
+        # R1-P2-2 (вердикт этапа 05): приложение закрывалось — подпроцесс
+        # не запускался; состоянию sync_state.json НЕ доверяем (оно устарело)
+        log.warning("run_sync: %s — %s", module, QUIT_INTERRUPTED_DETAIL)
+        return SyncResult(module=module, rc=-1, status="error",
+                          detail=QUIT_INTERRUPTED_DETAIL, duration_s=duration)
     for line in (out or "").splitlines():
         log.info("[stdout:%s] %s", module, line)
     for line in (err or "").splitlines():
@@ -708,6 +808,14 @@ def fetch_mining_data(anchor: str, radius_ly: float = 60.0,
     except subprocess.TimeoutExpired:
         return {"status": "error", "data": None,
                 "detail": "таймаут загрузки сканов колец (%g с)" % timeout_s}
+    except (SyncInterpreterMissing, FileNotFoundError, OSError) as exc:
+        # Follow-up R3-1 (этап 05): атрибуция сбоя запуска подпроцесса
+        if isinstance(exc, (SyncInterpreterMissing, FileNotFoundError)):
+            detail = PYTHON_NOT_FOUND_DETAIL
+        else:
+            detail = "fetch_mining_data: ошибка запуска подпроцесса: %s" % exc
+        log.error("fetch_mining_data: %s", detail)
+        return {"status": "error", "data": None, "detail": detail}
     out_s, err_s = proc.stdout or "", proc.stderr or ""
     if proc.returncode != 0:
         detail = _tail(out_s + "\n" + err_s)
@@ -807,6 +915,14 @@ def fetch_equipment_data(anchor: str, radius_ly: float = 20.0,
     except subprocess.TimeoutExpired:
         return {"status": "error", "data": None,
                 "detail": "таймаут загрузки наличия станций (%g с)" % timeout_s}
+    except (SyncInterpreterMissing, FileNotFoundError, OSError) as exc:
+        # Follow-up R3-1 (этап 05): атрибуция сбоя запуска подпроцесса
+        if isinstance(exc, (SyncInterpreterMissing, FileNotFoundError)):
+            detail = PYTHON_NOT_FOUND_DETAIL
+        else:
+            detail = "fetch_equipment_data: ошибка запуска подпроцесса: %s" % exc
+        log.error("fetch_equipment_data: %s", detail)
+        return {"status": "error", "data": None, "detail": detail}
     out_s, err_s = proc.stdout or "", proc.stderr or ""
     if proc.returncode != 0:
         return {"status": "error", "data": None,
@@ -1292,6 +1408,15 @@ def fetch_region_data(anchor: str, radius_ly: float,
         rc, out, err = proc.returncode, proc.stdout or "", proc.stderr or ""
     except subprocess.TimeoutExpired:
         rc, out, err = -1, "", "fetch_region_data: таймаут %g с" % timeout_s
+    except (SyncInterpreterMissing, FileNotFoundError, OSError) as exc:
+        # Follow-up R3-1 (этап 05): атрибуция сбоя запуска подпроцесса —
+        # rc=-1 с detail уходит в ветку «rc not in (0, 2)» (status='error')
+        if isinstance(exc, (SyncInterpreterMissing, FileNotFoundError)):
+            rc, out, err = -1, "", PYTHON_NOT_FOUND_DETAIL
+        else:
+            rc, out, err = -1, "", ("fetch_region_data: ошибка запуска "
+                                    "подпроцесса: %s" % exc)
+        log.error("fetch_region_data: %s", err)
     for line in (out or "").splitlines():
         log.info("[stdout:region] %s", line)
     for line in (err or "").splitlines():
@@ -1415,6 +1540,16 @@ def fetch_economy_fast(near_market_id, within_ly: float = 25.0,
                             proc.stderr or "")
         except subprocess.TimeoutExpired:
             rc, out, err = -1, "", "fetch_economy_fast: таймаут %g с" % timeout_s
+        except OSError as exc:
+            # R3-1 (вердикт этапа 05): интерпретатор не найден / подпроцесс
+            # не запускается — атрибутируем в detail (раньше перехватывался
+            # только TimeoutExpired)
+            rc, out = -1, ""
+            if isinstance(exc, (SyncInterpreterMissing, FileNotFoundError)):
+                err = PYTHON_NOT_FOUND_DETAIL
+            else:
+                err = "fetch_economy_fast: ошибка запуска подпроцесса: %s" % exc
+            log.error("fetch_economy_fast: %s", err)
     finally:
         with _FAST_ECONOMY_LOCK:
             _FAST_ECONOMY_RUNNING = False

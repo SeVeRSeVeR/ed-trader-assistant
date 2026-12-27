@@ -43,7 +43,8 @@ from app.settings import (AppSettings, effective_jump_range_ly, save_settings,
                           to_trade_config)
 # CR-13/ж: пороги свежести — ЕДИНЫЙ источник (trade_engine); хардкод 6 ч в UI
 # рассинхронизировался бы при изменении порогов движка.
-from app.trade_engine import (FRESH_LIMIT_H, STALE_LIMIT_H, TradeConfig,
+from app.trade_engine import (CONTRABAND_PROHIBITED, CONTRABAND_UNKNOWN,
+                              FRESH_LIMIT_H, STALE_LIMIT_H, TradeConfig,
                               find_area_offers, find_interstellar_offers, find_trades,
                               is_anomalous_margin,
                               rank_interstellar_offers, rank_offers)
@@ -155,6 +156,31 @@ def _chain_clipboard_text(chain) -> str:
             lines.append("%s. Вернуться: %s / %s"
                          % (leg.step, leg.system_name, leg.station_name))
     return "\n".join(lines)
+
+
+def _contraband_mark(contraband) -> str:
+    """R2-02 (ревью 05, вердикт §1.6 п.2): короткая пометка контрабанды для
+    ячеек/тултипов. 'unknown' — список запрещёнок станции ПРОДАЖИ отсутствует
+    (отсутствие списка ≠ разрешение); 'prohibited' — товар в списке;
+    'ok'/'' — пустая строка."""
+    c = str(contraband or "").strip().lower()
+    if c == CONTRABAND_UNKNOWN:
+        return "контрабанда неизвестна"
+    if c == CONTRABAND_PROHIBITED:
+        return "контрабанда"
+    return ""
+
+
+def _contraband_note(contraband) -> str:
+    """R2-02: развёрнутая строка-пояснение (тултип/детали леги)."""
+    c = str(contraband or "").strip().lower()
+    if c == CONTRABAND_UNKNOWN:
+        return ("Пометка: контрабанда неизвестна — список запрещёнок станции "
+                "продажи отсутствует (отсутствие списка ≠ разрешение).")
+    if c == CONTRABAND_PROHIBITED:
+        return ("Пометка: товар в списке запрещённых станции продажи "
+                "(контрабанда).")
+    return ""
 
 
 def _commodity_cell(name: str, category: str, margin_pct: float,
@@ -463,6 +489,7 @@ def _show_text_dialog(parent, title: str, text: str):
     text_edit.setFont(QFont("Consolas"))
     text_edit.setPlainText(text)
     text_edit.setStyleSheet("QTextEdit { background-color: #2b2e33; "
+                            "color: #e8e8e8; "
                             "border: 1px solid #565c63; }")
     text_edit.setMinimumWidth(640)
     text_edit.document().setDocumentMargin(6)
@@ -788,6 +815,70 @@ class FastLocalWorker(QRunnable, QObject):
         except Exception as exc:  # noqa: BLE001 — любая ошибка -> состояние error
             log.exception("FastLocalWorker: ошибка расчёта по сохранённым данным")
             self._emit(status="error", error=str(exc))
+
+
+class RegionCacheReadWorker(QRunnable, QObject):
+    """R1-P2-1 (ревью 05): ЧТЕНИЕ локального кэша в потоке воркера — UI-поток
+    без тяжёлого парсинга (region_sol_30.json ≈ 12 МБ — фриз на UI-потоке).
+    kind="offline" — sync_service.load_region_cache_any (кэш региона);
+    kind="fast" — quick_check.load_fast_region_cache + общий возраст +
+    TTL-шлюз (find_fresh_fast_system). СЕТИ НЕТ (инвариант 0). Сбой чтения —
+    cache=None (обработчик показывает пустое состояние), исключение в UI не
+    уходит (инвариант 6). Сигнал — dict {"seq", "kind", "cache", "error",
+    "age_h", "unknown_n", "fresh"}."""
+
+    finished = Signal(object)
+
+    def __init__(self, kind: str, anchor: str, radius_ly: float,
+                 only_anchor: bool = False, max_age_h: float | None = None,
+                 ttl_s: float | None = None, seq: int = 0):
+        super().__init__()
+        QObject.__init__(self)  # PySide6 6.12: база QObject инициализировать явно
+        self.kind = kind
+        self.anchor = anchor
+        self.radius_ly = float(radius_ly or 0.0)
+        self.only_anchor = bool(only_anchor)
+        self.max_age_h = max_age_h
+        self.ttl_s = ttl_s
+        self.seq = int(seq)
+
+    def run(self):
+        base = {"seq": self.seq, "kind": self.kind, "cache": None,
+                "error": "", "age_h": None, "unknown_n": 0, "fresh": None}
+        if self.kind == "offline":
+            try:
+                base["cache"] = sync_service.load_region_cache_any(
+                    self.anchor, self.radius_ly,
+                    only_anchor=self.only_anchor)
+            except Exception as exc:  # noqa: BLE001 — сбой чтения -> пустое
+                log.warning("RegionCacheReadWorker: чтение кэша региона "
+                            "не удалось: %s", exc)
+                base["error"] = str(exc)
+        else:  # "fast" — фаза 0 hybrid
+            try:
+                base["cache"] = quick_check.load_fast_region_cache(
+                    self.anchor, max_age_h=self.max_age_h)
+            except Exception as exc:  # noqa: BLE001 — сбой чтения -> пустое
+                log.warning("RegionCacheReadWorker: чтение fast-кэша "
+                            "не удалось: %s", exc)
+                base["error"] = str(exc)
+            # Возраст считается НЕЗАВИСИМО от результата чтения кэша
+            try:
+                age_h, unknown_n = quick_check.fast_overall_age_h()
+                base["age_h"] = age_h
+                base["unknown_n"] = int(unknown_n or 0)
+            except Exception:  # noqa: BLE001 — возраст не критичен
+                log.exception("RegionCacheReadWorker: возраст fast-данных "
+                              "не определён")
+            if self.ttl_s is not None:
+                try:
+                    base["fresh"] = cache_db.find_fresh_fast_system(
+                        quick_check.local_db(), self.anchor,
+                        float(self.ttl_s))
+                except Exception as exc:  # noqa: BLE001 — не смогли -> онлайн
+                    log.warning("RegionCacheReadWorker: TTL-шлюз — чтение "
+                                "fast-кэша не удалось: %s", exc)
+        self.finished.emit(base)
 
 
 class QuickCheckWorker(QRunnable, QObject):
@@ -1837,7 +1928,11 @@ class MainWindow(QMainWindow):
         self.quick_plate_label = QLabel("")
         self.quick_plate_label.setWordWrap(True)
         _qp_l.addWidget(self.quick_plate_label, 1)
-        self.quick_plate_btns = QHBoxLayout()
+        # R3-2 (ревью 05): сетка вместо горизонтальной полосы — плашка 3 с
+        # 4 кнопками НЕ усечается эллипсисом (замер R3: ~2360 px против
+        # окна 1100 px); раскладка — в _show_quick_plate (до 2 колонок)
+        self.quick_plate_btns = QGridLayout()
+        self.quick_plate_btns.setContentsMargins(0, 0, 0, 0)
         _qp_l.addLayout(self.quick_plate_btns)
         self.quick_plate.setVisible(False)
         _rp_l.addWidget(self.quick_plate)
@@ -2189,12 +2284,19 @@ class MainWindow(QMainWindow):
             w = item.widget()
             if w is not None:
                 w.deleteLater()
-        for btn_text, slot in (buttons or []):
+        # R3-2: до 2 колонок (3+ кнопок — два ряда; 1-2 — одна полоса, как
+        # раньше). Кнопка — кортеж (text, slot) или (text, slot, tooltip):
+        # явный тултип для коротких подписей плашки 3.
+        btns = list(buttons or [])
+        cols = 2 if len(btns) > 2 else max(1, len(btns))
+        for i, spec in enumerate(btns):
+            btn_text, slot = spec[0], spec[1]
+            tip = spec[2] if len(spec) > 2 else _plate_btn_tooltip(btn_text)
             btn = QPushButton(btn_text)
             # QA-A N-1: непустые русские тултипы динамических кнопок плашек
-            btn.setToolTip(_plate_btn_tooltip(btn_text))
+            btn.setToolTip(tip or _plate_btn_tooltip(btn_text))
             btn.clicked.connect(slot)
-            self.quick_plate_btns.addWidget(btn)
+            self.quick_plate_btns.addWidget(btn, i // cols, i % cols)
         self.quick_plate.setVisible(True)
 
     def _hide_quick_plate(self):
@@ -2204,7 +2306,9 @@ class MainWindow(QMainWindow):
     def _proceed_offline_search(self):
         """§1.5 offline: 0 сетевых подпроцессов (инвариант 0) — чтение
         ТОЛЬКО с диска (load_region_cache_any, без TTL-прогона fetch_region);
-        зонд покрытия НЕ запускается (N-10), Q4b-модалки нет."""
+        зонд покрытия НЕ запускается (N-10), Q4b-модалки нет.
+        R1-P2-1 (ревью 05): чтение диска — в потоке воркера; UI-поток без
+        тяжёлого парсинга (кэш региона — десятки МБ)."""
         anchor = self.region_anchor_combo.currentText().strip()
         radius = float(self.region_radius_spin.value())
         only_anchor = self.region_only_anchor_chk.isChecked()
@@ -2217,14 +2321,36 @@ class MainWindow(QMainWindow):
         seq = self._quick_seq
         self._quick_mode_snapshot = "offline"
         self._hide_quick_plate()
-        try:
-            cache = sync_service.load_region_cache_any(anchor, radius,
-                                                       only_anchor=only_anchor)
-        except Exception as exc:  # noqa: BLE001 — сбой чтения -> пустое состояние
-            log.warning("Offline: чтение кэша региона не удалось: %s", exc)
-            cache = None
+        # R1-P2-1: флаг поднят СИНХРОННО до старта воркера — кнопка
+        # заблокирована сразу, восстановление — в обработчиках (инвариант 6)
+        self._region_running = True
+        self.region_search_btn.setEnabled(False)  # восстановление ВСЕГДА в обработчике (инвариант 6)
+        self._offline_read_ctx = {"anchor": anchor, "radius": radius,
+                                  "only_anchor": only_anchor, "cfg": cfg}
+        worker = RegionCacheReadWorker("offline", anchor, radius,
+                                       only_anchor=only_anchor, seq=seq)
+        worker.finished.connect(self._on_offline_cache_read)
+        self._active_workers.append(worker)
+        worker.finished.connect(lambda *a: self._active_workers.remove(worker))
+        from PySide6.QtCore import QThreadPool
+        QThreadPool.globalInstance().start(worker)
+
+    @Slot(object)
+    def _on_offline_cache_read(self, result):
+        """R1-P2-1: результат чтения offline-кэша с диска — пустое состояние
+        N-12 или расчёт через FastLocalWorker. Sequence-guard (R2)."""
+        if int(result.get("seq", 0)) != self._quick_seq:
+            return  # устаревший результат — отброс (R2)
+        ctx = self._offline_read_ctx
+        anchor = ctx["anchor"]
+        radius = ctx["radius"]
+        only_anchor = ctx["only_anchor"]
+        cfg = ctx["cfg"]
+        cache = result.get("cache")
         if cache is None:
             # N-12 (§1.7): честное пустое состояние + мост к ручному синку
+            self._region_running = False
+            self.region_search_btn.setEnabled(True)  # инвариант 6: ВСЕГДА
             self._empty_mode = "region_thin"
             self._empty_label.setText(
                 "Нет сохранённых данных: режим экономики «Только сохранённые "
@@ -2238,14 +2364,12 @@ class MainWindow(QMainWindow):
             return
         self._quick_age_note = self._offline_age_note(anchor, radius,
                                                       only_anchor)
-        self._region_running = True
-        self.region_search_btn.setEnabled(False)  # восстановление ВСЕГДА в обработчике (инвариант 6)
         worker = FastLocalWorker(cache, anchor, radius, cfg,
                                  only_anchor=only_anchor,
                                  area_mode=self.area_mode_combo.currentData()
                                  or "anchor",
                                  area_jumps=int(self.area_jumps_spin.value()),
-                                 seq=seq)
+                                 seq=self._quick_seq)
         worker.finished.connect(self._on_fast_local_finished)
         self._active_workers.append(worker)
         worker.finished.connect(lambda *a: self._active_workers.remove(worker))
@@ -2275,7 +2399,11 @@ class MainWindow(QMainWindow):
         cache_db.find_fresh_fast_system по fetched_at) и фаза 0 их отдала,
         повторный поиск работает БЕЗ сетевых вызовов (мгновенная выдача
         кэша); онлайн-слой — накладные расходы только при
-        устаревших/отсутствующих данных (§1.9 «спасение» периферии)."""
+        устаревших/отсутствующих данных (§1.9 «спасение» периферии).
+
+        R1-P2-1 (ревью 05): чтение фазы 0 с диска (load_fast_region_cache —
+        без LIMIT) выполняется в потоке воркера; UI-поток без тяжёлого
+        парсинга."""
         anchor = self.region_anchor_combo.currentText().strip()
         radius = float(self.region_radius_spin.value())
         only_anchor = self.region_only_anchor_chk.isChecked()
@@ -2294,26 +2422,47 @@ class MainWindow(QMainWindow):
         self._quick_last = None
         area_mode = self.area_mode_combo.currentData() or "anchor"
         area_jumps = int(self.area_jumps_spin.value())
-        # Фаза 0 — нормализатор fast_* (чтение диска, без сети)
+        # Фаза 0 — нормализатор fast_* (чтение диска, без сети); R1-P2-1:
+        # чтение — в RegionCacheReadWorker, обработчик — _on_hybrid_cache_read
         max_age_h = (float(self.age_edit.value())
                      if self.age_check.isChecked() else None)
-        cache = None
-        try:
-            cache = quick_check.load_fast_region_cache(anchor,
-                                                       max_age_h=max_age_h)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("Hybrid фаза 0: чтение fast-кэша не удалось: %s", exc)
-        overall_age_h, unknown_n = quick_check.fast_overall_age_h()
+        ttl_s = quick_check.fast_ttl_s(self._settings)  # только настройки, без IO
+        self._hybrid_read_ctx = {"anchor": anchor, "radius": radius,
+                                 "only_anchor": only_anchor, "cfg": cfg,
+                                 "area_mode": area_mode,
+                                 "area_jumps": area_jumps, "ttl_s": ttl_s}
+        worker = RegionCacheReadWorker("fast", anchor, radius,
+                                       only_anchor=only_anchor,
+                                       max_age_h=max_age_h, ttl_s=ttl_s,
+                                       seq=seq)
+        worker.finished.connect(self._on_hybrid_cache_read)
+        self._active_workers.append(worker)
+        worker.finished.connect(lambda *a: self._active_workers.remove(worker))
+        from PySide6.QtCore import QThreadPool
+        QThreadPool.globalInstance().start(worker)
+
+    @Slot(object)
+    def _on_hybrid_cache_read(self, result):
+        """R1-P2-1: результат чтения fast-кэша фазы 0 hybrid — рендер
+        сохранённых данных, TTL-шлюз, фаза 1 (QuickCheckWorker).
+        Sequence-guard (R2)."""
+        if int(result.get("seq", 0)) != self._quick_seq:
+            return  # устаревший результат — отброс (R2)
+        ctx = self._hybrid_read_ctx
+        anchor = ctx["anchor"]
+        radius = ctx["radius"]
+        only_anchor = ctx["only_anchor"]
+        cfg = ctx["cfg"]
+        area_mode = ctx["area_mode"]
+        area_jumps = ctx["area_jumps"]
+        ttl_s = ctx["ttl_s"]
+        cache = result.get("cache")
+        overall_age_h = result.get("age_h")
+        unknown_n = int(result.get("unknown_n") or 0)
         self._quick_age_note = self._fast_age_note_text(overall_age_h,
                                                         unknown_n)
         # FIX-1: TTL-шлюз — свежесть fast-данных по якорю (fetched_at <= TTL)
-        ttl_s = quick_check.fast_ttl_s(self._settings)
-        fresh = None
-        try:
-            fresh = cache_db.find_fresh_fast_system(
-                quick_check.local_db(), anchor, ttl_s)
-        except Exception as exc:  # noqa: BLE001 — не смогли определить -> онлайн
-            log.warning("TTL-шлюз: чтение fast-кэша не удалось: %s", exc)
+        fresh = result.get("fresh")
         ttl_skip_online = cache is not None and fresh is not None
         if ttl_skip_online:
             ttl_min = max(1, int(round(ttl_s / 60.0)))
@@ -2334,7 +2483,8 @@ class MainWindow(QMainWindow):
             worker = FastLocalWorker(cache, anchor, radius, cfg,
                                      only_anchor=only_anchor,
                                      area_mode=area_mode,
-                                     area_jumps=area_jumps, seq=seq)
+                                     area_jumps=area_jumps,
+                                     seq=self._quick_seq)
             worker.finished.connect(self._on_fast_local_finished)
             self._active_workers.append(worker)
             worker.finished.connect(
@@ -2363,7 +2513,8 @@ class MainWindow(QMainWindow):
         self._quick_running = True
         # ВАЖНО: отдельное имя — лямбда-удалитель захватывает ЯЧЕЙКУ переменной,
         # общее имя для двух воркеров склеила бы их (remove чужого объекта)
-        qworker = QuickCheckWorker(self._settings, radius, anchor, seq=seq)
+        qworker = QuickCheckWorker(self._settings, radius, anchor,
+                                   seq=self._quick_seq)
         qworker.finished.connect(self._on_quick_check_finished)
         self._active_workers.append(qworker)
         qworker.finished.connect(lambda *a: self._active_workers.remove(qworker))
@@ -2496,20 +2647,31 @@ class MainWindow(QMainWindow):
                          "серверных данных фиксирован: 24 ч — константа "
                          "max_price_age=86400, настраивается не будет). "
                          "Показаны результаты сохранённых данных." % radius)
+            # R3-2 (ревью 05): короткие подписи (плашка 2×2 влезает в ширину
+            # окна) + полные тексты действий в тултипах
+            radius_target = min(float(sync_service.REGION_MAX_RADIUS_LY),
+                                radius + 10.0)
             buttons = [
-                ("Расширить радиус до %g ly"
-                 % min(float(sync_service.REGION_MAX_RADIUS_LY), radius + 10.0),
-                 self._quick_widen_radius_clicked),
-                ("Синхронизировать регион полностью",
-                 self._quick_full_sync_clicked),
-                ("Перейти в режим «Только сохранённые данные»",
-                 self._quick_switch_offline_clicked),
+                ("Радиус +10 ly (до %g)" % radius_target,
+                 self._quick_widen_radius_clicked,
+                 "Увеличить радиус поиска от якоря на 10 световых лет "
+                 "(не более %g) и выполнить поиск заново." % radius_target),
+                ("Синхронизировать регион",
+                 self._quick_full_sync_clicked,
+                 "Полная синхронизация региона от якоря (занимает "
+                 "продолжительное время, зато данные самые полные)."),
+                ("Только сохранённые данные",
+                 self._quick_switch_offline_clicked,
+                 "Переключить режим экономики на «Только сохранённые данные "
+                 "(без сети)» — поиск больше не использует интернет."),
             ]
             if self.age_check.isChecked():
                 # активна ТОЛЬКО при включённом age_check (правка B п.2)
-                buttons.append(("Показать сохранённые данные без фильтра "
-                                "возраста",
-                                self._quick_show_saved_no_age_clicked))
+                buttons.append(("Без фильтра возраста",
+                                self._quick_show_saved_no_age_clicked,
+                                "Снять фильтр возраста данных и выполнить "
+                                "поиск заново — старые сохранённые строки не "
+                                "будут скрыты фильтром."))
             if on_results_page and self._region_offers:
                 self._show_quick_plate("warn", thin_text, buttons=buttons)
             else:
@@ -3022,6 +3184,28 @@ class MainWindow(QMainWindow):
                 "Регион «%s» r=%g ly загружен: систем в кэше — %d (статус: %s). "
                 "Можно запускать поиск «От текущей точки»."
                 % (anchor, radius, n_sys, status))
+        # R2-01 (ревью 05; вердикт 01 §1.5 sync_first + N-11): после успешного
+        # прогона fetch_region в sync_first — ЛОКАЛЬНО (без сети) доуполнить
+        # скелет fast_* из region-кэша + prune (НЕ чаще раза за прогон).
+        # cache_hit — не прогон (данные уже на диске) — пропускается.
+        if status in ("ok", "partial") \
+                and self._economy_mode() == "sync_first":
+            cache = result.get("cache")
+            if cache:
+                try:
+                    sup = quick_check.supplement_fast_from_region_cache(cache)
+                    log.info("sync_first: fast_* доуполнены из region-кэша: "
+                             "систем %d, рынков %d, цен %d%s",
+                             sup.get("systems", 0), sup.get("markets", 0),
+                             sup.get("prices", 0),
+                             "" if not sup.get("error")
+                             else " (error: %s)" % sup["error"])
+                except Exception:  # noqa: BLE001 — доуполнение не критично
+                    log.exception("sync_first: доуполнение fast_* не удалось")
+                try:
+                    cache_db.prune_fast_cache(quick_check.local_db())
+                except Exception:  # noqa: BLE001 — prune не критичен
+                    log.exception("sync_first: prune не выполнен (не критично)")
         # Согласованность с D3: pending-цепочка строится после ЛЮБОГО
         # успешного синка региона (не только поиска) — кэш в результате;
         # свежесть in-memory кэша проверит _start_chain_build (BD-5)
@@ -3108,9 +3292,15 @@ class MainWindow(QMainWindow):
         self.region_table.setRowCount(len(rows))
         for row, r in enumerate(rows):
             o = r.offer
+            # R2-02: пометка контрабанды (движки выставляют offer.contraband;
+            # быстрый путь несёт её в category — дубль гасим)
+            cmark = _contraband_mark(getattr(o, "contraband", ""))
+            cell_txt = _commodity_cell(o.commodity_name, o.category,
+                                       o.margin_pct, o.symbol)
+            if cmark and cmark not in (o.category or ""):
+                cell_txt += " — %s" % cmark
             values = (o.sell_system_name, o.sell_station_name,
-                      _commodity_cell(o.commodity_name, o.category,
-                                      o.margin_pct, o.symbol),
+                      cell_txt,
                       "{:,}".format(r.buy_price).replace(",", " ")
                       if r.buy_price else "—",
                       "{:,}".format(r.sell_price).replace(",", " ")
@@ -3128,8 +3318,12 @@ class MainWindow(QMainWindow):
                 if col in (0, 1):
                     item.setToolTip(text)
                 elif col == 2:
-                    item.setToolTip(_commodity_tooltip(
-                        o.commodity_name, o.symbol, o.category))
+                    tip = _commodity_tooltip(o.commodity_name, o.symbol,
+                                             o.category)
+                    cb_note = _contraband_note(getattr(o, "contraband", ""))
+                    if cb_note:
+                        tip += "\n%s" % cb_note
+                    item.setToolTip(tip)
                 elif col == 11:
                     item.setForeground(QColor(AGE_COLORS.get(o.age_flag,
                                                               "#000000")))
@@ -3713,9 +3907,14 @@ class MainWindow(QMainWindow):
             # колонки «Маршрут» (не дедуплицируются — станции легитимны).
             route = "%s → %s" % (o.buy_station_name, o.sell_station_name)
             age_txt = age_flag_label(o.data_age_h, o.age_flag)
+            # R2-02: пометка контрабанды (см. _populate_region_results)
+            cmark = _contraband_mark(getattr(o, "contraband", ""))
+            cell_txt = _commodity_cell(o.commodity_name, o.category,
+                                       o.margin_pct, o.symbol)
+            if cmark and cmark not in (o.category or ""):
+                cell_txt += " — %s" % cmark
             values = (route,
-                      _commodity_cell(o.commodity_name, o.category,
-                                      o.margin_pct, o.symbol),
+                      cell_txt,
                       "{:,}".format(o.unit_margin_cr).replace(",", " "),
                       "%.1f" % o.margin_pct,
                       str(o.volume_t),
@@ -3732,8 +3931,12 @@ class MainWindow(QMainWindow):
                     # статусами свежести); U1: тултип полного значения.
                     item.setToolTip(route)
                 elif col == 1:
-                    item.setToolTip(_commodity_tooltip(
-                        o.commodity_name, o.symbol, o.category))
+                    tip = _commodity_tooltip(o.commodity_name, o.symbol,
+                                             o.category)
+                    cb_note = _contraband_note(getattr(o, "contraband", ""))
+                    if cb_note:
+                        tip += "\n%s" % cb_note
+                    item.setToolTip(tip)
                 elif col == 7:
                     item.setToolTip("v1: только петли внутри одной системы "
                                     "(0 переходов)")
@@ -4345,8 +4548,14 @@ class MainWindow(QMainWindow):
             transfer = ("в системе" if leg.distance_ly is None
                         else "%d хопов / %.1f ly" % (leg.hops,
                                                      leg.distance_ly))
+            # R2-02: пометка контрабанды в колонке товара (leg.contraband —
+            # выставляется chain_engine; «неизвестно» ≠ «чисто»)
+            cmark = _contraband_mark(getattr(leg, "contraband", ""))
+            commodity_txt = leg.commodity_name or dash
+            if commodity_txt != dash and cmark:
+                commodity_txt += " — %s" % cmark
             rows.append((step, leg.system_name, leg.station_name,
-                         leg.commodity_name or dash,
+                         commodity_txt,
                          "{:,} CR".format(leg.buy_price).replace(",", " ")
                          if leg.buy_price else dash,
                          "{:,} CR".format(leg.sell_price).replace(",", " ")
@@ -4365,6 +4574,12 @@ class MainWindow(QMainWindow):
                     leg = best.legs[row - 1]
                     if col == 0 and leg.note:
                         item.setToolTip(leg.note)
+                    if col == 3:
+                        # R2-02: пояснение пометки контрабанды в тултипе
+                        cb_note = _contraband_note(
+                            getattr(leg, "contraband", ""))
+                        if cb_note:
+                            item.setToolTip(text + "\n" + cb_note)
                     if col == 7 and leg.profit_cr < 0:
                         # Убыточное обратное плечо — видно как есть (решение 3)
                         item.setForeground(QColor(AGE_COLORS["stale"]))
@@ -4425,6 +4640,10 @@ class MainWindow(QMainWindow):
         ]
         if leg.note:
             lines.append("  пометка: %s" % leg.note)
+        # R2-02: пометка контрабанды (leg.contraband — chain_engine)
+        cb_note = _contraband_note(getattr(leg, "contraband", ""))
+        if cb_note:
+            lines.append("  %s" % cb_note)
         if leg.step > 1:
             lines.append("  покупка предыдущей лег: станция шага %d таблицы"
                          % (leg.step - 1))
@@ -4731,11 +4950,14 @@ class MainWindow(QMainWindow):
                      label, result.status, result.duration_s)
             return
         if result.status == "error":
-            QMessageBox.warning(
-                self, "Ошибка синхронизации",
-                "Модуль «%s»: статус error (rc=%d).\n"
-                "Подробности — logs/app.log."
-                % (label, result.rc))
+            # R3-1/R3-5 (ревью 05): detail из результата — прямо в диалог
+            # (обрезан, чтобы не раздувать модалку); полный текст — в логе.
+            msg = "Модуль «%s»: статус error (rc=%d)." % (label, result.rc)
+            detail_txt = str(getattr(result, "detail", "") or "").strip()
+            if detail_txt:
+                msg += "\n%s" % detail_txt[:300]
+            msg += "\nПодробности — logs/app.log."
+            QMessageBox.warning(self, "Ошибка синхронизации", msg)
         else:
             log.info("Синхронизация '%s' завершена: статус %s (%.0f с)",
                      label, result.status, result.duration_s)
@@ -8239,6 +8461,16 @@ class MainWindow(QMainWindow):
         реализация в app/sync_service.py; на Windows taskkill /T /F как
         fallback), ПОСЛЕ — остановить таймеры окна, чтобы отложенные
         колбэки не стартовали после закрытия."""
+        # R1-P2-2 (ревью 05): сначала помечаем сервис «выходом приложения» —
+        # отложенные колбэки sync-воркеров не должны ничего перезапускать
+        # во время terminate. getattr+try/except: функция может отсутствовать.
+        try:
+            markq = getattr(sync_service, "mark_app_quitting", None)
+            if callable(markq):
+                markq()
+        except Exception:  # noqa: BLE001 — контракт: не бросает; страховка
+            log.exception("mark_app_quitting: непредвиденная ошибка при "
+                          "закрытии окна")
         try:
             terminate = getattr(sync_service, "terminate_active", None)
             if callable(terminate):

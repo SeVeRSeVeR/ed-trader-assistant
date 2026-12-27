@@ -37,7 +37,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from app import cache_db, sync_service
-from app.trade_engine import (FRESH_LIMIT_H, STALE_LIMIT_H, TradeConfig,
+from app.trade_engine import (CONTRABAND_OK, CONTRABAND_UNKNOWN,
+                              FRESH_LIMIT_H, STALE_LIMIT_H, TradeConfig,
                               estimate_time_min)
 
 log = logging.getLogger("app.quick_check")
@@ -262,10 +263,13 @@ def process_result(result: dict, anchor_system: str | None = None,
             "prohibited_map": _prohibited_map(stations)}
 
 
-def _persist_stations(stations: list, db: Path) -> dict:
+def _persist_stations(stations: list, db: Path,
+                      fetched_at: str | None = None) -> dict:
     """Срезы станций -> системы формы region_cache -> upsert_fast_prices.
     Источник per-source: slices 'spansh_station' и 'edsm' записываются РАЗНЫМИ
-    вызовами (у каждого свой source — честная provenance-колонка)."""
+    вызовами (у каждого свой source — честная provenance-колонка).
+    fetched_at — момент скачивания ДАННЫХ (R2-01: доуполнение из region-кэша
+    передаёт generated_at региона); None — время записи (как раньше)."""
     by_source: dict[str, list] = {}
     for st in stations:
         src = str(st.get("source") or "spansh_station")
@@ -277,7 +281,8 @@ def _persist_stations(stations: list, db: Path) -> dict:
         systems = _group_by_system(slices)
         if not systems:
             continue
-        res = cache_db.upsert_fast_prices(db, systems, source=src)
+        res = cache_db.upsert_fast_prices(db, systems,
+                                          fetched_at=fetched_at, source=src)
         total["markets"] += int(res.get("markets") or 0)
         total["prices"] += int(res.get("prices") or 0)
     return total
@@ -301,6 +306,60 @@ def _group_by_system(slices: list) -> list:
                                             st.get("z"))
         rec["stations"].append(st)
     return list(systems.values())
+
+
+def supplement_fast_from_region_cache(cache: dict | None,
+                                      db: Path | None = None) -> dict:
+    """R2-01 (ревью 05; вердикт 01 §1.5 sync_first + N-11): ЛОКАЛЬНО (без
+    сети) доуполнить скелет fast_* из region-кэша после успешного прогона
+    fetch_region в режиме sync_first — тот же срез, что и быстрый путь.
+    Провенанс честный per-станция: source 'spansh' -> 'spansh_station',
+    'edsm' -> 'edsm' (нормализация внутри _persist_stations); fetched_at —
+    generated_at региона (момент скачивания ДАННЫХ, не момент копирования).
+    Возврат: {"markets", "prices", "systems", "error"}; error != None —
+    доуполнение не выполнено (запись не критична, вызывающий логирует)."""
+    base = {"markets": 0, "prices": 0, "systems": 0, "error": None}
+    if not isinstance(cache, dict):
+        base["error"] = "region-кэш пуст"
+        return base
+    systems = [s for s in (cache.get("systems") or []) if isinstance(s, dict)]
+    if not systems:
+        base["error"] = "в region-кэше нет систем"
+        return base
+    db_path = db if db is not None else local_db()
+    fetched_at = str((cache.get("meta") or {}).get("generated_at") or "") \
+        or None
+    try:
+        slices = []
+        for sysrec in systems:
+            sname = str(sysrec.get("name") or "").strip()
+            if not sname:
+                continue
+            coords = sysrec.get("coords") or {}
+            base["systems"] += 1
+            for st in sysrec.get("stations") or []:
+                if not isinstance(st, dict):
+                    continue
+                sl = dict(st)
+                sl["system_name"] = sname
+                if sl.get("system_id64") is None:
+                    sl["system_id64"] = sysrec.get("id64")
+                # upsert_fast_prices читает координаты из среза станции;
+                # в region-кэше они на уровне системы (coords)
+                sl.setdefault("x", coords.get("x"))
+                sl.setdefault("y", coords.get("y"))
+                sl.setdefault("z", coords.get("z"))
+                slices.append(sl)
+        if not slices:
+            base["error"] = "в region-кэше нет станций"
+            return base
+        res = _persist_stations(slices, db_path, fetched_at=fetched_at)
+        base["markets"] = int(res.get("markets") or 0)
+        base["prices"] = int(res.get("prices") or 0)
+    except Exception as exc:  # noqa: BLE001 — сбой записи не роняет синк
+        log.exception("fast_*: доуполнение из region-кэша не удалось")
+        base["error"] = str(exc)
+    return base
 
 
 def _prohibited_map(stations: list) -> dict:
@@ -375,16 +434,21 @@ def load_fast_region_cache(anchor_name: str | None, max_age_h: float | None = No
         if sysrec["coords"] is None:
             sysrec["coords"] = _coords_of({"x": h.get("x"), "y": h.get("y"),
                                            "z": h.get("z")})
-        # prohibited: источник edsm списков не отдаёт -> None («неизвестно»);
-        # spansh — список (возможно пустой).
+        # prohibited (follow-up ревью 05, вердикт §1.6 п.2): литерал 'null'/
+        # отсутствие — «список не предоставлен» = «неизвестно» ДЛЯ ЛЮБОГО
+        # источника («неизвестно ≠ чисто», безопасная сторона); '[]' — явный
+        # пустой список (чисто); битый JSON/не-список — «неизвестно».
+        # edsm — None как прежде (списков не отдаёт).
         prov = None
         if str(h.get("source") or "") != "edsm":
+            raw_prov = h.get("prohibited_json")
             try:
-                parsed = json.loads(h.get("prohibited_json") or "[]")
-                prov = [str(x) for x in parsed] if isinstance(parsed, list) \
-                    else []
+                parsed = json.loads(raw_prov) \
+                    if raw_prov is not None else None
+                if isinstance(parsed, list):
+                    prov = [str(x) for x in parsed]
             except ValueError:
-                prov = []
+                prov = None  # битый JSON — «неизвестно» (безопасно)
         pads = None
         if any(h.get(k) is not None for k in ("pads_large", "pads_medium",
                                               "pads_small")):
@@ -622,6 +686,11 @@ def normalize_loops(loops_items: list, cfg: TradeConfig,
                 # §1.6 п.2: список запрещёнок станции продажи НЕИЗВЕСТЕН —
                 # лега остаётся с построчной пометкой («неизвестно» ≠ «чисто»)
                 category=("контрабанда неизвестна" if is_unknown else ""),
+                # R2-02 (ревью 05): выставляем и contraband-поле — UI-рендер
+                # пометки читает его в regional/chain-путях (category оставлена
+                # для совместимости быстрого пути)
+                contraband=(CONTRABAND_UNKNOWN if is_unknown
+                            else CONTRABAND_OK),
                 unit_margin_cr=unit_margin, margin_pct=margin_pct,
                 volume_t=volume, profit_cr=profit,
                 hops=hops_n,

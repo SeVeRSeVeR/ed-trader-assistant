@@ -956,7 +956,10 @@ def upsert_fast_prices(db_path: Path, systems: list,
     если новое >= старого ИЛИ старое NULL (защита отката метки);
     fetched_at/source — всегда новые; fast_prices заменяются ПОЛНЫМ срезом
     станции (DELETE + INSERT). Немаппящееся symbol-имя пишется КАК ЕСТЬ
-    (строка НЕ отбрасывается — вердикт §1.2)."""
+    (строка НЕ отбрасывается — вердикт §1.2). prohibited_json — явный
+    список пишется json.dumps, «список не предоставлен» (None/отсутствие/
+    мусор) — литерал 'null': читатель различает «неизвестно» и явный
+    пустой «чистый» список (follow-up ревью 05, вердикт §1.6 п.2)."""
     ts = fetched_at or _now_iso()
     src = str(source or "unknown")
     mkt_rows = []
@@ -996,9 +999,14 @@ def upsert_fast_prices(db_path: Path, systems: list,
                 pl, pm, ps,
                 _fnum(st.get("x")), _fnum(st.get("y")), _fnum(st.get("z")),
                 _fast_norm_ts(st.get("market_update_time")), ts, src,
+                # Follow-up ревью 05 (дыра R2-01/R2-02): явный список —
+                # json.dumps; список НЕ предоставлен (None/отсутствие/мусор) —
+                # литерал 'null' («неизвестно» ≠ «чисто», вердикт §1.6 п.2).
+                # 'null' — валидный JSON-текст; колонка NOT NULL DEFAULT '[]'
+                # не меняется (читатель: 'null' -> None/«неизвестно»).
                 json.dumps([str(x) for x in prohibited
                             if str(x or "").strip()], ensure_ascii=False)
-                if isinstance(prohibited, list) else "[]",
+                if isinstance(prohibited, list) else "null",
             ))
             pair_keys.add((skey, stkey))
             for c in coms:

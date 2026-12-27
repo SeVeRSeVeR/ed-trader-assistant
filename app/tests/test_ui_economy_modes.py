@@ -212,8 +212,10 @@ def test_offline_zero_subprocess(bridge):
                 check(wait_until(lambda: not win._search_running),
                       "первичный поиск v1 завершился")
                 win.run_region_search()
+                # R1-P2-1 (ревью 05): чтение кэша — в воркере; _region_running
+                # поднят синхронно, wait_until ловит завершение обработчика
                 check(wait_until(lambda: not win._region_running),
-                      "offline-поиск завершился синхронно (воркер не нужен)")
+                      "offline-поиск завершился (чтение кэша — в воркере)")
                 check(not calls, "offline: 0 сетевых подпроцессов: %s" % calls)
                 check(win.states.currentWidget() is win._empty_page,
                       "offline без кэша -> честное пустое состояние")
@@ -750,6 +752,174 @@ def test_contraband_default_off():
           "известный ЧИСТЫЙ список — лега проходит без пометок")
 
 
+def test_prohibited_null_semantics():
+    """Follow-up ревью 05 (дыра R2-01/R2-02; вердикт §1.6 п.2): fast_*
+    различает «список не предоставлен» (prohibited_json='null' —
+    «неизвестно») и «явный пустой список» ('[]' — чисто). Читатель:
+    'null'/отсутствие/битый JSON -> None («неизвестно») для ЛЮБОГО
+    источника; '[]' -> []; список -> список; edsm -> None как прежде.
+    End-to-end: станция region-слайса БЕЗ prohibited -> supplement ->
+    читатель -> движок contraband='unknown' -> рендер «контрабанда
+    неизвестна»."""
+    import json as _json
+    import sqlite3
+
+    from app import cache_db, quick_check, trade_engine
+
+    with tempfile.TemporaryDirectory() as td:
+        db = Path(td) / "fast_null.db"
+        date = _now_iso()
+
+        def _mk_st(name, sid, prov):
+            st = {"id": sid, "name": name, "type": "Orbis",
+                  "landing_pads": {"large": True, "medium": True,
+                                   "small": True},
+                  "market_update_time": date, "data_date": date,
+                  "commodities": [{"symbol": "gold", "name": "Gold",
+                                   "category": "metals", "buy_price": 100,
+                                   "sell_price": 200, "demand": 10,
+                                   "supply": 10}]}
+            if prov != "__absent__":
+                st["prohibited_commodities"] = prov
+            return st
+
+        systems = [
+            {"name": "Sys None", "id64": 1, "x": 0.0, "y": 0.0, "z": 0.0,
+             "stations": [_mk_st("Port None", 11, None)]},
+            {"name": "Sys Empty", "id64": 2, "x": 1.0, "y": 0.0, "z": 0.0,
+             "stations": [_mk_st("Port Empty", 12, [])]},
+            {"name": "Sys List", "id64": 3, "x": 2.0, "y": 0.0, "z": 0.0,
+             "stations": [_mk_st("Port List", 13, ["Slaves"])]},
+            {"name": "Sys Absent", "id64": 4, "x": 3.0, "y": 0.0, "z": 0.0,
+             "stations": [_mk_st("Port Absent", 14, "__absent__")]},
+        ]
+        cache_db.upsert_fast_prices(db, systems, source="spansh_station")
+        con = sqlite3.connect(str(db))
+        try:
+            vals = dict(con.execute(
+                "SELECT station_name, prohibited_json FROM fast_markets"))
+        finally:
+            con.close()
+        check(vals["Port None"] == "null",
+              "None -> 'null' в БД: %r" % vals["Port None"])
+        check(vals["Port Empty"] == "[]",
+              "явный [] -> '[]': %r" % vals["Port Empty"])
+        check(_json.loads(vals["Port List"]) == ["Slaves"],
+              "список -> json: %r" % vals["Port List"])
+        check(vals["Port Absent"] == "null",
+              "отсутствие поля -> 'null': %r" % vals["Port Absent"])
+
+        def _prov_of(sys_name):
+            # читатель отдаёт ВСЕ системы кэша (anchor — только метаданные) —
+            # ищем запись системы по имени
+            cache = quick_check.load_fast_region_cache(sys_name, db=db)
+            assert cache is not None, "читатель вернул None: %s" % sys_name
+            rec = next(s for s in cache["systems"]
+                       if str(s.get("name")).lower() == sys_name.lower())
+            return rec["stations"][0]["prohibited_commodities"]
+
+        check(_prov_of("Sys None") is None,
+              "'null' -> None («неизвестно»), источник не edsm")
+        check(_prov_of("Sys Absent") is None,
+              "отсутствие поля -> None («неизвестно»)")
+        check(_prov_of("Sys Empty") == [],
+              "'[]' -> [] (чисто)")
+        check(_prov_of("Sys List") == ["Slaves"], "список -> список")
+
+        # edsm — None как прежде (списков не отдаёт; даже если в БД список)
+        db_edsm = Path(td) / "fast_edsm.db"
+        cache_db.upsert_fast_prices(
+            db_edsm,
+            [{"name": "Edsm Sys", "id64": 5, "x": 0.0, "y": 0.0, "z": 0.0,
+              "stations": [_mk_st("Edsm Port", 15, ["Slaves"])]}],
+            source="edsm")
+        cache = quick_check.load_fast_region_cache("Edsm Sys", db=db_edsm)
+        check(cache is not None
+              and cache["systems"][0]["stations"][0]["prohibited_commodities"]
+              is None,
+              "edsm -> None как прежде (даже при списке в БД)")
+
+        # Битый JSON -> «неизвестно» (безопасная сторона)
+        con = sqlite3.connect(str(db))
+        try:
+            con.execute("UPDATE fast_markets SET prohibited_json='{broken'"
+                        " WHERE station_name='Port None'")
+            con.commit()
+        finally:
+            con.close()
+        check(_prov_of("Sys None") is None, "битый JSON -> None")
+
+        # End-to-end дыры R2-01: region-слайс БЕЗ prohibited -> supplement
+        # -> 'null' в БД -> читатель None -> движок 'unknown' -> рендер.
+        db2 = Path(td) / "fast_e2e.db"
+        region_cache = {
+            "meta": {"anchor": "Sol", "radius_ly": 30.0,
+                     "generated_at": date, "source": "edsm",
+                     "stats": {"systems_total": 2, "systems_ok": 2}},
+            "anchor": {"name": "Sol",
+                       "coords": {"x": 0.0, "y": 0.0, "z": 0.0},
+                       "distance_ly": 0.0},
+            "systems": [
+                {"name": "Sol", "id64": None,
+                 "coords": {"x": 0.0, "y": 0.0, "z": 0.0},
+                 "distance_ly": 0.0,
+                 "stations": [{"id": 1, "name": "Abraham Station",
+                               "type": "Orbis",
+                               "landing_pads": {"large": True, "medium": True,
+                                                "small": True},
+                               "market_update_time": date,
+                               "data_date": date,
+                               "commodities": [
+                                   {"symbol": "silver", "name": "Silver",
+                                    "category": "metals", "buy_price": 10000,
+                                    "sell_price": 0, "demand": 0,
+                                    "supply": 900}]}]},
+                {"name": "Alpha Centauri", "id64": None,
+                 "coords": {"x": 4.4, "y": 0.0, "z": 0.0},
+                 "distance_ly": 4.4,
+                 "stations": [{"id": 2, "name": "Daedalus",
+                               "type": "Coriolis",
+                               "landing_pads": {"large": True, "medium": True,
+                                                "small": True},
+                               "market_update_time": date,
+                               "data_date": date,
+                               "commodities": [
+                                   {"symbol": "silver", "name": "Silver",
+                                    "category": "metals", "buy_price": 0,
+                                    "sell_price": 12500, "demand": 700,
+                                    "supply": 0}]}]},
+            ]}
+        sup = quick_check.supplement_fast_from_region_cache(region_cache,
+                                                            db=db2)
+        check(sup["error"] is None and sup["markets"] == 2,
+              "supplement выполнен: %s" % sup)
+        con = sqlite3.connect(str(db2))
+        try:
+            nulls = con.execute(
+                "SELECT COUNT(*) FROM fast_markets "
+                "WHERE prohibited_json='null'").fetchone()[0]
+        finally:
+            con.close()
+        check(nulls == 2,
+              "станция без prohibited -> 'null' (не '[]'): %d/2" % nulls)
+        cache = quick_check.load_fast_region_cache("Sol", db=db2)
+        check(cache is not None, "читатель отдал доуполненные данные")
+        cfg = trade_engine.TradeConfig(
+            ship_name="Adder", cargo_max_t=30, pad_size="S",
+            capital_cr=10_000_000, max_price_age_h=100.0)
+        offers = trade_engine.find_interstellar_offers(cache, cfg)
+        silver = [o for o in offers if o.symbol == "silver"]
+        check(silver
+              and all(o.contraband == trade_engine.CONTRABAND_UNKNOWN
+                      for o in silver),
+              "движок: contraband='unknown' (списка у станции продажи нет): "
+              "%s" % [(o.symbol, o.contraband) for o in offers])
+        from app.window import _contraband_mark
+        check(all(_contraband_mark(o.contraband) == "контрабанда неизвестна"
+                  for o in silver),
+              "рендер UI: «контрабанда неизвестна» в выдаче")
+
+
 # ------------------------------------- 8. вкладка «Синхронизация» + скан
 
 
@@ -1137,11 +1307,11 @@ def test_loop_anchor_distance_shown(bridge):
 
 def test_thin_loops_offers_suggestions(bridge):
     """FIX-4 (§1.12 test_thin_loops_offers_suggestions, правка B): тонкий
-    список петель -> плашка 3 с набором кнопок [Расширить радиус]
-    [Синхронизировать регион полностью] [Перейти в режим «Только
-    сохранённые данные»]; [Показать сохранённые данные без фильтра
-    возраста] — ТОЛЬКО при включённом age_check; кнопка поиска не зависает
-    disabled."""
+    список петель -> плашка 3 с набором кнопок [Радиус +10 ly]
+    [Синхронизировать регион] [Только сохранённые данные];
+    [Без фильтра возраста] — ТОЛЬКО при включённом age_check; R3-2
+    (ревью 05): короткие подписи + полные тултипы; кнопка поиска не
+    зависает disabled."""
     from app import window as window_module
     from app.window import MainWindow
     from test_ui_smoke import FakeDataLayer
@@ -1183,9 +1353,10 @@ def test_thin_loops_offers_suggestions(bridge):
                     btns = [win.quick_plate_btns.itemAt(i).widget()
                             for i in range(win.quick_plate_btns.count())]
                     labels = [b.text() for b in btns]
-                    check(labels == ["Расширить радиус до 40 ly",
-                                     "Синхронизировать регион полностью",
-                                     "Перейти в режим «Только сохранённые данные»"],
+                    # R3-2: короткие подписи (полные тексты — в тултипах)
+                    check(labels == ["Радиус +10 ly (до 40)",
+                                     "Синхронизировать регион",
+                                     "Только сохранённые данные"],
                           "набор кнопок плашки 3 (age_check выкл): %s" % labels)
                     check(all(b.isEnabled() for b in btns),
                           "кнопки плашки не disabled")
@@ -1193,7 +1364,7 @@ def test_thin_loops_offers_suggestions(bridge):
                           "N-1: у кнопок плашки непустые тултипы")
                     check(win.region_search_btn.isEnabled(),
                           "кнопка поиска НЕ зависла disabled (инвариант 6)")
-                    # [Расширить радиус до 40 ly] — реальное действие
+                    # [Радиус +10 ly (до 40)] — реальное действие
                     btns[0].click()
                     check(int(win.region_radius_spin.value()) == 40,
                           "радиус расширен до 40 ly: %d"
@@ -1202,7 +1373,7 @@ def test_thin_loops_offers_suggestions(bridge):
                         lambda: not win._region_running and not win._quick_running,
                         timeout=15), "поиск с расширенным радиусом завершился")
                     check(win.quick_plate.isVisible()
-                          and "Расширить радиус до 50 ly"
+                          and "Радиус +10 ly (до 50)"
                           in [win.quick_plate_btns.itemAt(i).widget().text()
                               for i in range(win.quick_plate_btns.count())],
                           "повторная плашка 3 с новым радиусом (50)")
@@ -1215,10 +1386,10 @@ def test_thin_loops_offers_suggestions(bridge):
                         timeout=15), "thin-поиск с age_check завершился")
                     labels2 = [win.quick_plate_btns.itemAt(i).widget().text()
                                for i in range(win.quick_plate_btns.count())]
-                    check(labels2 == ["Расширить радиус до 40 ly",
-                                      "Синхронизировать регион полностью",
-                                      "Перейти в режим «Только сохранённые данные»",
-                                      "Показать сохранённые данные без фильтра возраста"],
+                    check(labels2 == ["Радиус +10 ly (до 40)",
+                                      "Синхронизировать регион",
+                                      "Только сохранённые данные",
+                                      "Без фильтра возраста"],
                           "4-я кнопка только при age_check ВКЛ: %s" % labels2)
                     btn4 = win.quick_plate_btns.itemAt(3).widget()
                     check(btn4.isEnabled(),
@@ -1231,10 +1402,10 @@ def test_thin_loops_offers_suggestions(bridge):
                         timeout=15), "поиск без фильтра возраста завершился")
                     check(win.region_search_btn.isEnabled(),
                           "кнопка поиска снова активна")
-                    # [Перейти в режим «Только сохранённые данные»]
+                    # [Только сохранённые данные] — переключение режима
                     idx_mode = next((i for i in range(win.quick_plate_btns.count())
                                      if win.quick_plate_btns.itemAt(i).widget().text()
-                                     == "Перейти в режим «Только сохранённые данные»"),
+                                     == "Только сохранённые данные"),
                                     None)
                     if idx_mode is None:
                         win.run_region_search()
@@ -1244,7 +1415,7 @@ def test_thin_loops_offers_suggestions(bridge):
                             "thin-поиск для кнопки режима завершился")
                         idx_mode = next((i for i in range(win.quick_plate_btns.count())
                                          if win.quick_plate_btns.itemAt(i).widget().text()
-                                         == "Перейти в режим «Только сохранённые данные»"),
+                                         == "Только сохранённые данные"),
                                         None)
                     check(idx_mode is not None, "кнопка перехода в offline на месте")
                     win.quick_plate_btns.itemAt(idx_mode).widget().click()
@@ -1311,7 +1482,10 @@ def test_mode_switch_during_job_poll(bridge):
                 check(wait_until(lambda: not win._search_running),
                       "первичный поиск v1 завершился")
                 win.run_region_search()
-                check(started.wait(timeout=10),
+                # R1-P2-1 (ревью 05): фаза 0 — асинхронная (RegionCacheRead
+                # Worker), запуск QuickCheckWorker — в queued-обработчике;
+                # wait_until обрабатывает события Qt (сырой Event.wait блокировал бы UI-поток)
+                check(wait_until(lambda: started.is_set(), timeout=10),
                       "онлайн-проверка началась (job «опрашивается»)")
                 # СМЕНА РЕЖИМА во время прогона
                 idx = win.set_economy_combo.findData("offline")
@@ -1422,6 +1596,543 @@ def test_mode_switch_during_running_sync(bridge):
             restore()
 
 
+# ===== Правки ревью 05 (E3): R2-01, R2-02, R3-2, R3-3, R1-P2-1,
+#       R3-1/R3-5, R1-P2-2 (instructions/2026-12-28/reports/05-review-verdicts.md)
+
+
+def test_sync_first_supplements_fast_cache(bridge):
+    """R2-01 (ревью 05; вердикт 01 §1.5 sync_first + N-11): после успешного
+    синка региона в sync_first fast_* ЛОКАЛЬНО доуполняются из region-кэша
+    (0 сети) + prune ровно один раз за прогон; cache_hit — не прогон;
+    режим, отличный от sync_first, доуполнение не запускает."""
+    import sqlite3
+
+    from app import cache_db
+    from app import window as window_module
+    from app.window import MainWindow
+    from test_ui_smoke import FakeDataLayer
+
+    prune_calls = []
+    orig_prune = cache_db.prune_fast_cache
+
+    def fake_prune(db_path, *a, **k):
+        prune_calls.append(db_path)
+        return orig_prune(db_path, *a, **k)
+
+    cache_db.prune_fast_cache = fake_prune
+    orig_save = window_module.save_settings
+    window_module.save_settings = lambda s, path=None: None
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            calls, restore = _isolated_sync(td)
+            try:
+                date = _now_iso()
+                # region-кэш в схеме fetch_region: 2 системы; source станций
+                # 'spansh'/'edsm' -> честная provenance в fast_*
+                region_cache = {
+                    "meta": {"anchor": "Sol", "radius_ly": 30.0,
+                             "generated_at": date, "source": "edsm",
+                             "stats": {"systems_total": 2, "systems_ok": 2}},
+                    "anchor": {"name": "Sol",
+                               "coords": {"x": 0.0, "y": 0.0, "z": 0.0},
+                               "distance_ly": 0.0},
+                    "systems": [
+                        {"name": "Sol", "id64": 100,
+                         "coords": {"x": 0.0, "y": 0.0, "z": 0.0},
+                         "distance_ly": 0.0, "fetched_at": date,
+                         "stations": [{
+                             "id": 1, "name": "Abraham Station",
+                             "type": "Orbis",
+                             "landing_pads": {"large": True, "medium": True,
+                                              "small": True},
+                             "market_update_time": date, "data_date": date,
+                             "source": "spansh",
+                             "prohibited_commodities": [],
+                             "commodities": [
+                                 {"symbol": "gold", "name": "Gold",
+                                  "category": "metals", "buy_price": 100,
+                                  "sell_price": 0, "demand": 0,
+                                  "supply": 500}]}]},
+                        {"name": "Alpha Centauri", "id64": 200,
+                         "coords": {"x": 4.4, "y": 0.0, "z": 0.0},
+                         "distance_ly": 4.4, "fetched_at": date,
+                         "stations": [{
+                             "id": 2, "name": "Daedalus",
+                             "type": "Coriolis",
+                             "landing_pads": {"large": True, "medium": True,
+                                              "small": True},
+                             "market_update_time": date, "data_date": date,
+                             "source": "edsm",
+                             "prohibited_commodities": None,
+                             "commodities": [
+                                 {"symbol": "gold", "name": "Gold",
+                                  "category": "metals", "buy_price": 0,
+                                  "sell_price": 190, "demand": 300,
+                                  "supply": 0}]}]},
+                    ]}
+                s = _settings(economy_mode="sync_first",
+                              player_market_id=128981216)
+                win = MainWindow(FakeDataLayer(), s, bridge)
+                try:
+                    win.show()
+                    check(wait_until(lambda: not win._search_running),
+                          "первичный поиск v1 завершился")
+                    result = {"status": "ok", "anchor": "Sol",
+                              "radius_ly": 30.0, "cache": region_cache,
+                              "duration_s": 0.1, "detail": "",
+                              "only_anchor": False}
+                    win._on_region_sync_finished(dict(result))
+                    db = sync_service.local_cache_db_path()
+                    check(db.exists(), "local_cache.db создана")
+                    con = sqlite3.connect(str(db))
+                    try:
+                        n_mkt = con.execute(
+                            "SELECT COUNT(*) FROM fast_markets").fetchone()[0]
+                        n_price = con.execute(
+                            "SELECT COUNT(*) FROM fast_prices").fetchone()[0]
+                        srcs = sorted(r[0] for r in con.execute(
+                            "SELECT DISTINCT source FROM fast_markets"))
+                        coords_ok = con.execute(
+                            "SELECT COUNT(*) FROM fast_markets "
+                            "WHERE x IS NOT NULL").fetchone()[0]
+                    finally:
+                        con.close()
+                    check(n_mkt == 2, "fast_markets: 2 рынка: %d" % n_mkt)
+                    check(n_price == 2, "fast_prices: 2 цены: %d" % n_price)
+                    check(srcs == ["edsm", "spansh_station"],
+                          "provenance per-станция ('spansh'->'spansh_station')"
+                          ": %s" % srcs)
+                    check(coords_ok == 2,
+                          "координаты системы смаплены в срез станции: %d/2"
+                          % coords_ok)
+                    check(len(prune_calls) == 1
+                          and all(p == db for p in prune_calls),
+                          "prune ровно 1 раз за прогон по доуполненной БД: %s"
+                          % prune_calls)
+                    # повторный прогон: prune СНОВА ровно один раз
+                    win._on_region_sync_finished(dict(result))
+                    check(len(prune_calls) == 2,
+                          "второй прогон — prune ровно один раз: %s"
+                          % len(prune_calls))
+                    # cache_hit — не прогон: ни доуполнения, ни prune
+                    win._on_region_sync_finished(
+                        {"status": "cache_hit", "anchor": "Sol",
+                         "radius_ly": 30.0, "cache": region_cache,
+                         "duration_s": 0.0, "detail": "",
+                         "only_anchor": False})
+                    check(len(prune_calls) == 2,
+                          "cache_hit — без prune: %s" % len(prune_calls))
+                    # режим, отличный от sync_first — ветка не срабатывает
+                    idx = win.set_economy_combo.findData("hybrid")
+                    win.set_economy_combo.setCurrentIndex(idx)
+                    win._on_region_sync_finished(dict(result))
+                    check(len(prune_calls) == 2,
+                          "hybrid — без доуполнения sync_first-ветвью: %s"
+                          % len(prune_calls))
+                    check(not calls, "доуполнение локальное: 0 подпроцессов: "
+                          "%s" % calls)
+                finally:
+                    win.close()
+            finally:
+                window_module.save_settings = orig_save
+                cache_db.prune_fast_cache = orig_prune
+                restore()
+    finally:
+        pass
+
+
+def test_contraband_mark_in_region_table(bridge):
+    """R2-02 (ревью 05; вердикт §1.6 п.2): таблица регионального поиска
+    помечает оффер с неизвестным статусом контрабанды (у станции ПРОДАЖИ
+    нет списка запрещёнок) — «контрабанда неизвестна» в ячейке и тултипе;
+    хелперы и детали леги — 'prohibited'/'unknown'/'ok'."""
+    from types import SimpleNamespace
+
+    from app.window import MainWindow, _contraband_mark, _contraband_note
+    from test_ui_smoke import FakeDataLayer
+
+    # Хелперы: статус -> пометка
+    check(_contraband_mark("unknown") == "контрабанда неизвестна",
+          "mark('unknown')")
+    check(_contraband_mark("prohibited") == "контрабанда",
+          "mark('prohibited')")
+    check(_contraband_mark("ok") == "" and _contraband_mark(None) == "",
+          "mark('ok'/None) — пусто")
+    check("отсутствие списка" in _contraband_note("unknown"),
+          "note('unknown') — пояснение")
+    check("списке запрещённых" in _contraband_note("prohibited"),
+          "note('prohibited') — пояснение")
+    check(_contraband_note("ok") == "", "note('ok') — пусто")
+
+    # Детали леги цепочки (путь «Сложных маршрутов»)
+    leg = SimpleNamespace(step=1, commodity_name="Silver",
+                          station_name="Daedalus",
+                          system_name="Alpha Centauri", buy_price=10000,
+                          sell_price=12500, unit_margin_cr=2500,
+                          volume_t=100, profit_cr=250000, distance_ly=4.4,
+                          hops=1, time_min=5.0, data_age_h=1.0,
+                          age_flag="fresh", source="fast:loops", note=None,
+                          contraband="unknown")
+    txt = MainWindow._chain_leg_details_text(leg, 1, "Sol", "Abraham Station")
+    check("контрабанда неизвестна" in txt,
+          "детали леги: 'unknown' помечен: %s" % txt[-160:])
+    check("отсутствие списка ≠ разрешение" in txt,
+          "детали леги: пояснение «неизвестно ≠ чисто»")
+    leg.contraband = "prohibited"
+    txt2 = MainWindow._chain_leg_details_text(leg, 1, "Sol", "Abraham Station")
+    check("списке запрещённых" in txt2, "детали леги: 'prohibited' помечен")
+    leg.contraband = "ok"
+    txt3 = MainWindow._chain_leg_details_text(leg, 1, "Sol", "Abraham Station")
+    check("контрабанда" not in txt3, "детали леги: 'ok' — без пометки")
+
+    # End-to-end: offline-поиск по кэшу с EDSM-станцией без списка запрещёнок
+    with tempfile.TemporaryDirectory() as td:
+        calls, restore = _isolated_sync(td)
+        try:
+            date = _now_iso()
+            cache = {
+                "meta": {"anchor": "Sol", "radius_ly": 30.0,
+                         "generated_at": date, "source": "edsm",
+                         "stats": {"systems_total": 2, "systems_ok": 2}},
+                "anchor": {"name": "Sol",
+                           "coords": {"x": 0.0, "y": 0.0, "z": 0.0},
+                           "distance_ly": 0.0},
+                "systems": [
+                    {"name": "Sol", "id64": None,
+                     "coords": {"x": 0.0, "y": 0.0, "z": 0.0},
+                     "distance_ly": 0.0,
+                     "stations": [{"id": 1, "name": "Abraham Station",
+                                   "type": "Orbis",
+                                   "landing_pads": {"large": True,
+                                                    "medium": True,
+                                                    "small": True},
+                                   "market_update_time": date,
+                                   "data_date": date,
+                                   "prohibited_commodities": ["gold"],
+                                   "commodities": [
+                                       {"symbol": "silver", "name": "Silver",
+                                        "category": "metals",
+                                        "buy_price": 10000, "sell_price": 0,
+                                        "demand": 0, "supply": 900}]}]},
+                    {"name": "Alpha Centauri", "id64": None,
+                     "coords": {"x": 4.4, "y": 0.0, "z": 0.0},
+                     "distance_ly": 4.4,
+                     "stations": [{"id": 2, "name": "Daedalus",
+                                   "type": "Coriolis",
+                                   "landing_pads": {"large": True,
+                                                    "medium": True,
+                                                    "small": True},
+                                   "market_update_time": date,
+                                   "data_date": date,
+                                   "commodities": [
+                                       {"symbol": "silver", "name": "Silver",
+                                        "category": "metals",
+                                        "buy_price": 0, "sell_price": 12500,
+                                        "demand": 700, "supply": 0}]}]},
+                ]}
+            p = sync_service.region_cache_path("Sol", 30.0)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps(cache), encoding="utf-8")
+            s = _settings(economy_mode="offline", player_market_id=128981216)
+            win = MainWindow(FakeDataLayer(), s, bridge)
+            try:
+                win.show()
+                check(wait_until(lambda: not win._search_running),
+                      "первичный поиск v1 завершился")
+                win.run_region_search()
+                check(wait_until(
+                    lambda: not win._region_running
+                    and win.states.currentWidget()
+                    is win._region_results_page, timeout=15),
+                    "offline-поиск отрендерил результаты")
+                cells = [win.region_table.item(r, 2)
+                         for r in range(win.region_table.rowCount())]
+                texts = [c.text() for c in cells]
+                check(any("контрабанда неизвестна" in t for t in texts),
+                      "пометка в ячейке (у станции продажи нет списка): %s"
+                      % texts)
+                tips = [c.toolTip() for c in cells]
+                check(any("отсутствие списка" in t for t in tips),
+                      "тултип содержит пояснение: %s"
+                      % [t[-60:] for t in tips])
+                check(not calls, "0 подпроцессов: %s" % calls)
+            finally:
+                win.close()
+        finally:
+            restore()
+
+
+def test_plate3_fits_window(bridge):
+    """R3-2 (ревью 05): плашка 3 — сетка до 2 колонок; 4 короткие кнопки
+    НЕ выходят за ширину окна (offscreen-замер); тултипы непустые
+    (полные тексты действий), слоты живые."""
+    from app.window import MainWindow
+    from test_ui_smoke import FakeDataLayer
+
+    with tempfile.TemporaryDirectory() as td:
+        calls, restore = _isolated_sync(td)
+        try:
+            s = _settings(economy_mode="offline")
+            win = MainWindow(FakeDataLayer(), s, bridge)
+            try:
+                win.resize(1100, 720)
+                win.show()
+                check(wait_until(lambda: not win._search_running),
+                      "первичный поиск v1 завершился")
+                ticks = []
+                buttons = [
+                    ("Радиус +10 ly (до 40)",
+                     lambda: ticks.append("radius"), "Тултип радиуса"),
+                    ("Синхронизировать регион",
+                     lambda: ticks.append("sync"), "Тултип синка"),
+                    ("Только сохранённые данные",
+                     lambda: ticks.append("mode"), "Тултип режима"),
+                    ("Без фильтра возраста",
+                     lambda: ticks.append("age"), "Тултип возраста"),
+                ]
+                # плашка живёт НАД таблицей региональных результатов —
+                # видимость корректна только на активной странице v2
+                win.states.setCurrentWidget(win._region_results_page)
+                win._show_quick_plate("warn", "тест", buttons=buttons)
+                check(win.quick_plate.isVisible(), "плашка видима")
+                check(win.quick_plate_btns.count() == 4,
+                      "4 кнопки на плашке: %d" % win.quick_plate_btns.count())
+                # Два ряда: кнопки 0/1 — строка 0, кнопки 2/3 — строка 1
+                pos = [win.quick_plate_btns.getItemPosition(i)
+                       for i in range(4)]
+                check(pos[0][0] == 0 and pos[1][0] == 0
+                      and pos[2][0] == 1 and pos[3][0] == 1,
+                      "раскладка 2×2: %s" % [(p[0], p[1]) for p in pos])
+                # Замер: ширина сетки кнопок влезает в окно (старый
+                # горизонтальный ряд 4 длинных подписей — ~2360 px)
+                grid_w = win.quick_plate_btns.sizeHint().width()
+                check(grid_w + 12 < win.width(),
+                      "сетка кнопок %d px + отступы < окно %d px"
+                      % (grid_w, win.width()))
+                btns = [win.quick_plate_btns.itemAt(i).widget()
+                        for i in range(4)]
+                check(all(b.toolTip().strip() for b in btns),
+                      "у кнопок непустые тултипы")
+                check(btns[0].toolTip() == "Тултип радиуса"
+                      and btns[3].toolTip() == "Тултип возраста",
+                      "явный тултип из кортежа (3-й элемент): %s / %s"
+                      % (btns[0].toolTip(), btns[3].toolTip()))
+                btns[0].click()
+                btns[3].click()
+                check(ticks == ["radius", "age"], "слоты кнопок живые: %s"
+                      % ticks)
+                check(not calls, "плашка — без подпроцессов: %s" % calls)
+            finally:
+                win.close()
+        finally:
+            restore()
+
+
+def test_text_dialog_text_color():
+    """R3-3 (ревью 05): просмотрщик текста задаёт явный цвет текста
+    (#2b2e33 фон без цвета — чёрный текст в светлой палитре не читается)."""
+    import inspect
+
+    from app import window as window_module
+    src = inspect.getsource(window_module._show_text_dialog)
+    check("color:" in src, "в стиле QTextEdit есть цвет текста")
+    check("#e8e8e8" in src, "конкретное значение цвета на месте")
+
+
+def test_cache_read_off_ui_thread(bridge):
+    """R1-P2-1 (ревью 05): чтение кэша offline (load_region_cache_any) и
+    hybrid-фазы 0 (load_fast_region_cache) — в потоке воркера; UI-поток
+    тяжёлого парсинга не делает (идентичность потока)."""
+    from app import quick_check
+    from app.window import MainWindow
+    from test_ui_smoke import FakeDataLayer
+
+    main_ident = threading.main_thread().ident
+    read_idents = {"offline": [], "fast": []}
+    orig_load_any = sync_service.load_region_cache_any
+    orig_load_fast = quick_check.load_fast_region_cache
+    orig_fe = sync_service.fetch_economy_fast
+
+    def fake_load_any(anchor, radius_ly, **kw):
+        read_idents["offline"].append(threading.current_thread().ident)
+        return None  # пустое состояние — расчёт не запускается
+
+    def fake_load_fast(anchor, max_age_h=None, **kw):
+        read_idents["fast"].append(threading.current_thread().ident)
+        return None
+
+    sync_service.load_region_cache_any = fake_load_any
+    quick_check.load_fast_region_cache = fake_load_fast
+    sync_service.fetch_economy_fast = lambda *a, **k: {
+        "status": "ok", "detail": "мок", "duration_s": 0.1,
+        "result": {"status": "ok", "detail": "",
+                   "loops": {"n": 0, "within": 30, "items": []},
+                   "loops_error": None,
+                   "verify": {"requested": 0, "attempted": 0, "done": 0,
+                              "note": None, "stations": [], "errors": []},
+                   "meta": {}}}
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            calls, restore = _isolated_sync(td)
+            try:
+                # offline-фаза: чтение кэша региона — ВНЕ UI-потока
+                s = _settings(economy_mode="offline",
+                              player_market_id=128981216)
+                win = MainWindow(FakeDataLayer(), s, bridge)
+                try:
+                    win.show()
+                    check(wait_until(lambda: not win._search_running),
+                          "первичный поиск v1 завершился")
+                    win.run_region_search()
+                    check(wait_until(lambda: not win._region_running,
+                                     timeout=15),
+                          "offline-поиск завершился")
+                    check(read_idents["offline"],
+                          "чтение кэша offline состоялось")
+                    check(all(i != main_ident for i in read_idents["offline"]),
+                          "чтение offline — НЕ в UI-потоке: %s"
+                          % read_idents["offline"])
+                    check(win.states.currentWidget() is win._empty_page,
+                          "кэш None -> пустое состояние")
+                finally:
+                    win.close()
+                # hybrid-фаза 0: чтение fast_* — ВНЕ UI-потока
+                s2 = _settings(economy_mode="hybrid",
+                               player_market_id=128981216)
+                win2 = MainWindow(FakeDataLayer(), s2, bridge)
+                try:
+                    win2.show()
+                    check(wait_until(lambda: not win2._search_running),
+                          "первичный поиск v1 (hybrid) завершился")
+                    win2.run_region_search()
+                    check(wait_until(
+                        lambda: not win2._region_running
+                        and not win2._quick_running, timeout=15),
+                        "hybrid-поиск завершился")
+                    check(read_idents["fast"],
+                          "чтение fast-кэша hybrid состоялось")
+                    check(all(i != main_ident for i in read_idents["fast"]),
+                          "чтение fast — НЕ в UI-потоке: %s"
+                          % read_idents["fast"])
+                finally:
+                    win2.close()
+                check(not calls, "0 сетевых подпроцессов: %s" % calls)
+            finally:
+                restore()
+    finally:
+        sync_service.load_region_cache_any = orig_load_any
+        quick_check.load_fast_region_cache = orig_load_fast
+        sync_service.fetch_economy_fast = orig_fe
+
+
+def test_sync_error_dialog_detail():
+    """R3-1/R3-5 (ревью 05): диалог ошибки синка модуля содержит
+    result.detail (обрезанный до 300 символов) + отсылку к логу; без
+    detail — прежний текст."""
+    from types import SimpleNamespace
+
+    from app import window as window_module
+    from app.window import MainWindow
+    from test_ui_smoke import FakeDataLayer
+
+    shown = []
+
+    class FakeMessageBox:
+        @staticmethod
+        def warning(parent, title, text):
+            shown.append((title, text))
+
+    orig_mb = window_module.QMessageBox
+    window_module.QMessageBox = FakeMessageBox
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            calls, restore = _isolated_sync(td)
+            try:
+                s = _settings()
+                win = MainWindow(FakeDataLayer(), s, None)
+                try:
+                    win._on_sync_finished(SimpleNamespace(
+                        module="spansh_economy", status="error", rc=-1,
+                        duration_s=1.0,
+                        detail="Python не найден в PATH: 'python'"))
+                    check(shown, "диалог ошибки показан")
+                    _, text = shown[-1]
+                    check("Python не найден в PATH" in text,
+                          "detail в тексте диалога: %s" % text)
+                    check("logs/app.log" in text,
+                          "отсылка к логу сохранена")
+                    # длинный detail — обрезка до 300 символов
+                    shown.clear()
+                    win._on_sync_finished(SimpleNamespace(
+                        module="spansh_economy", status="error", rc=1,
+                        duration_s=1.0, detail="x" * 500))
+                    _, text2 = shown[-1]
+                    check("x" * 300 in text2 and "x" * 301 not in text2,
+                          "detail обрезан до 300 символов")
+                    # без detail — прежний текст (rc + лог)
+                    shown.clear()
+                    win._on_sync_finished(SimpleNamespace(
+                        module="spansh_economy", status="error", rc=2,
+                        duration_s=1.0, detail=None))
+                    _, text3 = shown[-1]
+                    check("rc=2" in text3 and "logs/app.log" in text3
+                          and "None" not in text3,
+                          "без detail — прежний текст: %s" % text3)
+                    check(not calls, "диалог — без подпроцессов: %s" % calls)
+                finally:
+                    win.close()
+            finally:
+                restore()
+    finally:
+        window_module.QMessageBox = orig_mb
+
+
+def test_mark_app_quitting_before_terminate():
+    """R1-P2-2 (ревью 05): при остановке по aboutToQuit окно вызывает
+    sync_service.mark_app_quitting() ПЕРЕД terminate_active() (контракт:
+    без аргументов, идемпотентный, не бросает; механизм — E5)."""
+    from app.window import MainWindow
+    from test_ui_smoke import FakeDataLayer
+
+    order = []
+    orig_term = getattr(sync_service, "terminate_active", None)
+    orig_mark = getattr(sync_service, "mark_app_quitting", None)
+
+    def fake_term():
+        order.append("terminate_active")
+
+    def fake_mark():
+        order.append("mark_app_quitting")
+
+    sync_service.terminate_active = fake_term
+    sync_service.mark_app_quitting = fake_mark
+    try:
+        win = MainWindow(FakeDataLayer(),
+                         _settings(economy_mode="offline"), None)
+        try:
+            win._stop_timers_on_quit()
+            check(order == ["mark_app_quitting", "terminate_active"],
+                  "порядок: mark_app_quitting ПЕРЕД terminate_active: %s"
+                  % order)
+        finally:
+            win.close()
+    finally:
+        if orig_term is None:
+            try:
+                del sync_service.terminate_active
+            except AttributeError:
+                pass
+        else:
+            sync_service.terminate_active = orig_term
+        if orig_mark is None:
+            try:
+                del sync_service.mark_app_quitting
+            except AttributeError:
+                pass
+        else:
+            sync_service.mark_app_quitting = orig_mark
+
+
 # ---------------------------------------------------------------- запуск
 
 
@@ -1431,6 +2142,7 @@ def main():
 
     test_price_ts_age_filter()
     test_contraband_default_off()
+    test_prohibited_null_semantics()  # follow-up ревью 05 (дыра R2-01/R2-02)
     test_acceptance_scans()
 
     from app.main import SyncBridge
@@ -1451,6 +2163,14 @@ def main():
     test_thin_loops_offers_suggestions(bridge)
     test_mode_switch_during_job_poll(bridge)
     test_mode_switch_during_running_sync(bridge)
+    # Правки ревью 05 (E3): R2-01/R2-02/R3-2/R3-3/R1-P2-1/R3-1/R1-P2-2
+    test_sync_first_supplements_fast_cache(bridge)
+    test_contraband_mark_in_region_table(bridge)
+    test_plate3_fits_window(bridge)
+    test_text_dialog_text_color()
+    test_cache_read_off_ui_thread(bridge)
+    test_sync_error_dialog_detail()
+    test_mark_app_quitting_before_terminate()
     # aboutToQuit-эмиссия — последней (задевает все созданные окна)
     test_terminate_on_about_quit()
 
