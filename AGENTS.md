@@ -397,3 +397,26 @@ fail-fast; time-зависимые данные — снимками `knowledge/
   в _load_filters. Тест test_sync_tab_region_sync_button, run_all 12/12,
   CJK-скан чист. make_dist пересобран с сохранением рантайм-файлов, новый exe
   запущен (PID 26260).
+- 2026-12-27 (режим «Только система якоря»): по запросу пользователя — строгий
+  синк/поиск внутри одной системы без соседей из сферы. fetch_region.py: параметр
+  only_anchor + CLI --only-anchor; сфера sphere-systems НЕ запрашивается вообще
+  (только /api-v1/system для координат якоря), список systems = [якорь]; кэш в
+  ОТДЕЛЬНОМ файле data/economy/region_<slug>_anchor.json (радиус не влияет, meta
+  only_anchor=True), load_fresh_cache/load_incremental_cache проверяют режим —
+  односистемный кэш никогда не подменяет обычный регион и наоборот. sync_service:
+  region_cache_path/load_region_cache_any/load_region_cache/fetch_region_data
+  получили only_anchor=False (второй параметр при True — тот же отдельный путь;
+  radius в load_region_cache_any для only_anchor игнорируется). UI: чекбокс
+  «Только система якоря» в блоке «От текущей точки» и на вкладке «Синхронизация»
+  (выкл/вкл гасит спинбокс радиуса; на вкладке синхронизации состояние
+  переносится в главный блок); в режиме only_anchor run_region_search и
+  sync_region пропускают зонд покрытия и подтверждение радиуса Q4b (радиус
+  неприменим), воркеры RegionWorker/RegionSyncWorker передают kwarg only_anchor
+  только при True (обратная совместимость с моками тестов). Проверка: тесты
+  run_all 12/12 (test_fetch_region 143, test_ui_region_chains 193), CJK-скан
+  чист. ЖИВОЙ прогон `fetch_region.py --anchor "HIP 97950" --only-anchor`:
+  rc=0 за 6.9 с, 3 запроса, 1/1 система ok (Spansh dump id64=2557619442410),
+  2 станции с рынком -> data/economy/region_hip_97950_anchor.json; файл и
+  запись edsm_region в sync_state перенесены в dist, stations_from_region_caches
+  в папке dist возвращает 2 станции HIP 97950. make_dist пересобран с сохранением
+  рантайм-файлов, новый exe запущен (PID 24492).

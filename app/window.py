@@ -459,12 +459,14 @@ class RegionWorker(QRunnable, QObject):
 
     finished = Signal(object)
 
-    def __init__(self, anchor: str, radius_ly: float, cfg: TradeConfig):
+    def __init__(self, anchor: str, radius_ly: float, cfg: TradeConfig,
+                 only_anchor: bool = False):
         super().__init__()
         QObject.__init__(self)  # PySide6 6.12: база QObject инициализировать явно
         self.anchor = anchor
         self.radius_ly = radius_ly
         self._cfg = cfg
+        self.only_anchor = only_anchor
 
     def _emit(self, **kw):
         base = {"status": "error", "offers": [], "error": "", "stale_hint": 0,
@@ -475,7 +477,9 @@ class RegionWorker(QRunnable, QObject):
 
     def run(self):
         try:
-            res = sync_service.fetch_region_data(self.anchor, self.radius_ly)
+            kw = {"only_anchor": True} if self.only_anchor else {}
+            res = sync_service.fetch_region_data(
+                self.anchor, self.radius_ly, **kw)
             if res["status"] == "error" or res.get("cache") is None:
                 self._emit(status=res["status"],
                            error=res.get("detail") or "регион не загружен")
@@ -548,15 +552,19 @@ class RegionSyncWorker(QRunnable, QObject):
 
     finished = Signal(object)
 
-    def __init__(self, anchor: str, radius_ly: float):
+    def __init__(self, anchor: str, radius_ly: float,
+                 only_anchor: bool = False):
         super().__init__()
         QObject.__init__(self)  # PySide6 6.12: база QObject инициализировать явно
         self.anchor = anchor
         self.radius_ly = radius_ly
+        self.only_anchor = only_anchor
 
     def run(self):
         try:
-            res = sync_service.fetch_region_data(self.anchor, self.radius_ly)
+            kw = {"only_anchor": True} if self.only_anchor else {}
+            res = sync_service.fetch_region_data(
+                self.anchor, self.radius_ly, **kw)
         except Exception as exc:  # noqa: BLE001 — любая ошибка -> статус error
             log.exception("RegionSyncWorker: ошибка синка региона")
             res = {"status": "error", "cache": None, "duration_s": 0.0,
@@ -566,6 +574,7 @@ class RegionSyncWorker(QRunnable, QObject):
         # успешного синка региона — кэш берётся из результата
         res.setdefault("anchor", self.anchor)
         res.setdefault("radius_ly", self.radius_ly)
+        res.setdefault("only_anchor", self.only_anchor)
         self.finished.emit(res)
 
 
@@ -1026,7 +1035,15 @@ class MainWindow(QMainWindow):
         reg.addWidget(QLabel("Радиус"), 0, 2)
         reg.addWidget(self.region_radius_spin, 0, 3)
         reg.addWidget(self.region_use_player_btn, 0, 4)
+        self.region_only_anchor_chk = QCheckBox("Только система якоря")
+        self.region_only_anchor_chk.setToolTip(
+            "Синхронизировать и искать строго внутри одной системы-якоря, без "
+            "соседних систем (сфера не запрашивается; радиус не используется). "
+            "Кэш хранится отдельно — общий регион не затирается.")
+        self.region_only_anchor_chk.toggled.connect(
+            lambda checked: self.region_radius_spin.setEnabled(not checked))
         reg_info = QHBoxLayout()
+        reg_info.addWidget(self.region_only_anchor_chk)
         reg_info.addWidget(self.region_radius_hint)
         reg_info.addStretch()
         reg_info.addWidget(self.region_search_btn)
@@ -1256,7 +1273,9 @@ class MainWindow(QMainWindow):
                                 "или введите название.")
             return
         radius = float(self.region_radius_spin.value())
-        if radius <= 0 or radius > sync_service.REGION_MAX_RADIUS_LY:
+        only_anchor = self.region_only_anchor_chk.isChecked()
+        if not only_anchor and (radius <= 0
+                                or radius > sync_service.REGION_MAX_RADIUS_LY):
             QMessageBox.warning(
                 self, "Поиск от текущей точки",
                 "Радиус должен быть в пределах 1–%.0f ly."
@@ -1271,10 +1290,11 @@ class MainWindow(QMainWindow):
                             "«Синхронизация»).")
             return
         # Q4b (решение 2026-12-27): радиус > 60 ly — подтверждение с оценкой
-        # догрузки ПЕРЕД сетевым прогоном (только если кэш не свежий).
-        if not self._confirm_region_reload(anchor, radius):
+        # догрузки ПЕРЕД сетевым прогоном (только если кэш не свежий; для
+        # режима «только якорь» радиус не применяется).
+        if not only_anchor and not self._confirm_region_reload(anchor, radius):
             return
-        if not skip_coverage:
+        if not skip_coverage and not only_anchor:
             # §6.3: проверка покрытия перед поиском. Пайплайн считается
             # активным (_region_running=True) на время зонда — повторный
             # клик не дублирует запуск.
@@ -1319,7 +1339,9 @@ class MainWindow(QMainWindow):
             "Загружаем регион «%s» (радиус %g ly) и ищем контракты…"
             % (anchor, radius))
         self.states.setCurrentWidget(self._busy_page)
-        worker = RegionWorker(anchor, radius, cfg)
+        worker = RegionWorker(
+            anchor, radius, cfg,
+            only_anchor=self.region_only_anchor_chk.isChecked())
         worker.finished.connect(self._on_region_search_finished)
         self._active_workers.append(worker)
         worker.finished.connect(lambda *a: self._active_workers.remove(worker))
@@ -1577,18 +1599,23 @@ class MainWindow(QMainWindow):
         if not anchor:
             anchor = (self._settings.player_system or "").strip() or "Sol"
         radius = float(self.region_radius_spin.value())
-        if not self._confirm_region_reload(anchor, radius):
+        only_anchor = self.region_only_anchor_chk.isChecked()
+        if not only_anchor and not self._confirm_region_reload(anchor, radius):
             return False
-        if not sync_service.region_cache_fresh(anchor, radius):
+        cache_known = (sync_service.load_region_cache(
+            anchor, radius, only_anchor=True) is not None) if only_anchor \
+            else sync_service.region_cache_fresh(anchor, radius)
+        if not cache_known:
+            scope = ("только системы-якоря «%s»" % anchor) if only_anchor \
+                else ("региона «%s» (r=%g ly)" % (anchor, radius))
             self.region_tray_message.emit(
                 "Синхронизация региона",
-                "Запущена загрузка региона «%s» (r=%g ly) из сети — может "
-                "занять десятки минут. О завершении придёт уведомление."
-                % (anchor, radius))
+                "Запущена загрузка %s из сети — о завершении придёт "
+                "уведомление." % scope)
         self._region_sync_running = True
         if hasattr(self, "sync_region_tab_btn"):
             self.sync_region_tab_btn.setEnabled(False)
-        worker = RegionSyncWorker(anchor, radius)
+        worker = RegionSyncWorker(anchor, radius, only_anchor=only_anchor)
         worker.finished.connect(self._on_region_sync_finished)
         self._active_workers.append(worker)
         worker.finished.connect(lambda *a: self._active_workers.remove(worker))
@@ -1625,11 +1652,14 @@ class MainWindow(QMainWindow):
                 age_min = max(0.0, (datetime.now(timezone.utc) - gen).total_seconds() / 60.0)
                 age_txt = (" (собран %.0f мин назад, срок жизни кэша 6 ч)"
                            % age_min)
+            only_a = bool(result.get("only_anchor"))
+            target = ("системы-якоря «%s»" % anchor) if only_a \
+                else ("региона «%s» r=%g ly" % (anchor, radius))
             self.region_tray_message.emit(
                 "Регион уже синхронизирован",
-                "Кэш региона «%s» r=%g ly свежий%s — новые запросы к серверу "
+                "Кэш %s свежий%s — новые запросы к серверу "
                 "не нужны. Если нужен другой регион, задайте его систему-якорь "
-                "и радиус в блоке «От текущей точки»." % (anchor, radius, age_txt))
+                "и радиус в блоке «От текущей точки»." % (target, age_txt))
         else:
             n_sys = len((result.get("cache") or {}).get("systems") or [])
             self.region_tray_message.emit(
@@ -1866,6 +1896,8 @@ class MainWindow(QMainWindow):
         self.sync_region_anchor_combo.setCurrentText(
             self.region_anchor_combo.currentText())
         self.sync_region_radius_spin.setValue(self.region_radius_spin.value())
+        self.sync_region_only_anchor_chk.setChecked(
+            self.region_only_anchor_chk.isChecked())
         self.capital_edit.setText(str(s.capital_cr))
         mode_idx = self.mode_combo.findData(s.mode)
         if mode_idx >= 0:
@@ -2753,6 +2785,13 @@ class MainWindow(QMainWindow):
         row_reg.addWidget(self.sync_region_radius_spin)
         row_reg.addWidget(self.sync_region_tab_btn)
         form_reg.addRow(row_reg)
+        self.sync_region_only_anchor_chk = QCheckBox("Только система якоря")
+        self.sync_region_only_anchor_chk.setToolTip(
+            "Загрузить станции и цены только выбранной системы-якоря, без "
+            "соседних систем (радиус не влияет; кэш отдельный)")
+        self.sync_region_only_anchor_chk.toggled.connect(
+            lambda checked: self.sync_region_radius_spin.setEnabled(not checked))
+        form_reg.addRow(self.sync_region_only_anchor_chk)
         self.sync_region_tab_hint = QLabel(
             "Загружает станции и цены областей в JSON-кэш региона (таблица "
             "«Регион «от текущей точки»» выше). Системы и станции в ed.db для "
@@ -2782,6 +2821,8 @@ class MainWindow(QMainWindow):
         self.region_anchor_combo.setCurrentText(anchor)
         self.region_radius_spin.setValue(
             self.sync_region_radius_spin.value())
+        self.region_only_anchor_chk.setChecked(
+            self.sync_region_only_anchor_chk.isChecked())
         self.sync_region()
 
     def _start_sync(self, module: str):

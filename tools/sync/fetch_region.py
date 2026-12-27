@@ -202,11 +202,15 @@ def validate_radius(radius_ly):
     return float(radius_ly)
 
 
-def cache_path(anchor, radius_ly, out=None):
+def cache_path(anchor, radius_ly, out=None, only_anchor=False):
     """data/economy/region_<anchor>_<radius>.json (имя нормализуется slug'ом);
+    only_anchor=True — отдельный файл region_<anchor>_anchor.json (1 система,
+    радиус не влияет), чтобы односистемный кэш не подменял полный регион.
     out — явный путь (CLI --out / тесты)."""
     if out is not None:
         return Path(out)
+    if only_anchor:
+        return CACHE_DIR / ("region_%s_anchor.json" % slug(anchor))
     return CACHE_DIR / ("region_%s_%s.json" % (slug(anchor), ("%g" % radius_ly)))
 
 
@@ -220,9 +224,9 @@ def _parse_ts_iso(value):
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
-def load_incremental_cache(path, anchor, radius_ly, logfn):
-    """Кэш того же якоря/радиуса ЛЮБОГО возраста (инкрементальный прогон,
-    спека interstellar §6.2); None — файла нет/битый/другой якорь или радиус."""
+def load_incremental_cache(path, anchor, radius_ly, logfn, only_anchor=False):
+    """Кэш того же якоря/радиуса (или only_anchor-кэша того же якоря) ЛЮБОГО
+    возраста; None — файла нет/битый/другой якорь, режим или радиус."""
     if not path.exists():
         return None
     try:
@@ -231,16 +235,22 @@ def load_incremental_cache(path, anchor, radius_ly, logfn):
         logfn("кэш %s не разобран (%s)" % (path.name, e), "WARN")
         return None
     meta = cache.get("meta") or {}
-    if meta.get("anchor") != anchor or float(meta.get("radius_ly", -1)) \
+    if meta.get("anchor") != anchor:
+        return None
+    if only_anchor:
+        if not meta.get("only_anchor"):
+            return None
+    elif meta.get("only_anchor") or float(meta.get("radius_ly", -1)) \
             != float(radius_ly):
         return None
     return cache
 
 
-def load_fresh_cache(path, anchor, radius_ly, now, logfn):
-    """TTL-кэш: файл есть, якорь/радиус совпадают, generated_at свежее TTL —
-    вернуть распарсенный кэш; иначе None (нужен сетевой прогон)."""
-    cache = load_incremental_cache(path, anchor, radius_ly, logfn)
+def load_fresh_cache(path, anchor, radius_ly, now, logfn, only_anchor=False):
+    """TTL-кэш: файл есть, якорь/режим/радиус совпадают, generated_at свежее
+    TTL — вернуть распарсенный кэш; иначе None (нужен сетевой прогон)."""
+    cache = load_incremental_cache(path, anchor, radius_ly, logfn,
+                                   only_anchor=only_anchor)
     if cache is None:
         return None
     generated = _parse_ts_iso((cache.get("meta") or {}).get("generated_at"))
@@ -481,7 +491,8 @@ def _euclid(a, b):
 
 def fetch_region(anchor, radius_ly, *, http=None, sleep=time.sleep,
                  monotonic=time.monotonic, log=None, mark=None, out=None,
-                 force=False, timeout_s=REGION_TIMEOUT_S, now=None):
+                 force=False, timeout_s=REGION_TIMEOUT_S, now=None,
+                 only_anchor=False):
     """Загрузка региона. Возвращает dict:
     {"status": ok|cache_hit|partial|timeout|error, "cache": dict|None,
      "path": Path|None, "stats": dict}. Сетевые ошибки отдельной системы не
@@ -497,20 +508,22 @@ def fetch_region(anchor, radius_ly, *, http=None, sleep=time.sleep,
     if now is None:
         now = datetime.now(timezone.utc)
     radius_ly = validate_radius(radius_ly)
-    path = cache_path(anchor, radius_ly, out)
+    path = cache_path(anchor, radius_ly, out, only_anchor=only_anchor)
     t0 = monotonic()
     stats = {"requests": 0}
 
     old_cache = None
     if not force:
-        cached = load_fresh_cache(path, anchor, radius_ly, now, log)
+        cached = load_fresh_cache(path, anchor, radius_ly, now, log,
+                                  only_anchor=only_anchor)
         if cached is not None:
             return {"status": "cache_hit", "cache": cached, "path": path,
                     "stats": dict((cached.get("meta") or {}).get("stats") or {})}
         # Инкрементальный прогон (спека interstellar §6.2): кэш того же
         # якоря/радиуса устарел — системы со свежим per-system fetched_at
         # переносятся в новый кэш БЕЗ запросов; --force этот путь выключает.
-        old_cache = load_incremental_cache(path, anchor, radius_ly, log)
+        old_cache = load_incremental_cache(path, anchor, radius_ly, log,
+                                           only_anchor=only_anchor)
     old_by_name = {}
     generated_old = None
     if old_cache is not None:
@@ -526,18 +539,24 @@ def fetch_region(anchor, radius_ly, *, http=None, sleep=time.sleep,
         stats["requests"] += 1
         return http(url, timeout=timeout)
 
-    # 1) sphere — ОДИН запрос на регион
-    sphere_url = ("%s/sphere-systems?systemName=%s&radius=%s&showCoordinates=1"
-                  % (EDSM_V1, urllib.parse.quote(anchor), ("%g" % radius_ly)))
-    try:
-        systems = parse_sphere(
-            _get_with_backoff(counted, sphere_url, "sphere-systems", pacer, log))
-    except RegionFetchError as e:
-        log("sphere-systems: %s" % e, "ERROR")
-        mark("error", anchor=anchor, radius_ly=radius_ly, error=str(e))
-        return {"status": "error", "cache": None, "path": path, "stats": stats}
-    log("sphere: %d систем в радиусе %.4g ly от '%s'"
-        % (len(systems), radius_ly, anchor))
+    # 1) sphere — ОДИН запрос на регион (при only_anchor сфера НЕ запрашивается:
+    # систем ровно одна — якорь; запрос ниже — только coords якоря)
+    if only_anchor:
+        systems = []
+        log("режим «только система якоря»: сфера не запрашивается, цель — "
+            "только '%s'" % anchor)
+    else:
+        sphere_url = ("%s/sphere-systems?systemName=%s&radius=%s&showCoordinates=1"
+                      % (EDSM_V1, urllib.parse.quote(anchor), ("%g" % radius_ly)))
+        try:
+            systems = parse_sphere(
+                _get_with_backoff(counted, sphere_url, "sphere-systems", pacer, log))
+        except RegionFetchError as e:
+            log("sphere-systems: %s" % e, "ERROR")
+            mark("error", anchor=anchor, radius_ly=radius_ly, error=str(e))
+            return {"status": "error", "cache": None, "path": path, "stats": stats}
+        log("sphere: %d систем в радиусе %.4g ly от '%s'"
+            % (len(systems), radius_ly, anchor))
 
     # Инкрементальный пропуск (спека §6.2): системы радиуса, чьи записи в
     # старом кэше свежи (fetched_at, fallback generated_old), — БЕЗ запросов.
@@ -745,6 +764,7 @@ def fetch_region(anchor, radius_ly, *, http=None, sleep=time.sleep,
     cache = {
         "meta": {
             "anchor": anchor, "radius_ly": radius_ly,
+            "only_anchor": bool(only_anchor),
             "generated_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "source": "edsm",   # скелет региона — EDSM; рынки — см. market_source
             "market_source": "spansh_dump_primary+edsm_per_station_fallback",
@@ -824,6 +844,9 @@ def build_arg_parser():
                         "(по умолчанию < %.0f ч — cache hit без сети), и "
                         "инкрементальный пропуск свежих систем"
                         % (REGION_TTL_S / 3600.0))
+    p.add_argument("--only-anchor", action="store_true",
+                   help="только система-якорь без соседних систем сферы (сфера "
+                        "не запрашивается; кэш region_<anchor>_anchor.json)")
     p.add_argument("--sphere-only", action="store_true",
                    help="зонд покрытия (спека §6.3): только список систем "
                         "радиуса (JSON в stdout), без догрузки экономик и "
@@ -843,7 +866,8 @@ def main(argv=None):
         return 0
     try:
         result = fetch_region(args.anchor, args.radius_ly, force=args.force,
-                              timeout_s=args.timeout, out=args.out)
+                              timeout_s=args.timeout, out=args.out,
+                              only_anchor=args.only_anchor)
     except RegionFetchError as e:
         sc.log(SOURCE, "error: %s" % e, "ERROR")
         sc.mark(SOURCE, "error", error=str(e))

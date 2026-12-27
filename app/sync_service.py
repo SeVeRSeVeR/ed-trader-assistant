@@ -428,8 +428,13 @@ def _region_slug(name: str) -> str:
     return "".join(c if c.isalnum() else "_" for c in name).strip("_").lower()
 
 
-def region_cache_path(anchor: str, radius_ly: float) -> Path:
-    """data/economy/region_<slug>_<%g radius>.json — как в fetch_region.cache_path."""
+def region_cache_path(anchor: str, radius_ly: float,
+                      only_anchor: bool = False) -> Path:
+    """data/economy/region_<slug>_<%g radius>.json — как в fetch_region.cache_path;
+    only_anchor=True — отдельный region_<slug>_anchor.json (ровно 1 система)."""
+    if only_anchor:
+        return ROOT / "data" / "economy" / (
+            "region_%s_anchor.json" % _region_slug(anchor))
     return ROOT / "data" / "economy" / (
         "region_%s_%s.json" % (_region_slug(anchor), "%g" % float(radius_ly)))
 
@@ -488,10 +493,11 @@ def stations_from_region_caches(system_name: str,
     return list((_REGION_STATIONS_CACHE["by_sys"].get(name) or {}).values())
 
 
-def load_region_cache_any(anchor: str, radius_ly: float) -> dict | None:
-    """Кэш региона того же якоря/радиуса ЛЮБОГО возраста (сверка покрытия,
-    спека interstellar §6.3); None — файла нет/битый/другой якорь или радиус."""
-    path = region_cache_path(anchor, radius_ly)
+def load_region_cache_any(anchor: str, radius_ly: float,
+                         only_anchor: bool = False) -> dict | None:
+    """Кэш региона того же якоря/радиуса (или only_anchor-кэш якоря, для
+    которого радиус не важен) ЛЮБОГО возраста; None — файла нет/битый/чужой."""
+    path = region_cache_path(anchor, radius_ly, only_anchor=only_anchor)
     if not path.exists():
         return None
     try:
@@ -499,17 +505,22 @@ def load_region_cache_any(anchor: str, radius_ly: float) -> dict | None:
     except (OSError, json.JSONDecodeError):
         return None
     meta = cache.get("meta") or {}
-    if meta.get("anchor") != anchor \
-            or float(meta.get("radius_ly", -1)) != float(radius_ly):
+    if meta.get("anchor") != anchor:
+        return None
+    if only_anchor:
+        if not meta.get("only_anchor"):
+            return None
+    elif meta.get("only_anchor") or float(meta.get("radius_ly", -1)) != float(radius_ly):
         return None
     return cache
 
 
 def load_region_cache(anchor: str, radius_ly: float,
-                      now: datetime | None = None) -> dict | None:
-    """Свежий TTL-кэш региона того же якоря/радиуса; None — нужен прогон
-    fetch_region (кэша нет / устарел / битый / другой якорь или радиус)."""
-    cache = load_region_cache_any(anchor, radius_ly)
+                      now: datetime | None = None,
+                      only_anchor: bool = False) -> dict | None:
+    """Свежий TTL-кэш региона того же якоря/режима/радиуса; None — нужен
+    прогон fetch_region (кэша нет / устарел / битый / другой параметр)."""
+    cache = load_region_cache_any(anchor, radius_ly, only_anchor=only_anchor)
     if cache is None:
         return None
     generated = _parse_iso((cache.get("meta") or {}).get("generated_at"))
@@ -765,7 +776,8 @@ def prune_region_caches(keep: int = REGION_CACHE_KEEP,
 
 
 def fetch_region_data(anchor: str, radius_ly: float,
-                      timeout_s: float = REGION_TIMEOUT_S) -> dict:
+                      timeout_s: float = REGION_TIMEOUT_S,
+                      only_anchor: bool = False) -> dict:
     """Гарантирует актуальный кэш региона «от текущей точки» и возвращает его.
 
     {"status": "ok"|"cache_hit"|"partial"|"error", "cache": dict|None,
@@ -781,7 +793,7 @@ def fetch_region_data(anchor: str, radius_ly: float,
     if not anchor:
         return {"status": "error", "cache": None, "duration_s": 0.0,
                 "detail": "якорная система не задана"}
-    cached = load_region_cache(anchor, radius_ly)
+    cached = load_region_cache(anchor, radius_ly, only_anchor=only_anchor)
     if cached is not None:
         log.info("fetch_region_data: кэш региона '%s' r=%g свежий — без сети",
                  anchor, radius_ly)
@@ -790,6 +802,8 @@ def fetch_region_data(anchor: str, radius_ly: float,
     script = SYNC_DIR / REGION_SCRIPT
     cmd = [python_executable(), str(script), "--anchor", anchor,
            "--radius-ly", "%g" % float(radius_ly)]
+    if only_anchor:
+        cmd.append("--only-anchor")
     log.info("fetch_region_data: запуск %s --anchor '%s' --radius-ly %g "
              "(timeout=%g с)", script.name, anchor, radius_ly, timeout_s)
     try:
@@ -809,7 +823,7 @@ def fetch_region_data(anchor: str, radius_ly: float,
         log.error("fetch_region_data: rc=%d — регион не загружен", rc)
         return {"status": "error", "cache": None, "duration_s": duration,
                 "detail": detail or "подпроцесс завершился с rc=%d" % rc}
-    cache = load_region_cache(anchor, radius_ly)
+    cache = load_region_cache(anchor, radius_ly, only_anchor=only_anchor)
     if cache is None:
         return {"status": "error", "cache": None, "duration_s": duration,
                 "detail": detail or "кэш региона не найден после прогона"}
@@ -817,7 +831,8 @@ def fetch_region_data(anchor: str, radius_ly: float,
     # Решение ГА 2026-12-27: кэш записан — оставляем НОВЕЙШИЕ REGION_CACHE_KEEP
     # региональных кэшей (только что записанный защищён от удаления).
     try:
-        prune_region_caches(protect=region_cache_path(anchor, radius_ly))
+        prune_region_caches(
+            protect=region_cache_path(anchor, radius_ly, only_anchor=only_anchor))
     except Exception:  # noqa: BLE001 — сбой prune не влияет на результат
         log.exception("prune_region_caches: ошибка")
     log.info("fetch_region_data: %s (%.1f с)", status, duration)

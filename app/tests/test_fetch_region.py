@@ -799,6 +799,48 @@ def main() -> int:
            and "distance_to_arrival_ls" in beta_c["stations"][0],
            "новые записи: поля source/distance_to_arrival_ls присутствуют")
 
+    # ================= режим «только система якоря» =================
+    with tempfile.TemporaryDirectory() as tmp:
+        p = Path(tmp) / "only.json"
+        http_oa = MockHttp(
+            sphere=[_sphere_entry("Alpha", 0, 0, 0, 0),
+                    _sphere_entry("Beta", 5, 0, 0, 5)],
+            anchor_sys={"name": "Alpha", "coords": {"x": 0, "y": 0, "z": 0}},
+            stations={"Alpha": [{"id": 1, "name": "A1", "marketId": 1}],
+                      "Beta": [{"id": 2, "name": "B1", "marketId": 2}]},
+            markets={("Alpha", "A1"): _market_payload(_com("Gold", 1, 2)),
+                     ("Beta", "B1"): _market_payload(_com("Gold", 1, 3))})
+        r_oa = fr.fetch_region(
+            "Alpha", 25.0, http=http_oa, sleep=lambda s: None,
+            monotonic=lambda: 0.0, log=lambda m, level="INFO": None,
+            mark=lambda s, **kw: None, out=str(p), now=NOW, only_anchor=True)
+        ok(r_oa["status"] == "ok", "only_anchor: статус ok: %s" % r_oa["status"])
+        ok(http_oa.count("sphere-systems") == 0,
+           "only_anchor: sphere-systems НЕ запрашивается")
+        ok(all("systemName=Alpha" in u or "systemName=" not in u
+               for u in http_oa.calls),
+           "only_anchor: рынки только для Alpha: %s" % http_oa.calls)
+        ok([s["name"] for s in r_oa["cache"]["systems"]] == ["Alpha"]
+           and r_oa["cache"]["meta"].get("only_anchor") is True,
+           "only_anchor: в кэше ровно одна система и флаг meta.only_anchor")
+        # раздельное хранение и защита от подмены режимов
+        def _noop_log(*_a):
+            pass
+        ok(fr.load_incremental_cache(p, "Alpha", 25, _noop_log,
+                                     only_anchor=False) is None,
+           "обычный загрузчик не принимает only_anchor-кэш")
+        ok(fr.load_incremental_cache(p, "Alpha", 999, _noop_log,
+                                     only_anchor=True) is not None,
+           "only_anchor-загрузчик принимает свой кэш независимо от радиуса")
+        ok("region_alpha_anchor.json" == fr.cache_path(
+            "Alpha", 25, only_anchor=True).name
+           and fr.cache_path("Alpha", 25, only_anchor=True).name
+           != fr.cache_path("Alpha", 25).name,
+           "имя файла only_anchor отдельное от файла радиуса")
+        args_oa = fr.build_arg_parser().parse_args(
+            ["--anchor", "Alpha", "--only-anchor"])
+        ok(args_oa.only_anchor is True, "CLI-флаг --only-anchor парсится")
+
     print(f"OK test_fetch_region: {checks} checks")
     return 0
 

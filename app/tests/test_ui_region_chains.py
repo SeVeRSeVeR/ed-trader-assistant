@@ -1407,6 +1407,49 @@ def test_sync_tab_region_sync_button(bridge):
         win.close()
 
 
+def test_only_anchor_sync_mode(bridge):
+    """Галочка «Только система якоря» гасит спинбокс радиуса и запускает
+    sync_region с only_anchor=True (не путая с общим радиус-кэшем)."""
+    from app.settings import default_settings
+    from app.window import MainWindow
+    import app.window as window_module
+    from test_ui_smoke import FakeDataLayer
+
+    sync_service = _ss_region_mod
+    orig_save = window_module.save_settings
+    orig_fetch = sync_service.fetch_region_data
+    window_module.save_settings = lambda s_, path=None: None
+    calls = []
+
+    def fake_fetch(anchor, radius_ly, timeout_s=sync_service.REGION_TIMEOUT_S,
+                   only_anchor=False):
+        calls.append((anchor, radius_ly, only_anchor))
+        return {"status": "ok", "cache": synth_cache(), "detail": "",
+                "duration_s": 0.1}
+
+    sync_service.fetch_region_data = fake_fetch
+    win = MainWindow(FakeDataLayer(), default_settings(), bridge)
+    try:
+        check(not win.region_only_anchor_chk.isChecked()
+              and win.region_radius_spin.isEnabled(),
+              "по умолчанию режим only_anchor выключен, радиус активен")
+        win.region_only_anchor_chk.setChecked(True)
+        check(not win.region_radius_spin.isEnabled(),
+              "галочка отключает спинбокс радиуса")
+        win.region_anchor_combo.setCurrentText("HIP 97950")
+        check(win.sync_region() is True, "only_anchor sync запущен")
+        check(wait_until(lambda: not win._region_sync_running),
+              "only_anchor синк завершился")
+        check(calls and calls[-1][0] == "HIP 97950" and calls[-1][2] is True,
+              "fetch_region_data получил only_anchor=True: %s" % calls)
+        win.region_only_anchor_chk.setChecked(False)
+        check(win.region_radius_spin.isEnabled(), "снятие галочки вернуло радиус")
+    finally:
+        sync_service.fetch_region_data = orig_fetch
+        window_module.save_settings = orig_save
+        win.close()
+
+
 # ------------------------------------------------------------------ запуск
 
 
@@ -1438,6 +1481,7 @@ def main():
     test_region_sync_tray_balloons(bridge)
     test_region_use_player_system_anchor(bridge)
     test_sync_tab_region_sync_button(bridge)
+    test_only_anchor_sync_mode(bridge)
 
     # offline-first: в UI/мост-файлах нет сетевых импортов (сеть — только
     # в подпроцессах tools/sync)
