@@ -1,4 +1,5 @@
-"""Синхронизация региона от якоря: EDSM -> data/economy/region_<anchor>_<radius>.json.
+"""Синхронизация региона от якоря: EDSM (+Spansh-дампы рынков) ->
+data/economy/region_<anchor>_<radius>.json.
 
 Основание: спека v2 «Лучшие контракты от текущей точки» (docs/interstellar-spec.md
 §2 слой 2, §3.1, §4 решения Q1/Q4) + дизайн-ревью night-11 (D2, риски R1–R8).
@@ -16,16 +17,27 @@
         stationName) -> 200, тело "{}" (2 байта) — рынок по ОДНОЙ строке
         systemName не отдаётся => рынки запрашиваются ПОСТАНЦИОННО с stationName
         (формат подтверждён night-10a: 41 commodity с buy/sell/demand/stock,
-        docs/sources.md №41). ВЫБРАН ВАРИАНТ (б) — EDSM-рынки, id64 не нужен.
-     Альтернатива вне списка задачи (в отчёте как предложение): Spansh
-     /api/search/systems + /api/dump/{id64} (метод v1 fetch_economy) — даёт id64
-     и более богатые данные (pads/category/updateTime), но 2 запроса/систему.
-  3. Догрузка экономик: api-system-v1/stations?systemName=X (список станций;
-     если в ответе есть поле marketId — станции без него пропускаются) +
-     api-system-v1/stations/market?systemName=X&stationName=Y по каждой станции;
-     пустой ответ рынка "{}" -> у станции нет данных рынка (пропуск, не ошибка).
-     Pacing ≥2 с (PAUSE_S) между запросами, backoff 2/4/8 с на 429/5xx
-     (образец fetch_coords.py; ED-8 — rate-limit не документирован).
+        docs/sources.md №41). ВАРИАНТ (б) был выбран на night-12 (EDSM-рынки);
+     night-19 перевёл основной источник рынков на Spansh-дампы (см. ниже).
+     Spansh /api/dump/{id64} (метод v1 fetch_economy) — БОЛЕЕ БОГАТЫЕ данные
+     (pads/category/updateTime/prohibited) и рынки всей системы одним
+     запросом; id64 системы приходит из ответа EDSM /stations (см. п.3) —
+     выбран как основной источник рынков (решение ГА night-19).
+  3. Догрузка экономик (night-19: ОСНОВНОЙ источник — Spansh-дамп системы):
+     api-system-v1/stations?systemName=X — список станций + id64 СИСТЕМЫ
+     (реальная форма dict {id, id64, name, stations, url}, живая проверка
+     2026-12-27, Alpha Centauri); если id64 есть -> рынки ВСЕЙ системы
+     ОДНИМ запросом: Spansh GET https://spansh.co.uk/api/dump/{id64}
+     (формат дампа — снимок data/economy/snapshots/2026-12-27/
+     sol_10477373803.json; конвенции нормализации — fetch_economy.py).
+     FALLBACK на прежний путь EDSM per-station (source="edsm"): (а) у
+     системы нет id64; (б) Spansh-запрос упал после ретраев; (в) дамп
+     получен, но без рынков: api-system-v1/stations/market?systemName=X
+     &stationName=Y по каждой станции (если в ответе /stations есть поле
+     marketId — станции без него пропускаются); пустой ответ рынка "{}"
+     -> у станции нет данных рынка (пропуск, не ошибка).
+     Pacing ≥2 с (PAUSE_S) между ВСЕМИ запросами (тот же pacer у Spansh —
+     ED-8), backoff 2/4/8 с на 429/5xx (образец fetch_coords.py).
   4. ЗАПИСЬ — ТОЛЬКО в отдельный кэш data/economy/region_<anchor>_<radius>.json
      (имя нормализуется slug'ом fetch_economy). НЕ трогает: systems.json,
      latest.txt, snapshots/, существующие ключи sync_state (риски R3/R5–R7).
@@ -42,26 +54,36 @@
      (инкремент-пропуск выключен).
   5. Логирование в logs/sync.log (sc.log) + прогресс каждые PROGRESS_EVERY
      систем; строка "estimated: N systems" до экономики (D2.4/R8).
-  6. Таймаут: REGION_TIMEOUT_S по умолчанию — оценка r=100 ly (~2000+ систем
-     × ~2.2 с ≈ 45–75 мин + запас); при исчерпании soft-deadline пишется
-     ЧАСТИЧНЫЙ кэш со статусом timeout (R2), код возврата 2.
+  6. Таймаут: REGION_TIMEOUT_S по умолчанию — оценка с night-19: 2 запроса
+     на систему (EDSM /stations + Spansh-дамп) × (PAUSE_S + накладные ~0.2 с)
+     ≈ 4.4 с/систему; r=30 (~290 систем) ≈ 21 мин, r=100 (~2000+ систем)
+     ≈ 2.5 ч — ПРЕВЫШАЕТ REGION_TIMEOUT_S (90 мин): на экстремальных
+     радиусах при исчерпании soft-deadline пишется ЧАСТИЧНЫЙ кэш со
+     статусом timeout (R2), код возврата 2.
 
 Схема кэша (контракт для trade_engine v2 — find_interstellar_offers):
   {"meta": {"anchor", "radius_ly", "generated_at", "source": "edsm",
             "endpoints": {...}, "ttl_h", "timeout_s",
             "stats": {"systems_total", "systems_ok", "systems_empty",
                       "systems_fetched", "systems_fresh_skipped",
+                      "systems_spansh", "systems_edsm_fallback",
                       "errors": [...], "requests", "elapsed_s"}},
    "anchor": {"name", "coords": {"x","y","z"}, "distance_ly": 0.0},
-   "systems": [{"name", "id64": None, "coords": {...}|None, "distance_ly": float|None,
+   "systems": [{"name", "id64": int|None (из EDSM /stations; None — нет),
+                "coords": {...}|None, "distance_ly": float|None,
                 "fetched_at": str (момент догрузки системы; в старом кэше
                               отсутствует — вектором служит generated_at),
                 "stations": [{"id", "name", "type", "landing_pads": dict|None,
                               "market_update_time": str|None, "data_date": str|None,
+                              # ДОПОЛНИТЕЛЬНЫЕ поля night-19 (обратимо: в старых
+                              # записях отсутствуют — consumer'ы обязаны терпеть):
+                              "source": "spansh"|"edsm",
+                              "distance_to_arrival_ls": float|None,
+                              "prohibited_commodities": list[str]|None,
                               "commodities": [{"symbol","name","category",
                                                "buy_price","sell_price",
                                                "supply","demand"}]}]}]}
-Поля id64/landing_pads/category могут отсутствовать в источнике (вариант (б)) —
+Поля id64/landing_pads/category могут отсутствовать в источнике —
 тогда None/""; consumer'ы обязаны это терпеть.
 
 Тестируемость: все IO — через инъекции http(url, timeout)->JSON, sleep(s),
@@ -86,6 +108,7 @@ from fetch_economy import slug
 SOURCE = "edsm_region"          # НОВЫЙ ключ sync_state; существующие НЕ трогаем
 EDSM_V1 = "https://www.edsm.net/api-v1"
 EDSM_SYS_V1 = "https://www.edsm.net/api-system-v1"
+SPANSH_DUMP = "https://spansh.co.uk/api/dump"   # /{id64} — дамп системы
 CACHE_DIR = sc.DATA / "economy"
 
 MAX_RADIUS_LY = 100.0           # лимит EDSM sphere-systems (спека Q4)
@@ -100,8 +123,12 @@ PROGRESS_EVERY = 10             # прогресс в лог каждые N си
 # ОТСЮДА (единый источник для скрипта и моста, задача night-18).
 REGION_CACHE_TTL_H = 6.0
 REGION_TTL_S = REGION_CACHE_TTL_H * 3600   # TTL кэша региона, с
-# Оценка прогона: N систем × ~2.2 с + запас; r=100 (~2000+ систем) => 45–75 мин.
-REGION_TIMEOUT_S = 5400.0       # 90 мин — покрывает худший случай r=100
+# Оценка прогона (night-19): 2 запроса/систему (EDSM /stations + Spansh-дамп)
+# × ~2.2 с => ~4.4 с/систему; r=30 (~290 систем) ≈ 21 мин; r=100 (~2000+)
+# ≈ 2.5 ч — за пределами REGION_TIMEOUT_S (частичный кэш, статус timeout).
+REGION_TIMEOUT_S = 10800.0      # 3 ч — покрывает худший случай r=100 ly (~2.5 ч,
+                                # 2 запроса/систему × pacing 2 с); partial+инкремент —
+                                # запасной путь при обрыве (решение ГА night-19)
 REGION_CONFIRM_LY = 60.0        # порог диалога подтверждения в UI (спека Q4;
 #                                константа для задачи B — здесь только значение)
 
@@ -354,6 +381,88 @@ def _station_id(raw):
     return None
 
 
+def parse_system_id64(payload):
+    """id64 СИСТЕМЫ из сырого ответа EDSM api-system-v1/stations.
+    Реальная форма (живая проверка 2026-12-27, Alpha Centauri): dict
+    {id, id64, name, stations, url} — id64 относится к системе.
+    Отсутствует/0/нечисловой -> None (нет id64 -> fallback EDSM per-station).
+    Список станций (старые моки/защита) -> None."""
+    if not isinstance(payload, dict):
+        return None
+    v = payload.get("id64")
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, int):
+        return v if v > 0 else None
+    if isinstance(v, str) and v.isdigit() and int(v) > 0:
+        return int(v)
+    return None
+
+
+def _dist_ls(raw):
+    """distanceToArrival (ls) -> float|None; defensивно (не числа/bool -> None).
+    Поле есть и в дампе Spansh, и в ответе EDSM /stations (sources №41)."""
+    v = raw.get("distanceToArrival")
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    return float(v)
+
+
+def map_spansh_dump(payload):
+    """Список станций СХЕМЫ кэша из дампа Spansh /api/dump/{id64}.
+
+    Формат дампа (снимок data/economy/snapshots/2026-12-27/sol_10477373803.json,
+    конвенции fetch_economy.py): {"system": {date, id64, name, stations: [{
+    name, type, distanceToArrival, updateTime, landingPads, market:
+    {updateTime, prohibitedCommodities, commodities: [{name, symbol, category,
+    buyPrice, sellPrice, demand, supply}]}}, ...]}, ...}.
+
+    Станции без market/с пустыми commodities ПРОПУСКАЮТСЯ (семантика "{}"
+    EDSM: у станции нет данных рынка). Комодити — через normalize_commodity
+    (те же конвенции, что EDSM-путь: symbol<-symbol|name, supply<-supply|stock).
+    data_date: market.updateTime станции, fallback system.date (свежесть
+    дампа в целом). Возвращает список (может быть пустым — дамп без рынков
+    -> вызывающая сторона делает fallback на EDSM per-station)."""
+    if not isinstance(payload, dict):
+        raise RegionFetchError("spansh dump: не dict (%s)"
+                               % type(payload).__name__)
+    system = payload.get("system")
+    if not isinstance(system, dict):
+        system = {}
+    stations = system.get("stations")
+    if not isinstance(stations, list):
+        stations = []
+    sys_date = system.get("date")
+    sys_date = str(sys_date) if sys_date else None
+    out = []
+    for st in stations:
+        if not isinstance(st, dict) or not st.get("name"):
+            continue
+        market = st.get("market")
+        if not isinstance(market, dict):
+            continue
+        coms = market.get("commodities")
+        if not isinstance(coms, list) or not coms:
+            continue  # станция без данных рынка — пропуск (семантика "{}")
+        updated = market.get("updateTime")
+        updated = str(updated) if updated else None
+        prohibited = market.get("prohibitedCommodities")
+        out.append({
+            "id": _station_id(st), "name": st["name"],
+            "type": st.get("type"),
+            "landing_pads": normalize_pads(st),
+            "market_update_time": st.get("updateTime") or updated,
+            "data_date": updated or sys_date,
+            "distance_to_arrival_ls": _dist_ls(st),
+            "prohibited_commodities": ([str(c) for c in prohibited]
+                                       if isinstance(prohibited, list) else None),
+            "source": "spansh",
+            "commodities": [normalize_commodity(c) for c in coms
+                            if isinstance(c, dict)],
+        })
+    return out
+
+
 def _euclid(a, b):
     return math.sqrt(sum((a[k] - b[k]) ** 2 for k in ("x", "y", "z")))# ---------------------------------------------------------------- основной поток
 
@@ -465,19 +574,22 @@ def fetch_region(anchor, radius_ly, *, http=None, sleep=time.sleep,
         log("инкрементально: skipped: %d fresh, догружаем %d"
             % (len(skip), len(systems) - len(skip)))
 
-    # оценка до экономической фазы (D2.4/R8)
-    est_min = len(systems) * (PAUSE_S + 0.2) / 60.0
-    log("estimated: %d systems, оценка ~%.0f мин (pacing %.1f с/запрос)"
-        % (len(systems), est_min, PAUSE_S))
+    # оценка до экономической фазы (D2.4/R8; night-19: 2 запроса/систему —
+    # EDSM /stations + Spansh-дамп; fallback добавляет per-station запросы)
+    est_min = len(systems) * 2 * (PAUSE_S + 0.2) / 60.0
+    log("estimated: %d systems, оценка ~%.0f мин (2 запроса/систему, "
+        "pacing %.1f с)" % (len(systems), est_min, PAUSE_S))
 
-    # 3) экономики по системам (вариант (б): EDSM-рынки по именам);
-    #    инкрементально: системы из skip переносятся из старого кэша БЕЗ запросов
+    # 3) экономики по системам (night-19: основной источник — Spansh-дамп
+    #    системы, fallback — EDSM per-station); инкрементально: системы из
+    #    skip переносятся из старого кэша БЕЗ запросов
     ok_n = empty_n = 0
     errors = []
     out_systems = []
     timed_out = False
     fresh_skipped = 0
     fetched_n = 0
+    spansh_n = edsm_fb_n = 0
     now_str = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     for i, sysrec in enumerate(systems, 1):
         if monotonic() - t0 > timeout_s:
@@ -508,32 +620,64 @@ def fetch_region(anchor, radius_ly, *, http=None, sleep=time.sleep,
             try:
                 stations_url = ("%s/stations?systemName=%s"
                                 % (EDSM_SYS_V1, urllib.parse.quote(name)))
-                stations = parse_stations(_get_with_backoff(
-                    counted, stations_url, "stations/%s" % name, pacer, log))
-                has_market_field = any("marketId" in st for st in stations)
-                station_out = []
-                for st in stations:
-                    if has_market_field and not st.get("marketId"):
-                        continue  # станция без рынка (поле присутствует и пусто)
-                    sname = st["name"]
-                    market_url = ("%s/stations/market?systemName=%s&stationName=%s"
-                                  % (EDSM_SYS_V1, urllib.parse.quote(name),
-                                     urllib.parse.quote(sname)))
-                    parsed = parse_market(_get_with_backoff(
-                        counted, market_url, "market/%s/%s" % (name, sname),
-                        pacer, log))
-                    if parsed is None:
-                        continue  # "{}" — у станции нет данных рынка
-                    coms, updated = parsed
-                    station_out.append({
-                        "id": _station_id(st), "name": sname,
-                        "type": st.get("type"),
-                        "landing_pads": normalize_pads(st),
-                        "market_update_time": st.get("updateTime") or updated,
-                        "data_date": updated,
-                        "commodities": [normalize_commodity(c) for c in coms
-                                        if isinstance(c, dict)],
-                    })
+                stations_raw = _get_with_backoff(
+                    counted, stations_url, "stations/%s" % name, pacer, log)
+                sys_id64 = parse_system_id64(stations_raw)
+                stations = parse_stations(stations_raw)
+                # основной источник: дамп ВСЕЙ системы одним Spansh-запросом
+                station_out = None
+                if sys_id64 is not None:
+                    dump_url = "%s/%d" % (SPANSH_DUMP, sys_id64)
+                    dump_ok = False
+                    try:
+                        dump = _get_with_backoff(
+                            counted, dump_url, "spansh-dump/%s" % name,
+                            pacer, log)
+                        station_out = map_spansh_dump(dump)
+                        dump_ok = True
+                    except RegionFetchError as e:
+                        log("%s: Spansh dump: %s — fallback EDSM per-station"
+                            % (name, e), "WARN")
+                    if station_out:
+                        spansh_n += 1
+                        log("%s: рынки -> Spansh dump (id64=%d, станций=%d)"
+                            % (name, sys_id64, len(station_out)))
+                    elif dump_ok:
+                        log("%s: Spansh dump без рынков — "
+                            "fallback EDSM per-station" % name, "WARN")
+                if not station_out:
+                    # fallback: прежний путь EDSM per-station (night-12)
+                    edsm_fb_n += 1
+                    if sys_id64 is None:
+                        log("%s: id64 нет в ответе EDSM /stations — "
+                            "рынки EDSM per-station" % name)
+                    has_market_field = any("marketId" in st for st in stations)
+                    station_out = []
+                    for st in stations:
+                        if has_market_field and not st.get("marketId"):
+                            continue  # станция без рынка (поле присутствует и пусто)
+                        sname = st["name"]
+                        market_url = ("%s/stations/market?systemName=%s&stationName=%s"
+                                      % (EDSM_SYS_V1, urllib.parse.quote(name),
+                                         urllib.parse.quote(sname)))
+                        parsed = parse_market(_get_with_backoff(
+                            counted, market_url, "market/%s/%s" % (name, sname),
+                            pacer, log))
+                        if parsed is None:
+                            continue  # "{}" — у станции нет данных рынка
+                        coms, updated = parsed
+                        station_out.append({
+                            "id": _station_id(st), "name": sname,
+                            "type": st.get("type"),
+                            "landing_pads": normalize_pads(st),
+                            "market_update_time": st.get("updateTime") or updated,
+                            "data_date": updated,
+                            "distance_to_arrival_ls": _dist_ls(st),
+                            "prohibited_commodities": None,
+                            "source": "edsm",
+                            "commodities": [normalize_commodity(c) for c in coms
+                                            if isinstance(c, dict)],
+                        })
                 dist = sysrec.get("distance_ly")
                 if dist is None and anchor_coords and sysrec.get("coords"):
                     dist = _euclid(anchor_coords, sysrec["coords"])
@@ -545,7 +689,7 @@ def fetch_region(anchor, radius_ly, *, http=None, sleep=time.sleep,
                 else:
                     empty_n += 1  # Q4(в): системы без рынков отбрасывает ранжир
                 out_systems.append({
-                    "name": name, "id64": None,  # вариант (б): id64 не требуется
+                    "name": name, "id64": sys_id64,  # night-19: из EDSM /stations
                     "coords": sysrec.get("coords"),
                     "distance_ly": dist,
                     # момент догрузки системы (спека §6.2; гранулярность —
@@ -573,17 +717,21 @@ def fetch_region(anchor, radius_ly, *, http=None, sleep=time.sleep,
         return {"status": "error", "cache": None, "path": path,
                 "stats": dict(stats, systems_total=len(systems),
                               systems_fresh_skipped=fresh_skipped,
-                              systems_fetched=fetched_n, errors=errors)}
+                              systems_fetched=fetched_n, errors=errors,
+                              systems_spansh=spansh_n,
+                              systems_edsm_fallback=edsm_fb_n)}
 
     status = "timeout" if timed_out else ("partial" if errors else "ok")
     cache = {
         "meta": {
             "anchor": anchor, "radius_ly": radius_ly,
             "generated_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "source": "edsm",
+            "source": "edsm",   # скелет региона — EDSM; рынки — см. market_source
+            "market_source": "spansh_dump_primary+edsm_per_station_fallback",
             "endpoints": {"sphere": EDSM_V1 + "/sphere-systems",
                           "stations": EDSM_SYS_V1 + "/stations",
-                          "market": EDSM_SYS_V1 + "/stations/market"},
+                          "market": EDSM_SYS_V1 + "/stations/market",
+                          "spansh_dump": SPANSH_DUMP + "/{id64}"},
             "ttl_h": REGION_TTL_S / 3600.0,
             "timeout_s": timeout_s,
             "pacing_s": PAUSE_S,
@@ -593,6 +741,8 @@ def fetch_region(anchor, radius_ly, *, http=None, sleep=time.sleep,
                       "systems_empty": empty_n,
                       "systems_fetched": fetched_n,
                       "systems_fresh_skipped": fresh_skipped,
+                      "systems_spansh": spansh_n,
+                      "systems_edsm_fallback": edsm_fb_n,
                       "errors": errors,
                       "requests": stats["requests"],
                       "elapsed_s": round(monotonic() - t0, 1)},
@@ -606,11 +756,13 @@ def fetch_region(anchor, radius_ly, *, http=None, sleep=time.sleep,
                                separators=(",", ":")), encoding="utf-8")
     mark(status, anchor=anchor, radius_ly=radius_ly, systems_ok=ok_n,
          systems_empty=empty_n, systems_fetched=fetched_n,
-         systems_fresh_skipped=fresh_skipped, errors=errors,
+         systems_fresh_skipped=fresh_skipped, systems_spansh=spansh_n,
+         systems_edsm_fallback=edsm_fb_n, errors=errors,
          path=str(path), ttl_h=cache["meta"]["ttl_h"])
-    log("%s: %d/%d систем ok (empty=%d, errors=%d, skipped=%d) -> %s"
+    log("%s: %d/%d систем ok (empty=%d, errors=%d, skipped=%d, spansh=%d,"
+        " edsm=%d) -> %s"
         % (status, ok_n, len(systems), empty_n, len(errors), fresh_skipped,
-           path))
+           spansh_n, edsm_fb_n, path))
     return {"status": status, "cache": cache, "path": path,
             "stats": cache["meta"]["stats"]}
 

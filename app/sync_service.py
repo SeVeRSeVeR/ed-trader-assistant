@@ -394,7 +394,8 @@ class BackgroundEconomySync:
 # find_interstellar_offers и chain_engine build_chains).
 
 REGION_SCRIPT = "fetch_region.py"
-REGION_TIMEOUT_S = 5400.0      # = fetch_region.REGION_TIMEOUT_S (худший случай r=100 ly)
+REGION_TIMEOUT_S = 10800.0     # = fetch_region.REGION_TIMEOUT_S (3 ч: худший случай
+                               # r=100 ly ~2.5 ч — 2 запроса/систему × pacing 2 с)
 REGION_CONFIRM_LY = 60.0       # порог диалога подтверждения в UI (спека Q4)
 REGION_MAX_RADIUS_LY = 100.0   # лимит EDSM sphere-systems за один запрос (спека Q4)
 # TTL «живого кэша» — ЕДИНЫЙ источник tools/sync/fetch_region.py (спека
@@ -409,7 +410,9 @@ try:
 except Exception:  # noqa: BLE001
     REGION_CACHE_TTL_H = 6.0
 REGION_TTL_S = REGION_CACHE_TTL_H * 3600.0   # TTL кэша региона (sources.md №28)
-REGION_SEC_PER_SYSTEM = 2.2    # ~2.2 с на систему (pacing 2.0 с + накладные, fetch_region)
+REGION_SEC_PER_SYSTEM = 4.5    # ~4.5 с на систему: 2 запроса (EDSM /stations + Spansh
+                               # dump) × pacing 2.0 с + накладные (решение ГА night-19;
+                               # было 2.2 — источник EDSM per-station)
 REGION_CACHE_KEEP = 5          # решение ГА 2026-12-27: хранить НОВЕЙШИЕ 5 кэшей региона
 REGION_HEAD_BYTES = 64 * 1024  # BD-4: лёгкая оценка — читаем только голову файла
 #                              # (блок meta в схеме fetch_region — первый ключ JSON)
@@ -715,7 +718,7 @@ def fetch_region_data(anchor: str, radius_ly: float,
      "detail": str, "duration_s": float}.
     Свежий кэш (TTL 6 ч, тот же якорь/радиус) — БЕЗ сети ("cache_hit");
     иначе подпроцесс fetch_region.py --anchor --radius-ly (таймаут
-    REGION_TIMEOUT_S=5400 с: прогон r=100 ly занимает ~45–75 мин) и чтение
+    REGION_TIMEOUT_S=10800 с: прогон r=100 ly занимает ~2.5 ч) и чтение
     кэша с диска. rc=2 подпроцесса — "partial" (кэш частичный, но пригоден);
     rc=0 — "ok". UI-слой дёргает ТОЛЬКО из QThreadPool/QRunnable."""
     log = _logger("region")

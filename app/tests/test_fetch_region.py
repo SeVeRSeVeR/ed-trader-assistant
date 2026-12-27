@@ -34,16 +34,20 @@ def _mk_httperror(url, code):
 
 
 class MockHttp:
-    """Роутер по путям EDSM. stations_map/market_map ключуются (система, станция)
-    или системой; отсутствующий market -> "{}" (тихий ответ EDSM)."""
+    """Роутер по путям EDSM + Spansh dump. stations_map/market_map ключуются
+    (система, станция) или системой; отсутствующий market -> "{}" (тихий ответ
+    EDSM). id64_map: система -> id64 системы в ответе /stations (нет/0 — id64
+    отсутствует); spansh: id64 -> дамп (night-19)."""
 
     def __init__(self, sphere=None, stations=None, markets=None,
-                 anchor_sys=None, errors=None):
+                 anchor_sys=None, errors=None, id64_map=None, spansh=None):
         self.sphere = sphere or []
         self.stations = stations or {}
         self.markets = markets or {}
         self.anchor_sys = anchor_sys
         self.errors = errors or {}   # url-подстрока -> список кодов (поpop)
+        self.id64_map = id64_map or {}
+        self.spansh = spansh or {}
         self.calls: list[str] = []
 
     def __call__(self, url, timeout=40):
@@ -51,6 +55,11 @@ class MockHttp:
         for sub, codes in self.errors.items():
             if sub in url and codes:
                 raise _mk_httperror(url, codes.pop(0))
+        if url.startswith("https://spansh.co.uk/api/dump/"):
+            id64 = int(url.rsplit("/", 1)[-1])
+            if id64 not in self.spansh:
+                raise AssertionError("нет дампа для id64 %d" % id64)
+            return self.spansh[id64]
         path = urllib.parse.urlparse(url).path
         qs = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
         if path.endswith("/api-v1/sphere-systems"):
@@ -65,8 +74,9 @@ class MockHttp:
         if path.endswith("/api-system-v1/stations"):
             sys_name = qs.get("systemName", [""])[0]
             # РЕАЛЬНАЯ форма EDSM (живая проверка 2026-12-27): dict со
-            # ключом "stations", а не массив
-            return {"id": 1, "id64": 0, "name": sys_name,
+            # ключом "stations", а не массив; id64 — из id64_map (0 = нет)
+            return {"id": 1, "id64": self.id64_map.get(sys_name, 0),
+                    "name": sys_name,
                     "stations": self.stations.get(sys_name, [])}
         raise AssertionError("неожиданный URL: %s" % url)
 
@@ -104,6 +114,41 @@ def _market_payload(*coms, updated="2026-12-27T10:00:00Z"):
 def _sphere_entry(name, x, y, z, dist):
     return {"name": name, "coords": {"x": x, "y": y, "z": z},
             "coordsLocked": True, "distance": dist, "bodyCount": 5}
+
+
+# --- форматы night-19: дамп Spansh (снимок sol_10477373803.json) ---
+
+def _spansh_dump(sys_name, id64, stations, date="2026-12-27T03:35:56Z"):
+    return {"system": {"date": date, "id64": id64, "name": sys_name,
+                       "stations": stations}}
+
+
+def _spansh_com(name, buy, sell, demand=0, supply=0, symbol=None, cat=None):
+    c = {"name": name, "buyPrice": buy, "sellPrice": sell,
+         "demand": demand, "supply": supply}
+    if symbol:
+        c["symbol"] = symbol
+    if cat:
+        c["category"] = cat
+    return c
+
+
+def _spansh_station(name, coms, upd="2026-12-26T23:06:08Z", st_upd=None,
+                    dta=None, pads=None, prohibited=None, sid=1,
+                    stype="Orbis Starport"):
+    st = {"id": sid, "name": name, "type": stype,
+          "market": {"updateTime": upd,
+                     "prohibitedCommodities": (prohibited
+                                               if prohibited is not None
+                                               else []),
+                     "commodities": coms}}
+    if st_upd:
+        st["updateTime"] = st_upd
+    if dta is not None:
+        st["distanceToArrival"] = dta
+    if pads is not None:
+        st["landingPads"] = pads
+    return st
 
 
 def _run(tmp, anchor="Alpha", radius=25.0, http=None, sleep=None,
@@ -521,6 +566,184 @@ def main() -> int:
         ok(False, "sphere_only: радиус >100 -> ошибка до сети")
     except fr.RegionFetchError:
         ok(True, "sphere_only: радиус >100 -> RegionFetchError")
+
+    # ===== night-19: парсеры Spansh-источника (юнит) =====
+    ok(fr.parse_system_id64({"id64": 123, "stations": []}) == 123,
+       "parse_system_id64: int")
+    ok(fr.parse_system_id64({"id64": "456"}) == 456,
+       "parse_system_id64: числовая строка")
+    ok(fr.parse_system_id64({"id64": 0}) is None, "parse_system_id64: 0 -> None")
+    ok(fr.parse_system_id64({"name": "x"}) is None,
+       "parse_system_id64: нет поля -> None")
+    ok(fr.parse_system_id64([{"id": 1}]) is None,
+       "parse_system_id64: список -> None")
+    ok(fr.parse_system_id64({"id64": True}) is None,
+       "parse_system_id64: bool -> None")
+    mapped = fr.map_spansh_dump({"system": {"date": "2026-12-27T00:00:00Z",
+                                            "stations": [
+        {"name": "S1", "distanceToArrival": 12.5,
+         "market": {"updateTime": "2026-12-26T10:00:00Z",
+                    "prohibitedCommodities": ["Slaves"],
+                    "commodities": [{"name": "Gold", "buyPrice": 1,
+                                     "sellPrice": 2}]}},
+        {"name": "S2"},                                        # нет market
+        {"name": "S3", "market": {"commodities": []}},         # пустой рынок
+        {"name": "S4", "market": {                             # без updateTime
+            "commodities": [{"name": "Silver", "buyPrice": 3,
+                             "sellPrice": 4}]}},
+    ]}})
+    ok(len(mapped) == 2, "map_spansh_dump: станции с рынками только (%d)"
+       % len(mapped))
+    ok(mapped[0]["source"] == "spansh"
+       and mapped[0]["distance_to_arrival_ls"] == 12.5
+       and mapped[0]["prohibited_commodities"] == ["Slaves"],
+       "map_spansh_dump: source/distance/prohibited (%s)" % mapped[0])
+    ok(mapped[0]["data_date"] == "2026-12-26T10:00:00Z",
+       "map_spansh_dump: data_date <- market.updateTime")
+    ok(mapped[0]["commodities"][0]["symbol"] == "Gold"
+       and mapped[0]["commodities"][0]["sell_price"] == 2,
+       "map_spansh_dump: commodity нормализован")
+    ok(mapped[1]["data_date"] == "2026-12-27T00:00:00Z"
+       and mapped[1]["prohibited_commodities"] is None,
+       "map_spansh_dump: data_date fallback system.date, prohibited=None")
+    ok(fr.map_spansh_dump({"system": {"stations": []}}) == [],
+       "map_spansh_dump: дамп без рынков -> []")
+    try:
+        fr.map_spansh_dump(["x"])
+        ok(False, "map_spansh_dump: не-dict -> ошибка")
+    except fr.RegionFetchError:
+        ok(True, "map_spansh_dump: не-dict -> RegionFetchError")
+
+    # ===== (а)+(г) успешный Spansh-дамп + смешанный радиус =====
+    dump_alpha = _spansh_dump(
+        "Alpha", 111,
+        [_spansh_station("Alpha Station 1",
+                         [_spansh_com("Gold", 100, 160, demand=50,
+                                      symbol="gold", cat="Metals")],
+                         upd="2026-12-26T23:06:08Z",
+                         st_upd="2026-12-27T03:35:05Z", dta=230.24,
+                         pads={"large": 6, "medium": 13, "small": 10},
+                         prohibited=["Narcotics", "Slaves"], sid=101),
+         _spansh_station("No Market", [], sid=102)],  # без данных рынка -> пропуск
+        date="2026-12-27T03:35:56Z")
+    http_sp = MockHttp(
+        sphere=[_sphere_entry("Alpha", 0, 0, 0, 0.0),
+                _sphere_entry("Beta", 15, 0, 0, 15.0)],
+        stations={"Alpha": [{"id": 101, "name": "Alpha Station 1",
+                             "marketId": 555}],
+                  "Beta": [{"id": 202, "name": "Beta Station 1",
+                            "marketId": 556}]},
+        markets={("Beta", "Beta Station 1"):
+                     _market_payload(_com("Gold", 100, 160))},
+        id64_map={"Alpha": 111},   # Beta: id64 нет -> fallback EDSM per-station
+        spansh={111: dump_alpha})
+    with tempfile.TemporaryDirectory() as tmp:
+        result, sleeps, logs, _ = _run(tmp, http=http_sp)
+        st = result["cache"]["meta"]["stats"]
+        ok(result["status"] == "ok", "spansh+fallback: статус ok")
+        ok(st["systems_spansh"] == 1 and st["systems_edsm_fallback"] == 1,
+           "смешанный радиус: stats spansh=1 edsm_fallback=1 (%s)" % st)
+        alpha = next(s for s in result["cache"]["systems"]
+                     if s["name"] == "Alpha")
+        ok(alpha["id64"] == 111, "system.id64 записан из EDSM /stations")
+        ok(len(alpha["stations"]) == 1,
+           "станция без рынка из дампа пропущена")
+        stn = alpha["stations"][0]
+        ok(stn["source"] == "spansh", "станция source=spansh")
+        ok(stn["distance_to_arrival_ls"] == 230.24,
+           "distance_to_arrival_ls из дампа (%s)" % stn["distance_to_arrival_ls"])
+        ok(stn["prohibited_commodities"] == ["Narcotics", "Slaves"],
+           "prohibited_commodities из дампа")
+        ok(stn["landing_pads"] == {"large": True, "medium": True,
+                                   "small": True},
+           "landing_pads из дампа (normalize_pads)")
+        ok(stn["data_date"] == "2026-12-26T23:06:08Z",
+           "data_date <- market.updateTime")
+        ok(stn["market_update_time"] == "2026-12-27T03:35:05Z",
+           "market_update_time <- updateTime станции (приоритет)")
+        com = stn["commodities"][0]
+        ok(com["symbol"] == "gold" and com["buy_price"] == 100
+           and com["sell_price"] == 160 and com["demand"] == 50
+           and com["category"] == "Metals",
+           "commodity из дампа нормализован (%s)" % com)
+        ok(http_sp.count("/api-system-v1/stations/market?systemName=Alpha") == 0,
+           "spansh-система: per-station EDSM-рынки НЕ запрашивались")
+        beta = next(s for s in result["cache"]["systems"]
+                    if s["name"] == "Beta")
+        ok(beta["id64"] is None and beta["stations"][0]["source"] == "edsm",
+           "Beta (id64 нет): id64=None, source=edsm")
+        ok(beta["stations"][0]["prohibited_commodities"] is None,
+           "edsm fallback: prohibited_commodities=None")
+        # запросов: 1 sphere + 1 stations Alpha + 1 dump + 1 stations Beta
+        #          + 1 market Beta = 5
+        ok(st["requests"] == 5, "запросов = 5 (получено %d)" % st["requests"])
+        ok(any("Spansh dump (id64=111" in m for _, m in logs),
+           "лог: источник системы (spansh) залогирован")
+        ok(any("id64 нет" in m for _, m in logs),
+           "лог: причина fallback Beta (id64 нет) залогирована")
+
+    # ===== (в) ошибка Spansh (429 -> ретраи -> упало) -> fallback EDSM =====
+    http_err = MockHttp(
+        sphere=[_sphere_entry("Alpha", 0, 0, 0, 0.0)],
+        stations={"Alpha": [{"id": 1, "name": "A1", "marketId": 1}]},
+        markets={("Alpha", "A1"): _market_payload(_com("Gold", 1, 2))},
+        id64_map={"Alpha": 111},
+        spansh={111: dump_alpha},
+        errors={"spansh.co.uk/api/dump": [429, 429, 429]})
+    with tempfile.TemporaryDirectory() as tmp:
+        result, sleeps, logs, _ = _run(tmp, http=http_err)
+        st = result["cache"]["meta"]["stats"]
+        ok(result["status"] == "ok",
+           "spansh упал -> fallback: статус ok (НЕ partial)")
+        ok(st["errors"] == [], "fallback после ретраев — не ошибка системы")
+        ok(st["systems_edsm_fallback"] == 1 and st["systems_spansh"] == 0,
+           "stats: edsm_fallback=1, spansh=0")
+        ok(http_err.count("spansh.co.uk/api/dump") == 3,
+           "dump: 3 попытки (RETRIES), затем fallback (%d)"
+           % http_err.count("spansh.co.uk/api/dump"))
+        ok(2.0 in sleeps and 4.0 in sleeps, "backoff 2 и 4 с присутствуют")
+        ok(result["cache"]["systems"][0]["stations"][0]["source"] == "edsm",
+           "рынки получены через EDSM per-station fallback")
+        ok(any(lvl == "WARN" and "fallback EDSM per-station" in m
+               for lvl, m in logs), "WARN-лог fallback залогирован")
+
+    # ===== (д-1) дамп получен, но без рынков -> fallback =====
+    http_empty = MockHttp(
+        sphere=[_sphere_entry("Alpha", 0, 0, 0, 0.0)],
+        stations={"Alpha": [{"id": 1, "name": "A1", "marketId": 1}]},
+        markets={("Alpha", "A1"): _market_payload(_com("Gold", 1, 2))},
+        id64_map={"Alpha": 111},
+        spansh={111: _spansh_dump("Alpha", 111, [])})
+    with tempfile.TemporaryDirectory() as tmp:
+        result, _, logs, _ = _run(tmp, http=http_empty)
+        ok(result["status"] == "ok", "дамп без рынков -> fallback: ok")
+        ok(result["cache"]["systems"][0]["stations"][0]["source"] == "edsm",
+           "рынки через EDSM fallback")
+        ok(any(lvl == "WARN" and "без рынков" in m for lvl, m in logs),
+           "WARN-лог «дамп без рынков» залогирован")
+
+    # ===== (д) обратная совместимость: старый кэш БЕЗ новых полей =====
+    with tempfile.TemporaryDirectory() as tmp:
+        out_path = Path(tmp) / "region_Alpha_25.json"
+        old = _old_cache([_sys_rec("Alpha", 2.0)])  # записи без source/distance/
+        out_path.write_text(json.dumps(old, ensure_ascii=False),
+                            encoding="utf-8")
+        http_compat = MockHttp(sphere=sphere3, stations=stations3,
+                               markets=markets3)
+        result, _, _, _ = _run(tmp, http=http_compat)
+        ok(result["status"] == "ok", "старый кэш без новых полей: прогон ok")
+        alpha_c = next(s for s in result["cache"]["systems"]
+                       if s["name"] == "Alpha")
+        stn_c = alpha_c["stations"][0]
+        ok("source" not in stn_c
+           and "distance_to_arrival_ls" not in stn_c
+           and "prohibited_commodities" not in stn_c,
+           "перенесённая запись: новых полей НЕТ (легитимна, не тронута)")
+        beta_c = next(s for s in result["cache"]["systems"]
+                      if s["name"] == "Beta")
+        ok(beta_c["stations"][0].get("source") == "edsm"
+           and "distance_to_arrival_ls" in beta_c["stations"][0],
+           "новые записи: поля source/distance_to_arrival_ls присутствуют")
 
     print(f"OK test_fetch_region: {checks} checks")
     return 0

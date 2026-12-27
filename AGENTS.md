@@ -282,3 +282,17 @@ fail-fast; time-зависимые данные — снимками `knowledge/
   источник рынков региона на Spansh dump с fallback на EDSM per-station (существующий путь);
   схема кэша НЕ меняется (обратная совместимость), source="spansh" в provenance.
   Медленный live-прогон r=30 остановлен (решение ГА: не ждать ~3 ч с таймаутом).
+- 2026-12-27 (night-19 — оптимизация источника рынков региона, приёмка ГА):
+  `tools/sync/fetch_region.py` переведён на Spansh `/api/dump/{id64}` как ОСНОВНОЙ источник
+  рынков: id64 системы берётся из сырого ответа EDSM /stations (dict-форма, живьём
+  подтверждено); дамп маппится в текущую схему кэша через существующие нормализаторы
+  (расхождений с fetch_economy.py нет); новые обратимые поля systems[].id64,
+  stations[].{source, distance_to_arrival_ls, prohibited_commodities}; EDSM per-station
+  сохранён как FALLBACK (нет id64 / ошибка Spansh после ретраев / дамп без рынков — система
+  остаётся ok, источник логируется per-system); инкремент/TTL/--force/prune не тронуты;
+  оценка прогона N×2×(PAUSE_S+0.2). Личная проверка ГА: run_all 12/12 (test_fetch_region
+  127 checks), CJK-скан чист. РЕШЕНИЯ ГА по вопросам исполнителя: (1) REGION_TIMEOUT_S
+  5400→10800 (3 ч) в fetch_region.py И sync_service.py — покрывает r=100 (~2.5 ч); partial+
+  инкремент — запасной путь; (2) REGION_SEC_PER_SYSTEM 2.2→4.5 (2 запроса/систему) —
+  UI-оценка времени синка была занижена вдвое; docstring обновлён; (3) prohibited_commodities
+  — имена (не symbols): маппинг на consumer-стороне при необходимости, принято.
