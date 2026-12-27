@@ -486,10 +486,10 @@ class DataLayer:
         """
         ship_rows = self._query(
             "SELECT id, journal_symbol, name, pad_size, retail_cost_cr, "
-            "optional_slots_json, hardpoints_json, utilities, core_slots_json "
-            "FROM ships")
+            "optional_slots_json, hardpoints_json, utilities, core_slots_json, "
+            "hull_mass_t FROM ships")
         ships = []
-        for sid, jsym, name, pad, cost, opt_j, hp_j, util, core_j in ship_rows:
+        for sid, jsym, name, pad, cost, opt_j, hp_j, util, core_j, hmass in ship_rows:
             def _lst(raw):
                 try:
                     v = json.loads(raw) if raw else []
@@ -501,6 +501,7 @@ class DataLayer:
                 "pad_size": pad or "M", "retail_cost_cr": int(cost or 0),
                 "optional_slots": _lst(opt_j), "hardpoints": _lst(hp_j),
                 "utilities": int(util or 0), "core_slots": _lst(core_j),
+                "hull_mass_t": float(hmass or 0.0),
             })
         ships.sort(key=lambda d: (d["name"] or ""))
 
@@ -541,5 +542,33 @@ class DataLayer:
             "AND y IS NOT NULL AND z IS NOT NULL")
         systems_xyz = {str(n).lower(): (float(x), float(y), float(z))
                        for n, x, y, z in sys_rows if n}
+        std_core_names = {
+            "pp": "Power Plant", "t": "Thrusters", "fsd": "Frame Shift Drive",
+            "ls": "Life Support", "pd": "Power Distributor", "s": "Sensors",
+        }
+        core_rows = self._query(
+            "SELECT grp, symbol, name, class, rating, cost, mass, power, extra_json "
+            "FROM modules WHERE grp IN ('pp','t','fsd','ls','pd','s') "
+            "AND symbol IS NOT NULL AND name IS NOT NULL")
+        core_by_sym = {}
+        core_standard = []
+        for grp, sym, name, cls, rating, cost, mass, power, ex_j in core_rows:
+            try:
+                ex = json.loads(ex_j) if ex_j else {}
+            except (ValueError, TypeError):
+                ex = {}
+            rec = {
+                "grp": grp, "symbol": sym, "name": name, "cls": int(cls or 0),
+                "rating": rating or "", "cost": int(cost or 0),
+                "mass": float(mass or 0.0), "power": float(power or 0.0), "extra": ex,
+            }
+            key = str(sym).lower()
+            if key not in core_by_sym or rec["cost"] > core_by_sym[key]["cost"]:
+                core_by_sym[key] = rec
+            if (std_core_names.get(grp) == name and not ex.get("ship")
+                    and str(rating) in ("A", "B", "C", "D", "E")):
+                core_standard.append(rec)
+
         return {"ships": ships, "modules": modules, "edid_map": edid_map,
-                "systems_xyz": systems_xyz}
+                "systems_xyz": systems_xyz, "core_modules": core_standard,
+                "core_by_symbol": core_by_sym}

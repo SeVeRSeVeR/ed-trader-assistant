@@ -265,6 +265,120 @@ def main():
         ok(len(captured) == 2 and "План" in captured[0][0] and "Обоснование" in captured[1][0],
            "кнопки текстового плана и ограничений фита открывают информационные диалоги (мок — без зависания)")
 
+        # Цветовая гамма и контраст (регрессия тёмной темы: светлый текст на пастели)
+        from PySide6.QtGui import QColor, QPalette
+
+        def _lum(c):
+            vals = [v / 255.0 for v in (c.red(), c.green(), c.blue())]
+            vals = [v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4 for v in vals]
+            return 0.2126 * vals[0] + 0.7152 * vals[1] + 0.0722 * vals[2]
+
+        def _ratio(bg, fg):
+            l1, l2 = sorted((_lum(bg), _lum(fg)), reverse=True)
+            return (l1 + 0.05) / (l2 + 0.05)
+
+        ratios_all = [_ratio(wm._cell_contrast_colors(k, dark=d)[0], wm._cell_contrast_colors(k, dark=d)[1])
+                      for k in ("ok", "bad", "warn") for d in (True, False)]
+        ok(min(ratios_all) >= 6.5, "все 6 контрастных пар (ok/bad/warn × тёмная/светлая) имеют WCAG-контраст >= 6.5 (min %.2f)" % min(ratios_all))
+
+        orig_pal = app.palette()
+        dark_pal = QPalette(orig_pal)
+        dark_pal.setColor(QPalette.ColorRole.Window, QColor(38, 40, 43))
+        dark_pal.setColor(QPalette.ColorRole.Base, QColor(35, 37, 40))
+        dark_pal.setColor(QPalette.ColorRole.Text, QColor(240, 240, 240))
+        dark_pal.setColor(QPalette.ColorRole.WindowText, QColor(240, 240, 240))
+        dark_pal.setColor(QPalette.ColorRole.ButtonText, QColor(240, 240, 240))
+        app.setPalette(dark_pal)
+        dl_dark = DataLayer()
+        win_dark = None
+        try:
+            win_dark = wm.MainWindow(dl_dark, AppSettings(player_system="TestAnchor", ship_name="Hauler"), None)
+            win_dark.resize(1360, 860)
+            ok(wm._is_dark_ui() and "#9cc5ff" in win_dark.eq_status_label.styleSheet()
+               and "#9cc5ff" in win_dark.ft_comp_label.styleSheet(),
+               "при тёмной теме статусные подписи строятся светлым читаемым цветом (#9cc5ff), а не тёмно-синим")
+            # Hauler laser fit: ml1 ставит 1D ML — добавим его в Loadout, чтобы была и зелёная, и красная строка
+            ee.read_player_installed_loadout = lambda *a, **k: {
+                "ship_id": "hauler", "ship_label": "", "timestamp": "2026-12-27T17:00:00Z",
+                "item_list": [ml["symbol"].lower()]}
+            win_dark.ft_ship_combo.setCurrentIndex(0)
+            for i in range(win_dark.ft_ship_combo.count()):
+                if win_dark.ft_ship_combo.itemData(i) == "hauler":
+                    win_dark.ft_ship_combo.setCurrentIndex(i)
+                    break
+            for i in range(win_dark.ft_preset_combo.count()):
+                if win_dark.ft_preset_combo.itemData(i) == "laser_mining":
+                    win_dark.ft_preset_combo.setCurrentIndex(i)
+                    break
+            win_dark.ft_item_checks["ml2"].setChecked(True)
+            win_dark.ft_rebuild_fit()
+            statuses_dark = [win_dark.ft_table.item(r, 3).text() for r in range(win_dark.ft_table.rowCount())]
+            check_cells_ok = True
+            checked_painted = 0
+            for r in range(win_dark.ft_table.rowCount()):
+                for c in range(win_dark.ft_table.columnCount()):
+                    it = win_dark.ft_table.item(r, c)
+                    if it is not None and it.background().style() == Qt.BrushStyle.SolidPattern:
+                        checked_painted += 1
+                        if _ratio(it.background().color(), it.foreground().color()) < 4.5:
+                            check_cells_ok = False
+            ok("НЕ ВЛЕЗАЕТ" in statuses_dark and "Уже стоит" in statuses_dark and check_cells_ok and checked_painted >= 8,
+               "в ТЁМНОЙ палитре красные (невлезло) и зелёные (уже стоит) ячейки фита имеют явный контрастный цвет текста (контраст >=4.5, закрашено %d)" % checked_painted)
+            # Старая дата в «Где купить»
+            win_dark._eq_results = [dict(r, stale=True) for r in list(res2)[:2]] or [{
+                "item_label": "ML", "station_name": "S", "system_name": "Sys", "distance_ly": 1.0,
+                "price": 100, "price_kind": "station", "age_text": "40 дн.", "stale": True}]
+            win_dark._populate_eq_table()
+            warn_it = win_dark.eq_table.item(0, 10)
+            ok(warn_it is not None and _ratio(warn_it.background().color(), warn_it.foreground().color()) >= 4.5
+               and warn_it.background().color().lightness() < 128,
+               "ячейка возраста «>30 дн.» в тёмной теме имеет тёмный фон и яркий текст с контрастом >=4.5")
+            win_dark.tabs.setCurrentWidget(win_dark.fit_tab)
+            win_dark.setAttribute(Qt.WA_DontShowOnScreen, True)
+            win_dark.show()
+            app.processEvents()
+            dark_shot = Path(tempfile.gettempdir()) / "ed_fit_dark_theme.png"
+            win_dark.grab().save(str(dark_shot))
+            print("  SHOT_DARK:", dark_shot)
+            win_dark.hide()
+        finally:
+            ee.read_player_installed_loadout = orig_loadout_reader
+            if win_dark is not None:
+                try:
+                    win_dark.close()
+                except Exception:
+                    pass
+            app.setPalette(orig_pal)
+
+        # Блок расчёта мощности корабля: карточка, переключение рейтинга PP и диалог расшифровки
+        for i in range(win.ft_ship_combo.count()):
+            if win.ft_ship_combo.itemData(i) == "python":
+                win.ft_ship_combo.setCurrentIndex(i)
+                break
+        win.ft_rebuild_fit()
+        ss_a = win.ft_power_label.styleSheet()
+        lbl_text_a = win.ft_power_label.text()
+        def _props_qss(ss):
+            d = {}
+            for part in ss.split(";"):
+                if ":" in part:
+                    k, v = part.split(":", 1)
+                    d[k.strip()] = v.strip()
+            return d
+        props_a = _props_qss(ss_a)
+        ok("Энергия:" in lbl_text_a and "MW" in lbl_text_a and "color" in props_a and "background-color" in props_a
+           and _ratio(QColor(props_a["background-color"]), QColor(props_a["color"])) >= 4.5,
+           "карточка мощности имеет явную контрастную пару цвета текста/фона и значения MW")
+        idx_e = win.ft_pp_rating_combo.findData("E")
+        win.ft_pp_rating_combo.setCurrentIndex(idx_e)
+        lbl_text_e = win.ft_power_label.text()
+        ok(lbl_text_e != lbl_text_a and "7E" in lbl_text_e,
+           "смена рейтинга энергоблока A -> E мгновенно пересчитывает карточку мощности (появился 7E, выработка ниже)")
+        captured.clear()
+        win.show_fit_power_details()
+        ok(captured and "Расчёт энергии" in captured[-1][0] and "WEP" in captured[-1][1] and "МАССА" in captured[-1][1],
+           "кнопка «Энергия и масса: расчёт» открывает полную расшифровку с базовыми модулями, WEP/ENG/SYS и массой")
+
         # Тултипы и справка
         btns = win.equip_tab.findChildren(wm.QPushButton) + win.fit_tab.findChildren(wm.QPushButton)
         ok(all((b.toolTip() or "").strip() for b in btns),

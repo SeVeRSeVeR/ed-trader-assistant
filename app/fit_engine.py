@@ -259,12 +259,171 @@ def _pick_module(cands: list, spec: dict, slot_size: int):
     return rows[0]
 
 
+# Порядок подтверждён реальным событием Loadout Hauler игрока (2026-12-27):
+# core_slots_json = [pp, thrusters, fsd, ls, pd, sensors, fueltank]
+# (у Hauler [2,2,2,1,1,1,2] совпало с размерами Item из Loadout 1 в 1).
+CORE_SLOT_ORDER = (
+    ("pp", "Power Plant"),
+    ("t", "Thrusters"),
+    ("fsd", "Frame Shift Drive"),
+    ("ls", "Life Support"),
+    ("pd", "Power Distributor"),
+    ("s", "Sensors"),
+)
+_CORE_RATING_ORDER = ("E", "D", "C", "B", "A")
+
+
+def _find_core_by_class(core_modules: list, grp: str, std_name: str, size: int, rating: str):
+    rows = [m for m in core_modules
+            if m.get("grp") == grp and m.get("name") == std_name and int(m.get("cls") or 0) == int(size)]
+    if not rows:
+        return None
+    exact = [m for m in rows if str(m.get("rating")) == rating]
+    if exact:
+        return sorted(exact, key=lambda m: m.get("cost") or 0)[0]
+    order = {r: i for i, r in enumerate(_CORE_RATING_ORDER)}
+    want_i = order.get(rating, 2)
+    rows.sort(key=lambda m: (abs(order.get(str(m.get("rating")), 2) - want_i), m.get("cost") or 0))
+    return rows[0]
+
+
+def compute_power_stats(ship: dict, positions: list, core_modules: list,
+                        core_by_symbol: dict, *, pp_rating: str = "A",
+                        installed_items: list | None = None,
+                        comparison_active: bool = False) -> dict:
+    """Расчёт энергобаланса и массы по данным каталога ed.db (без эмпирических констант).
+
+    Что берётся фактически из таблицы modules (проверено 2026-12-27):
+    - энергоблок grp='pp' стандартного названия 'Power Plant': extra_json.pgen (MW).
+      Модели 'Guardian Hybrid Power Plant' (с тем же class/rating, но другим pgen)
+      НЕ подменяют стандартный PP — отсекаются по имени 'Power Plant';
+    - потребление модулей фита — колонка modules.power (MW, None = 0 MW для пассивных
+      вроде Cargo Rack);
+    - потребление базовых систем — колонка power для core-слотов двигателей (t),
+      ФСД (fsd), жизнеобеспечения (ls), распределителя (pd) и сенсоров (s).
+      Если фит построен на текущий корабль игрока и Loadout доступен — берутся
+      ТОЧНЫЕ установленные экземпляры этих систем из Loadout (по символу Item).
+      Иначе — стандартные модули заводского рейтинга E той же размерности;
+    - выработка PP считается по ВЫБРАННОМУ в интерфейсе рейтингу pp_rating для
+      класса из core_slots[0] (даже если на корабле сейчас стоит другой — чтобы
+      можно было проверить апгрейд генератора)."""
+    core_slots = [int(x) for x in ship.get("core_slots") or []]
+    pp_size = core_slots[0] if core_slots else 2
+    pp_rec = _find_core_by_class(core_modules, "pp", "Power Plant", pp_size, pp_rating)
+    if pp_rec is None:
+        pp_size_fallback = 2
+        pp_rec = _find_core_by_class(core_modules, "pp", "Power Plant", pp_size_fallback, pp_rating)
+    pp_gen = float((pp_rec or {}).get("extra", {}).get("pgen") or 0.0)
+
+    used_core = {}
+    used_syms = {}
+    base_from_loadout = []
+    for idx, (grp, std_name) in enumerate(CORE_SLOT_ORDER):
+        size = core_slots[idx] if idx < len(core_slots) else 1
+        chosen = None
+        if grp == "pp":
+            # Генератор всегда по выбранному рейтингу интерфейса
+            chosen = pp_rec
+        elif comparison_active and installed_items:
+            for raw_sym in installed_items:
+                rec = core_by_symbol.get(str(raw_sym).lower())
+                if rec is not None and rec.get("grp") == grp and rec not in used_core.values():
+                    chosen = rec
+                    base_from_loadout.append(std_name)
+                    break
+        if chosen is None:
+            chosen = _find_core_by_class(core_modules, grp, std_name, size, "E")
+        if chosen is not None:
+            used_core[grp] = chosen
+            used_syms[grp] = chosen.get("symbol")
+
+    base_draw = sum(float(r.get("power") or 0.0) for g, r in used_core.items() if g != "pp")
+    fitted = [p for p in positions or [] if p.get("fitted") and p.get("module")]
+    fit_draw = sum(float((p["module"] or {}).get("power") or 0.0) for p in fitted)
+    total_draw = base_draw + fit_draw
+    balance = pp_gen - total_draw
+    power_ok = balance >= -1e-6
+
+    consumers = []
+    for p in fitted:
+        mw = float((p["module"] or {}).get("power") or 0.0)
+        if mw > 0:
+            consumers.append((self_label_safe(p, mw), mw))
+    consumers.sort(key=lambda t: -t[1])
+
+    # Минимальный достаточный рейтинг PP того же класса под текущий total_draw
+    rec_pp = None
+    for r_try in _CORE_RATING_ORDER:
+        cand = _find_core_by_class(core_modules, "pp", "Power Plant", int((pp_rec or {}).get("cls") or pp_size), r_try)
+        if cand is not None and float(cand.get("extra", {}).get("pgen") or 0.0) + 1e-6 >= total_draw:
+            rec_pp = str(cand.get("rating"))
+            break
+
+    # Масса (корпус + базовые модули с учётом выбранного PP + модули фита; топливо не учитывается)
+    mass_hull = float(ship.get("hull_mass_t") or 0.0)
+    mass_core = sum(float(r.get("mass") or 0.0) for r in used_core.values())
+    mass_fit = sum(float(p.get("mass") or 0.0) for p in fitted)
+    mass_total = mass_hull + mass_core + mass_fit
+    tr = used_core.get("t") or {}
+    opt_mass = (tr.get("extra") or {}).get("optmass")
+    opt_mass_f = float(opt_mass) if isinstance(opt_mass, (int, float)) and opt_mass > 0 else None
+
+    pd_rec = used_core.get("pd") or {}
+    pd_ex = pd_rec.get("extra") or {}
+    pd_info = {
+        "cls": pd_rec.get("cls"), "rating": pd_rec.get("rating"),
+        "weprate": pd_ex.get("weprate"), "wepcap": pd_ex.get("wepcap"),
+        "engrate": pd_ex.get("engrate"), "engcap": pd_ex.get("engcap"),
+        "sysrate": pd_ex.get("sysrate"), "syscap": pd_ex.get("syscap"),
+    } if pd_rec else None
+
+    if comparison_active and base_from_loadout:
+        base_source = "по вашему Loadout (установленные базовые модули); энергоблок — выбранного вами рейтинга"
+    else:
+        base_source = "базовые системы по заводскому рейтингу E из каталога (энергоблок — выбранного рейтинга)"
+
+    assumptions = [
+        "Источник чисел: таблица modules в ed.db (pgen энергоблока, колонка power потребления, масса mass, extra_json массы/распределителя); корпус — ships.hull_mass_t.",
+        "Потребление посчитано для ВСЕХ включённых одновременно модулей фита и базовых систем (в реальном полёте у оружия/сканеров/щитов есть циклы и приоритеты — здесь худший спокойный случай «всё включено»).",
+        "Не моделируются нагрев/тепло, отдача энергии в щит/пушки распределителем (показаны только её характеристики из каталога), инженерные модификации и гибридные Guardian-модули энергоблока (выбран стандартный 'Power Plant').",
+        "Масса указана без топлива в баках и без покупных лимпетов (1 лимпет = 1 т груза); масса установленного энергоблока взята по выбранному вами рейтингу (напр. A легче E).",
+    ]
+    return {
+        "pp_class": int((pp_rec or {}).get("cls") or pp_size),
+        "pp_rating": str((pp_rec or {}).get("rating") or pp_rating),
+        "pp_gen_mw": round(pp_gen, 3),
+        "base_draw_mw": round(base_draw, 3),
+        "fit_draw_mw": round(fit_draw, 3),
+        "total_draw_mw": round(total_draw, 3),
+        "balance_mw": round(balance, 3),
+        "power_ok": bool(power_ok),
+        "recommended_pp_rating": rec_pp,
+        "base_source": base_source,
+        "used_core": {g: {"name": r.get("name"), "cls": r.get("cls"), "rating": r.get("rating"),
+                          "power": r.get("power"), "symbol": used_syms.get(g)} for g, r in used_core.items()},
+        "top_consumers": consumers[:6],
+        "mass_hull_t": round(mass_hull, 2), "mass_core_t": round(mass_core, 2),
+        "mass_fit_t": round(mass_fit, 2), "mass_total_t": round(mass_total, 2),
+        "engines_opt_mass_t": opt_mass_f,
+        "mass_above_opt_t": (round(mass_total - opt_mass_f, 2) if opt_mass_f is not None else None),
+        "pd_info": pd_info,
+        "assumptions": assumptions,
+    }
+
+
+def self_label_safe(p: dict, mw: float) -> str:
+    m = p.get("module") or {}
+    return "%s [%s %s]" % (m.get("name") or p.get("label") or "модуль", p.get("cls"), p.get("rating"))
+
+
 def build_fit(preset_key: str, ship: dict, catalog_modules: list,
               installed_items: list[str] | None = None,
               player_ship_id: str | None = None,
               player_ship_label: str | None = None,
               include_keys: set[str] | None = None,
-              fill_cargo: bool | None = None) -> dict:
+              fill_cargo: bool | None = None, pp_rating: str = "A",
+              core_modules: list | None = None,
+              core_by_symbol: dict | None = None) -> dict:
     """Раскладка шаблона по реальным слотам корабля из БД.
 
     installed_items — мультимножество Item из Loadout текущего корабля игрока;
@@ -409,7 +568,15 @@ def build_fit(preset_key: str, ship: dict, catalog_modules: list,
     if preset_key == "core_mining" and (not hp_sizes or max(hp_sizes) < 2):
         notes.append("Внимание: у этого корабля нет Hardpoint размера 2 — для ядерной добычи нужен корабль с хотя бы одним средним/крупным слотом (Adder, Cobra Mk III/V, Asp, Python, Krait и др.).")
 
+    power_stats = None
+    if core_modules is not None and core_by_symbol is not None:
+        power_stats = compute_power_stats(
+            ship, positions, core_modules, core_by_symbol,
+            pp_rating=pp_rating, installed_items=installed_items,
+            comparison_active=comparison_active)
+
     return {
+        "power_stats": power_stats,
         "preset_key": preset_key, "preset_title": spec_preset["title"],
         "basis": spec_preset["basis"], "ship_id": ship_id, "ship_name": ship.get("name"),
         "pad_size": ship.get("pad_size"), "positions": positions,

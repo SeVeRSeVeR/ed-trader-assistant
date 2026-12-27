@@ -23,7 +23,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 
 from PySide6.QtCore import QEvent, QObject, QRunnable, Qt, QTimer, Signal, Slot
-from PySide6.QtGui import QColor, QFont, QGuiApplication, QIntValidator
+from PySide6.QtGui import QColor, QFont, QGuiApplication, QIntValidator, QPalette
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFormLayout, QFrame, QGridLayout,
     QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
@@ -46,6 +46,34 @@ from app.trade_engine import (FRESH_LIMIT_H, STALE_LIMIT_H, TradeConfig,
                               find_area_offers, find_interstellar_offers, find_trades,
                               is_anomalous_margin,
                               rank_interstellar_offers, rank_offers)
+
+
+def _is_dark_ui() -> bool:
+    return QGuiApplication.palette().color(QPalette.ColorRole.Window).lightness() < 128
+
+
+def _cell_contrast_colors(kind: str, dark: bool | None = None) -> tuple[QColor, QColor]:
+    """Пара (фон, текст) для выделенных ячеек, гарантированно читаемая в теме.
+
+    Устанавливать фон без явного цвета текста нельзя: в тёмной теме Qt рисует
+    светлый текст, и белые буквы на пастельной заливке не видны. Все 6 пар
+    проверены расчётом контраста WCAG (6.7–10.9 при норме >=4.5)."""
+    is_dark = _is_dark_ui() if dark is None else bool(dark)
+    table = {
+        "ok": (("#1f4d2e", "#c8f7d2") if is_dark else ("#dff3e4", "#123d22")),
+        "bad": (("#5c2428", "#ffe3e6") if is_dark else ("#fde2e2", "#5c1418")),
+        "warn": (("#4d3d16", "#ffe8a3") if is_dark else ("#fff3cd", "#4d3800")),
+    }
+    bg_s, fg_s = table.get(kind, table["warn"])
+    return QColor(bg_s), QColor(fg_s)
+
+
+def _muted_style() -> str:
+    return "color: #b9c2cc;" if _is_dark_ui() else "color: #4b5560;"
+
+
+def _accent_style() -> str:
+    return "color: #9cc5ff;" if _is_dark_ui() else "color: #1d4ed8;"
 
 
 def _region_clipboard_text(o) -> str:
@@ -976,7 +1004,7 @@ class ChainDialog(QDialog):
                                                         radius)) + text
             self.limit_label.setStyleSheet("color: #b07d00;")
         else:
-            self.limit_label.setStyleSheet("color: #5b6570;")
+            self.limit_label.setStyleSheet(_muted_style())
         self.limit_label.setText(text)
 
     def _apply_template(self):
@@ -1389,7 +1417,7 @@ class MainWindow(QMainWindow):
         self.region_radius_spin.valueChanged.connect(
             self._update_region_cache_label)
         self.region_radius_hint = QLabel("")
-        self.region_radius_hint.setStyleSheet("color: #5b6570;")
+        self.region_radius_hint.setStyleSheet(_muted_style())
         self.region_search_btn = QPushButton("Лучшие контракты отсюда")
         self.region_search_btn.setToolTip(
             "Межзвёздный поиск: кэш региона от якоря (TTL 6 ч) + ранжир CR/час")
@@ -1439,7 +1467,7 @@ class MainWindow(QMainWindow):
         # Возраст кэша региона per-system (§6.4 п. «г»): «X из N систем свежи»
         self.region_cache_label = QLabel("")
         self.region_cache_label.setWordWrap(True)
-        self.region_cache_label.setStyleSheet("color: #5b6570;")
+        self.region_cache_label.setStyleSheet(_muted_style())
         reg_labels = QVBoxLayout()
         reg_labels.setContentsMargins(0, 0, 0, 0)
         reg_labels.setSpacing(3)
@@ -1507,7 +1535,7 @@ class MainWindow(QMainWindow):
         reg.addWidget(self.area_jumps_spin, 4, 3)
         self.area_hint_label = QLabel("")
         self.area_hint_label.setWordWrap(True)
-        self.area_hint_label.setStyleSheet("color: #5b6570;")
+        self.area_hint_label.setStyleSheet(_muted_style())
         reg.addWidget(self.area_hint_label, 5, 0, 1, 6)
         self._on_area_mode_changed(0)
         reg.setVerticalSpacing(4)
@@ -1650,11 +1678,11 @@ class MainWindow(QMainWindow):
         # U7: постоянная подсказка, как открыть детали расчёта
         hint = QLabel("Двойной клик или Enter по строке — формула расчёта; "
                       "правый клик — контекстное меню.")
-        hint.setStyleSheet("color: #5b6570;")
+        hint.setStyleSheet(_muted_style())
         root.addWidget(hint)
         self.disclaimer = QLabel("")
         self.disclaimer.setWordWrap(True)
-        self.disclaimer.setStyleSheet("color: #5b6570;")  # читаемый серый на светлом фоне
+        self.disclaimer.setStyleSheet(_muted_style())  # читаемый серый на светлом фоне
         root.addWidget(self.disclaimer)
         self._update_disclaimer()
         self.search_tab = page
@@ -3380,7 +3408,7 @@ class MainWindow(QMainWindow):
         self.chain_copy_btn.clicked.connect(self._copy_best_chain)
         rl.addWidget(self.chain_copy_btn, 0, Qt.AlignmentFlag.AlignLeft)
         hint = QLabel("Двойной клик по легу — формула расчёта.")
-        hint.setStyleSheet("color: #5b6570;")
+        hint.setStyleSheet(_muted_style())
         rl.addWidget(hint)
         # Дисклеймеры (spec §3.5): без ссылок на внутренние документы
         self.chain_disclaimer = QLabel(
@@ -3390,7 +3418,7 @@ class MainWindow(QMainWindow):
             "ограничена синхронизированным регионом (кэш «От текущей "
             "точки», TTL 6 ч). Время — модель [ОЦЕНКА].")
         self.chain_disclaimer.setWordWrap(True)
-        self.chain_disclaimer.setStyleSheet("color: #5b6570;")
+        self.chain_disclaimer.setStyleSheet(_muted_style())
         rl.addWidget(self.chain_disclaimer)
         self._chain_results_page = res
 
@@ -3881,7 +3909,7 @@ class MainWindow(QMainWindow):
             "автоматически пересобирает ed.db и добавляет новые станции в таблицу "
             "выше — поэтому отдельной кнопки «только Sol» здесь больше не нужно.")
         self.sync_region_tab_hint.setWordWrap(True)
-        self.sync_region_tab_hint.setStyleSheet("color: #5b6570;")
+        self.sync_region_tab_hint.setStyleSheet(_muted_style())
         form_reg.addRow(self.sync_region_tab_hint)
         self.econ_from_pos_btn = QPushButton(
             "Экономика от текущей точки (по позиции из игры)")
@@ -3904,7 +3932,7 @@ class MainWindow(QMainWindow):
         root.addWidget(self.economy_age_label)
         self.canon_economy_age_label = QLabel("")
         self.canon_economy_age_label.setWordWrap(True)
-        self.canon_economy_age_label.setStyleSheet("color: #5b6570;")
+        self.canon_economy_age_label.setStyleSheet(_muted_style())
         self.canon_economy_age_label.setToolTip(
             "Пояснение разницы: кнопка «Экономика от текущей точки» синхронизирует региональный "
             "кэш (цены станций вокруг вашей системы) и обновляет возраст в верхнем лейбле. Она НЕ "
@@ -3912,7 +3940,7 @@ class MainWindow(QMainWindow):
         root.addWidget(self.canon_economy_age_label)
         self.bg_status_label = QLabel("")
         self.bg_status_label.setWordWrap(True)
-        self.bg_status_label.setStyleSheet("color: #5b6570;")
+        self.bg_status_label.setStyleSheet(_muted_style())
         root.addWidget(self.bg_status_label)
         root.addStretch(1)
         self._refresh_sync_tab()
@@ -4116,7 +4144,7 @@ class MainWindow(QMainWindow):
             self.economy_age_label.setText(
                 "Возраст данных экономики вашего региона: регион «%s» ещё не синхронизирован — "
                 "нажмите «Экономика от текущей точки» (или «Синхронизировать регион»)." % (ra_anchor or "—"))
-            self.economy_age_label.setStyleSheet("color: #5b6570;")
+            self.economy_age_label.setStyleSheet(_muted_style())
         # Нижняя серая строка — отдельно канон-снимок Spansh Sol (для отчёта/общего фона)
         try:
             age_h = sync_service.economy_age_hours(state)
@@ -4226,7 +4254,7 @@ class MainWindow(QMainWindow):
         self.set_station_combo = QComboBox()
         self.set_station_hint = QLabel("")
         self.set_station_hint.setWordWrap(True)
-        self.set_station_hint.setStyleSheet("color: #5b6570;")
+        self.set_station_hint.setStyleSheet(_muted_style())
         form_player.addRow("Система игрока", self.set_system_edit)
         form_player.addRow("Станция игрока", self.set_station_combo)
         form_player.addRow(self.set_station_hint)
@@ -4248,7 +4276,7 @@ class MainWindow(QMainWindow):
             lambda: self._read_and_apply_journal(manual=True, save=True))
         self.journal_status_label = QLabel("")
         self.journal_status_label.setWordWrap(True)
-        self.journal_status_label.setStyleSheet("color: #5b6570;")
+        self.journal_status_label.setStyleSheet(_muted_style())
         form_player.addRow(self.journal_auto_chk)
         jr_row = QHBoxLayout()
         jr_row.addWidget(self.journal_refresh_btn)
@@ -4374,7 +4402,7 @@ class MainWindow(QMainWindow):
         note = QLabel("Временные параметры — оценки; изменение пересчитывает "
                       "CR/час.")
         note.setWordWrap(True)
-        note.setStyleSheet("color: #5b6570;")
+        note.setStyleSheet(_muted_style())
         root.addWidget(note)
         root.addStretch(1)
         self.settings_tab = page
@@ -4967,12 +4995,12 @@ class MainWindow(QMainWindow):
 
         self.eq_db_label = QLabel("")
         self.eq_db_label.setWordWrap(True)
-        self.eq_db_label.setStyleSheet("color: #5b6570;")
+        self.eq_db_label.setStyleSheet(_muted_style())
         root.addWidget(self.eq_db_label)
         self.eq_status_label = QLabel("Выберите модуль/корабль и точку отсчёта. Для первого поиска в новом регионе "
                                       "нажмите «Синхронизировать регион и найти» — дальше поиск идёт из локальной БД.")
         self.eq_status_label.setWordWrap(True)
-        self.eq_status_label.setStyleSheet("color: #2b4f81;")
+        self.eq_status_label.setStyleSheet(_accent_style())
         root.addWidget(self.eq_status_label)
 
         self.eq_table = self._eq_make_table(
@@ -4999,7 +5027,7 @@ class MainWindow(QMainWindow):
         rb.addWidget(self.eq_copy_btn)
         hint = QLabel("Честная оговорка: наличие и время в базе — отчёты игроков через Spansh/файлы вашей игры; "
                       "пермиты на вход в системы программа не проверяет.")
-        hint.setStyleSheet("color: #5b6570;")
+        hint.setStyleSheet(_muted_style())
         hint.setWordWrap(True)
         rb.addWidget(hint, 1)
         root.addLayout(rb)
@@ -5160,7 +5188,9 @@ class MainWindow(QMainWindow):
                 elif c in (5, 6):
                     it.setToolTip("Прыжки — [ОЦЕНКА] BFS по прямым расстояниям между системами охвата; LS — удаление от точки выхода.")
                 if r.get("stale") and c == 10:
-                    it.setBackground(QColor(255, 244, 206))
+                    bg_c, fg_c = _cell_contrast_colors("warn")
+                    it.setBackground(bg_c)
+                    it.setForeground(fg_c)
                 t.setItem(i, c, it)
 
     def _eq_item_for_row(self, row: int | None):
@@ -5394,7 +5424,7 @@ class MainWindow(QMainWindow):
 
         self.ft_basis_label = QLabel("")
         self.ft_basis_label.setWordWrap(True)
-        self.ft_basis_label.setStyleSheet("color: #4d5560;")
+        self.ft_basis_label.setStyleSheet(_muted_style())
         g.addWidget(self.ft_basis_label)
 
         box_items = QGroupBox("Позиции шаблона (можно снять ненужную и нажать «Пересобрать»)")
@@ -5411,8 +5441,40 @@ class MainWindow(QMainWindow):
         root.addWidget(self.ft_summary_label)
         self.ft_comp_label = QLabel("")
         self.ft_comp_label.setWordWrap(True)
-        self.ft_comp_label.setStyleSheet("color: #2b4f81;")
+        self.ft_comp_label.setStyleSheet(_accent_style())
         root.addWidget(self.ft_comp_label)
+
+        self.ft_power_label = QLabel("")
+        self.ft_power_label.setWordWrap(True)
+        self.ft_power_label.setToolTip(
+            "Расчёт энергобаланса и массы по каталогу модулей ed.db. Нажмите кнопку справа, чтобы увидеть "
+            "потребление по модулям, базовые системы, характеристики распределителя и все допущения.")
+        root.addWidget(self.ft_power_label)
+        pp_bar = QHBoxLayout()
+        pp_bar.addWidget(QLabel("Рейтинг энергоблока:"))
+        self.ft_pp_rating_combo = QComboBox()
+        for r in ("A", "B", "C", "D", "E"):
+            self.ft_pp_rating_combo.addItem(r, r)
+        self.ft_pp_rating_combo.setCurrentIndex(0)
+        self.ft_pp_rating_combo.setToolTip(
+            "Какой рейтинг (букву) Power Plant выбранного размера слота энергоблока проверяем: выработка "
+            "MW берётся из каталога модулей (pgen стандартного Power Plant). С завода корабль обычно идёт "
+            "с рейтингом E, а для добычи/боя часто ставят A (выдаёт больше MW, легче по массе). Расчёт "
+            "мгновенный и без сети.")
+        self.ft_pp_rating_combo.currentIndexChanged.connect(lambda *_a: self.ft_rebuild_fit())
+        pp_bar.addWidget(self.ft_pp_rating_combo)
+        self.ft_power_details_btn = QPushButton("Энергия и масса: расчёт")
+        self.ft_power_details_btn.setToolTip(
+            "Подробная расшифровка: выработка энергоблока, потребление каждой группы модулей, базовые системы, "
+            "минимально достаточный рейтинг энергоблока при дефиците, масса против оптимальной массы двигателей, "
+            "параметры распределителя энергии (SYS/WEP/ENG) и полный список допущений.")
+        self.ft_power_details_btn.clicked.connect(self.show_fit_power_details)
+        pp_bar.addWidget(self.ft_power_details_btn)
+        pnote = QLabel("Считается для ВСЕХ включённых одновременно модулей (пиковый случай), без тепла/нагрева.")
+        pnote.setStyleSheet(_muted_style())
+        pnote.setWordWrap(True)
+        pp_bar.addWidget(pnote, 1)
+        root.addLayout(pp_bar)
 
         sgrp = QGroupBox("Где докупить позиции фита — поиск в local_cache.db и план за минимум остановок")
         s = QVBoxLayout(sgrp)
@@ -5504,7 +5566,7 @@ class MainWindow(QMainWindow):
         self.ft_plan_status_label = QLabel("Сначала посмотрите состав фита, затем постройте план закупки — программа "
                                            "подберёт станции, закрывающие максимум нужных модулей сразу.")
         self.ft_plan_status_label.setWordWrap(True)
-        self.ft_plan_status_label.setStyleSheet("color: #2b4f81;")
+        self.ft_plan_status_label.setStyleSheet(_accent_style())
         v2.addWidget(self.ft_plan_status_label)
         self.ft_plan_table = self._eq_make_table(
             ["#", "Станция покупки", "Система", "Что купить здесь (× кол-во)", "Сумма остановки",
@@ -5553,12 +5615,16 @@ class MainWindow(QMainWindow):
                 if s["id"] == ld["ship_id"] and not player_ship_label:
                     player_ship_label = s["name"]
                     break
+        pp_combo = getattr(self, "ft_pp_rating_combo", None)
         res = fit_engine.build_fit(
             pk, ship, self._equip_catalog().get("modules") or [],
             installed_items=(ld.get("item_list") if ld else None),
             player_ship_id=(ld.get("ship_id") if ld else None),
             player_ship_label=player_ship_label,
-            include_keys=include_keys, fill_cargo=self.ft_fill_cargo_chk.isChecked())
+            include_keys=include_keys, fill_cargo=self.ft_fill_cargo_chk.isChecked(),
+            pp_rating=((pp_combo.currentData() or "A") if pp_combo is not None else "A"),
+            core_modules=self._equip_catalog().get("core_modules"),
+            core_by_symbol=self._equip_catalog().get("core_by_symbol"))
         self._fit_result = res
         self._fit_plan = None
         t = self.ft_table
@@ -5566,7 +5632,7 @@ class MainWindow(QMainWindow):
         for i, p in enumerate(res["positions"]):
             if p["fitted"]:
                 mod_txt = equipment_engine.module_label(p["module"])
-                if not p["installed"] is True and p["installed"] is False:
+                if p["installed"] is False:
                     status = "Нужно купить"
                 elif p["installed"] is True:
                     status = "Уже стоит"
@@ -5585,9 +5651,13 @@ class MainWindow(QMainWindow):
                 if c == 0:
                     it.setData(Qt.ItemDataRole.UserRole, i)
                 if not p["fitted"]:
-                    it.setBackground(QColor(255, 226, 226))
+                    bg_c, fg_c = _cell_contrast_colors("bad")
+                    it.setBackground(bg_c)
+                    it.setForeground(fg_c)
                 elif p["installed"] is True and c == 3:
-                    it.setBackground(QColor(220, 245, 220))
+                    bg_c, fg_c = _cell_contrast_colors("ok")
+                    it.setBackground(bg_c)
+                    it.setForeground(fg_c)
                 if c in (1, 3, 6):
                     it.setToolTip((str(val) + "\n" if c == 3 else "") + str(p.get("why") or ""))
                 t.setItem(i, c, it)
@@ -5599,6 +5669,7 @@ class MainWindow(QMainWindow):
             % (res["preset_title"], res["ship_name"], len(res["positions"]), res["mass_total_t"],
                res["cargo_added_t"], self._fmt_cr(res["cost_total_cr"]), self._fmt_cr(res["cost_to_buy_cr"])) + warn_s)
         self.ft_comp_label.setText(res["comparison_note"])
+        self._render_fit_power_label(res.get("power_stats"))
         self._ft_populate_pad_tooltip()
         return res
 
@@ -5680,7 +5751,9 @@ class MainWindow(QMainWindow):
                         self._fmt_cr(x["unit_price"]) + ("/шт. (каталожная)" if x["price_kind"] == "catalog" else "/шт.")
                         if x.get("unit_price") else "—") for x in st.get("items") or []))
                 if c == 7 and st.get("stale"):
-                    it.setBackground(QColor(255, 244, 206))
+                    bg_c, fg_c = _cell_contrast_colors("warn")
+                    it.setBackground(bg_c)
+                    it.setForeground(fg_c)
                 t.setItem(i, c, it)
         msg = ("План готов: остановок %d; закрыто позиций %d из %d; сумма по известным ценам %s."
                % (len(plan["stops"]), plan["positions_covered"], plan["positions_total"], self._fmt_cr(plan["total_cost"])))
@@ -5717,6 +5790,103 @@ class MainWindow(QMainWindow):
                       "Оценка цены такого модуля наименьшего класса: %s" % self._fmt_cr(p["cost"])]
         lines += ["", "Ограничения модели раскладки:"] + self._fit_result["notes"]
         _show_text_dialog(self, "Позиция фита — %s" % p["label"], "\n".join(lines))
+
+    def _render_fit_power_label(self, ps: dict | None):
+        lbl = getattr(self, "ft_power_label", None)
+        if lbl is None:
+            return
+        if not ps:
+            lbl.setStyleSheet(_muted_style())
+            lbl.setText("Энергоблок и масса: данные каталога ядра не загружены.")
+            return
+        verdict = "ЗАПАС энергии" if ps["power_ok"] else "ДЕФИЦИТ энергии — все модули разом не включатся"
+        line1 = ("Энергия: энергоблок %d%s = %g MW; потребление базы %.2f MW + модули фита %.2f MW = "
+                 "%.2f MW. %s (баланс %+.2f MW)." % (
+                     ps["pp_class"], ps["pp_rating"], ps["pp_gen_mw"],
+                     ps["base_draw_mw"], ps["fit_draw_mw"], ps["total_draw_mw"], verdict, ps["balance_mw"]))
+        line2_parts = []
+        if not ps["power_ok"]:
+            if ps.get("recommended_pp_rating"):
+                line2_parts.append("Хватит стандартного PP класса %d рейтинга %s (переключите выше или снимите часть нагрузки)." % (ps["pp_class"], ps["recommended_pp_rating"]))
+            else:
+                line2_parts.append("Не хватает даже стандартного рейтинга A этого размера — снижайте число энергоёмких модулей.")
+        if ps.get("engines_opt_mass_t") is not None and ps.get("mass_above_opt_t") is not None:
+            d_opt = ps["mass_above_opt_t"]
+            mtxt = ("масса в пределах оптимума двигателей (запас %.1f т)" % abs(d_opt)
+                    if d_opt <= 0 else "ВЫШЕ оптимальной массы двигателей на %.1f т — управляемость ниже идеальной" % d_opt)
+            line2_parts.append("Масса с модулями (без топлива) %.1f т (оптимум двигателей %g т) — %s." % (
+                ps["mass_total_t"], ps["engines_opt_mass_t"], mtxt))
+        else:
+            line2_parts.append("Масса с модулями (без топлива): %.1f т." % ps["mass_total_t"])
+        bg_c, fg_c = _cell_contrast_colors("ok" if ps["power_ok"] else "bad")
+        lbl.setStyleSheet("background-color: %s; color: %s; padding: 5px; border-radius: 4px; font-weight: 600;"
+                          % (bg_c.name(), fg_c.name()))
+        lbl.setText(line1 + "\n" + " ".join(line2_parts))
+
+    def show_fit_power_details(self):
+        if not self._fit_result:
+            self.ft_rebuild_fit()
+        fit = self._fit_result or {}
+        ps = fit.get("power_stats")
+        if not ps:
+            self.ft_plan_status_label.setText("Расчёт мощности недоступен — не загружен каталог базовых модулей ed.db.")
+            return
+        lines = [
+            "Расчёт энергоснабжения и массы — корабль %s (%s)" % (fit.get("ship_name"), fit.get("preset_title")),
+            "Источник: локальная БД knowledge/ed.db (каталог modules и ships), без сети.", "",
+            "1. БАЛАНС МОЩНОСТИ (MW):",
+            "  • Выработка стандартного энергоблока класса %d рейтинга %s: %g MW (поле pgen каталога)." % (
+                ps["pp_class"], ps["pp_rating"], ps["pp_gen_mw"]),
+            "  • Потребление базовых систем (двигатели, ФСД, жизнеобеспечение, распределитель, сенсоры): %.2f MW" % ps["base_draw_mw"],
+            "  • Потребление модулей фита (щит, лазеры, рефинерия, контроллеры лимпетов, сканеры и др.): %.2f MW" % ps["fit_draw_mw"],
+            "  • ИТОГО при всех включённых одновременно модулях: %.2f MW" % ps["total_draw_mw"],
+            "  • Итог: %s (баланс %+.2f MW)" % ("ДОСТАТОЧНО" if ps["power_ok"] else "ДЕФИЦИТ", ps["balance_mw"]),
+            "  • Какие базовые системы учтены: %s." % ps["base_source"],
+        ]
+        if not ps["power_ok"]:
+            lines.append("  • Минимальный достаточный рейтинг стандартного PP класса %d: %s" % (
+                ps["pp_class"], ps["recommended_pp_rating"] or "ни один (даже A не хватает — снижайте нагрузку или меняйте корабль)"))
+        lines += ["", "  Использованные базовые модули в расчёте:"]
+        role_ru = {"pp": "Энергоблок (выбран для расчёта)", "t": "Двигатели", "fsd": "FSD",
+                   "ls": "Жизнеобеспечение", "pd": "Распределитель энергии", "s": "Сенсоры"}
+        for g in ("pp", "t", "fsd", "ls", "pd", "s"):
+            u = (ps.get("used_core") or {}).get(g)
+            if u:
+                lines.append("    – %s: %s [%s %s], power=%s MW (символ %s)" % (
+                    role_ru[g], u.get("name"), u.get("cls"), u.get("rating"),
+                    u.get("power") if u.get("power") is not None else "0/—", u.get("symbol")))
+        lines += ["", "  Главные потребители среди модулей фита:"]
+        if ps.get("top_consumers"):
+            for name, mw in ps["top_consumers"]:
+                lines.append("    • %s — %.2f MW" % (name, mw))
+        else:
+            lines.append("    • активных потребителей с power>0 в фите не выбрано")
+
+        pd = ps.get("pd_info")
+        lines += ["", "2. РАСПРЕДЕЛИТЕЛЬ ЭНЕРГИИ (из каталога):"]
+        if pd:
+            def _ov(v):
+                return ("%g" % v) if isinstance(v, (int, float)) else "—"
+            lines += [
+                "  Класс/рейтинг: %s %s" % (pd.get("cls"), pd.get("rating")),
+                "  WEP (оружие): перезарядка %s MW/s, запас конденсатора %s MJ" % (_ov(pd.get("weprate")), _ov(pd.get("wepcap"))),
+                "  ENG (двигатели/форсаж): перезарядка %s MW/s, запас %s MJ" % (_ov(pd.get("engrate")), _ov(pd.get("engcap"))),
+                "  SYS (системы/щиты): перезарядка %s MW/s, запас %s MJ" % (_ov(pd.get("sysrate")), _ov(pd.get("syscap"))),
+            ]
+        else:
+            lines.append("  Нет данных о распределителе в каталоге.")
+
+        lines += ["", "3. МАССА И ДВИГАТЕЛИ:",
+                  "  • Сухая масса корпуса (hull_mass_t): %.1f т" % ps["mass_hull_t"],
+                  "  • Базовые модули (масса выбранного PP учтена по его рейтингу): %.1f т" % ps["mass_core_t"],
+                  "  • Модули фита: %.1f т" % ps["mass_fit_t"],
+                  "  • Итого без топлива в баках и лимпетов: %.2f т" % ps["mass_total_t"]]
+        if ps.get("engines_opt_mass_t") is not None:
+            lines.append("  • Оптимальная масса двигателей (optmass каталога): %g т — сравнение: %s (%+.1f т)"
+                         % (ps["engines_opt_mass_t"], "в пределах оптимума" if (ps["mass_above_opt_t"] or 0) <= 0 else "выше оптимума",
+                            ps.get("mass_above_opt_t") or 0.0))
+        lines += ["", "4. ДОПУЩЕНИЯ И ЧТО НЕ МОДЕЛИРУЕТСЯ:"] + ["  - " + a for a in ps["assumptions"]]
+        _show_text_dialog(self, "Расчёт энергии и массы — %s" % (fit.get("ship_name") or ""), "\n".join(lines))
 
     def show_fit_notes(self):
         if not self._fit_result:
@@ -6296,7 +6466,25 @@ class MainWindow(QMainWindow):
             "списка, на следующей — остаток и т.д. Одинаковые модули с количеством ×2 покупаются на одной станции, если "
             "она их продаёт. Что не нашлось в охвате — честно выносится в «НЕ НАЙДЕНО» (не подменяется другим рейтингом). "
             "Это эвристика минимума остановок, а не математически доказанно кратчайший маршрут. План можно посмотреть "
-            "текстом и скопировать в буфер одной кнопкой."
+            "текстом и скопировать в буфер одной кнопкой.\n\n"
+            "5) РАСЧЁТ МОЩНОСТИ ЭНЕРГОБЛОКА И МАССЫ: под сводкой фита выведена карточка энергобаланса "
+            "(зелёная при запасе, бордовая при дефиците — с высококонтрастным цветом текста) и выбор «Рейтинг "
+            "энергоблока» (A, B, C, D, E). Выработка берётся из каталога модулей: поле pgen стандартного "
+            "Power Plant (выбранного вами рейтинга в том классе-размере, что и слот энергоблока корабля; "
+            "гибридные Guardian Hybrid PP не подменяют стандартный). Потребление — сумма колонки power всех "
+            "модулей фита и базовых систем (двигатели, ФСД, жизнеобеспечение, распределитель энергии, сенсоры). "
+            "Если фит выбран на ваш ТЕКУЩИЙ корабль и журнал даёт Loadout — базовые системы берутся точно из "
+            "вашего Loadout (реальные класс/рейтинг установленных модулей); для другого корабля базовые системы "
+            "считаются по заводскому рейтингу E с явной подписью об этом. Если энергии не хватает — карточка "
+            "показывает дефицит в MW и минимально достаточный рейтинг стандартного энергоблока того же размера "
+            "(либо сообщает, что не хватает даже рейтинга A). Также считается масса корабля с модулями (корпус "
+            "из hull_mass_t + базовые модули с учётом выбранного рейтинга PP + модули фита, БЕЗ массы топлива и "
+            "лимпетов) и сравнивается с оптимальной массой двигателей (optmass каталога — выше неё управляемость "
+            "и тяга хуже идеальных). Кнопка «Энергия и масса: расчёт» открывает полную расшифровку: какие именно "
+            "базовые модули взяты в расчёт, главные потребители среди модулей фита, характеристики распределителя "
+            "энергии из каталога (перезарядка и ёмкость WEP/ENG/SYS), массу по слагаемым и все допущения. Расчёт "
+            "предполагает ВСЕ модули включёнными одновременно (пиковый спокойный случай); нагрев/тепло, циклы "
+            "стрельбы и энергетические приоритеты в бою не моделируются."
         ))
         self.help_list.currentRowChanged.connect(self._show_help_row)
         self.help_tab = page
@@ -6914,7 +7102,7 @@ class MainWindow(QMainWindow):
         only_sys_row.addWidget(self.mining_only_system_chk)
         os_note = QLabel("Определяет, ГДЕ добывать (в этой системе или в соседних вокруг). "
                          "Где продавать — параметр «Система рынка сбыта» ниже.")
-        os_note.setStyleSheet("color: #5b6570;")
+        os_note.setStyleSheet(_muted_style())
         os_note.setWordWrap(True)
         only_sys_row.addWidget(os_note, 1)
         f.addRow(only_sys_row)
@@ -7011,7 +7199,7 @@ class MainWindow(QMainWindow):
         row_j.addWidget(self.mining_sell_dist_spin)
         jnote = QLabel("Оба предела ограничивают перелёт от кольца до рынка "
                        "продажи в одну сторону; «без лимита» = фильтр выключен.")
-        jnote.setStyleSheet("color: #5b6570;")
+        jnote.setStyleSheet(_muted_style())
         jnote.setWordWrap(True)
         row_j.addWidget(jnote, 1)
         fe.addRow(row_j)
@@ -7113,7 +7301,7 @@ class MainWindow(QMainWindow):
             "Цены сбыта — только из локальной базы проекта. Двойной клик по "
             "строке — подробный расчёт.")
         self.mining_status_label.setWordWrap(True)
-        self.mining_status_label.setStyleSheet("color: #5b6570;")
+        self.mining_status_label.setStyleSheet(_muted_style())
         root.addWidget(self.mining_status_label)
 
         self.mining_table = QTableWidget(0, len(MINING_COLUMNS))

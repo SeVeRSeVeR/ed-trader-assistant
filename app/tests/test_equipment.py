@@ -185,6 +185,53 @@ def run():
        and all(p["installed"] is None for p in f_wrong["positions"]) and not f_wrong["comparison_active"],
        "мультимножество Loadout: 2 физических модуля засчитаны за 2 позиции (не за все); чужой корабль не сверяется")
 
+    # 3b. Энергоблок, мощность, масса и распределитель — факты из каталога modules
+    pp2a = [m for m in cat["core_modules"] if m["grp"] == "pp" and m["cls"] == 2 and m["rating"] == "A"]
+    ok(len(pp2a) == 1 and pp2a[0]["extra"]["pgen"] == 9.6 and "Guardian" not in pp2a[0]["name"],
+       "стандартный PP 2A в каталоге ядра один и pgen=9.6 MW (Guardian Hybrid 12.7 отсечён)")
+    f_py_pw = fe.build_fit("laser_mining", ships["python"], cat["modules"], pp_rating="A",
+                           core_modules=cat["core_modules"], core_by_symbol=cat["core_by_symbol"])
+    ps = f_py_pw["power_stats"]
+    ok(ps is not None and ps["pp_gen_mw"] == 30.0 and ps["fit_draw_mw"] > 0 and ps["base_draw_mw"] > 0
+       and ps["power_ok"] is True and ps["mass_total_t"] > ships["python"]["hull_mass_t"]
+       and ps["pd_info"] and ps["pd_info"]["weprate"] is not None,
+       "Python лазерный фит с PP 7A: выработка 30 MW, потребление фита/базы и масса посчитаны, распределитель SYS/WEP есть")
+
+    # Синтетическая точная сходимость арифметики и выбор из Loadout базовых систем
+    synth_core = []
+    for r, pgen in (("E", 5.0), ("D", 6.5), ("C", 8.0), ("B", 9.0), ("A", 12.5)):
+        synth_core.append({"grp": "pp", "name": "Power Plant", "symbol": "PP2" + r, "cls": 2, "rating": r,
+                           "cost": 1000, "mass": 2.0, "power": 0.0, "extra": {"pgen": pgen}})
+    for grp, nm, pw in (("t", "Thrusters", 2.0), ("fsd", "Frame Shift Drive", 0.5), ("ls", "Life Support", 0.2),
+                        ("pd", "Power Distributor", 0.2), ("s", "Sensors", 0.1)):
+        synth_core.append({"grp": grp, "name": nm, "symbol": "C" + grp, "cls": 2, "rating": "E",
+                           "cost": 100, "mass": 3.0, "power": pw,
+                           "extra": {"optmass": 100.0, "weprate": 3.0, "wepcap": 30.0}})
+    exact_thr = {"grp": "t", "name": "Thrusters", "symbol": "int_engine_size2_class3", "cls": 2, "rating": "C",
+                 "cost": 500, "mass": 3.0, "power": 4.0, "extra": {"optmass": 90.0}}
+    synth_core.append(exact_thr)
+    synth_map = {m["symbol"].lower(): m for m in synth_core}
+    synth_ship = {"id": "testship", "name": "Test", "hull_mass_t": 50.0, "core_slots": [2, 2, 2, 2, 2, 2, 2]}
+    synth_pos = [
+        {"fitted": True, "label": "L1", "symbol": "M1", "cls": 1, "rating": "D", "mass": 1.0, "cost": 10,
+         "module": {"name": "L1", "power": 4.0, "mass": 1.0}},
+        {"fitted": True, "label": "L2", "symbol": "M2", "cls": 1, "rating": "D", "mass": 1.0, "cost": 10,
+         "module": {"name": "L2", "power": 3.0, "mass": 1.0}},
+    ]
+    st_a = fe.compute_power_stats(synth_ship, synth_pos, synth_core, synth_map, pp_rating="A",
+                                  installed_items=["int_engine_size2_class3"], comparison_active=True)
+    # base draw exact = thr 4.0 + fsd .5 + ls .2 + pd .2 + s .1 = 5.0; fit draw = 7.0 -> total 12.0
+    st_c = fe.compute_power_stats(synth_ship, synth_pos, synth_core, synth_map, pp_rating="C",
+                                  installed_items=["int_engine_size2_class3"], comparison_active=True)
+    st_fact = fe.compute_power_stats(synth_ship, synth_pos, synth_core, synth_map, pp_rating="A",
+                                     comparison_active=False)
+    ok(abs(st_a["base_draw_mw"] - 5.0) < 1e-6 and st_a["total_draw_mw"] == 12.0
+       and st_a["power_ok"] is True and abs(st_a["balance_mw"] - 0.5) < 1e-6,
+       "энергобаланс с точным Loadout: база 5.0 MW (твой двигатель 4 MW вместо стокового 2), фит 7 MW, итог 12 MW, PP A=12.5 даёт запас +0.5")
+    ok(st_c["power_ok"] is False and st_c["balance_mw"] == -4.0 and st_c["recommended_pp_rating"] == "A"
+       and abs(st_fact["base_draw_mw"] - 3.0) < 1e-6,
+       "при рейтинге PP C дефицит -4 MW и программа советует рейтинг A; без Loadout берётся база по заводскому E (3.0 MW)")
+
     # 4. Фильтры доступности: exact ship, only_system, LS, пады, BFS-прыжки через промежуточную систему
     rows = [
         {"market_id": 1, "name": "Near L", "system_name": "Anchor", "x": 0, "y": 0, "z": 0, "distance_ls": 200,
