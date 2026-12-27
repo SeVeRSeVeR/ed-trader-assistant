@@ -824,6 +824,7 @@ class MainWindow(QMainWindow):
 
     new_offers_found = Signal(list)   # список offer'ов после успешного поиска (S4)
     sync_requested = Signal(str)      # модуль -> запросить синхронизацию через bridge
+    region_tray_message = Signal(str, str)  # (заголовок, текст) -> баллун трея
 
     def __init__(self, data, settings: AppSettings, bridge) -> None:
         super().__init__()
@@ -1550,6 +1551,10 @@ class MainWindow(QMainWindow):
         if self._region_sync_running or self._region_running:
             log.info("sync_region: пропуск — синхронизация региона или "
                      "региональный поиск уже идёт")
+            self.region_tray_message.emit(
+                "Синхронизация региона",
+                "Синхронизация или поиск региона уже идёт — дождитесь "
+                "завершения.")
             return False
         anchor = (self.region_anchor_combo.currentText() or "").strip()
         if not anchor:
@@ -1557,6 +1562,12 @@ class MainWindow(QMainWindow):
         radius = float(self.region_radius_spin.value())
         if not self._confirm_region_reload(anchor, radius):
             return False
+        if not sync_service.region_cache_fresh(anchor, radius):
+            self.region_tray_message.emit(
+                "Синхронизация региона",
+                "Запущена загрузка региона «%s» (r=%g ly) из сети — может "
+                "занять десятки минут. О завершении придёт уведомление."
+                % (anchor, radius))
         self._region_sync_running = True
         worker = RegionSyncWorker(anchor, radius)
         worker.finished.connect(self._on_region_sync_finished)
@@ -1577,12 +1588,34 @@ class MainWindow(QMainWindow):
         log.info("Синхронизация региона завершена: статус %s (%.0f с)",
                  status, float(result.get("duration_s") or 0.0))
         self._refresh_sync_tab()
+        anchor = result.get("anchor") or ""
+        radius = float(result.get("radius_ly") or 0.0)
         if status == "error":
-            QMessageBox.warning(
-                self, "Синхронизация региона",
-                "Регион не загружен: %s"
-                % ((result.get("detail") or "неизвестная ошибка")[:400]))
+            msg = "Регион «%s» (r=%g ly) не загружен: %s" % (
+                anchor, radius, (result.get("detail") or "неизвестная ошибка")[:300])
+            self.region_tray_message.emit("Ошибка синхронизации региона", msg)
+            QMessageBox.warning(self, "Синхронизация региона", msg)
             return
+        if status == "cache_hit":
+            cache = result.get("cache") or {}
+            gen = _parse_iso((cache.get("meta") or {}).get("generated_at"))
+            age_txt = ""
+            if gen is not None:
+                age_min = max(0.0, (datetime.now(timezone.utc) - gen).total_seconds() / 60.0)
+                age_txt = (" (собран %.0f мин назад, срок жизни кэша 6 ч)"
+                           % age_min)
+            self.region_tray_message.emit(
+                "Регион уже синхронизирован",
+                "Кэш региона «%s» r=%g ly свежий%s — новые запросы к серверу "
+                "не нужны. Если нужен другой регион, задайте его систему-якорь "
+                "и радиус в блоке «От текущей точки»." % (anchor, radius, age_txt))
+        else:
+            n_sys = len((result.get("cache") or {}).get("systems") or [])
+            self.region_tray_message.emit(
+                "Регион синхронизирован",
+                "Регион «%s» r=%g ly загружен: систем в кэше — %d (статус: %s). "
+                "Можно запускать поиск «От текущей точки»."
+                % (anchor, radius, n_sys, status))
         # Согласованность с D3: pending-цепочка строится после ЛЮБОГО
         # успешного синка региона (не только поиска) — кэш в результате;
         # свежесть in-memory кэша проверит _start_chain_build (BD-5)

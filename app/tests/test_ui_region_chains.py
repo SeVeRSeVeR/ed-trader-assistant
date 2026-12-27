@@ -1282,6 +1282,39 @@ def test_settings_station_combo_region_cache(bridge):
         win.close()
 
 
+def test_region_sync_tray_balloons(bridge):
+    """Трей-синк не молчит: cache_hit (0 с без сети) -> баллун «уже
+    синхронизирован», повторный клик во время синка -> баллун «уже идёт»."""
+    from datetime import datetime, timezone
+    from app.settings import default_settings
+    from app.window import MainWindow
+    from test_ui_smoke import FakeDataLayer
+
+    win = MainWindow(FakeDataLayer(), default_settings(), bridge)
+    msgs = []
+    win.region_tray_message.connect(lambda t, m: msgs.append((t, m)))
+    try:
+        gen = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        win._region_sync_running = True
+        assert not win.sync_region(), "повторный синк во время работы -> False"
+        check(len(msgs) == 1 and "уже идёт" in msgs[0][1],
+              "баллун при повторном клике во время синка: %s" % msgs)
+        win._region_sync_running = False
+
+        msgs.clear()
+        win._on_region_sync_finished({
+            "status": "cache_hit", "duration_s": 0.0,
+            "cache": {"meta": {"generated_at": gen}, "systems": []},
+            "anchor": "Sol", "radius_ly": 1.0})
+        check(len(msgs) == 1
+              and "Регион уже синхронизирован" in msgs[0][0]
+              and "срок жизни кэша 6 ч" in msgs[0][1],
+              "баллун на cache_hit объясняет отсутствие сети: %s" % msgs)
+    finally:
+        win._region_sync_running = False
+        win.close()
+
+
 # ------------------------------------------------------------------ запуск
 
 
@@ -1310,6 +1343,7 @@ def main():
     test_region_coverage_probe(bridge)
     test_region_cache_label(bridge)
     test_settings_station_combo_region_cache(bridge)
+    test_region_sync_tray_balloons(bridge)
 
     # offline-first: в UI/мост-файлах нет сетевых импортов (сеть — только
     # в подпроцессах tools/sync)

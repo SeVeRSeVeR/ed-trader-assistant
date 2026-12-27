@@ -87,6 +87,9 @@ class TrayController:
             bridge.sync_started.connect(self._on_sync_started)
             bridge.sync_finished.connect(self._on_sync_finished)
         window.new_offers_found.connect(self._on_new_offers)
+        region_msg = getattr(window, "region_tray_message", None)
+        if region_msg is not None:
+            region_msg.connect(self._on_region_tray_message)
         self.tray.show()
         log.info("Трей создан (иконка сгенерирована в runtime)")
 
@@ -119,8 +122,22 @@ class TrayController:
         sync_action.triggered.connect(self._open_sync_dialog)
 
         # Решение ГА 2026-12-27: синк региона «от текущей точки» (якорь/радиус
-        # — из полей окна; логика и подтверждение — в MainWindow.sync_region)
-        region_action = self.menu.addAction("Синхронизировать регион…")
+        # — из полей окна; логика и подтверждение — в MainWindow.sync_region).
+        # В подписи пункта явно видно, КАКОЙ регион будет синхронизирован.
+        anchor = ""
+        radius = 0.0
+        if hasattr(self._window, "region_anchor_combo"):
+            anchor = self._window.region_anchor_combo.currentText().strip()
+        if not anchor:
+            anchor = (self._settings.player_system or "").strip() or "Sol"
+        if hasattr(self._window, "region_radius_spin"):
+            radius = float(self._window.region_radius_spin.value())
+        region_action = self.menu.addAction(
+            "Синхронизировать регион «%s» (r=%g ly)…" % (anchor, radius))
+        region_action.setToolTip(
+            "Синхронизирует регион вокруг системы-якоря и с радиусом из блока "
+            "«От текущей точки» (на вкладке «Поиск контрактов»), а не систему "
+            "из «Настроек». Результат придёт уведомлением в трее.")
         region_action.triggered.connect(self._sync_region)
 
         search_action = self.menu.addAction("Поиск контрактов")
@@ -151,6 +168,12 @@ class TrayController:
         логика (якорь/радиус из UI, подтверждение >60 ly, QThreadPool-воркер,
         статус-обновление) в MainWindow.sync_region()."""
         self._window.sync_region()
+
+    def _on_region_tray_message(self, title: str, text: str):
+        """Баллун по сигналу MainWindow.region_tray_message: синк из скрытого
+        трея не проходит молча даже при cache_hit (0 с без сети)."""
+        self.tray.showMessage(
+            title, text, QSystemTrayIcon.MessageIcon.Information, 10000)
 
     RETRY_DELAY_MS = 30_000  # CR-8: пауза до единого повтора очереди
 

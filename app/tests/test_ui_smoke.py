@@ -478,12 +478,28 @@ def main():
     controller = TrayController(app, win2, bridge, tray_settings)
     texts = [a.text() for a in controller.menu.actions()]
     for expected in ("Синхронизация данных", "Синхронизировать…",
-                     "Синхронизировать регион…",
+                     "Синхронизировать регион «",
                      "Поиск контрактов", "Открыть гайд", "Выход"):
         check(any(expected in t for t in texts),
               "меню трея содержит «%s»: %s" % (expected, texts))
     check(any("Экономика" in t for t in texts),
           "статус sync-модуля экономики в меню: готово/частично/ошибка + возраст")
+    reg_item = next(a for a in controller.menu.actions()
+                    if a.text().startswith("Синхронизировать регион"))
+    win2.region_anchor_combo.setCurrentText("HIP 97950")
+    win2.region_radius_spin.setValue(7)
+    controller._rebuild_menu()
+    reg_item = next(a for a in controller.menu.actions()
+                    if a.text().startswith("Синхронизировать регион"))
+    check("HIP 97950" in reg_item.text() and "r=7 ly" in reg_item.text(),
+          "подпись пункта трея показывает якорь и радиус: %s" % reg_item.text())
+    shown = []
+    orig_show = controller.tray.showMessage
+    controller.tray.showMessage = lambda t, m, *a, **kw: shown.append((t, m))
+    win2.region_tray_message.emit("Тест", "Тело уведомления")
+    controller.tray.showMessage = orig_show
+    check(shown == [("Тест", "Тело уведомления")],
+          "сигнал region_tray_message окна приходит в баллун трея: %s" % shown)
     controller.tray.hide()
 
     # --- 11. CR-4/U6: max_price_age_h=None — фильтр выключен, без TypeError ---
