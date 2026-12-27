@@ -379,6 +379,175 @@ def main():
         ok(captured and "Расчёт энергии" in captured[-1][0] and "WEP" in captured[-1][1] and "МАССА" in captured[-1][1],
            "кнопка «Энергия и масса: расчёт» открывает полную расшифровку с базовыми модулями, WEP/ENG/SYS и массой")
 
+        # === Раунд 04-B: FIX-4/5/8/9/13/14/15/19/20, GAP-1/2/4/8 ===
+
+        # FIX-4: метки редкости в пикере «Где купить» (данные ed.db: powerplay,
+        # fdev_outfitting.entitlement, extra.ship, preEngineered)
+        rmap = ee.rarity_marks_by_symbol(dl.db_path)
+        enc_marks = rmap.get("hpt_multicannon_fixed_small_strong") or []
+        psg_marks = rmap.get("int_shieldgenerator_size1_class5_strong") or []
+        mvr_marks = rmap.get("hpt_miningtoolv2_fixed_large") or []
+        ok("Powerplay" in enc_marks and "Powerplay" in psg_marks
+           and any("ELITE_SPECIFIC_V_POWER" in m for m in psg_marks),
+           "FIX-4: Enforcer Cannon и Prismatic SG помечены «Powerplay» + entitlement ELITE_SPECIFIC_V_POWER_*")
+        ok(any("Type-11 Prospector" in m and "Anaconda Mk II" in m for m in mvr_marks),
+           "FIX-4: Mining Volley Repeater — «только корабль: Type-11 Prospector / Anaconda Mk II» (extra.ship -> имена ships)")
+        combo_marks = [win.eq_module_combo.itemText(i) for i in range(win.eq_module_combo.count())
+                       if "Enforcer [" in win.eq_module_combo.itemText(i)]
+        ok(combo_marks and all("Powerplay" in t for t in combo_marks),
+           "FIX-4: в пикере eq_module_combo подпись Enforcer содержит метку «Powerplay»")
+        # Плашка ограничения в таблице «Где купить» — контрастная пара (тест контраста)
+        win._eq_results = [{"item_label": "Enforcer Cannon [1 F] — Оружие: Multi-Cannon | Powerplay",
+                            "station_name": "Rarity Depot", "system_name": "TestAnchor", "body_name": None,
+                            "distance_ly": 1.0, "jumps": None, "distance_ls": None, "price": 13980,
+                            "price_kind": "station", "max_pad": "L", "age_text": "1 ч", "stale": False,
+                            "data_source": "test", "symbol": "hpt_multicannon_fixed_small_strong",
+                            "rarity_marks": ["Powerplay"]}]
+        win._populate_eq_table()
+        rar_it = win.eq_table.item(0, 0)
+        ok(rar_it is not None and "Powerplay" in rar_it.text()
+           and rar_it.background().style() == Qt.BrushStyle.SolidPattern
+           and _ratio(rar_it.background().color(), rar_it.foreground().color()) >= 4.5
+           and "Powerplay" in rar_it.toolTip(),
+           "FIX-4: ячейка метки редкости подсвечена парой _cell_contrast_colors('warn') (контраст >= 4.5) и тултипом")
+        win._eq_results = []
+        win.eq_table.setRowCount(0)
+
+        # FIX-5 + FIX-20 + GAP-4 + GAP-8: карточка Hauler trade — сухая/с грузом,
+        # заметка про лимпеты для LC-пресета, дальность прыжка и серия
+        for i in range(win.ft_ship_combo.count()):
+            if win.ft_ship_combo.itemData(i) == "hauler":
+                win.ft_ship_combo.setCurrentIndex(i)
+                break
+        for i in range(win.ft_preset_combo.count()):
+            if win.ft_preset_combo.itemData(i) == "laser_mining":
+                win.ft_preset_combo.setCurrentIndex(i)
+                break
+        f_h3 = win.ft_rebuild_fit()
+        ps_h3 = f_h3["power_stats"]
+        dry_h = ps_h3["mass_total_t"]
+        cargo_h = float(f_h3["cargo_added_t"] or 0)
+        lbl_h3 = win.ft_power_label.text()
+        ok(("%.1f" % dry_h) in lbl_h3 and ("%.1f" % (dry_h + cargo_h)) in lbl_h3
+           and "СУХАЯ" in lbl_h3 and "С грузом раскладки" in lbl_h3 and "может измениться" in lbl_h3,
+           "FIX-5: карточка Hauler laser содержит сухую (%.1f) и «С грузом раскладки» (%.1f) массы + оговорку"
+           % (dry_h, dry_h + cargo_h))
+        ok("Покупные лимпеты занимают трюм: 1 лимпет = 1 т" in win.ft_summary_label.text(),
+           "FIX-20: сводка пресета с LC-контроллерами содержит заметку про лимпеты в трюме")
+        ok("Дальность прыжка [ОЦЕНКА]" in lbl_h3 and "серия" in lbl_h3 and "бак" in lbl_h3,
+           "GAP-4/GAP-8: карточка фита содержит дальность прыжка [ОЦЕНКА] (jump_range.py) и серию прыжков по топливу")
+
+        # FIX-19: формулировка «максимальный трюм со всеми стойками»
+        ok(win.set_cargo_spin.specialValueText() == "максимальный трюм корабля"
+           and "максимальный" in win.set_cargo_spin.toolTip().lower()
+           and "стойками" in win.set_cargo_spin.toolTip().lower()
+           and "по базе корабля" not in win.set_cargo_spin.toolTip(),
+           "FIX-19: тултип трюма говорит «максимальный ... со ВСЕМИ грузовыми стойками», старого термина нет")
+
+        # FIX-13 + GAP-1: оговорка худшего случая и допущение про bulkheads
+        fake_res = {"ship_id": "hauler", "preset_title": "тест", "ship_name": "Hauler",
+                    "cargo_added_t": 0.0,
+                    "power_stats": {"power_ok": False, "pp_class": 2, "pp_rating": "A",
+                                    "pp_gen_mw": 9.6, "base_draw_mw": 2.0, "fit_draw_mw": 9.0,
+                                    "total_draw_mw": 11.0, "balance_mw": -1.4,
+                                    "recommended_pp_rating": None, "engines_opt_mass_t": None,
+                                    "mass_above_opt_t": None, "mass_total_t": 26.7}}
+        win._render_fit_power_label(fake_res)
+        ok("худший случай" in win.ft_power_label.text() and "приоритету" in win.ft_power_label.text(),
+           "FIX-13: карточка дефицита содержит «худший случай» и пояснение про приоритеты")
+        captured.clear()
+        win.show_fit_power_details()
+        ok(captured and "бронепластин" in captured[-1][1] and "bulkheads" in captured[-1][1]
+           and "МВт·с" in captured[-1][1],
+           "FIX-14/GAP-1: расшифровка содержит сноску «MW ≈ МВт·с (МДж)» и допущение про бронепластины")
+        win.ft_rebuild_fit()
+
+        # FIX-15: «установлен: 2E» из Loadout, расчёт остаётся «A»
+        idx_a = win.ft_pp_rating_combo.findData("A")
+        if idx_a >= 0:
+            win.ft_pp_rating_combo.setCurrentIndex(idx_a)
+        ee.read_player_installed_loadout = lambda *a, **k: {
+            "ship_id": "hauler", "ship_label": "", "timestamp": "2026-12-27T18:00:00Z",
+            "item_list": ["int_powerplant_size2_class1"]}
+        f_pp = win.ft_rebuild_fit()
+        ok("установлен: 2E" in win.ft_power_label.text()
+           and f_pp["power_stats"]["pp_rating"] == "A" and "энергоблок 2A" in win.ft_power_label.text(),
+           "FIX-15: Hauler PP 2E в Loadout — карточка «установлен: 2E», расчёт по-прежнему «A» (дефолт сохранён)")
+        ee.read_player_installed_loadout = orig_loadout_reader
+
+        # FIX-8: On/Health из Loadout — видимость, арифметика не меняется
+        for i in range(win.ft_ship_combo.count()):
+            if win.ft_ship_combo.itemData(i) == "python":
+                win.ft_ship_combo.setCurrentIndex(i)
+                break
+        for i in range(win.ft_preset_combo.count()):
+            if win.ft_preset_combo.itemData(i) == "laser_mining":
+                win.ft_preset_combo.setCurrentIndex(i)
+                break
+        f_py3 = win.ft_rebuild_fit()
+        ml_sym3 = next((p["symbol"] for p in f_py3["positions"]
+                        if p["fitted"] and p["symbol"]), None)
+        ok(ml_sym3 is not None, "FIT-8: в фите Python есть fitted-позиция с символом для мока Loadout")
+        def _ld_mock(on_v, health_v):
+            return lambda *a, **k: {
+                "ship_id": "python", "ship_label": "", "timestamp": "2026-12-27T19:00:00Z",
+                "item_list": [ml_sym3.lower()],
+                "items_detail": [{"item": ml_sym3.lower(), "on": on_v, "health": health_v}]}
+        try:
+            ee.read_player_installed_loadout = _ld_mock(False, 1.0)
+            r_off = win.ft_rebuild_fit()
+            st_off = [win.ft_table.item(r, 3).text() for r in range(win.ft_table.rowCount())]
+            ee.read_player_installed_loadout = _ld_mock(True, 0.5)
+            r_dmg = win.ft_rebuild_fit()
+            st_dmg = [win.ft_table.item(r, 3).text() for r in range(win.ft_table.rowCount())]
+            ee.read_player_installed_loadout = _ld_mock(True, 1.0)
+            r_ok = win.ft_rebuild_fit()
+            st_ok = [win.ft_table.item(r, 3).text() for r in range(win.ft_table.rowCount())]
+            ok(any("(ВЫКЛЮЧЕН)" in s for s in st_off),
+               "FIX-8: On=false -> статус «Уже стоит (ВЫКЛЮЧЕН)»")
+            ok(any("повреждён 50%" in s for s in st_dmg),
+               "FIX-8: Health=0.5 -> статус «(повреждён 50%)»")
+            ok(not any("ВЫКЛЮЧЕН" in s or "повреждён" in s for s in st_ok)
+               and r_off["power_stats"]["balance_mw"] == r_dmg["power_stats"]["balance_mw"]
+               == r_ok["power_stats"]["balance_mw"]
+               and r_off["power_stats"]["mass_total_t"] == r_ok["power_stats"]["mass_total_t"],
+               "FIX-8: арифметика (баланс/масса) НЕ меняется от On/Health (арбитраж №2)")
+        finally:
+            ee.read_player_installed_loadout = orig_loadout_reader
+        win.ft_rebuild_fit()
+
+        # GAP-2: карточка живучести «ОЦЕНКА» (кнопка «Живучесть: оценка»)
+        for i in range(win.ft_preset_combo.count()):
+            if win.ft_preset_combo.itemData(i) == "combat_pve":
+                win.ft_preset_combo.setCurrentIndex(i)
+                break
+        win.ft_rebuild_fit()
+        captured.clear()
+        win.show_fit_survivability()
+        surv = captured[-1][1] if captured else ""
+        ok(captured and "Живучесть [ОЦЕНКА]" in captured[-1][0]
+           and "БРОНЯ" in surv and "ЩИТ" in surv and "ВООРУЖЕНИЕ" in surv
+           and "несовместимы" in surv and "синтетические коэффициенты" in surv
+           and "fireint" in surv,
+           "GAP-2: карточка живучести — броня/щит/оружие, оговорка «несовместимы» и «без синтетических коэффициентов»")
+
+        # FIX-9: подписи ship_guide согласованы с существованием app/jump_range.py
+        import inspect as _inspect
+        import app.ship_guide as _sg
+        sg_src = _inspect.getsource(_sg)
+        ok("формулы с константами в проекте нет" not in sg_src
+           and "формулы с константами у проекта нет" not in sg_src
+           and sg_src.count("jump_range.py") >= 2
+           and "jump_range" in _sg.METHOD_NOTES["exploration"],
+           "FIX-9: ship_guide больше не утверждает «формулы в проекте нет»; обе подписи ссылаются на app/jump_range.py")
+        # Восстановить состояние для последующих блоков теста (python + laser_mining)
+        for i in range(win.ft_preset_combo.count()):
+            if win.ft_preset_combo.itemData(i) == "laser_mining":
+                win.ft_preset_combo.setCurrentIndex(i)
+                break
+        win.ft_rebuild_fit()
+        captured.clear()
+
         # Детали позиции фита (двойной клик): RU-название из словаря + EN и символ рядом
         fitted_rows = [i for i, p in enumerate(win._fit_result["positions"]) if p["fitted"]]
         ok(bool(fitted_rows), "фит Python имеет поставленные позиции для проверки деталей RU/EN")

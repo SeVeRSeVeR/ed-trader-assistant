@@ -74,12 +74,117 @@ def format_age_ru(hours: float | None) -> str:
     return ("%.1f дн." % d) if d < 10 else ("%d дн." % int(round(d)))
 
 
-def module_label(m: dict) -> str:
+def rarity_marks_by_symbol(db_path) -> dict:
+    """FIX-4 (D4 вердикта аудита 2026-12-28): метки редкости модулей из ed.db
+    (подключение mode=ro; запись в БД запрещена и невозможна на уровне URI).
+
+    Возвращает {symbol.lower(): [метка, ...]}:
+    - «Powerplay» — extra_json.powerplay/pp (в ed.db 19 модулей);
+    - «доступ по entitlement: <код>» — fdev_outfitting.entitlement (283 строки;
+      ветки ELITE_SPECIFIC_V_POWER_*, ELITE_HORIZONS_V_GUARDIAN_* и др.;
+      entitlement 'removed' -> «снят с продажи (данные FDev)»);
+    - «только корабль: <имена>» — extra_json.ship (id из ships.name ed.db);
+    - «преинженерный/CG» — extra_json.preEngineered.
+
+    При недоступной/старой БД возвращает пустой словарь: метки не показываются,
+    поиск наличия не ломается (метки — дополнение, а не условие выдачи)."""
+    marks: dict = {}
+    try:
+        import sqlite3 as _sqlite3
+        from pathlib import Path as _Path
+        db_path = _Path(db_path)
+        if not db_path.exists():
+            return marks
+        con = _sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
+        try:
+            cur = con.cursor()
+            ship_names = {str(r[0]).lower(): str(r[1]) for r in
+                          cur.execute("SELECT id, name FROM ships") if r[0] and r[1]}
+            for sym, ex_j in cur.execute("SELECT symbol, extra_json FROM modules "
+                                         "WHERE symbol IS NOT NULL AND extra_json IS NOT NULL"):
+                try:
+                    ex = json.loads(ex_j)
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(ex, dict):
+                    continue
+                key = str(sym).lower()
+                lst = marks.setdefault(key, [])
+                if ex.get("powerplay") or ex.get("pp"):
+                    lst.append("Powerplay")
+                ship_v = ex.get("ship")
+                if isinstance(ship_v, str) and ship_v.strip():
+                    ship_v = [ship_v]
+                if isinstance(ship_v, list) and ship_v:
+                    names = [ship_names.get(str(s).strip().lower(), str(s).strip())
+                             for s in ship_v if str(s).strip()]
+                    if names:
+                        lst.append("только корабль: " + " / ".join(names))
+                if ex.get("preEngineered"):
+                    lst.append("преинженерный/CG")
+            for sym, ent in cur.execute(
+                    "SELECT symbol, entitlement FROM fdev_outfitting "
+                    "WHERE entitlement IS NOT NULL AND entitlement != ''"):
+                key = str(sym or "").lower()
+                if not key:
+                    continue
+                ent_s = str(ent).strip()
+                mark = ("снят с продажи (данные FDev)" if ent_s.lower() == "removed"
+                        else "доступ по entitlement: " + ent_s)
+                marks.setdefault(key, []).append(mark)
+        finally:
+            con.close()
+    except Exception:  # noqa: BLE001 — метки редкости не должны ронять UI
+        return {}
+    return marks
+
+
+def extra_fields_by_symbol(db_path, keys) -> dict:
+    """GAP-2 (D7 вердикта 2026-12-28): поля extra_json модулей из ed.db (mode=ro)
+    для карточки живучести — {symbol.lower(): {key: value}} только по запрошенным
+    ключам (regen/brokenregen/explres/kinres/thermres у щитов и т.п.). В каталог
+    data_layer доставлены не все ключи extra_json; здесь — точечное чтение.
+    При недоступной БД — пустой словарь."""
+    out: dict = {}
+    try:
+        import sqlite3 as _sqlite3
+        from pathlib import Path as _Path
+        db_path = _Path(db_path)
+        if not db_path.exists():
+            return out
+        keys = tuple(str(k) for k in keys or ())
+        if not keys:
+            return out
+        con = _sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
+        try:
+            for sym, ex_j in con.execute(
+                    "SELECT symbol, extra_json FROM modules "
+                    "WHERE symbol IS NOT NULL AND extra_json IS NOT NULL"):
+                try:
+                    ex = json.loads(ex_j)
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(ex, dict):
+                    continue
+                got = {k: ex[k] for k in keys if k in ex}
+                if got:
+                    out[str(sym).lower()] = got
+        finally:
+            con.close()
+    except Exception:  # noqa: BLE001 — карточка живучести не должна ронять UI
+        return {}
+    return out
+
+
+def module_label(m: dict, marks: list | None = None) -> str:
     """Подпись модуля для списков и таблиц: англ. название из БД + класс/рейтинг
     (+ турель/гимбал) + русская КАТЕГОРИЯ группы. Перевод названий модулей здесь
     НЕ подмешивается: RU-имя конкретного модуля берётся отдельно через
     i18n.module_name_ru(symbol) из data/fdevids/module_ru.json (детали фита,
-    «Помощь» §18; см. docs/equipment_market_and_fits.md §6)."""
+    «Помощь» §18; см. docs/equipment_market_and_fits.md §6).
+
+    FIX-4 (D4): метки редкости (marks или m['rarity_marks']) добавляются в конец
+    подписи через « | » — пикер «Где купить», таблица фита и план закупки."""
     name = str(m.get("name") or m.get("item_name") or m.get("symbol") or "—")
     cls = m.get("cls") if m.get("cls") is not None else m.get("item_cls")
     rating = m.get("rating") or m.get("item_rating") or ""
@@ -109,7 +214,12 @@ def module_label(m: dict) -> str:
     if not cat_ru:
         cat_ru = "Модуль Utility" if not cls else (
             "Внутренний модуль" if m.get("category") == "internal" else "Модуль/оружие")
-    return "%s [%s] — %s" % (name, spec.strip(), cat_ru)
+    base = "%s [%s] — %s" % (name, spec.strip(), cat_ru)
+    if marks is None:
+        marks = m.get("rarity_marks") or []
+    if marks:
+        base += " | " + "; ".join(str(x) for x in marks)
+    return base
 
 
 def station_max_pad(st: dict) -> str | None:
@@ -181,7 +291,8 @@ def filter_availability_rows(rows, *, kind, symbol=None, name=None, cls=None,
                              anchor_xyz=None, radius_ly=20.0, only_system=False,
                              max_jumps=None, max_ls=None, ship_pad=None,
                              jump_range_ly=15.0, catalog_cost_by_symbol=None,
-                             catalog_cost_by_ship=None, now=None):
+                             catalog_cost_by_ship=None, now=None,
+                             rarity_by_symbol=None):
     """Чистая фильтрация плоских строк equip_fetch_joined -> (список позиций, meta).
 
     meta['error'] заполняется, если невозможно определить координаты якоря и
@@ -289,13 +400,17 @@ def filter_availability_rows(rows, *, kind, symbol=None, name=None, cls=None,
             cat_price = catalog_cost_by_symbol.get(str(r.get("item_symbol") or "").lower())
             disp_item = {"name": r.get("item_name"), "cls": r.get("item_cls"),
                          "rating": r.get("item_rating"), "category": r.get("item_category")}
-            label = module_label(disp_item)
+            # FIX-4: метки редкости (Powerplay/entitlement/корабельная/preEng) —
+            # в подписи позиции и в строке результата (плашка в таблице «Где купить»)
+            marks = (rarity_by_symbol or {}).get(str(r.get("item_symbol") or "").lower()) or []
+            label = module_label(disp_item, marks=marks)
             disp_name = r.get("item_name") or r.get("item_symbol") or "—"
         else:
             ckey = cache_db.ship_compact_key(r.get("item_ship_name"))
             cat_price = catalog_cost_by_ship.get(ckey)
             label = str(r.get("item_ship_name") or "—")
             disp_name = label
+            marks = []
         if is_arx_only:
             price = int(round(arc_v))
             price_kind = "arx"
@@ -318,7 +433,7 @@ def filter_availability_rows(rows, *, kind, symbol=None, name=None, cls=None,
             "distance_ls": ls_v, "jumps": j,
             "item_label": label, "name": disp_name,
             "symbol": r.get("item_symbol"), "cls": r.get("item_cls"),
-            "rating": r.get("item_rating"),
+            "rating": r.get("item_rating"), "rarity_marks": marks,
             "price": price, "station_price": station_price,
             "catalog_price": cat_price, "price_kind": price_kind,
             "age_h": age_h, "age_text": format_age_ru(age_h), "age_basis": age_basis,
@@ -350,7 +465,12 @@ def search_availability(db_path, kind, **filters):
 def read_player_installed_loadout(journal_dir=None, tail_bytes: int = 2 * 1024 * 1024) -> dict | None:
     """Последнее событие Loadout в хвосте журнала: ship_id (Ship.lower()),
     ship_label (ShipName), timestamp и item_list — список Item модулей с
-    сохранением повторов (мультимножество для точного сравнения фита)."""
+    сохранением повторов (мультимножество для точного сравнения фита).
+
+    FIX-8 (D10 вердикта 2026-12-28): дополнительно items_detail — тот же
+    порядок, что у item_list, но с полями on (флаг On модуля) и health
+    (целость 0..1 из журнала; None если поля нет). АРИФМЕТИКУ fit_engine
+    это не меняет (арбитраж №2 вердикта) — видимость только."""
     path = journal_tracker.newest_journal_path(journal_dir)
     if path is None:
         return None
@@ -374,8 +494,18 @@ def read_player_installed_loadout(journal_dir=None, tail_bytes: int = 2 * 1024 *
             continue
         if not isinstance(ev, dict) or ev.get("event") != "Loadout":
             continue
-        items = [str(m["Item"]).strip().lower() for m in (ev.get("Modules") or [])
-                 if isinstance(m, dict) and m.get("Item")]
+        mods = [m for m in (ev.get("Modules") or []) if isinstance(m, dict) and m.get("Item")]
+        items = [str(m["Item"]).strip().lower() for m in mods]
+        detail = []
+        for m in mods:
+            on_v = m.get("On")
+            health_v = m.get("Health")
+            detail.append({
+                "item": str(m["Item"]).strip().lower(),
+                "on": (bool(on_v) if isinstance(on_v, bool) else None),
+                "health": (float(health_v) if isinstance(health_v, (int, float))
+                           and not isinstance(health_v, bool) else None),
+            })
         last = {
             "ship_id": (str(ev.get("Ship")).strip().lower()
                         if isinstance(ev.get("Ship"), str) else None),
@@ -383,6 +513,7 @@ def read_player_installed_loadout(journal_dir=None, tail_bytes: int = 2 * 1024 *
                            if isinstance(ev.get("ShipName"), str) else ""),
             "timestamp": ev.get("timestamp"),
             "item_list": items,
+            "items_detail": detail,
         }
     return last
 

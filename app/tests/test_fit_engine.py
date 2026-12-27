@@ -147,9 +147,9 @@ def run():
     # коллидировал с power_stats.mass_total_t (hull+core+fit).
     res_py = fe.build_fit("combat_pve", ships["python"], mods,
                           core_modules=cat["core_modules"], core_by_symbol=cat["core_by_symbol"])
-    ok("mass_fit_modules_t" in res_py and res_py["mass_fit_modules_t"] == res_py["mass_total_t"]
+    ok("mass_fit_modules_t" in res_py and "mass_total_t" not in res_py
        and res_py["mass_fit_modules_t"] == round(sum(p["mass"] for p in res_py["positions"] if p["fitted"]), 2),
-       "FIX-10: mass_fit_modules_t == сумма масс fitted-позиций; временный алиас mass_total_t идентичен (удалит 04-B)")
+       "FIX-10: mass_fit_modules_t == сумма масс fitted-позиций; временный алиас mass_total_t удалён 04-B (§4.1 отчёта 04-A)")
     ps = res_py["power_stats"]
     ok(ps is not None and ps["mass_total_t"] > res_py["mass_fit_modules_t"],
        "FIX-10: power_stats.mass_total_t (hull+core+fit) > массы одних fit-модулей — семантики разведены")
@@ -225,6 +225,23 @@ def run():
         labels = [p["slot_label"] for p in f["positions"] if p["fitted"]]
         ok(len(labels) == len(set(labels)) and f["unplaced_count"] == 0,
            "регрессия: Python/%s — слоты не дублируются, unplaced_count=0" % pk)
+
+    # === FIX-18a–d (D24–D27, 04-B): тексты пресетов/заметок ===
+    lm = {sp["key"]: sp for sp in fe.PRESETS["laser_mining"]["items"]}
+    cm = {sp["key"]: sp for sp in fe.PRESETS["core_mining"]["items"]}
+    ex = {sp["key"]: sp for sp in fe.PRESETS["exploration"]["items"]}
+    ok("4 бункеров" in lm["rf1"]["why"] and "отсечён" in lm["rf1"]["why"] and "4A" in lm["rf1"]["why"]
+       and "отсечён" in cm["rf1"]["why"],
+       "FIX-18a: Refinery why объясняет выбор 2C/4 бункера и отсечение класса 4 (4A — 10 бункеров)")
+    ok("максимум 1 активный лимпет" in lm["cc1"]["why"] and "максимум 1 активный лимпет" in cm["cc1"]["why"],
+       "FIX-18b: Collector why поясняет исключение класса 1 (max 1 лимпет, extra_json.maximum)")
+    ok("ремонтные лимпеты не нужно" not in ex["am1"]["why"] and "rpl" in ex["am1"]["why"],
+       "FIX-18c: AFMU why переформулирован (сбивчивая фраза убрана, альтернатива rpl названа)")
+    res_cm_h = fe.build_fit("core_mining", ships["hauler"], mods)
+    note_names = [n for n in res_cm_h["notes"] if "Hardpoint размера 2" in n]
+    ok(note_names and "Cobra Mk V" in note_names[0] and "Asp Explorer" in note_names[0]
+       and "Cobra Mk III/V" not in note_names[0],
+       "FIX-18d: заметка core_mining перечисляет корпуса официальными именами из ships ed.db")
 
 
 if __name__ == "__main__":

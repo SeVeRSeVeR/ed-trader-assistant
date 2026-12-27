@@ -44,11 +44,11 @@ PRESETS: dict = {
             {"key": "cc1", "label": "Сборщик (Collector Limpet Controller)", "kind": "internal",
              "grp": "cc", "min_mod_cls": 3, "max_mod_cls": 5, "pref_mod_cls": 5,
              "pref_slot_size": 3, "rating_pref": "A", "default_on": True,
-             "why": "Без сборщика осколки собираются вручную ковшом (~15 м/с). Класс 3 ставится в слот 3+, класс 5 в 5+."},
+             "why": "Без сборщика осколки собираются вручную ковшом (~15 м/с). Класс 3 ставится в слот 3+, класс 5 в 5+. Класс 1 исключён намеренно (min_mod_cls=3): контроллер размера 1 держит максимум 1 активный лимпет (extra_json.maximum в ed.db) — для потока осколков этого недостаточно."},
             {"key": "rf1", "label": "Очиститель (Refinery, много бункеров)", "kind": "internal",
              "grp": "rf", "min_mod_cls": 1, "max_mod_cls": 3, "pref_mod_cls": 3,
              "pref_slot_size": 2, "rating_pref": "C", "default_on": True,
-             "why": "Превращает фрагменты в продаваемые тонны; 2C — 4 бункера (больше слот — больше бункеров, 3A — 8)."},
+             "why": "Превращает фрагменты в продаваемые тонны. Бункеры (extra_json.bins в ed.db): 2C — 4, 3A — 8, 4A — 10. Шаблон берёт 2C под слот размера 2 (pref_slot_size=2): 4 бункеров достаточно для базовой добычи; класс 4 (4A — 10 бункеров) отсечён намеренно (max_mod_cls=3) — он занял бы внутренний слот размера 4, который в майнинг-шаблоне отдан под трюм и щит."},
             {"key": "ss1", "label": "Детальный сканер поверхности (DSS — хотспоты)", "kind": "internal",
              "grp": "ss", "min_mod_cls": 1, "max_mod_cls": 1, "pref_mod_cls": 1,
              "pref_slot_size": 1, "rating_pref": "I", "default_on": True,
@@ -98,11 +98,11 @@ PRESETS: dict = {
             {"key": "cc1", "label": "Сборщик (Collector LC)", "kind": "internal",
              "grp": "cc", "min_mod_cls": 3, "max_mod_cls": 5, "pref_mod_cls": 5,
              "pref_slot_size": 3, "rating_pref": "A", "default_on": True,
-             "why": "После взрыва ядра осколков много — автоматический сбор критичен."},
+             "why": "После взрыва ядра осколков много — автоматический сбор критичен. Класс 1 исключён (min_mod_cls=3): у контроллера размера 1 максимум 1 активный лимпет (extra_json.maximum в ed.db)."},
             {"key": "rf1", "label": "Очиститель (Refinery)", "kind": "internal",
              "grp": "rf", "min_mod_cls": 1, "max_mod_cls": 3, "pref_mod_cls": 3,
              "pref_slot_size": 2, "rating_pref": "C", "default_on": True,
-             "why": "Перерабатывает ядерные осколки в товарные тонны."},
+             "why": "Перерабатывает ядерные осколки в товарные тонны. Бункеры (extra_json.bins): 2C — 4 (слот размера 2), 3A — 8; класс 4 (4A — 10 бункеров) отсечён — большой внутренний слот выгоднее отдать под трюм."},
             {"key": "sg1", "label": "Генератор щита", "kind": "internal",
              "grp": "sg", "min_mod_cls": 2, "max_mod_cls": 3, "pref_mod_cls": 2,
              "pref_slot_size": 2, "rating_pref": "E", "default_on": True,
@@ -207,7 +207,7 @@ PRESETS: dict = {
             {"key": "am1", "label": "Ремкомплект модулей (Auto Field-Maintenance Unit)", "kind": "internal",
              "grp": "am", "min_mod_cls": 1, "max_mod_cls": 2, "pref_mod_cls": 1,
              "pref_slot_size": 1, "rating_pref": "E", "default_on": True,
-             "why": "В долгой экспедиции чинит изношенные модули за счёт ресурсов (Iron/Nickel и др.) — если включить ремонтные лимпеты не нужно."},
+             "why": "В долгой экспедиции автоматически чинит изношенные модули за счёт собранных ресурсов (Iron, Nickel и др.). Альтернатива — ремонтные лимпеты (группа 'rpl' в ed.db), но они требуют самому контроллеру-экипировке и расходников; AFMU автономен, поэтому взят в базовый шаблон."},
             {"key": "sg1", "label": "Генератор щита (безопасный пролёт у звёзд/посадка)", "kind": "internal",
              "grp": "sg", "min_mod_cls": 2, "max_mod_cls": 2, "pref_mod_cls": 2,
              "pref_slot_size": 2, "rating_pref": "E", "default_on": True,
@@ -700,7 +700,7 @@ def build_fit(preset_key: str, ship: dict, catalog_modules: list,
                      + "; ".join("%s — класс %s в слоте разм. %s" % (p["label"], p["cls"], p["slot_size"])
                                  for p in oversized))
     if preset_key == "core_mining" and (not hp_sizes or max(hp_sizes) < 2):
-        notes.append("Внимание: у этого корабля нет Hardpoint размера 2 — для ядерной добычи нужен корабль с хотя бы одним средним/крупным слотом (Adder, Cobra Mk III/V, Asp, Python, Krait и др.).")
+        notes.append("Внимание: у этого корабля нет Hardpoint размера 2 — для ядерной добычи нужен корабль с хотя бы одним средним/крупным слотом (Adder, Cobra Mk III, Cobra Mk V, Asp Explorer, Python, Krait Mk II — имена из таблицы ships ed.db).")
 
     power_stats = None
     if core_modules is not None and core_by_symbol is not None:
@@ -718,12 +718,10 @@ def build_fit(preset_key: str, ship: dict, catalog_modules: list,
         "cost_total_cr": cost_total, "cost_unplaced_est_cr": cost_unplaced_est,
         "cost_to_buy_cr": cost_to_buy,
         # FIX-10 (D14): имя поля однозначно семантично — масса ТОЛЬКО fitted-модулей
-        # шаблона (не hull+core+fit; это power_stats.mass_total_t).
+        # шаблона (не hull+core+fit; это power_stats.mass_total_t). Временный алиас
+        # mass_total_t удалён после переключения window.py на это имя (04-B, §4.1
+        # отчёта 04-implementation-A.md).
         "mass_fit_modules_t": round(mass_fit_modules, 2),
-        # ВРЕМЕННЫЙ АЛИАС (см. отчёт 04-implementation-A.md): window.py:6666 читает
-        # res["mass_total_t"]; после переключения 04-B на mass_fit_modules_t этот ключ
-        # удалить. Значение идентично mass_fit_modules_t.
-        "mass_total_t": round(mass_fit_modules, 2),
         "cargo_added_t": cargo_added, "comparison_active": comparison_active,
         "comparison_note": comp_note, "notes": notes,
     }

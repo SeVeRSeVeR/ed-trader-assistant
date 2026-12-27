@@ -33,8 +33,8 @@ from PySide6.QtWidgets import (
 )
 
 from app import (cache_db, equipment_engine, fit_engine, game_session, i18n,
-                 journal_tracker, market_import, quick_check, ship_guide,
-                 sync_service)
+                 journal_tracker, jump_range, market_import, quick_check,
+                 ship_guide, sync_service)
 from app.chain_engine import ChainConfig, build_chains
 from app.data_layer import DataLayerError
 from app.mining_engine import (MiningConfig, evaluate_res_sites, evaluate_sites,
@@ -71,6 +71,11 @@ def _cell_contrast_colors(kind: str, dark: bool | None = None) -> tuple[QColor, 
 
 def _muted_style() -> str:
     return "color: #b9c2cc;" if _is_dark_ui() else "color: #4b5560;"
+
+
+def _ov_num(v) -> str:
+    """Короткое форматирование числового поля каталога («—» если нет)."""
+    return ("%g" % v) if isinstance(v, (int, float)) and not isinstance(v, bool) else "—"
 
 
 def _quick_fail_reason(detail: str) -> str:
@@ -5053,15 +5058,16 @@ class MainWindow(QMainWindow):
         self.set_capital_edit.setValidator(QIntValidator(0, 2_000_000_000))  # CR-16/и
         self.set_cargo_spin = QSpinBox()
         self.set_cargo_spin.setRange(0, 20000)
-        self.set_cargo_spin.setSpecialValueText("по базе корабля")
+        self.set_cargo_spin.setSpecialValueText("максимальный трюм корабля")
         self.set_cargo_spin.setSuffix(" т")
         self.set_ship_combo.currentTextChanged.connect(self._update_cargo_base_tooltip)
         self.set_cargo_spin.setToolTip(
-            "Размер трюма с учётом установленных грузовых модулей. «по базе "
-            "корабля» (0) — брать базовый cargo_max_t выбранного корабля из "
-            "базы ed.db. Заданное число подтягивается на вкладках «Поиск "
-            "контрактов» и «Добыча» (где его тоже можно скорректировать), и все "
-            "расчёты прибыли, объёма закупки и CR/ч опираются на него.")
+            "Размер трюма с учётом установленных грузовых модулей. «максимальный "
+            "трюм корабля» (0) — брать МАКСИМАЛЬНЫЙ cargo_max_t выбранного корабля "
+            "из базы ed.db (вместимость СО ВСЕМИ грузовыми стойками, не «базовый» "
+            "размер). Заданное число подтягивается на вкладках «Поиск контрактов» "
+            "и «Добыча» (где его тоже можно скорректировать), и все расчёты "
+            "прибыли, объёма закупки и CR/ч опираются на него.")
         self._update_cargo_base_tooltip(self.set_ship_combo.currentText())
         form_ship.addRow("Корабль", self.set_ship_combo)
         form_ship.addRow("Капитал, CR", self.set_capital_edit)
@@ -5318,9 +5324,10 @@ class MainWindow(QMainWindow):
                     base_txt = "%s т (из ed.db)" % sh.cargo_max_t
                 break
         self.set_cargo_spin.setToolTip(
-            "Базовый трюм выбранного корабля: %s. Укажите итоговый объём с "
-            "грузовыми модулями — он подтянется в поиск контрактов и добычу; "
-            "«по базе корабля» (0) — использовать базовый из ed.db." % base_txt)
+            "МАКСИМАЛЬНЫЙ трюм выбранного корабля (со ВСЕМИ грузовыми стойками — "
+            "cargo_max_t ed.db): %s. Укажите итоговый объём с грузовыми модулями — "
+            "он подтянется в поиск контрактов и добычу; «максимальный трюм "
+            "корабля» (0) — использовать это значение из ed.db." % base_txt)
 
     def _refresh_station_combo(self, select_id):
         """U5: дропдаун «Станция игрока» — станции системы игрока из econ_markets
@@ -5603,11 +5610,42 @@ class MainWindow(QMainWindow):
         try:
             cat = self._data.get_equipment_catalog()
             if isinstance(cat, dict) and cat.get("ships") is not None:
+                self._attach_rarity_marks(cat)
                 self._equip_cat_cache = cat
                 return cat
         except Exception as exc:  # noqa: BLE001 — FakeDataLayer/старая БД не роняют окно
             log.warning("Каталог кораблей/модулей недоступен: %s", exc)
         return empty
+
+    def _eq_rarity_marks(self) -> dict:
+        """FIX-4 (D4 вердикта 2026-12-28): метки редкости модулей {symbol.lower():
+        [метки]} из ed.db (powerplay/pp, entitlement fdev_outfitting, extra.ship,
+        preEngineered). Пустой словарь при недоступной БД — поиск не ломается."""
+        cached = getattr(self, "_eq_rarity_cache", None)
+        if cached is not None:
+            return cached
+        db_path = getattr(self._data, "db_path", None) if self._data is not None else None
+        marks = {}
+        if db_path is not None:
+            try:
+                marks = equipment_engine.rarity_marks_by_symbol(db_path)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Метки редкости модулей не загружены: %s", exc)
+        self._eq_rarity_cache = marks
+        return marks
+
+    def _attach_rarity_marks(self, cat: dict):
+        """Обогатить записи модулей каталога метками редкости (in-memory; ed.db
+        только читается). Вызывается один раз на кэш каталога."""
+        if cat.get("_rarity_attached"):
+            return
+        marks = self._eq_rarity_marks()
+        if marks:
+            for m in cat.get("modules") or []:
+                mk = marks.get(str(m.get("symbol") or "").lower())
+                if mk:
+                    m["rarity_marks"] = mk
+        cat["_rarity_attached"] = True
 
     def _equip_cost_maps(self) -> tuple[dict, dict]:
         cat = self._equip_catalog()
@@ -5770,7 +5808,9 @@ class MainWindow(QMainWindow):
         self.eq_module_combo.setToolTip(
             "Выберите модуль из списка: формат «EN название [класс рейтинг] — русская категория». "
             "Поиск идёт по точному системному коду модуля (symbol), поэтому турель не подменится "
-            "фиксированной версией. Ручной текст вне списка не ищется. Поиск подсказки — по части названия.")
+            "фиксированной версией. Ручной текст вне списка не ищется. Поиск подсказки — по части названия. "
+            "Модули с ограничением покупки помечены в подписи: «Powerplay», «доступ по entitlement: …», "
+            "«только корабль: …», «преинженерный/CG» (данные ed.db: extra_json и fdev_outfitting).")
         cat = self._equip_catalog()
         for m in cat.get("modules") or []:
             self.eq_module_combo.addItem(equipment_engine.module_label(m), m)
@@ -5986,7 +6026,8 @@ class MainWindow(QMainWindow):
             any_var = self.eq_any_variant_chk.isChecked()
             res, meta = equipment_engine.search_availability(
                 db_path, "module", symbol=None if any_var else md.get("symbol"),
-                name=md.get("name"), any_variant=any_var, catalog_cost_by_symbol=cm_mod, **common)
+                name=md.get("name"), any_variant=any_var, catalog_cost_by_symbol=cm_mod,
+                rarity_by_symbol=self._eq_rarity_marks(), **common)
             what = md.get("name") + (" (любой класс/рейтинг)" if any_var else " (%s %s)" % (md.get("cls"), md.get("rating")))
         else:
             sd = self.eq_ship_combo.currentData()
@@ -6078,8 +6119,16 @@ class MainWindow(QMainWindow):
                 it = QTableWidgetItem(str(val))
                 if c == 0:
                     it.setData(Qt.ItemDataRole.UserRole, i)
-                if c == 0:
-                    it.setToolTip(str(r.get("item_label")) + ("\nСимвол: %s" % r.get("symbol") if r.get("symbol") else ""))
+                    if r.get("rarity_marks"):
+                        # FIX-4: плашка ограничения покупки — контрастная пара warn
+                        it.setToolTip(str(r.get("item_label"))
+                                      + "\nОграничение покупки: " + "; ".join(r["rarity_marks"])
+                                      + ("\nСимвол: %s" % r.get("symbol") if r.get("symbol") else ""))
+                        bg_c, fg_c = _cell_contrast_colors("warn")
+                        it.setBackground(bg_c)
+                        it.setForeground(fg_c)
+                    else:
+                        it.setToolTip(str(r.get("item_label")) + ("\nСимвол: %s" % r.get("symbol") if r.get("symbol") else ""))
                 elif c == 7:
                     if r.get("price_kind") == "catalog":
                         it.setToolTip("Цена на станции в данных отсутствует — показана КАТАЛОЖНАЯ цена из modules.ed.db (*). "
@@ -6121,6 +6170,11 @@ class MainWindow(QMainWindow):
                    "arx": "ЦЕНА В ARX (BuyPrice=0, предмет продаётся за BuyMercCoinsPrice — в кредитный бюджет не входит)"}.get(r.get("price_kind"), str(r.get("price_kind")))
         lines = [
             "Позиция: %s" % r.get("item_label"),
+        ]
+        if r.get("rarity_marks"):
+            lines.append("Ограничение покупки: %s (метки редкости из ed.db: Powerplay/entitlement/корабельная привязка/preEngineered)"
+                         % "; ".join(r["rarity_marks"]))
+        lines += [
             "Цена в таблице: %s (%s)" % (self._fmt_cr(r.get("price")), price_l),
             "Цена в данных станции: %s | каталожная из БД: %s" % (self._fmt_cr(r.get("station_price")), self._fmt_cr(r.get("catalog_price"))),
             "",
@@ -6358,7 +6412,8 @@ class MainWindow(QMainWindow):
         self.ft_power_label.setWordWrap(True)
         self.ft_power_label.setToolTip(
             "Расчёт энергобаланса и массы по каталогу модулей ed.db. Нажмите кнопку справа, чтобы увидеть "
-            "потребление по модулям, базовые системы, характеристики распределителя и все допущения.")
+            "потребление по модулям, базовые системы, характеристики распределителя (в игре запас "
+            "конденсатора отображается как «MW», физически ≈ МВт·с / МДж) и все допущения.")
         root.addWidget(self.ft_power_label)
         pp_bar = QHBoxLayout()
         pp_bar.addWidget(QLabel("Рейтинг энергоблока:"))
@@ -6380,6 +6435,14 @@ class MainWindow(QMainWindow):
             "параметры распределителя энергии (SYS/WEP/ENG) и полный список допущений.")
         self.ft_power_details_btn.clicked.connect(self.show_fit_power_details)
         pp_bar.addWidget(self.ft_power_details_btn)
+        self.ft_surv_btn = QPushButton("Живучесть: оценка")
+        self.ft_surv_btn.setToolTip(
+            "Оценочная карточка живучести фита [ОЦЕНКА] (GAP-2 вердикта 2026-12-28): "
+            "броня (база корпуса + усиления корпуса, аддитивно), щит (реген/резисты/бустер из "
+            "ed.db; ёмкость — только оценка), вооружение (DPS с нормализацией по fireint и ролью "
+            "типа урона). Только данные каталога — без синтетических коэффициентов.")
+        self.ft_surv_btn.clicked.connect(self.show_fit_survivability)
+        pp_bar.addWidget(self.ft_surv_btn)
         pnote = QLabel("Считается для ВСЕХ включённых одновременно модулей (пиковый случай), без тепла/нагрева.")
         pnote.setStyleSheet(_muted_style())
         pnote.setWordWrap(True)
@@ -6622,8 +6685,18 @@ class MainWindow(QMainWindow):
             pp_rating=((pp_combo.currentData() or "A") if pp_combo is not None else "A"),
             core_modules=self._equip_catalog().get("core_modules"),
             core_by_symbol=self._equip_catalog().get("core_by_symbol"))
+        # FIX-15 (D20 вердикта, арбитраж №1): рейтинг энергоблока, УСТАНОВЛЕННОГО
+        # на корабле (из symbol Loadout) — расчёт при этом остаётся по выбранному
+        # в комбо рейтингу (дефолт «A» сохранён намеренно).
+        self._ft_installed_pp = self._ft_installed_pp_rating(ld)
         self._fit_result = res
         self._fit_plan = None
+        # FIX-8 (D10 вердикта): On/Health установленных модулей из Loadout.
+        # Потребление экземпляров повторяет порядок fit_engine (позиции по порядку,
+        # счётчик по symbol) — видимость статуса, арифметику не меняет (арбитраж №2).
+        det_pool: dict = {}
+        for d in (ld or {}).get("items_detail") or []:
+            det_pool.setdefault(str(d.get("item") or "").lower(), []).append(d)
         t = self.ft_table
         t.setRowCount(len(res["positions"]))
         for i, p in enumerate(res["positions"]):
@@ -6632,7 +6705,7 @@ class MainWindow(QMainWindow):
                 if p["installed"] is False:
                     status = "Нужно купить"
                 elif p["installed"] is True:
-                    status = "Уже стоит"
+                    status = "Уже стоит" + self._ft_installed_status_suffix(p, det_pool)
                 else:
                     status = "В комплекте"
                 cost_txt = self._fmt_cr(p["cost"])
@@ -6660,13 +6733,20 @@ class MainWindow(QMainWindow):
                 t.setItem(i, c, it)
         warn_s = (" ВНИМАНИЕ: не поместилось позиций — %d (см. красные строки)." % res["unplaced_count"]
                   if res["unplaced_count"] else "")
+        # FIX-20 (D12 вердикта): заметка про лимпеты в трюме — для пресетов с
+        # LC-контроллерами (ёмкость хранения LC в ed.db нет — GAP-9, сегодня минимум).
+        limpet_s = ""
+        if any(p.get("fitted") and p.get("grp") in ("cc", "pc") for p in res["positions"]):
+            limpet_s = (" Покупные лимпеты занимают трюм: 1 лимпет = 1 т; ёмкость хранения "
+                        "LC-контроллеров — см. игру (в ed.db нет).")
         self.ft_summary_label.setText(
             "«%s» → корабль %s: позиций %d. Масса модулей: %g т; трюм от Cargo Rack в раскладке: %d т. "
             "Каталожная цена размещённого комплекта: %s. Ориентир бюджета на покупку (недостающего): %s."
-            % (res["preset_title"], res["ship_name"], len(res["positions"]), res["mass_total_t"],
-               res["cargo_added_t"], self._fmt_cr(res["cost_total_cr"]), self._fmt_cr(res["cost_to_buy_cr"])) + warn_s)
+            % (res["preset_title"], res["ship_name"], len(res["positions"]), res["mass_fit_modules_t"],
+               res["cargo_added_t"], self._fmt_cr(res["cost_total_cr"]), self._fmt_cr(res["cost_to_buy_cr"]))
+            + limpet_s + warn_s)
         self.ft_comp_label.setText(res["comparison_note"])
-        self._render_fit_power_label(res.get("power_stats"))
+        self._render_fit_power_label(res)
         self._ft_populate_pad_tooltip()
         return res
 
@@ -6679,7 +6759,12 @@ class MainWindow(QMainWindow):
     def _ft_short_pos_label(self, p: dict) -> str:
         m = p.get("module") or {}
         extra = " (турель)" if m.get("mount") == "T" else (" (гимбал)" if m.get("mount") == "G" else "")
-        return "%s [%s %s]%s" % (m.get("name") or p.get("label"), p.get("cls"), p.get("rating"), extra)
+        base = "%s [%s %s]%s" % (m.get("name") or p.get("label"), p.get("cls"), p.get("rating"), extra)
+        # FIX-4: метки редкости (Powerplay/entitlement/корабельная/preEng) — в план закупки
+        marks = m.get("rarity_marks")
+        if marks:
+            base += " | " + "; ".join(str(x) for x in marks)
+        return base
 
     def _ft_positions_to_buy(self) -> list:
         fit = self._fit_result or self.ft_rebuild_fit()
@@ -6976,15 +7061,95 @@ class MainWindow(QMainWindow):
         _show_text_dialog(self, "Справка корабля — %s" % r["ship_name"],
                           ship_guide.guide_details_text(r, self._guide_pp_rating()))
 
-    def _render_fit_power_label(self, ps: dict | None):
+    _PP_CLASS_RATING = {1: "E", 2: "D", 3: "C", 4: "B", 5: "A"}
+
+    def _ft_installed_pp_rating(self, ld) -> str | None:
+        """FIX-15 (D20 вердикта, арбитраж №1): рейтинг УСТАНОВЛЕННОГО энергоблока
+        из symbol Loadout: int_powerplant_size2_class1 -> «2E» (Class1=рейтинг E,
+        Class5=рейтинг A — игровая лестница E–A сверена по данным jump_range.py,
+        см. F2-r2 §3.2 вердикта). Нет PP в Loadout — None."""
+        import re as _re
+        for sym in (ld or {}).get("item_list") or []:
+            m = _re.match(r"^int_powerplant_size(\d+)_class(\d+)", str(sym).lower())
+            if m:
+                rating = self._PP_CLASS_RATING.get(int(m.group(2)))
+                if rating:
+                    return "%s%s" % (m.group(1), rating)
+        return None
+
+    def _ft_installed_status_suffix(self, p: dict, det_pool: dict) -> str:
+        """FIX-8 (D10 вердикта, арбитраж №2): хвост статуса «Уже стоит» по
+        On/Health модуля из Loadout: «(ВЫКЛЮЧЕН)» при On=false, «(повреждён X%)»
+        при Health<1.0. Потребление экземпляров — в порядке позиций и по symbol
+        (как Counter в fit_engine). АРИФМЕТИКУ не меняет — только видимость."""
+        k = str(p.get("symbol") or "").lower()
+        lst = det_pool.get(k) or []
+        if not lst:
+            return ""
+        d = lst.pop(0)
+        parts = []
+        if d.get("on") is False:
+            parts.append("ВЫКЛЮЧЕН")
+        h = d.get("health")
+        if isinstance(h, (int, float)) and h < 1.0:
+            parts.append("повреждён %d%%" % int(round((1.0 - float(h)) * 100)))
+        return (" (%s)" % "; ".join(parts)) if parts else ""
+
+    def _fit_jump_info(self, res: dict) -> str | None:
+        """GAP-4/GAP-8 (арбитраж №5): ориентировочная дальность прыжка по FSD
+        раскладки — app/jump_range.py (формула EDCD/coriolis, тесты). Масса —
+        сухая масса раскладки (power_stats.mass_total_t);internal-модули фита в
+        неё входят, топливо/покупные лимпеты — нет. Корабль/FSD не резолвятся
+        (нет coriolis-записи) — строка опускается молча (None)."""
+        ps = (res or {}).get("power_stats")
+        if not ps:
+            return None
+        ship_id = str(res.get("ship_id") or "")
+        if not ship_id:
+            return None
+        fsd_spec = None
+        used = (ps.get("used_core") or {}).get("fsd") or {}
+        if used.get("cls") is not None and used.get("rating"):
+            fsd_spec = (int(used["cls"]), str(used["rating"]))
+        mass = ps.get("mass_total_t")
+        mass_kw = float(mass) if isinstance(mass, (int, float)) and mass > 0 else None
+        try:
+            jr = jump_range.compute_jump_range(ship_id, fsd=fsd_spec,
+                                               mass_override_t=mass_kw)
+        except jump_range.JumpRangeError:
+            return None
+        except Exception:  # noqa: BLE001 — отсутствие данных не роняет карточку
+            return None
+        tank = None
+        for s in self._equip_catalog().get("ships") or []:
+            if s.get("id") == ship_id:
+                tank = s.get("fuel_tank_t")
+                break
+        parts = ["Дальность прыжка [ОЦЕНКА]: %.1f ly (FSD %s%d; сухая масса раскладки %.1f т — "
+                 "без топлива и покупных лимпетов, дальность слегка завышена)."
+                 % (jr.jump_range_ly, "SCO-" if "Overcharge" in jr.fsd_symbol else "",
+                    jr.fsd_class, jr.mass_t)]
+        if isinstance(tank, (int, float)) and tank > 0 and jr.fuel_jump_t > 0:
+            series = int(jr.fuel_available_t // jr.fuel_jump_t)
+            parts.append("Топливо: бак %g т (fuel_tank_t ed.db); на прыжок %.2f т; "
+                         "серия без дозаправок ~%d прыжков [ОЦЕНКА]."
+                         % (tank, jr.fuel_jump_t, max(series, 1)))
+        return " ".join(parts)
+
+    def _render_fit_power_label(self, res):
         lbl = getattr(self, "ft_power_label", None)
         if lbl is None:
             return
+        res = res or {}
+        ps = res.get("power_stats")
         if not ps:
             lbl.setStyleSheet(_muted_style())
             lbl.setText("Энергоблок и масса: данные каталога ядра не загружены.")
             return
-        verdict = "ЗАПАС энергии" if ps["power_ok"] else "ДЕФИЦИТ энергии — все модули разом не включатся"
+        # FIX-13 (D18 вердикта): дефицит — худший случай, не «игровой» приговор
+        verdict = ("ЗАПАС энергии" if ps["power_ok"] else
+                   "ДЕФИЦИТ энергии — все модули разом не включатся (худший случай: "
+                   "в реальном полёте отключение идёт по приоритету — см. «Энергия и масса: расчёт»)")
         line1 = ("Энергия: энергоблок %d%s = %g MW; потребление базы %.2f MW + модули фита %.2f MW = "
                  "%.2f MW. %s (баланс %+.2f MW)." % (
                      ps["pp_class"], ps["pp_rating"], ps["pp_gen_mw"],
@@ -6995,18 +7160,38 @@ class MainWindow(QMainWindow):
                 line2_parts.append("Хватит стандартного PP класса %d рейтинга %s (переключите выше или снимите часть нагрузки)." % (ps["pp_class"], ps["recommended_pp_rating"]))
             else:
                 line2_parts.append("Не хватает даже стандартного рейтинга A этого размера — снижайте число энергоёмких модулей.")
+        # FIX-15 (D20, арбитраж №1): рейтинг УСТАНОВЛЕННОГО энергоблока (расчёт —
+        # по выбранному в комбо; дефолт «A» сохранён намеренно — цель апгрейда).
+        inst_pp = getattr(self, "_ft_installed_pp", None)
+        if inst_pp:
+            line2_parts.append("Энергоблок на корабле установлен: %s (расчёт — по выбранному в комбо "
+                               "рейтингу %s; дефолт «A» оставлен намеренно — моделирование цели апгрейда)."
+                               % (inst_pp, ps["pp_rating"]))
         if ps.get("engines_opt_mass_t") is not None and ps.get("mass_above_opt_t") is not None:
             d_opt = ps["mass_above_opt_t"]
             mtxt = ("масса в пределах оптимума двигателей (запас %.1f т)" % abs(d_opt)
                     if d_opt <= 0 else "ВЫШЕ оптимальной массы двигателей на %.1f т — управляемость ниже идеальной" % d_opt)
-            line2_parts.append("Масса с модулями (без топлива) %.1f т (оптимум двигателей %g т) — %s." % (
-                ps["mass_total_t"], ps["engines_opt_mass_t"], mtxt))
+            # FIX-5 (D6 вердикта, вариант А F3-r2 §3.1): вердикт optmass — по СУХОЙ
+            # массе; строка «с грузом раскладки» и оговорка (загрузку игрока НЕ
+            # выдумываем — cargo_added берётся из Cargo Rack раскладки).
+            cargo = float(res.get("cargo_added_t") or 0)
+            dry = float(ps["mass_total_t"])
+            line2_parts.append("Масса с модулями — СУХАЯ (без топлива), %.1f т (оптимум двигателей %g т) — %s. "
+                               "С грузом раскладки: %.1f + %g = %.1f т — с полным трюмом вердикт может измениться."
+                               % (dry, ps["engines_opt_mass_t"], mtxt, dry, cargo, dry + cargo))
         else:
-            line2_parts.append("Масса с модулями (без топлива): %.1f т." % ps["mass_total_t"])
+            cargo = float(res.get("cargo_added_t") or 0)
+            dry = float(ps["mass_total_t"])
+            line2_parts.append("Масса с модулями — СУХАЯ (без топлива): %.1f т. С грузом раскладки: %.1f + %g = %.1f т."
+                               % (dry, dry, cargo, dry + cargo))
+        lines = [line1, " ".join(line2_parts)]
+        jump_txt = self._fit_jump_info(res)
+        if jump_txt:
+            lines.append(jump_txt)
         bg_c, fg_c = _cell_contrast_colors("ok" if ps["power_ok"] else "bad")
         lbl.setStyleSheet("background-color: %s; color: %s; padding: 5px; border-radius: 4px; font-weight: 600;"
                           % (bg_c.name(), fg_c.name()))
-        lbl.setText(line1 + "\n" + " ".join(line2_parts))
+        lbl.setText("\n".join(lines))
 
     def show_fit_power_details(self):
         if not self._fit_result:
@@ -7022,6 +7207,14 @@ class MainWindow(QMainWindow):
             "1. БАЛАНС МОЩНОСТИ (MW):",
             "  • Выработка стандартного энергоблока класса %d рейтинга %s: %g MW (поле pgen каталога)." % (
                 ps["pp_class"], ps["pp_rating"], ps["pp_gen_mw"]),
+        ]
+        # FIX-15 (D20, арбитраж №1): рейтинг УСТАНОВЛЕННОГО энергоблока из Loadout
+        inst_pp = getattr(self, "_ft_installed_pp", None)
+        if inst_pp:
+            lines.append("  • Энергоблок на корабле установлен: %s (symbol из Loadout: Class1=рейтинг E ... "
+                         "Class5=рейтинг A); расчёт ведётся по выбранному в комбо рейтингу %s — дефолт «A» "
+                         "оставлен намеренно (моделирование цели апгрейда)." % (inst_pp, ps["pp_rating"]))
+        lines += [
             "  • Потребление базовых систем (двигатели, ФСД, жизнеобеспечение, распределитель, сенсоры): %.2f MW" % ps["base_draw_mw"],
             "  • Потребление модулей фита (щит, лазеры, рефинерия, контроллеры лимпетов, сканеры и др.): %.2f MW" % ps["fit_draw_mw"],
             "  • ИТОГО при всех включённых одновременно модулях: %.2f MW" % ps["total_draw_mw"],
@@ -7057,6 +7250,8 @@ class MainWindow(QMainWindow):
                 "  WEP (оружие): перезарядка %s MW/s, запас конденсатора %s MJ" % (_ov(pd.get("weprate")), _ov(pd.get("wepcap"))),
                 "  ENG (двигатели/форсаж): перезарядка %s MW/s, запас %s MJ" % (_ov(pd.get("engrate")), _ov(pd.get("engcap"))),
                 "  SYS (системы/щиты): перезарядка %s MW/s, запас %s MJ" % (_ov(pd.get("sysrate")), _ov(pd.get("syscap"))),
+                "  Примечание (FIX-14/D19 вердикта): в игре запас конденсатора отображается как «MW», "
+                "физически — МВт·с (МДж); числа выше не изменены (вики Power Distributor Notes).",
             ]
         else:
             lines.append("  Нет данных о распределителе в каталоге.")
@@ -7070,8 +7265,140 @@ class MainWindow(QMainWindow):
             lines.append("  • Оптимальная масса двигателей (optmass каталога): %g т — сравнение: %s (%+.1f т)"
                          % (ps["engines_opt_mass_t"], "в пределах оптимума" if (ps["mass_above_opt_t"] or 0) <= 0 else "выше оптимума",
                             ps.get("mass_above_opt_t") or 0.0))
-        lines += ["", "4. ДОПУЩЕНИЯ И ЧТО НЕ МОДЕЛИРУЕТСЯ:"] + ["  - " + a for a in ps["assumptions"]]
+        # FIX-5 (D6 вердикта): строка «с грузом раскладки» в расшифровке массы
+        cargo = float(fit.get("cargo_added_t") or 0)
+        dry = float(ps["mass_total_t"])
+        lines.append("  • С грузом раскладки: %.1f + %g = %.1f т — вердикт optmass выше считается по СУХОЙ "
+                     "массе; с полным трюмом он может измениться (загрузку игрока программа не выдумывает)."
+                     % (dry, cargo, dry + cargo))
+        # GAP-4/GAP-8 (арбитраж №5): дальность прыжка и серия — тем же расчётом
+        jump_txt = self._fit_jump_info(fit)
+        if jump_txt:
+            lines += ["", "5. ДАЛЬНОСТЬ ПРЫЖКА И ТОПЛИВО [ОЦЕНКА] (app/jump_range.py, формула EDCD/coriolis):",
+                      "  • " + jump_txt, "",
+                      "6. ДОПУЩЕНИЯ И ЧТО НЕ МОДЕЛИРУЕТСЯ:"]
+        else:
+            lines += ["", "4. ДОПУЩЕНИЯ И ЧТО НЕ МОДЕЛИРУЕТСЯ:"]
+        lines += ["  - " + a for a in ps["assumptions"]]
+        # GAP-1 (D5 вердикта, арбитраж №8): оговорка про массу бронепластин
+        lines.append("  - Масса сменных бронепластин (bulkheads) НЕ учитывается: данные есть локально "
+                     "(data/coriolis/ships/*.json), в ed.db не импортированы; для тяжёлых кораблей замена "
+                     "брони заметно меняет массу и вердикт optmass (пример из вердикта: Python "
+                     "Lightweight→Military +53 т). Полная модель — после импорта (§5 P1).")
         _show_text_dialog(self, "Расчёт энергии и массы — %s" % (fit.get("ship_name") or ""), "\n".join(lines))
+
+    def show_fit_survivability(self):
+        """GAP-2 (D7 вердикта, арбитраж №7): карточка живучести «ОЦЕНКА» — только
+        данные каталога ed.db, БЕЗ синтетических коэффициентов:
+        - броня: base_armour + Σ hullreinforcement (аддитивно, вики-подтверждено);
+          bulkhead-множитель НЕ включается (данные в ed.db отсутствуют);
+        - щит: regen/резисты из extra_json генератора + shieldboost бустера;
+          MJ-ёмкость — только RANGE-оценка с явной пометкой (формула модификатора
+          массы [спорно] — вердикт §6.3);
+        - оружие: DPS с нормализацией по fireint + роль T/K/E из damagedist +
+          оговорка «несопоставимо между типами»."""
+        if not self._fit_result:
+            self.ft_rebuild_fit()
+        res = self._fit_result
+        if not res:
+            self.ft_plan_status_label.setText("Фит не построен — карточка живучести недоступна.")
+            return
+        ship = None
+        for s in self._equip_catalog().get("ships") or []:
+            if s.get("id") == res.get("ship_id"):
+                ship = s
+                break
+        ship = ship or {}
+        lines = ["Живучесть фита «%s» — корабль %s" % (res["preset_title"], res["ship_name"]),
+                 "[ОЦЕНКА] только по данным каталога ed.db (GAP-2 вердикта 2026-12-28, арбитраж №7: "
+                 "синтетические коэффициенты запрещены). Значения не заменяют игровую сводку корабля.", ""]
+        fitted = [p for p in res["positions"] if p.get("fitted") and p.get("module")]
+
+        # 1. Броня
+        base_arm = float(ship.get("base_armour") or 0)
+        hr_rows = []
+        for p in fitted:
+            hr = (p["module"].get("extra") or {}).get("hullreinforcement")
+            if isinstance(hr, (int, float)) and hr > 0:
+                hr_rows.append((p, float(hr)))
+        armor_total = base_arm + sum(h for _p, h in hr_rows)
+        lines += ["1. БРОНЯ (аддитивно «база + Σ усиления корпуса» — вики-подтверждено, HRP «add hull points»):",
+                  "  • База корпуса (ships.base_armour): %g" % base_arm]
+        for p, h in hr_rows:
+            lines.append("  • + %s [%s %s]: +%g" % (p["label"], p["cls"], p["rating"], h))
+        lines.append("  • ИТОГО: %g очков корпуса. Множитель бронепластин (bulkheads) НЕ включён — "
+                     "данные в ed.db отсутствуют (GAP-1: масса бронепластин тоже не учитывается)."
+                     % armor_total)
+
+        # 2. Щит
+        lines += ["", "2. ЩИТ:"]
+        sg_keys = ("regen", "brokenregen", "explres", "kinres", "thermres")
+        db_path = getattr(self._data, "db_path", None) if self._data is not None else None
+        sg_extra = {}
+        if db_path is not None:
+            try:
+                sg_extra = equipment_engine.extra_fields_by_symbol(db_path, sg_keys)
+            except Exception:  # noqa: BLE001
+                sg_extra = {}
+        boost_sum = 0.0
+        for p in fitted:
+            if p.get("grp") != "sg" or not p.get("symbol"):
+                continue
+            ex = sg_extra.get(str(p["symbol"]).lower()) or {}
+            mod_ex = p["module"].get("extra") or {}
+            lines.append("  • %s [%s %s]: regen %s/s, regen после пробоя %s/s; резисты: взрыв %s, "
+                         "кинетика %s, термо %s (extra_json ed.db)."
+                         % (p["label"], p["cls"], p["rating"],
+                            _ov_num(ex.get("regen")), _ov_num(ex.get("brokenregen")),
+                            _ov_num(ex.get("explres")), _ov_num(ex.get("kinres")),
+                            _ov_num(ex.get("thermres"))))
+            if "optmass" in mod_ex or "maxmass" in mod_ex:
+                lines.append("    Рабочие массы генератора (extra_json): min %s / opt %s / max %s т — "
+                             "ёмкость щита зависит от массы корабля."
+                             % (_ov_num(mod_ex.get("minmass")), _ov_num(mod_ex.get("optmass")),
+                                _ov_num(mod_ex.get("maxmass"))))
+        for p in fitted:
+            sb = (p["module"].get("extra") or {}).get("shieldboost")
+            if isinstance(sb, (int, float)) and sb > 0:
+                boost_sum += float(sb)
+                lines.append("  • Бустер %s [%s %s]: +%.0f%% к максимальному щиту (extra_json.shieldboost)."
+                             % (p["label"], p["cls"], p["rating"], sb * 100))
+        if boost_sum > 1:
+            lines.append("    Суммарный бустер фита: +%.0f%% (складывается аддитивно по данным каталога)."
+                         % (boost_sum * 100))
+        base_mj = float(ship.get("base_shield_mj") or 0)
+        if base_mj > 0:
+            lines.append("  • Ёмкость [ОЦЕНКА]: база корпуса (ships.base_shield_mj) = %g MJ; формула «база "
+                         "корпуса x рейтинг генератора», модификатор массы неизвестен точно ([спорно] — "
+                         "вердикт §6.3) — точное значение смотрите в игре; диапазон без формализованного "
+                         "коэффициента не выводится (синтетика запрещена)." % base_mj)
+        else:
+            lines.append("  • Ёмкость щита в ed.db (base_shield_mj) отсутствует — не оценивается.")
+
+        # 3. Оружие
+        role_ru = {"T": "термический", "K": "кинетический", "E": "эмпульсный"}
+        wpn = [p for p in fitted if p.get("kind") == "hardpoint"
+               and isinstance(p["module"].get("damage"), (int, float))]
+        if wpn:
+            lines += ["", "3. ВООРУЖЕНИЕ (DPS с нормализацией по fireint; роль урона из damagedist):"]
+            for p in wpn:
+                m = p["module"]
+                dmg = float(m.get("damage") or 0)
+                fi = (m.get("extra") or {}).get("fireint")
+                dd = (m.get("extra") or {}).get("damagedist") or {}
+                roles = ", ".join(role_ru.get(str(k).upper(), str(k)) for k in dd) or "—"
+                if isinstance(fi, (int, float)) and fi > 0:
+                    dps_txt = "≈ %.1f DPS (damage %g / fireint %g с)" % (dmg / float(fi), dmg, float(fi))
+                else:
+                    dps_txt = ("%g (damage в ed.db; fireint нет — для непрерывного огня это DPS, "
+                               "иначе урон за выстрел/ залп)" % dmg)
+                lines.append("  • %s [%s %s]: %s; тип урона: %s." % (p["label"], p["cls"], p["rating"], dps_txt, roles))
+            lines.append("  • Оговорка: значения урона несовместимы между типами (лучи — DPS; кинетика — "
+                         "урон/выстрел; ракеты — альфа-попадание; «термический эффективнее по щиту, "
+                         "кинетический — по корпусу» — Frontier Forums 634891, 2025).")
+        else:
+            lines += ["", "3. ВООРУЖЕНИЕ: в фите нет fitted-оружия с данными damage в ed.db."]
+        _show_text_dialog(self, "Живучесть [ОЦЕНКА] — %s" % (res.get("ship_name") or ""), "\n".join(lines))
 
     def show_fit_notes(self):
         if not self._fit_result:
@@ -7611,7 +7938,13 @@ class MainWindow(QMainWindow):
             "источником (а если её нет — от времени скачивания в нашу БД, с подписью в тултипе). Старше 30 суток — фоновая "
             "подсветка и «[>30 дн.]» (эвристика). Помните: Spansh собирает отчёты от игроков, и старая дата означает "
             "прежде всего «станцию давно никто из загрузчиков не проверял». Двойной клик — все детали; кнопка "
-            "«Копировать систему для карты галактики» копирует название системы для вставки (Ctrl+V) в карту галактики."
+            "«Копировать систему для карты галактики» копирует название системы для вставки (Ctrl+V) в карту галактики.\n\n"
+            "5) МЕТКИ РЕДКОСТИ (FIX-4 аудита 2026-12-28): модули с ограничением покупки помечены в подписи списка и "
+            "подсвечены в таблице «Где купить»: «Powerplay» (за очки Powerplay — 19 модулей в ed.db), «доступ по "
+            "entitlement: …» (условия покупки из fdev_outfitting, в т.ч. Guardian-ветка), «только корабль: …» "
+            "(модули под конкретный корпус — например Mining Volley Repeater только для Type-11 Prospector / Anaconda "
+            "Mk II), «преинженерный/CG» (варианты инженерных кампаний). Метки — информация об ограничениях покупки из "
+            "наших данных; наличие на станции они не отменяют."
         ))
         self._help_topics.append((
             "16. Вкладка «Оснащение (фит)» — подбор модулей под механику и закупка",
@@ -7626,8 +7959,11 @@ class MainWindow(QMainWindow):
             "   • Торговля — малый щит + заполнение свободных внутренних слотов Cargo Rack подходящего размера "
             "(опциональный топливный ковш по галочке). Показывается итоговый тоннаж от новых трюмов.\n"
             "   • Бой PvE (охота за головами/отбитие пиратов — НЕ против инопланетян AX) — связка Multi-Cannon + Beam "
-            "Laser, щит, усиление корпуса, Kill Warrant Scanner и Shield Booster в слотах Utility. Базовый учебно-"
-            "практический шаблон, а не «единственная мета» и не расчёт энергопотребления в бою.\n"
+            "Laser, щит, усиление корпуса, Kill Warrant Scanner и Shield Booster в слотах Utility; свободные "
+            "хардпоинты добиваются оружием тех же групп. Опции выживания глушилка (Chaff), гранатница (Heat Sink) и "
+            "блок щитовых ячеек (Shield Cell Bank) есть галочками, но по умолчанию ВЫКЛЮЧЕНЫ (utility-слоты дефицитны, "
+            "SCB требует внутренний слот и боезапас). Базовый учебно-практический шаблон, а не «единственная мета» и "
+            "не расчёт энергопотребления в бою.\n"
             "   • Исследование — Fuel Scoop для заправки от звёзд, DSS для картографирования планет, AFMU для полевого "
             "ремонта модулей, компактный щит и трюм под расходники.\n\n"
             "2) КАК СЧИТАЮТСЯ СЛОТЫ И ЧТО ТАКОЕ «НЕ ВЛЕЗАЕТ»: слоты корабля (optional_slots, hardpoints, utility) "
@@ -7638,14 +7974,20 @@ class MainWindow(QMainWindow):
             "«НЕ ВЛЕЗАЕТ» с причиной и оценкой стоимости. Вы можете снять галочку с конкретной позиции (например, со "
             "второго лазера) и нажать «Пересобрать» или включить/выключить «Дозаполнять свободные слоты Cargo Rack». "
             "Нумерация Opt 1.. — это сортировка слотов по убыванию размера для читаемости, а не игровые номера Slot01. "
-            "Не моделируются инженерия, питание/тепло в бою и restricted-слоты отдельных кораблей (для Type-11 выводится "
-            "отдельное предупреждение). Цена и масса — каталожные из ed.db; лимпеты (по 101 CR и 1 т трюма каждый) в "
-            "стоимость модулей не включены.\n\n"
+            "Restricted-слоты кораблей (military, ship-specific майнинг-хардпоинты Type-11, отсеки лимпетов/истребителей) "
+            "учитываются: в них ставится только допустимая группа модуля (данные slot_meta из локальных coriolis-файлов; "
+            "Cargo Rack в military-слоты не ставится), а о пустых ограниченных слотах и о «маленьком классе в большой "
+            "слот» есть честные заметки. Не моделируются инженерия и питание/тепло в бою. Цена и масса — каталожные из "
+            "ed.db; лимпеты (по 101 CR и 1 т трюма каждый) в стоимость модулей не включены — для пресетов с "
+            "лимпет-контроллерами в сводке есть заметка «покупные лимпеты занимают трюм: 1 лимпет = 1 т».\n\n"
             "3) СВЕРКА С ВАШИМ КОРАБЛЕМ: программа читает последнее событие Loadout из хвоста вашего журнала (без сети). "
             "Если выбранный в фите корабль совпадает с вашим текущим кораблём в Loadout, позиции сравниваются по точному "
             "символу модуля с учётом КОЛИЧЕСТВА одинаковых модулей (если на корабле стоит 2 трюма одного типа — они "
             "засчитают 2 позиции, а не все подряд). Такие строки помечены «Уже стоит» (зелёная подсветка статуса), а "
-            "бюджет покупки считается только на недостающее. Если выбран другой корабль — сравнение честно отключается.\n\n"
+            "бюджет покупки считается только на недостающее. Если у установленного модуля в журнале флаг On=false или "
+            "целость Health ниже 100%, статус дополняется пометками «(ВЫКЛЮЧЕН)» / «(повреждён X%)» — на расчёт мощности "
+            "и массы это не влияет (модель честно считает «всё включено»). Если выбран другой корабль — сравнение честно "
+            "отключается.\n\n"
             "4) ПЛАН ЗАКУПКИ (подвкладка «2. План закупки»): выберите систему «От системы», радиус (или «Только система "
             "якоря»), при желании лимит прыжков/LS/пада корабля фита. Кнопка «Найти в БД (без сети)» использует "
             "станции уже в local_cache.db (можно предварительно синхронизировать их на вкладке «Где купить» или "
@@ -7666,14 +8008,25 @@ class MainWindow(QMainWindow):
             "вашего Loadout (реальные класс/рейтинг установленных модулей); для другого корабля базовые системы "
             "считаются по заводскому рейтингу E с явной подписью об этом. Если энергии не хватает — карточка "
             "показывает дефицит в MW и минимально достаточный рейтинг стандартного энергоблока того же размера "
-            "(либо сообщает, что не хватает даже рейтинга A). Также считается масса корабля с модулями (корпус "
-            "из hull_mass_t + базовые модули с учётом выбранного рейтинга PP + модули фита, БЕЗ массы топлива и "
-            "лимпетов) и сравнивается с оптимальной массой двигателей (optmass каталога — выше неё управляемость "
-            "и тяга хуже идеальных). Кнопка «Энергия и масса: расчёт» открывает полную расшифровку: какие именно "
-            "базовые модули взяты в расчёт, главные потребители среди модулей фита, характеристики распределителя "
-            "энергии из каталога (перезарядка и ёмкость WEP/ENG/SYS), массу по слагаемым и все допущения. Расчёт "
-            "предполагает ВСЕ модули включёнными одновременно (пиковый спокойный случай); нагрев/тепло, циклы "
+            "(либо сообщает, что не хватает даже рейтинга A). Дефицит показан с оговоркой «худший случай»: в реальном "
+            "полёте отключение нагрузки идёт по приоритету. В карточке также строка «энергоблок на корабле установлен: "
+            "например 2E» — фактический рейтинг PP из вашего Loadout (расчёт при этом ведётся по выбранному в комбо "
+            "рейтингу: дефолт «A» оставлен намеренно — это моделирование цели апгрейда). Также считается СУХАЯ масса "
+            "корабля с модулями (корпус из hull_mass_t + базовые модули с учётом выбранного рейтинга PP + модули фита, "
+            "БЕЗ массы топлива и лимпетов) и сравнивается с оптимальной массой двигателей (optmass каталога — выше неё "
+            "управляемость и тяга хуже идеальных); рядом строка «с грузом раскладки: X + cargo = Y т» с оговоркой, что "
+            "с полным трюмом вердикт optmass может измениться (загрузка игрока не выдумывается). В расчёте массы "
+            "бронепластины (bulkheads) НЕ учитываются — об этом прямо сказано в допущениях. Кнопка «Энергия и масса: "
+            "расчёт» открывает полную расшифровку: какие именно базовые модули взяты в расчёт, главные потребители "
+            "среди модулей фита, характеристики распределителя энергии из каталога (перезарядка и ёмкость WEP/ENG/SYS; "
+            "в игре запас отображается как «MW», физически ≈ МВт·с / МДж), массу по слагаемым, ориентировочную дальность "
+            "прыжка и серию прыжков по топливу ([ОЦЕНКА], app/jump_range.py — формула EDCD/coriolis) и все допущения. "
+            "Расчёт предполагает ВСЕ модули включёнными одновременно (пиковый спокойный случай); нагрев/тепло, циклы "
             "стрельбы и энергетические приоритеты в бою не моделируются.\n\n"
+            "5а) КНОПКА «ЖИВУЧЕСТЬ: ОЦЕНКА» — карточка живучести фита [ОЦЕНКА] (только данные ed.db, без выдуманных "
+            "коэффициентов): броня (база корпуса + усиления корпуса, аддитивно), щит (реген/резисты из каталога, "
+            "бустеры; ёмкость — только оценка с пометкой, что модификатор массы неизвестен точно) и вооружение (DPS с "
+            "нормализацией по скорострельности и ролью типа урона T/K/E; значения между типами урона несопоставимы).\n\n"
             "6) ПОДВКЛАДКА «3. Корабли под метод» — справка, какие корабли подходят под выбранный сверху метод "
             "и сколько стоят. Программа НЕ выдумывает собственный «балл лучшего корабля». Вместо него показываются "
             "проверяемые рекомендации двух источников проекта и фактическая проверка слотов:\n"
