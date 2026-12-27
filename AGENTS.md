@@ -453,3 +453,35 @@ fail-fast; time-зависимые данные — снимками `knowledge/
   dist ed.db — 290 систем, HIP 97950 станции в ней запросом находятся. Новый exe
   запущен (PID 22820): классический поиск v1 теперь даёт «Поиск: 10554 контрактов»
   (было 180 по одному Sol).
+- 2026-12-27 (потеря станций вне дампа Spansh — Chamberlain's Rest): пользователь
+  пришвартован в Chamberlain's Rest (HIP 97950), но не видел её ни в одном списке.
+  Живая проверка API: в EDSM /api-system-v1/stations в системе 70 объектов, у
+  Chamberlain's Rest type="Planetary Port", haveMarket=True, haveShipyard=True,
+  updateTime.market="2026-12-27 07:45:42" (свежее!), /stations/market отдаёт 366
+  позиций; в дампе Spansh (id64=2557619442410) всего 2 станции (Hausdorff Holdings
+  и Hoffman Installation). Причина: fetch_region.py при непустом ответе
+  map_spansh_dump полностью НЕ делал EDSM per-station и не добирал станции,
+  которых нет в дампе Spansh (независимость и покрытие источников: дамп Spansh
+  содержит только то, что туда выгружали игроки). Фикс ГА в fetch_region.py:
+  после Spansh-дампа — добор станций EDSM вне дампа по хелперам
+  _needs_edsm_gap_fill (не в present по имени, не carrier, НЕ Odyssey Settlement —
+  у них haveMarket=True у 59 шт. на систему, но посадка корабля невозможна; marketId
+  не пустой) и _fetch_edsm_station (общий для gap-fill и pure-EDSM fallback).
+  Для HIP 97950 добралось ровно 3 станции: Chamberlain's Rest, Sellings Holdings,
+  Ross Silo. Попутно исправлены 3 бага старого EDSM-fallback (иначе добор сломал бы
+  кэш/БД): (1) st.updateTime в реальном EDSM — dict -> брался dict в
+  market_update_time (падение .replace в _parse_ts), теперь _edsm_ts извлекает
+  updateTime['market'] -> ISO '...THH:MM:SSZ'; (2) в ответе /stations/market нет
+  updatedAt -> data_date=None падал бы на NOT NULL в econ_commodities — теперь
+  fallback на updateTime.market/now_str; (3) в per-station товарах EDSM нет symbol
+  (есть name='Advanced Catalysers') — normalize_commodity даёт symbol без пробелов
+  ('AdvancedCatalysers'), совместимый с symbol Spansh. Статистика:
+  stats.edsm_gap_stations. Тесты run_all 13/13 (test_fetch_region 147, новый кейс
+  добора с реальными формами EDSM). Живой перезапуск с --force (обход TTL 6 ч!):
+  за ~7 с в кэше HIP 97950 уже 5 станций с рынками (Chamberlain's Rest — 366
+  позиций, свежесть 07:45:42Z). build_db пересобран (595 станций / 90 879 строк
+  commodities); dist обновлён КОПИРОВАНИЕМ fetch_region.py, build_db.py,
+  кэша и ed.db (без PyInstaller, т.к. window.py не менялся) с коротким рестартом
+  exe — новый процесс PID 43860. Напоминание пользователю: в пределах TTL 6 ч
+  повторный синк того же режима вернёт cache_hit; --force в UI не выведен
+  (пересборка идёт по кнопке при устаревшем кэше или CLI с --force).

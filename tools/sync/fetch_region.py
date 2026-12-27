@@ -346,7 +346,10 @@ def normalize_commodity(raw):
     отсутствовать (тогда имя), supply — из 'stock' (семантика EDSM/EDDN:
     stock = запас станции), category может отсутствовать."""
     name = str(raw.get("name") or raw.get("symbol") or "")
-    symbol = str(raw.get("symbol") or name)
+    # symbol в EDSM per-station рынке отсутствует — канонический symbol FDEV
+    # без пробелов ("Advanced Catalysers" -> "AdvancedCatalysers"), иначе
+    # символы EDSM-станций не сойдутся с symbol Spansh при сопоставлении сделок
+    symbol = str(raw.get("symbol") or name.replace(" ", ""))
 
     def _int(v):
         try:
@@ -417,6 +420,69 @@ def _dist_ls(raw):
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
     return float(v)
+
+
+def _edsm_ts(st, market_updated=None, fallback=None):
+    """Метка времени рынка станции EDSM -> ISO 'YYYY-MM-DDTHH:MM:SSZ'.
+
+    В реальном /api-system-v1/stations поле updateTime — СЛОВАРЬ
+    {'market': '2026-12-27 07:45:42', ...}; market_updated из per-station
+    ответа может быть None. Возвращает строку (fallback не-None), не dict/None.
+    """
+    raw = st.get("updateTime") if isinstance(st, dict) else None
+    if isinstance(raw, dict):
+        raw = raw.get("market")
+    for cand in (raw, market_updated, fallback):
+        if isinstance(cand, str) and cand.strip():
+            s = cand.strip().replace(" ", "T")
+            if not s.endswith("Z") and "+" not in s[10:]:
+                s += "Z"
+            return s
+    return ""
+
+
+def _needs_edsm_gap_fill(st, present_names):
+    """Станция из EDSM /stations, которую стоит добрать вне Spansh-дампа:
+    нет в уже собранном списке (по имени без регистра), не Fleet Carrier,
+    не Odyssey Settlement (посадка корабля невозможна, у EDSM haveMarket=True
+    у них всех), рынок не запрещён явно (marketId присутствует и falsy)."""
+    name = str(st.get("name") or "").strip()
+    if not name or name.lower() in present_names:
+        return False
+    if _is_carrier(st):
+        return False
+    if str(st.get("type") or "") == "Odyssey Settlement":
+        return False
+    if "marketId" in st and not st.get("marketId"):
+        return False
+    return True
+
+
+def _fetch_edsm_station(st, sys_name, counted, pacer, log, now_str):
+    """Один рынок станции через EDSM /stations/market -> dict записи кэша
+    (схема fetch_region) или None, если рынок пуст/недоступен."""
+    sname = st["name"]
+    market_url = ("%s/stations/market?systemName=%s&stationName=%s"
+                  % (EDSM_SYS_V1, urllib.parse.quote(sys_name),
+                     urllib.parse.quote(sname)))
+    parsed = parse_market(_get_with_backoff(
+        counted, market_url, "market/%s/%s" % (sys_name, sname), pacer, log))
+    if parsed is None:
+        return None
+    coms, updated = parsed
+    ts = _edsm_ts(st, updated, now_str)
+    return {
+        "id": _station_id(st), "name": sname,
+        "type": st.get("type"),
+        "landing_pads": normalize_pads(st),
+        "market_update_time": ts,
+        "data_date": ts,
+        "distance_to_arrival_ls": _dist_ls(st),
+        "prohibited_commodities": None,
+        "source": "edsm",
+        "commodities": [normalize_commodity(c) for c in coms
+                        if isinstance(c, dict)],
+    }
 
 
 def _is_carrier(st):
@@ -623,6 +689,7 @@ def fetch_region(anchor, radius_ly, *, http=None, sleep=time.sleep,
     fetched_n = 0
     spansh_n = edsm_fb_n = 0
     carrier_n = 0                          # исключённых carrier-станций (решение ГА 2026-12-27)
+    edsm_gap_n = [0]                       # добрано станций EDSM вне дампа Spansh
     now_str = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     for i, sysrec in enumerate(systems, 1):
         if monotonic() - t0 > timeout_s:
@@ -677,6 +744,29 @@ def fetch_region(anchor, radius_ly, *, http=None, sleep=time.sleep,
                         spansh_n += 1
                         log("%s: рынки -> Spansh dump (id64=%d, станций=%d)"
                             % (name, sys_id64, len(station_out)))
+                        # Добор станций, которые есть в EDSM с рынком, но
+                        # отсутствуют в дампе Spansh (напр. Chamberlain's Rest
+                        # в HIP 97950 — свежий рынок EDSM, в дампе её нет).
+                        present = {str(s.get("name") or "").strip().lower()
+                                   for s in station_out}
+                        missing = [st for st in stations
+                                   if _needs_edsm_gap_fill(st, present)]
+                        gap_n = 0
+                        for st in missing:
+                            if monotonic() - t0 > timeout_s:
+                                timed_out = True
+                                break
+                            entry = _fetch_edsm_station(
+                                st, name, counted, pacer, log, now_str)
+                            if entry is not None:
+                                station_out.append(entry)
+                                gap_n += 1
+                                present.add(entry["name"].strip().lower())
+                        if gap_n:
+                            edsm_gap_n[0] += gap_n
+                            log("%s: добрано из EDSM вне дампа Spansh станций "
+                                "с рынком: %d (всего станций %d)"
+                                % (name, gap_n, len(station_out)))
                     elif dump_ok:
                         log("%s: Spansh dump без рынков — "
                             "fallback EDSM per-station" % name, "WARN")
@@ -694,28 +784,10 @@ def fetch_region(anchor, radius_ly, *, http=None, sleep=time.sleep,
                             continue  # carrier-станция исключается (решение ГА)
                         if has_market_field and not st.get("marketId"):
                             continue  # станция без рынка (поле присутствует и пусто)
-                        sname = st["name"]
-                        market_url = ("%s/stations/market?systemName=%s&stationName=%s"
-                                      % (EDSM_SYS_V1, urllib.parse.quote(name),
-                                         urllib.parse.quote(sname)))
-                        parsed = parse_market(_get_with_backoff(
-                            counted, market_url, "market/%s/%s" % (name, sname),
-                            pacer, log))
-                        if parsed is None:
-                            continue  # "{}" — у станции нет данных рынка
-                        coms, updated = parsed
-                        station_out.append({
-                            "id": _station_id(st), "name": sname,
-                            "type": st.get("type"),
-                            "landing_pads": normalize_pads(st),
-                            "market_update_time": st.get("updateTime") or updated,
-                            "data_date": updated,
-                            "distance_to_arrival_ls": _dist_ls(st),
-                            "prohibited_commodities": None,
-                            "source": "edsm",
-                            "commodities": [normalize_commodity(c) for c in coms
-                                            if isinstance(c, dict)],
-                        })
+                        entry = _fetch_edsm_station(
+                            st, name, counted, pacer, log, now_str)
+                        if entry is not None:
+                            station_out.append(entry)
                 dist = sysrec.get("distance_ly")
                 if dist is None and anchor_coords and sysrec.get("coords"):
                     dist = _euclid(anchor_coords, sysrec["coords"])
@@ -784,6 +856,7 @@ def fetch_region(anchor, radius_ly, *, http=None, sleep=time.sleep,
                       "systems_spansh": spansh_n,
                       "systems_edsm_fallback": edsm_fb_n,
                       "carriers_skipped": carrier_n,
+                      "edsm_gap_stations": edsm_gap_n[0],
                       "errors": errors,
                       "requests": stats["requests"],
                       "elapsed_s": round(monotonic() - t0, 1)},

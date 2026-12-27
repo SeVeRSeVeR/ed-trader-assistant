@@ -841,6 +841,44 @@ def main() -> int:
             ["--anchor", "Alpha", "--only-anchor"])
         ok(args_oa.only_anchor is True, "CLI-флаг --only-anchor парсится")
 
+    # ============ добор станций EDSM вне дампа Spansh (Chamberlain's Rest) ============
+    with tempfile.TemporaryDirectory() as tmp:
+        st_dump = _spansh_station("S1", [_spansh_com("Gold", 100, 200)], sid=900)
+        http_gap = MockHttp(
+            sphere=[_sphere_entry("Alpha", 0, 0, 0, 0.0)],
+            id64_map={"Alpha": 555},
+            stations={"Alpha": [
+                {"id": 1, "name": "S1", "type": "Outpost", "marketId": 900},
+                {"id": 2, "name": "Chamberlain's Rest", "type": "Planetary Port",
+                 "marketId": 321,
+                 "updateTime": {"market": "2026-12-27 07:45:42"}},
+                {"id": 3, "name": "Carry X", "type": "Fleet Carrier",
+                 "marketId": 777},
+                {"id": 4, "name": "Settle Y", "type": "Odyssey Settlement",
+                 "marketId": 888},
+            ]},
+            markets={("Alpha", "Chamberlain's Rest"): {
+                # реальная форма EDSM per-station: НЕТ updatedAt и НЕТ symbol
+                "commodities": [{"name": "Advanced Catalysers", "buyPrice": 1789,
+                                 "sellPrice": 1788, "stock": 5, "demand": 0}]}},
+            spansh={555: _spansh_dump("Alpha", 555, [st_dump])})
+        res_gap, _, _, _ = _run(tmp, anchor="Alpha", radius=5.0, http=http_gap)
+        ok(res_gap["status"] == "ok", "gap-fill: статус ok")
+        sys_rec = res_gap["cache"]["systems"][0]
+        names_gap = [s["name"] for s in sys_rec["stations"]]
+        ok(names_gap == ["S1", "Chamberlain's Rest"],
+           "gap-fill: S1 из дампа без дубля + Chamberlain добрана; carrier и "
+           "Odyssey Settlement пропущены: %s" % names_gap)
+        ch = sys_rec["stations"][1]
+        ok(ch["source"] == "edsm"
+           and ch["market_update_time"] == "2026-12-27T07:45:42Z"
+           and ch["data_date"] == "2026-12-27T07:45:42Z"
+           and ch["commodities"][0]["symbol"] == "AdvancedCatalysers",
+           "gap-fill: корректные ISO-дата из updateTime.market и symbol без "
+           "пробелов: %s" % {k: ch[k] for k in ("market_update_time", "data_date")})
+        ok(res_gap["cache"]["meta"]["stats"].get("edsm_gap_stations") == 1,
+           "gap-fill: stats.edsm_gap_stations == 1")
+
     print(f"OK test_fetch_region: {checks} checks")
     return 0
 
