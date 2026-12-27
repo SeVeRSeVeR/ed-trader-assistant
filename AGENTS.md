@@ -1092,3 +1092,14 @@ fail-fast; time-зависимые данные — снимками `knowledge/
      'Low'], only_system=True, refresh=True)` вернула 4 кольца с сигналами и все 4 с `system_name ==
      'HIP 97950'`. Запасные уровни фактов: реально встречаются Pristine и Major (не выдумывать порядок
      прочих уровней сверх стандартного списка, Major подтверждён живьём). run_all 19/19 зелёные.
+
+- 2026-12-27 — памятка на вкладку «Добыча» (по запросу пользователя, без сабагентов):
+  `mining_memo_box` (`QFrame#miningMemoBox` с селектором стиля по id — чтобы рамка не каскадилась
+  на вложенные виджеты; у вложенных QLabel/QTextEdit сброшен border). Кнопка `mining_memo_btn`
+  (checkable, по умолчанию развёрнута) → `_toggle_mining_memo` переключает `setVisible` у
+  `mining_memo_label`. Текст — readOnly `QTextEdit` (`setHtml`, `setFixedHeight(168)`), НЕ QLabel
+  с RichText: при сжатии окна layout дожимал QLabel и тот молча обрезал последние строки без скролла
+  (поймано чтением снимка `reports/ux_audit/mining_memo.png`; на новой версии снимок
+  `mining_memo_v2.png` проверен, `verticalScrollBar().maximum() == 0`, таблице 176 px на 1100×800).
+  В тестах чтение текста `mining_memo_label` через `.toPlainText()` (не `.text()` — метод QTextEdit).
+  У `mining_memo_btn` задан явный тултип (проверка тултипов всех кнопок его тоже проходит). run_all 19/19.
