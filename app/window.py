@@ -33,7 +33,7 @@ from PySide6.QtWidgets import (
 )
 
 from app import (cache_db, equipment_engine, fit_engine, game_session, i18n,
-                 journal_tracker, market_import, sync_service)
+                 journal_tracker, market_import, ship_guide, sync_service)
 from app.chain_engine import ChainConfig, build_chains
 from app.data_layer import DataLayerError
 from app.mining_engine import (MiningConfig, evaluate_res_sites, evaluate_sites,
@@ -5350,6 +5350,8 @@ class MainWindow(QMainWindow):
         self.ft_fill_cargo_chk.blockSignals(False)
         self._ft_populate_preset_checks()
         self.ft_rebuild_fit()
+        if getattr(self, "ft_subtabs", None) is not None and self.ft_subtabs.currentIndex() == 2:
+            self._refresh_ship_guide()
 
     def _ft_populate_preset_checks(self):
         lay = self.ft_checks_layout
@@ -5461,7 +5463,7 @@ class MainWindow(QMainWindow):
             "MW берётся из каталога модулей (pgen стандартного Power Plant). С завода корабль обычно идёт "
             "с рейтингом E, а для добычи/боя часто ставят A (выдаёт больше MW, легче по массе). Расчёт "
             "мгновенный и без сети.")
-        self.ft_pp_rating_combo.currentIndexChanged.connect(lambda *_a: self.ft_rebuild_fit())
+        self.ft_pp_rating_combo.currentIndexChanged.connect(self._on_ft_pp_rating_changed)
         pp_bar.addWidget(self.ft_pp_rating_combo)
         self.ft_power_details_btn = QPushButton("Энергия и масса: расчёт")
         self.ft_power_details_btn.setToolTip(
@@ -5576,6 +5578,93 @@ class MainWindow(QMainWindow):
         self.ft_plan_table.cellDoubleClicked.connect(lambda row, _c: self._open_ft_stop_details(row))
         v2.addWidget(self.ft_plan_table)
         self.ft_subtabs.addTab(p2, "2. План закупки")
+
+        p3 = QWidget()
+        v3 = QVBoxLayout(p3)
+        v3.setContentsMargins(6, 6, 6, 6)
+        v3.setSpacing(5)
+        self._guide_all_rows = []
+        self._guide_filtered_rows = []
+        self._guide_cache_key = None
+        self._guide_sort_col = None
+        self._guide_sort_reverse = False
+        self.ft_guide_label = QLabel(ship_guide.METHOD_NOTES.get("laser_mining", ""))
+        self.ft_guide_label.setWordWrap(True)
+        self.ft_guide_label.setToolTip(
+            "Как читается справка: «Вики» — корабль входит в официальный список рекомендованных кораблей профиля "
+            "(infobox suggestedships вики Miner/Trader/Explorer/Combat, дата обращения 27.12.2026). «Гайд» — назван "
+            "в лестницах/описаниях проверенного гайда проекта guide/beginner-guide.html (§9–10). «Вики + гайд» — "
+            "подтверждён обоими. Цены и вместимость берутся из локальной БД; наличие ключевых слотов проверяется "
+            "нашим фит-движком, а не берётся на веру.")
+        v3.addWidget(self.ft_guide_label)
+        gf_row = QHBoxLayout()
+        self.ft_guide_only_rec_chk = QCheckBox("Только рекомендованные источниками")
+        self.ft_guide_only_rec_chk.setChecked(True)
+        self.ft_guide_only_rec_chk.setToolTip(
+            "Включено по умолчанию: показаны только корабли из списков вики и/или лестниц гайда проекта — чистый "
+            "справочник рекомендаций, а не все формально подходящие корпуса. Снимите галочку — увидите все 49 кораблей "
+            "таблицы ships в ed.db, включая варианты «вне списков источников, но по слотам влезает» и в самом конце "
+            "те, которым не хватает ключевого слота.")
+        gf_row.addWidget(self.ft_guide_only_rec_chk)
+        gf_row.addWidget(QLabel("Комплект (корабль+модули) до:"))
+        self.ft_guide_budget_spin = QDoubleSpinBox()
+        self.ft_guide_budget_spin.setRange(0.0, 50000.0)
+        self.ft_guide_budget_spin.setDecimals(1)
+        self.ft_guide_budget_spin.setSingleStep(5.0)
+        self.ft_guide_budget_spin.setSpecialValueText("без ограничения")
+        self.ft_guide_budget_spin.setSuffix(" млн CR")
+        self.ft_guide_budget_spin.setToolTip(
+            "Верхний предел бюджета на покупку корпуса И модулей размещённого фита вместе (в миллионах кредитов). "
+            "0 / «без ограничения» — без фильтра по деньгам. Учтите, что покупка корпуса может дополнительно требовать "
+            "военного ранга Navy — смотрите колонку «Ранг Navy».")
+        gf_row.addWidget(self.ft_guide_budget_spin)
+        gf_row.addStretch(1)
+        v3.addLayout(gf_row)
+
+        gb_row = QHBoxLayout()
+        self.ft_guide_use_btn = QPushButton("Построить фит на этом корабле")
+        self.ft_guide_use_btn.setToolTip(
+            "Подставить выбранный корпус в поле «Корабль» этой вкладки, пересчитать фит под текущее направление "
+            "(механику) и переключить вас на подвкладку «1. Состав фита». Если это ваш текущий корабль в игре — "
+            "программа сразу сверит позиции с вашим Loadout и вычтет уже стоящее из стоимости покупки.")
+        self.ft_guide_use_btn.clicked.connect(self.apply_guide_ship_to_fit)
+        gb_row.addWidget(self.ft_guide_use_btn)
+        self.ft_guide_buy_btn = QPushButton("Найти верфи с этим корпусом")
+        self.ft_guide_buy_btn.setToolTip(
+            "Переключиться на вкладку «Где купить», поставить там режим «Корабль» и выбрать эту модель корабля, "
+            "затем сразу выполнить поиск по уже загруженной в local_cache.db базе станций (без сети). Если радиус "
+            "вашей точки ещё не загружен — на той вкладке будет предложена синхронизация наличия.")
+        self.ft_guide_buy_btn.clicked.connect(self.open_guide_ship_in_equip)
+        gb_row.addWidget(self.ft_guide_buy_btn)
+        self.ft_guide_details_btn = QPushButton("Почему / детали покупки")
+        self.ft_guide_details_btn.setToolTip(
+            "Показать полную карточку выбранного корпуса: точные ссылки и даты источников (вики/гайд), комментарии "
+            "источников, предупреждение о требуемом ранге Navy, цену корпуса и модулей, проверку энергоблока и "
+            "полную раскладку «что влезло / что нет и почему».")
+        self.ft_guide_details_btn.clicked.connect(lambda: self.show_guide_details(None))
+        gb_row.addWidget(self.ft_guide_details_btn)
+        gb_row.addStretch(1)
+        v3.addLayout(gb_row)
+
+        self.ft_guide_status_label = QLabel("")
+        self.ft_guide_status_label.setWordWrap(True)
+        self.ft_guide_status_label.setStyleSheet(_muted_style())
+        v3.addWidget(self.ft_guide_status_label)
+        self.ft_guide_table = self._eq_make_table(
+            ["Корабль", "Источник / слоты", "Цена корпуса, CR", "Корабль+модули*, CR", "Пад",
+             "Трюм фита, т", "Ранг Navy для покупки", "Ключевое в фите", "Комментарий источника и слотов"],
+            [140, 140, 115, 135, 45, 85, 185, 165, 360])
+        self.ft_guide_table.setToolTip(
+            "Клик по заголовку сортирует по колонке; исходный порядок — лестница цены корпуса внутри рекомендованных "
+            "источниками. Двойной клик — детали рекомендаций, источников, ранга и слотов. Ширина колонок запоминается.")
+        self.ft_guide_table.horizontalHeader().sectionClicked.connect(self._on_guide_header_clicked)
+        self.ft_guide_table.cellDoubleClicked.connect(lambda row, _c: self.show_guide_details(row))
+        v3.addWidget(self.ft_guide_table, 1)
+        self.ft_subtabs.addTab(p3, "3. Корабли под метод")
+        self.ft_subtabs.currentChanged.connect(self._on_fit_subtab_changed)
+
+        self.ft_guide_only_rec_chk.toggled.connect(lambda *_a: self._apply_guide_filter())
+        self.ft_guide_budget_spin.valueChanged.connect(lambda *_a: self._apply_guide_filter())
         root.addWidget(self.ft_subtabs, 1)
 
         self.ft_rebuild_btn = QPushButton("Пересобрать")
@@ -5664,7 +5753,7 @@ class MainWindow(QMainWindow):
         warn_s = (" ВНИМАНИЕ: не поместилось позиций — %d (см. красные строки)." % res["unplaced_count"]
                   if res["unplaced_count"] else "")
         self.ft_summary_label.setText(
-            "«%s» → корабль %s: позиций %d. Масса модулей: %g т; новые грузовые трюмы дают: %d т. "
+            "«%s» → корабль %s: позиций %d. Масса модулей: %g т; трюм от Cargo Rack в раскладке: %d т. "
             "Каталожная цена размещённого комплекта: %s. Ориентир бюджета на покупку (недостающего): %s."
             % (res["preset_title"], res["ship_name"], len(res["positions"]), res["mass_total_t"],
                res["cargo_added_t"], self._fmt_cr(res["cost_total_cr"]), self._fmt_cr(res["cost_to_buy_cr"])) + warn_s)
@@ -5790,6 +5879,183 @@ class MainWindow(QMainWindow):
                       "Оценка цены такого модуля наименьшего класса: %s" % self._fmt_cr(p["cost"])]
         lines += ["", "Ограничения модели раскладки:"] + self._fit_result["notes"]
         _show_text_dialog(self, "Позиция фита — %s" % p["label"], "\n".join(lines))
+
+    # ---------------- подвкладка «3. Корабли под метод»
+
+    def _on_fit_subtab_changed(self, index: int):
+        if index == 2:
+            self._refresh_ship_guide()
+
+    def _on_ft_pp_rating_changed(self, *_args):
+        self._guide_cache_key = None
+        self.ft_rebuild_fit()
+        if getattr(self, "ft_subtabs", None) is not None and self.ft_subtabs.currentIndex() == 2:
+            self._refresh_ship_guide()
+
+    def _guide_pp_rating(self) -> str:
+        pp_combo = getattr(self, "ft_pp_rating_combo", None)
+        return str((pp_combo.currentData() or "A") if pp_combo is not None else "A")
+
+    def _refresh_ship_guide(self, force: bool = False):
+        if not hasattr(self, "ft_guide_table"):
+            return
+        cat = self._equip_catalog()
+        pk = self.ft_preset_combo.currentData() or "laser_mining"
+        pp = self._guide_pp_rating()
+        key = (pk, pp)
+        if force or key != self._guide_cache_key or not self._guide_all_rows:
+            self._guide_all_rows = ship_guide.evaluate_ships_for_preset(
+                pk, cat.get("ships") or [], cat.get("modules") or [],
+                cat.get("core_modules"), cat.get("core_by_symbol"),
+                pp_rating=pp, player_ship_name=self._settings.ship_name)
+            self._guide_cache_key = key
+            self._guide_sort_col = None
+            self._guide_sort_reverse = False
+        self.ft_guide_label.setText(ship_guide.METHOD_NOTES.get(pk, ""))
+        self._apply_guide_filter()
+
+    def _apply_guide_filter(self, *_args):
+        if not hasattr(self, "ft_guide_table"):
+            return
+        budget_mln = float(self.ft_guide_budget_spin.value() or 0.0)
+        only_rec = self.ft_guide_only_rec_chk.isChecked()
+        self._guide_filtered_rows = ship_guide.filter_guide_rows(
+            self._guide_all_rows,
+            budget_cr=(budget_mln * 1_000_000.0 if budget_mln > 0 else None),
+            only_recommended=only_rec)
+        if self._guide_sort_col is not None:
+            self._sort_guide_filtered()
+        self._populate_guide_table()
+        mode_txt = "только рекомендованные источниками" if only_rec else "все корпуса БД"
+        bud_txt = ("бюджет комплекта до %g млн CR" % budget_mln) if budget_mln > 0 else "без лимита бюджета"
+        self.ft_guide_status_label.setText(
+            "Показано %d из %d корпусов таблицы ships (%s; %s). Энергобаланс проверен для PP рейтинга %s "
+            "(базовые системы сток E). Янтарная плашка в «Ранг Navy» — без военного ранга корпус не продадут, "
+            "даже если хватает денег." % (len(self._guide_filtered_rows), len(self._guide_all_rows),
+                                          mode_txt, bud_txt, self._guide_pp_rating()))
+
+    def _sort_guide_filtered(self):
+        col = self._guide_sort_col
+        num_map = {2: "hull_cost_cr", 3: "bundle_cost_cr", 5: "cargo_t"}
+        str_map = {0: "ship_name", 1: "source_label", 4: "pad_size", 6: "rank_lock", 7: "key_text", 8: "notes_text"}
+        rev = bool(self._guide_sort_reverse)
+        if col in num_map:
+            k = num_map[col]
+            self._guide_filtered_rows.sort(key=lambda r: float(r.get(k) or 0), reverse=rev)
+        else:
+            k = str_map.get(col, "ship_name")
+            self._guide_filtered_rows.sort(key=lambda r: str(r.get(k) or "").lower(), reverse=rev)
+
+    def _on_guide_header_clicked(self, col: int):
+        if col == self._guide_sort_col:
+            self._guide_sort_reverse = not self._guide_sort_reverse
+        else:
+            self._guide_sort_col = col
+            self._guide_sort_reverse = False
+        self._sort_guide_filtered()
+        self._populate_guide_table()
+
+    def _populate_guide_table(self):
+        t = self.ft_guide_table
+        rows = self._guide_filtered_rows
+        t.setRowCount(len(rows))
+        for i, r in enumerate(rows):
+            nm = r["ship_name"] + (" (ваш)" if r.get("is_player_ship") else "")
+            vals = [nm, r["source_label"], self._fmt_cr(r["hull_cost_cr"]),
+                    self._fmt_cr(r["bundle_cost_cr"]), r.get("pad_size") or "?",
+                    str(r.get("cargo_t") or 0), r.get("rank_lock") or "—",
+                    r.get("key_text") or "—", r.get("notes_text") or "—"]
+            for c, val in enumerate(vals):
+                it = QTableWidgetItem(str(val))
+                if c == 0:
+                    it.setData(Qt.ItemDataRole.UserRole, i)
+                    it.setToolTip("Клик «Построить фит на этом корабле» подставит этот корпус в расчёт фита. Полная карточка — двойной клик.")
+                elif c == 1:
+                    it.setToolTip("Вики — список рекомендованных кораблей профиля вики (suggestedships, обращение 27.12.2026). "
+                                  "Гайд — лестница/описание проверенного гайда проекта (§9–10). «Вне списков (по слотам)» — в "
+                                  "рекомендациях источников нет, но фит-движок смог разместить ключевые позиции. Красная плашка — нет ключевого слота.")
+                    if r.get("crit_failed"):
+                        bg_c, fg_c = _cell_contrast_colors("bad")
+                        it.setBackground(bg_c)
+                        it.setForeground(fg_c)
+                    elif r.get("source_label") == "Вики + гайд":
+                        bg_c, fg_c = _cell_contrast_colors("ok")
+                        it.setBackground(bg_c)
+                        it.setForeground(fg_c)
+                elif c == 2:
+                    it.setToolTip("Базовая цена корпуса из ships.retail_cost_cr (EDCommons в ed.db, verified, без скидок). Скидки и страховка не учтены.")
+                elif c == 3:
+                    it.setToolTip("Оценка «корабль + размещённые в слоты модули шаблона» (корпус %s + модули %s CR). Без покупных лимпетов, "
+                                  "скидок и страховки. На разных корпусах влезают модули разных классов, поэтому сумма модулей разная."
+                                  % (self._fmt_cr(r["hull_cost_cr"]), self._fmt_cr(r["modules_cost_cr"])))
+                elif c == 6 and r.get("rank_lock"):
+                    it.setToolTip("ВНИМАНИЕ — ранговый порог покупки (вики Navy, 27.12.2026): " + r["rank_lock"] +
+                                  ". Одних кредитов мало: без ранга Navy корпус в верфи будет закрыт для покупки.")
+                    bg_c, fg_c = _cell_contrast_colors("warn")
+                    it.setBackground(bg_c)
+                    it.setForeground(fg_c)
+                elif c in (7, 8):
+                    it.setToolTip(str(val))
+                t.setItem(i, c, it)
+
+    def _guide_current_row_dict(self, row=None):
+        rows = getattr(self, "_guide_filtered_rows", [])
+        if not rows:
+            return None
+        if row is None:
+            row = self.ft_guide_table.currentRow()
+            if row < 0 or row >= len(rows):
+                row = 0
+        if row < 0 or row >= self.ft_guide_table.rowCount():
+            return None
+        it0 = self.ft_guide_table.item(row, 0)
+        idx = it0.data(Qt.ItemDataRole.UserRole) if it0 is not None else row
+        if isinstance(idx, int) and 0 <= idx < len(rows):
+            return rows[idx]
+        return None
+
+    def apply_guide_ship_to_fit(self):
+        r = self._guide_current_row_dict()
+        if r is None:
+            self.ft_guide_status_label.setText("Выберите корабль в таблице справки (или снимите фильтры бюджета/рекомендованных).")
+            return False
+        target_idx = -1
+        for i in range(self.ft_ship_combo.count()):
+            if self.ft_ship_combo.itemData(i) == r["ship_id"]:
+                target_idx = i
+                break
+        if target_idx < 0:
+            self.ft_guide_status_label.setText("Корабль не найден в списке выбора корабля фита.")
+            return False
+        self.ft_ship_combo.setCurrentIndex(target_idx)
+        self.ft_rebuild_fit()
+        self.ft_subtabs.setCurrentIndex(0)
+        return True
+
+    def open_guide_ship_in_equip(self):
+        r = self._guide_current_row_dict()
+        if r is None:
+            self.ft_guide_status_label.setText("Выберите строку корабля в таблице справки.")
+            return False
+        self.tabs.setCurrentWidget(self.equip_tab)
+        km_idx = self.eq_kind_combo.findData("ship")
+        if km_idx >= 0:
+            self.eq_kind_combo.setCurrentIndex(km_idx)
+        for i in range(self.eq_ship_combo.count()):
+            d = self.eq_ship_combo.itemData(i)
+            if isinstance(d, dict) and str(d.get("name")).strip().lower() == str(r["ship_name"]).strip().lower():
+                self.eq_ship_combo.setCurrentIndex(i)
+                break
+        self.run_equip_db_search()
+        return True
+
+    def show_guide_details(self, row=None):
+        r = self._guide_current_row_dict(row)
+        if r is None:
+            self.ft_guide_status_label.setText("Нет выбранной строки для показа деталей.")
+            return
+        _show_text_dialog(self, "Справка корабля — %s" % r["ship_name"],
+                          ship_guide.guide_details_text(r, self._guide_pp_rating()))
 
     def _render_fit_power_label(self, ps: dict | None):
         lbl = getattr(self, "ft_power_label", None)
@@ -6484,7 +6750,43 @@ class MainWindow(QMainWindow):
             "базовые модули взяты в расчёт, главные потребители среди модулей фита, характеристики распределителя "
             "энергии из каталога (перезарядка и ёмкость WEP/ENG/SYS), массу по слагаемым и все допущения. Расчёт "
             "предполагает ВСЕ модули включёнными одновременно (пиковый спокойный случай); нагрев/тепло, циклы "
-            "стрельбы и энергетические приоритеты в бою не моделируются."
+            "стрельбы и энергетические приоритеты в бою не моделируются.\n\n"
+            "6) ПОДВКЛАДКА «3. Корабли под метод» — справка, какие корабли подходят под выбранный сверху метод "
+            "и сколько стоят. Программа НЕ выдумывает собственный «балл лучшего корабля». Вместо него показываются "
+            "проверяемые рекомендации двух источников проекта и фактическая проверка слотов:\n"
+            "   • «Вики» — корабль входит в список рекомендованных (infobox suggestedships) страниц вики Miner, "
+            "Trader, Explorer, Combat (обращение 27.12.2026; зафиксировано в аудите night-02a; ссылки — в деталях "
+            "каждой строки и в docs/sources.md). В списках вики «Eagle Mk II» и «Viper Mk III» соответствуют "
+            "записям в нашей БД «Eagle» и «Viper» (точное сопоставление по ships.id). Список вики Explorer также "
+            "включает Nomad, но это SLV (запускаемый аппарат), а не корабль верфи в нашей таблице из 49 корпусов — "
+            "его в списке нет, как нет и Copperhead, которого нет в таблице ships ed.db.\n"
+            "   • «Гайд» — корабль прямо назван в проверенном гайде проекта guide/beginner-guide.html (разделы "
+            "9–10: лестницы торговых петель и галактической торговли, лестница лазерной добычи «Hauler/Adder → Asp "
+            "Explorer → Python → Type-11», стандарты экспедиций Diamondback/Asp и бой Vulture / Fer-de-Lance). "
+            "«Вики + гайд» (зелёная плашка) — корабль подтверждён обоими источниками.\n"
+            "   • Галочка «Только рекомендованные источниками» по умолчанию ВКЛЮЧЕНА — показывает список "
+            "рекомендаций источников, отсортированный по цене корпуса от дешёвого к дорогому (естественная лестница "
+            "апгрейда; сортировать можно и по любой другой колонке кликом заголовка). Снимите галочку — появятся "
+            "все 49 корпусов из ed.db: группа «Вне списков (по слотам)» (формально влезает, но в списках источников "
+            "не значится) и в самом конце — «Не подходит по слотам».\n"
+            "   • Ключевые слоты проверяет наш фит-движок на реальных слотах корпуса из ed.db. Например, для ядерной "
+            "добычи без слота Hardpoint размера >=2 под сейсмозаряд класса 2 корпус получает «Не подходит по слотам» "
+            "(у Hauler и Sidewinder такого слота нет, а у Adder с HP размера 2 — есть). Слоты Hardpoint модулями "
+            "расширять нельзя.\n"
+            "   • Колонки цен: «Цена корпуса» — retail_cost_cr из ed.db (EDCommons, verified, без скидок). "
+            "«Корабль+модули*» — сумма цены корпуса и модулей, реально размещённых в слоты шаблона на ЭТОМ корпусе "
+            "(у разных корпусов влезают модули разных классов, поэтому сумма модулей различается). В стоимость не "
+            "входят лимпеты, скидки и страховка. Фильтр «Комплект до … млн CR» ограничивает выборку по этой сумме.\n"
+            "   • Колонка «Ранг Navy для покупки» (янтарная плашка) — предупреждение о 7 корпусах с закрытой покупкой "
+            "по военному рангу (по вики Federal Navy / Imperial Navy / Ranks, 27.12.2026): например, Imperial "
+            "Courier (ранг 3 Master Imperial Navy), Imperial Clipper (7 Baron), Imperial Cutter (12 Duke), Federal "
+            "Dropship (3 Midshipman Federal Navy), Federal Corvette (12 Rear Admiral). Одних кредитов мало — без "
+            "нужного ранга Navy верфь не продаст корабль; сами ранги набираются миссиями фракций Navy.\n"
+            "   • Кнопка «Построить фит на этом корабле» переносит выбранный корпус в фит и переводит на вкладку "
+            "«1. Состав фита». Кнопка «Найти верфи с этим корпусом» открывает вкладку «Где купить» с выбранной "
+            "моделью корабля и ищет по уже скачанным в local_cache.db станциям (без сети — если верфи этого региона "
+            "ещё не загружены, на вкладке «Где купить» нажмите «Синхронизировать регион и найти»). Двойной клик или "
+            "«Почему / детали покупки» — источники, комментарии, ранг, цены, энергобаланс и все позиции фита."
         ))
         self.help_list.currentRowChanged.connect(self._show_help_row)
         self.help_tab = page
@@ -6550,7 +6852,7 @@ class MainWindow(QMainWindow):
 
     _LAYOUT_TABLES = ("results_table", "region_table", "chain_table",
                       "sync_table", "mining_table", "eq_table", "ft_table",
-                      "ft_plan_table")
+                      "ft_plan_table", "ft_guide_table")
 
     def _collect_layout_to_settings(self):
         s = self._settings

@@ -379,6 +379,58 @@ def main():
         ok(captured and "Расчёт энергии" in captured[-1][0] and "WEP" in captured[-1][1] and "МАССА" in captured[-1][1],
            "кнопка «Энергия и масса: расчёт» открывает полную расшифровку с базовыми модулями, WEP/ENG/SYS и массой")
 
+        # Подвкладка «3. Корабли под метод»: фильтры, переход к фиту и к верфям, плашка ранга Navy
+        win.ft_subtabs.setCurrentIndex(2)
+        win._refresh_ship_guide(force=True)
+        ok(win.ft_guide_table.rowCount() == len(win._guide_filtered_rows) and win.ft_guide_table.rowCount() > 5
+           and win.ft_guide_only_rec_chk.isChecked(),
+           "подвкладка справки открывается и рисует рекомендованные источниками корабли с синхронным rowCount")
+        init_cnt = win.ft_guide_table.rowCount()
+        win.ft_guide_budget_spin.setValue(10.0)
+        ok(win.ft_guide_table.rowCount() > 0 and win.ft_guide_table.rowCount() < init_cnt
+           and all(r["bundle_cost_cr"] <= 10_000_000 for r in win._guide_filtered_rows),
+           "фильтр бюджета «до 10 млн CR» в UI мгновенно сокращает таблицу без превышения бюджета")
+        win.ft_guide_budget_spin.setValue(0.0)
+
+        for i in range(win.ft_preset_combo.count()):
+            if win.ft_preset_combo.itemData(i) == "combat_pve":
+                win.ft_preset_combo.setCurrentIndex(i)
+                break
+        win._refresh_ship_guide(force=True)
+        v_row = next(i for i, r in enumerate(win._guide_filtered_rows) if r["ship_id"] == "vulture")
+        win.ft_guide_table.selectRow(v_row)
+        ok(win.apply_guide_ship_to_fit() and win.ft_ship_combo.currentData() == "vulture"
+           and win.ft_subtabs.currentIndex() == 0 and win._fit_result["ship_id"] == "vulture",
+           "кнопка «Построить фит на этом корабле» берёт Vulture из справки, пересчитывает фит и переводит на «1. Состав фита»")
+
+        win.ft_subtabs.setCurrentIndex(2)
+        win.ft_guide_only_rec_chk.setChecked(False)
+        win._apply_guide_filter()
+        if not any(r["ship_id"] == "cobramkv" for r in win._guide_filtered_rows):
+            raise AssertionError("cobramkv нет в выборке справки: pk=%s, only_rec=%s, all=%d, filt=%s" % (
+                win.ft_preset_combo.currentData(), win.ft_guide_only_rec_chk.isChecked(),
+                len(win._guide_all_rows), [r["ship_id"] for r in win._guide_filtered_rows][:20]))
+        cb_row = next(i for i, r in enumerate(win._guide_filtered_rows) if r["ship_id"] == "cobramkv")
+        win.ft_guide_table.selectRow(cb_row)
+        ok(win.open_guide_ship_in_equip() and win.tabs.currentWidget() is win.equip_tab
+           and win.eq_kind_combo.currentData() == "ship"
+           and win.eq_ship_combo.currentData()["name"] == "Cobra Mk V",
+           "кнопка «Найти верфи с этим корпусом» переключает на «Где купить» в режиме корабля Cobra Mk V и ищет в БД")
+        win.tabs.setCurrentWidget(win.fit_tab)
+        win.ft_subtabs.setCurrentIndex(2)
+        ic_row = next(i for i, r in enumerate(win._guide_filtered_rows) if r["ship_id"] == "imperial_cutter")
+        rk_it = win.ft_guide_table.item(ic_row, 6)
+        ok(rk_it is not None and rk_it.background().style() == Qt.BrushStyle.SolidPattern
+           and _ratio(rk_it.background().color(), rk_it.foreground().color()) >= 4.5
+           and "Duke" in rk_it.text(),
+           "ячейка военного ранга (Imperial Cutter — Duke) подсвечена контрастной парой и содержит нужный ранг Navy")
+        captured.clear()
+        win.ft_guide_table.selectRow(ic_row)
+        win.show_guide_details(None)
+        ok(captured and "РАНГОВЫЙ ПОРОГ" in captured[-1][1] and "Imperial Cutter" in captured[-1][0],
+           "детали справки по двойному клику/кнопке открываются с текстом про ранговый порог и источники (без модального зависания)")
+        win.ft_guide_only_rec_chk.setChecked(True)
+
         # Тултипы и справка
         btns = win.equip_tab.findChildren(wm.QPushButton) + win.fit_tab.findChildren(wm.QPushButton)
         ok(all((b.toolTip() or "").strip() for b in btns),

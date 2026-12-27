@@ -487,9 +487,9 @@ class DataLayer:
         ship_rows = self._query(
             "SELECT id, journal_symbol, name, pad_size, retail_cost_cr, "
             "optional_slots_json, hardpoints_json, utilities, core_slots_json, "
-            "hull_mass_t FROM ships")
+            "hull_mass_t, base_shield_mj, base_armour, speed_ms, pitch_dps FROM ships")
         ships = []
-        for sid, jsym, name, pad, cost, opt_j, hp_j, util, core_j, hmass in ship_rows:
+        for sid, jsym, name, pad, cost, opt_j, hp_j, util, core_j, hmass, bsh, bar, spd, pit in ship_rows:
             def _lst(raw):
                 try:
                     v = json.loads(raw) if raw else []
@@ -502,6 +502,8 @@ class DataLayer:
                 "optional_slots": _lst(opt_j), "hardpoints": _lst(hp_j),
                 "utilities": int(util or 0), "core_slots": _lst(core_j),
                 "hull_mass_t": float(hmass or 0.0),
+                "base_shield_mj": float(bsh or 0.0), "base_armour": float(bar or 0.0),
+                "speed_ms": float(spd or 0.0), "pitch_dps": float(pit or 0.0),
             })
         ships.sort(key=lambda d: (d["name"] or ""))
 
@@ -514,11 +516,16 @@ class DataLayer:
         for cat, grp, sym, name, cls, rating, mount, cost, mass, power, edid, ex_j in mod_rows:
             key = str(sym).lower()
             cargo_t = None
+            bins = None
             if ex_j:
                 try:
-                    cv = json.loads(ex_j).get("cargo")
+                    ex_d = json.loads(ex_j)
+                    cv = ex_d.get("cargo")
                     if isinstance(cv, (int, float)):
                         cargo_t = int(cv)
+                    bv = ex_d.get("bins")
+                    if isinstance(bv, (int, float)):
+                        bins = int(bv)
                 except (ValueError, TypeError, AttributeError):
                     cargo_t = None
             rec = {
@@ -526,6 +533,7 @@ class DataLayer:
                 "cls": int(cls or 0), "rating": rating or "", "mount": mount or "",
                 "cost": int(cost or 0), "mass": float(mass or 0.0),
                 "power": float(power or 0.0), "edid": edid, "cargo_t": cargo_t,
+                "bins": bins,
             }
             prev = by_sym.get(key)
             if prev is None or (rec["cost"], -len(rec["name"])) > (prev["cost"], -len(prev["name"])):
