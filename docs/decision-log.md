@@ -1150,4 +1150,24 @@
   Раунд C (r2): resume всех пяти (БЕЗ model), файлы night28-01-E<i>-r2.md;
   resume-id: E1=agent-185 (task agent-sl1lmrxd), E2=agent-184 (zswe616j),
   E3=agent-186 (ihkzlcac), E4=agent-187 (1d1mo1ud), E5=agent-188 (nss1swe4).
-  Валидные resume только этих id и только без параметра model.
+  Валидные resume только этих id и только без параметра model.- 2026-12-28 (этап 01, раунд C завершён + арбитраж ГЧ + запуск шага D): все 5
+  экспертов выдали r2 (коммит 664615b, CJK-скан чист): E1 5/4/0 (+новый живой
+  замер: loops w20/6ч → 4 петли за 6.6 с; матрица w15/6ч→1, w20/6ч→4,
+  w20/24ч→20 — возраст режет выдачу в 5 раз, нулевых выдач нет), E2 3/4/0,
+  E3 3/4/0, E4 1/6/0, E5 2/4/1. Единственная блокировка E5 P7 (коллизия
+  размещения HTTP: app/quick_check.py vs инвариант «сеть только tools/sync»)
+  РАЗРЕШЕНА арбитражем ГЧ (_expert_reports/night28-01-main-adjudications.md):
+  HTTP только в tools/sync/fetch_economy_fast.py, оркестратор в app/ без
+  http-импортов, тест-скан импортов. Прочие решения ГЧ: sync_state-ключ
+  `fast_economy` отдельный; quick_check_count дефолт 5/диапазон 3–10 с
+  рантайм-гардом бюджета; max_price_age_h остаётся None (источник — вкладка
+  поиска), loops max_price_age=86400 — константа модуля; минимальная починка
+  автопересчёта ЦЕПОЧЕК при смене трюма — В этапе 02 (требование пользователя
+  «прибыль по трюму» иначе даёт фактическую ошибку выдачи); per-hop distance
+  loops — только локальный расчёт по координатам; PK fast_prices
+  (system_key, station_key, symbol) по E2; цепочки вне онлайн-контура.
+  Шаг D: запущен НОВЫЙ сабагент-редактор (в панели не участвовал)
+  agent_id=agent-189 (task agent-x0uy96fp), basalt/qwen4, coder — пишет
+  instructions/2026-12-28/reports/01-economy-modes-consensus.md со статусом
+  DRAFT_FOR_SIGNOFF; после него — подписи всех 5 экспертов (resume без model)
+  в night28-01-signoff-<роль>.md и только затем CONSENSUS_REACHED.
