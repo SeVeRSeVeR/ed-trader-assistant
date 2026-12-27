@@ -358,7 +358,12 @@ def main():
 
     # --- 6. вкладка «Настройки»: поля + сохранение (save_settings патчится) ---
     win.tabs.setCurrentIndex(2)
-    check(win.set_ship_edit.text() == "Adder", "поле корабля из settings")
+    check(win.set_ship_combo.currentText() == "Adder", "поле корабля из settings")
+    ship_items = [win.set_ship_combo.itemText(i)
+                  for i in range(win.set_ship_combo.count())]
+    check(win.set_ship_combo.isEditable()
+          and "Adder" in ship_items and "Type-6 Transporter" in ship_items,
+          "корабль в настройках — выпадающий список кораблей из БД: %s" % ship_items)
     check(win.set_capital_edit.text() == str(settings.capital_cr),
           "поле капитала из settings")
     # U5: «Станция игрока» — дропдаун станций системы игрока (не текстовый ID)

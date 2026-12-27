@@ -921,6 +921,7 @@ class MainWindow(QMainWindow):
 
         self._load_filters()
         self._load_settings_tab()
+        self.tabs.currentChanged.connect(self._on_main_tab_changed)
         if data is None:
             self._set_error("Данные недоступны: выполните синхронизацию "
                             "(кнопка «Синхронизировать данные» или вкладка "
@@ -3127,10 +3128,14 @@ class MainWindow(QMainWindow):
 
         grp_ship = QGroupBox("Корабль и капитал")
         form_ship = QFormLayout(grp_ship)
-        self.set_ship_edit = QLineEdit()
+        self.set_ship_combo = QComboBox()
+        self.set_ship_combo.setEditable(True)
+        self.set_ship_combo.setToolTip(
+            "Выберите корабль из списка (корабли из базы ed.db) или введите "
+            "название вручную")
         self.set_capital_edit = QLineEdit()
         self.set_capital_edit.setValidator(QIntValidator(0, 2_000_000_000))  # CR-16/и
-        form_ship.addRow("Корабль", self.set_ship_edit)
+        form_ship.addRow("Корабль", self.set_ship_combo)
         form_ship.addRow("Капитал, CR", self.set_capital_edit)
         root.addWidget(grp_ship)
 
@@ -3244,10 +3249,25 @@ class MainWindow(QMainWindow):
                 "Прежняя станция не найдена в этой системе — выберите из "
                 "списка.")
 
+    def _on_main_tab_changed(self, index: int):
+        """При открытии вкладки «Настройки» перечитываем поля из settings —
+        список кораблей всегда актуален из ship_combo (после пересборок БД)."""
+        if 0 <= index < self.tabs.count() \
+                and self.tabs.widget(index) is self.settings_tab:
+            self._load_settings_tab()
+
     def _load_settings_tab(self):
         s = self._settings
         self.set_system_edit.setText(s.player_system or "")
-        self.set_ship_edit.setText(s.ship_name or "")
+        ship_names = [self.ship_combo.itemText(i)
+                      for i in range(self.ship_combo.count())]
+        if s.ship_name and s.ship_name not in ship_names:
+            ship_names.append(s.ship_name)
+        self.set_ship_combo.blockSignals(True)
+        self.set_ship_combo.clear()
+        self.set_ship_combo.addItems(ship_names)
+        self.set_ship_combo.setCurrentText(s.ship_name or "")
+        self.set_ship_combo.blockSignals(False)
         self.set_capital_edit.setText(str(s.capital_cr))
         self.set_forbidden_edit.setText(", ".join(s.forbidden_commodities))
         self.set_t_intra.setValue(s.t_intra_min)
@@ -3263,7 +3283,7 @@ class MainWindow(QMainWindow):
         s.player_system = self.set_system_edit.text().strip() or s.player_system
         # U5: станция — из дропдауна (currentData: station_id или None)
         s.player_station_id = self.set_station_combo.currentData()
-        s.ship_name = self.set_ship_edit.text().strip() or s.ship_name
+        s.ship_name = self.set_ship_combo.currentText().strip() or s.ship_name
         try:
             s.capital_cr = int(self.set_capital_edit.text().strip() or 0)
         except ValueError:
