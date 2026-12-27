@@ -225,6 +225,16 @@
   действия; (г) фактические внутриигровые параметры модулей L&D Scanner Scrambler, FSD
   Destabiliser, Emissions Sink Stabiliser, Manifest Scan Neutraliser в БД не сведены
   (подтверждена только принадлежность общие vs эксклюзив Copperhead).
+- ED-26 (открыт, проверка пермитов ГА 2026-12-27) Признак разрешения на вход в систему
+  (permit) отсутствует в локальных таблицах (`econ_systems` — колонок permit нет, проверено
+  PRAGMA `knowledge/ed.db` 2026-12-27) и в схеме регионального кэша (ключи `sysrec`:
+  `name, id64, coords, distance_ly, fetched_at`). В сыром ответе источника EDSM
+  `GET https://www.edsm.net/api-v1/sphere-systems?systemName=HIP%2097950&radius=5&showCoordinates=1`
+  (запрос ГА 2026-12-27, 4 системы) ключи объектов системы — только `bodyCount`, `coords`,
+  `coordsLocked`, `distance`, `name`; поля permit там нет. Поэтому маршруты приложения НЕ
+  проверяют системы с разрешением (permit) — в деталях контрактов показано честное
+  предупреждение «не проверяется»; данные не выдумываются. Для закрытия нужен отдельный
+  проверенный источник списка permit-систем (напр. реестр EDSM/вики permit locks) с лицензией.
 - Заметка: ricardosgaming.com «Trading Guide 2026» проверен и **отклонён** как источник
   (расхождения трюмов с БД, маршруты отсутствуют) — 2026-12-27, отчёт
   `_expert_reports/econ-4-ricardosgaming-2026.md`.

@@ -216,6 +216,30 @@ def region_systems_by_keys(db_path: Path, cache_keys) -> list[list]:
     return out
 
 
+def find_system_name_by_id64(db_path: Path, system_id64) -> str | None:
+    """Имя системы по её id64 в кэшах регионов из SQLite (для цели навигатора,
+    когда в Status.json известен только id64 системы цели Destination.System)."""
+    try:
+        sid = int(system_id64)
+    except (TypeError, ValueError):
+        return None
+    con = _connect(db_path)
+    try:
+        _ensure_schema(con)
+        rows = con.execute("SELECT payload_json FROM region_cache").fetchall()
+    finally:
+        con.close()
+    for (payload,) in rows:
+        try:
+            data = json.loads(payload)
+        except ValueError:
+            continue
+        for s in data.get("systems") or []:
+            if isinstance(s, dict) and s.get("id64") == sid and s.get("name"):
+                return str(s["name"])
+    return None
+
+
 def save_mining(db_path: Path, cache_key: str, data: dict) -> None:
     meta = data.get("meta") or {}
     con = _connect(db_path)

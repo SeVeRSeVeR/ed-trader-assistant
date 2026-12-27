@@ -271,6 +271,50 @@ class DataLayer:
                 return ship
         return None
 
+    def commodity_symbol_for_token(self, token: str | None,
+                                   ru_name: str | None = None) -> str | None:
+        """Точное сопоставление товара из журнала/Cargo.json в symbol справочника.
+
+        Пробует: symbol или name в fdev_commodity без учёта регистра (Type в
+        журнале 'lepidolite' -> 'Lepidolite'); затем словарь официальных русских
+        названий data/fdevids/commodity_ru.json (по ключу, по англ. en или по
+        русскому ru — для Type_Localised) с переходом в symbol по fdev id."""
+        def _norm(s):
+            return (s or "").strip().lower()
+        for probe in (token, ru_name):
+            p = _norm(probe)
+            if not p:
+                continue
+            safe = p.replace("'", "''")
+            rows = self._query(
+                "SELECT symbol FROM fdev_commodity "
+                f"WHERE lower(symbol) = '{safe}' OR lower(name) = '{safe}' LIMIT 1")
+            if rows:
+                return rows[0][0]
+        # Словарь RU/EN (ключ — FDEV/токен CamelCase, поля en/ru/id)
+        try:
+            import json as _json
+            from app.paths import project_root as _proot
+            dpath = _proot() / "data" / "fdevids" / "commodity_ru.json"
+            if dpath.exists():
+                dmap = _json.loads(dpath.read_text(encoding="utf-8"))
+                probes = {_norm(x) for x in (token, ru_name) if x}
+                for k, entry in dmap.items():
+                    if not isinstance(entry, dict):
+                        continue
+                    cand = {_norm(k), _norm(entry.get("en")), _norm(entry.get("ru"))}
+                    if probes & cand:
+                        fid = entry.get("id")
+                        if isinstance(fid, int):
+                            r2 = self._query(
+                                f"SELECT symbol FROM fdev_commodity WHERE id = {int(fid)} LIMIT 1")
+                            if r2:
+                                return r2[0][0]
+                        return self.commodity_symbol_for_name(entry.get("en") or "")
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+
     def get_ship_by_journal_id(self, journal_id: str | None) -> ShipInfo | None:
         """Корабль по внутреннему идентификатору из события Loadout журнала
         (поле Ship — напр. 'hauler' — совпадает с ships.id в нижнем регистре;

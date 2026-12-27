@@ -31,12 +31,14 @@ from PySide6.QtWidgets import (
     QTextEdit, QVBoxLayout, QWidget,
 )
 
-from app import i18n, journal_tracker, market_import, sync_service
+from app import (cache_db, game_session, i18n, journal_tracker, market_import,
+                 sync_service)
 from app.chain_engine import ChainConfig, build_chains
 from app.data_layer import DataLayerError
 from app.mining_engine import (MiningConfig, evaluate_sites,
                                mining_offer_details_text)
-from app.settings import AppSettings, save_settings, to_trade_config
+from app.settings import (AppSettings, effective_jump_range_ly, save_settings,
+                          to_trade_config)
 # CR-13/ж: пороги свежести — ЕДИНЫЙ источник (trade_engine); хардкод 6 ч в UI
 # рассинхронизировался бы при изменении порогов движка.
 from app.trade_engine import (FRESH_LIMIT_H, STALE_LIMIT_H, TradeConfig,
@@ -1102,11 +1104,20 @@ class MainWindow(QMainWindow):
         self._journal_timer = QTimer(self)
         self._journal_timer.setInterval(15_000)
         self._journal_timer.timeout.connect(self._poll_journal_location)
+        self._recalc_timer = QTimer(self)
+        self._recalc_timer.setSingleShot(True)
+        self._recalc_timer.setInterval(700)
+        self._recalc_timer.timeout.connect(self._auto_rerun_filtered)
+        self._restore_layout_from_settings()
+        from PySide6.QtWidgets import QApplication as _QApp
+        if _QApp.instance() is not None:
+            _QApp.instance().aboutToQuit.connect(self._save_layout_silent)
         if getattr(self._settings, "journal_auto_follow", True):
             # Автозаполнение полей позиции из журнала при старте и при каждом
             # фактическом перелёте/посадке в игре (только локальный файл лога).
             self._poll_journal_location()
             self._journal_timer.start()
+        self._refresh_game_fuel_label()
         self.tabs.currentChanged.connect(self._on_main_tab_changed)
         if data is None:
             self._set_error("Данные недоступны: выполните синхронизацию "
@@ -1257,6 +1268,17 @@ class MainWindow(QMainWindow):
             "обновляются при каждом вашем перелёте/посадке (каждые 15 с).")
         self.search_pos_now_btn.clicked.connect(self._apply_full_game_snapshot)
         grid.addWidget(self.search_pos_now_btn, 7, 2, 1, 2)
+        self.cargo_sell_btn = QPushButton("Продать груз из трюма (Cargo.json)")
+        self.cargo_sell_btn.setToolTip(
+            "Оценить сбыт УЖЕ ЛЕЖАЩЕГО в вашем трюме груза по файлу Cargo.json: "
+            "объём берётся реальный из Cargo.json (а не весь трюм) и ограничивается "
+            "спросом рынка покупки. Цена вашей закупки ищется в журнале (события "
+            "MarketBuy) — если она найдена, считается чистая прибыль партии; если "
+            "нет — честно считается только выручка с подписью. Охват поиска сбыта "
+            "берёт радиус (ly) и лимит прыжков из блока «От текущей точки».")
+        self.cargo_sell_btn.clicked.connect(self.run_cargo_sell)
+        grid.addWidget(self.cargo_sell_btn, 8, 0, 1, 4)
+        self.capital_edit.textChanged.connect(self._schedule_recalc_if_ready)
         root.addWidget(filters)
 
         # v2 «От текущей точки» (interstellar-spec §4 Q1/Q4): радиус-поиск
@@ -1343,6 +1365,10 @@ class MainWindow(QMainWindow):
         reg_labels.setSpacing(3)
         reg_labels.addWidget(self.region_cache_label)
         reg_labels.addWidget(self.game_pos_label)
+        self.game_fuel_label = QLabel("")
+        self.game_fuel_label.setWordWrap(True)
+        self.game_fuel_label.setStyleSheet("color: #9aa4ad;")
+        reg_labels.addWidget(self.game_fuel_label)
         reg.addLayout(reg_labels, 2, 0, 1, 6)
         self.region_max_hops_spin = QSpinBox()
         self.region_max_hops_spin.setRange(0, 100)
@@ -1359,6 +1385,15 @@ class MainWindow(QMainWindow):
         self.region_max_hops_spin.setValue(int(self._settings.max_hops or 0))
         reg.addWidget(QLabel("Макс. прыжков до цели"), 3, 0)
         reg.addWidget(self.region_max_hops_spin, 3, 1)
+        self.region_max_hops_spin.valueChanged.connect(self._schedule_recalc_if_ready)
+        self.nav_dest_btn = QPushButton("Якорь = цель навигатора из игры")
+        self.nav_dest_btn.setToolTip(
+            "Читает файл Status.json → Destination: ставит систему-якорь равной "
+            "СИСТЕМЕ, куда вы проложили путь в бортовом навигаторе игры. Систему "
+            "находит по точному id64 (Destination.System) в базе/кэшах — если "
+            "система неизвестна локально, честно покажет id64, ничего не выдумывая.")
+        self.nav_dest_btn.clicked.connect(self._anchor_from_nav_dest)
+        reg.addWidget(self.nav_dest_btn, 3, 2, 1, 4)
         self.area_mode_combo = QComboBox()
         self.area_mode_combo.addItem(
             "Покупка в системе-якоре (от текущей точки)", "anchor")
@@ -1616,6 +1651,7 @@ class MainWindow(QMainWindow):
             save_settings(self._settings)
         except OSError as exc:
             log.warning("cargo_capacity_t: настройки не сохранены: %s", exc)
+        self._schedule_recalc_if_ready()
 
     def _on_search_ship_changed(self, _idx):
         if self._loading_filters or self._loading_cargo:
@@ -1635,6 +1671,7 @@ class MainWindow(QMainWindow):
         finally:
             self._loading_cargo = False
         self._save_cargo_capacity(value)
+        self._schedule_recalc_if_ready()
 
     def _on_mining_cargo_changed(self, value: float):
         if self._loading_cargo or value <= 0:
@@ -1645,6 +1682,7 @@ class MainWindow(QMainWindow):
         finally:
             self._loading_cargo = False
         self._save_cargo_capacity(value)
+        self._schedule_recalc_if_ready()
 
     def _confirm_region_reload(self, anchor: str, radius: float) -> bool:
         """Q4b (interstellar-spec §4, решение 2026-12-27): радиус >
@@ -2315,6 +2353,7 @@ class MainWindow(QMainWindow):
         extra["t_intra"] = float(self._settings.t_intra_min)
         extra["t_dock"] = float(self._settings.t_dock_min)
         extra["area_mode"] = getattr(self, "_region_area_mode", "anchor")
+        extra["status_footer"] = self._status_footer_text(r.offer.sell_station_name)
         _show_text_dialog(self, "Детали контракта",
                           self._region_offer_details_text(r, extra))
 
@@ -2512,6 +2551,8 @@ class MainWindow(QMainWindow):
             if extra.get("area_mode", "anchor") != "anchor"
             else ("  переходов между системами: %d" % o.hops),
         ]
+        if extra.get("status_footer"):
+            lines += ["", extra["status_footer"]]
         return "\n".join(lines)
 
     def _update_disclaimer(self):
@@ -2770,6 +2811,7 @@ class MainWindow(QMainWindow):
             self._set_error("Настройки поиска некорректны: %s" % exc)
             return
         self._search_running = True
+        self._cargo_detail_map = {}
         self.search_btn.setEnabled(False)
         self._busy_label.setText("Читаем ed.db…")
         self.states.setCurrentWidget(self._busy_page)
@@ -2974,7 +3016,12 @@ class MainWindow(QMainWindow):
         text = QTextEdit(dlg)
         text.setReadOnly(True)
         text.setFont(QFont("Consolas"))
-        text.setPlainText(self._offer_details_text(o, self._v1_body_extra(o)))
+        d_extra = self._v1_body_extra(o)
+        d_extra["status_footer"] = self._status_footer_text(o.sell_station_name)
+        if str(o.source or "").startswith("cargo_sell"):
+            key = (o.sell_station_id, o.symbol)
+            d_extra["cargo_detail"] = (getattr(self, "_cargo_detail_map", None) or {}).get(key)
+        text.setPlainText(self._offer_details_text(o, d_extra))
         # D3: рамка блока и фокус — в палитре приложения (серый + зелёный
         # акцент), а не системный акцентный цвет
         text.setStyleSheet("QTextEdit { background-color: #2b2e33; "
@@ -3001,7 +3048,6 @@ class MainWindow(QMainWindow):
         dlg.adjustSize()
         dlg.exec()
 
-    @staticmethod
     def _v1_body_extra(self, o) -> dict:
         """Планета/тело станций покупки и продажи из кэшей регионов (кэш
         индекса станций по mtime, без повторного разбора файлов)."""
@@ -3020,10 +3066,68 @@ class MainWindow(QMainWindow):
                 continue
         return out
 
+    @staticmethod
     def _offer_details_text(o, extra: dict | None = None) -> str:
         """Формула расчёта с подстановкой чисел + источник данных (D9/U10:
         без жаргона «Provenance»/«hop'ов»/sell_B/buy_A)."""
         extra = extra or {}
+        if str(o.source or "").startswith("cargo_sell"):
+            cd = extra.get("cargo_detail") or {}
+            sell_p = cd.get("sell_p")
+            buy_paid = cd.get("buy_paid")
+            cargo_t = cd.get("cargo_t")
+            unit_m = o.unit_margin_cr
+            unit_paid_s = ("{:,}".format(int(buy_paid)).replace(",", " ")
+                           if buy_paid is not None else "не найдена в журнале")
+            sell_s = ("{:,}".format(int(sell_p)).replace(",", " ")
+                      if sell_p is not None else "—")
+            lines = [
+                "РЕЖИМ: продажа груза, который УЖЕ лежит в вашем трюме (Cargo.json)",
+                "  станция сбыта: %s (система %s)" % (
+                    o.sell_station_name, cd.get("sell_system_name") or o.sell_system_id64),
+                "  планета/тело продажи: %s" % (extra.get("sell_body") or "нет в данных кэша"),
+                "  товар: %s (символ %s)" % (o.commodity_name, o.symbol),
+                "",
+            ]
+            if cargo_t is not None:
+                lines.append("  этого товара в вашем трюме сейчас: %g т (точно из Cargo.json)" % cargo_t)
+                if cargo_t > o.volume_t + 1e-6:
+                    lines.append("  ⚠ Остаток в трюме больше спроса этой станции: "
+                                 "сюда выгодно сбытать %g т, останутся ещё %g т — "
+                                 "для остатка ищите следующую точку сбыта."
+                                 % (o.volume_t, cargo_t - o.volume_t))
+            lines.append("  объём продажи = минимум(тонны в вашем трюме, спрос рынка) = %g т" % o.volume_t)
+            if o.source == "cargo_sell" and buy_paid is not None:
+                lines += [
+                    "  ваша цена закупки (последнее MarketBuy в журнале): %s CR/т" % unit_paid_s,
+                    "  цена скупки на станции: %s CR/т" % sell_s,
+                    "  маржа/т = %s − %s = %d\u00A0CR; маржа %.1f\u00A0%%" % (
+                        sell_s, unit_paid_s, unit_m, o.margin_pct),
+                    "  прибыль партии = объём × маржа/т = %g × %d = %s\u00A0CR" % (
+                        o.volume_t, unit_m, "{:,}".format(o.profit_cr).replace(",", " ")),
+                ]
+            else:
+                lines += [
+                    "  цена скупки на станции: %s CR/т" % sell_s,
+                    "  ⚠ Цена вашей закупки в прочитанном журнале НЕ найдена — поэтому",
+                    "  в колонках «Маржа» и «Прибыль» указана ВЫРУЧКА за продажу этих тонн,",
+                    "  а НЕ чистая прибыль (потраченные при закупке деньги не вычтены):",
+                    "  выручка = %g т × %s CR = %s\u00A0CR" % (
+                        o.volume_t, sell_s, "{:,}".format(o.profit_cr).replace(",", " ")),
+                ]
+            lines += [
+                "  время = %.1f\u00A0мин (перелёт %s + 1 посадка/продажа — модель [ОЦЕНКА], "
+                "параметры времени из Настроек)" % (
+                    o.time_min, "внутри одной системы" if o.hops == 0 else ("%d прыжков" % o.hops)),
+                "  доходность = прибыль/выручка за %.1f мин × 60 = %s CR/ч" % (
+                    o.time_min, "{:,.0f}".format(o.cr_per_h).replace(",", " ")),
+                "  расстояние до рынка сбыта от вашей системы: %.1f ly" % o.distance_ly,
+                "  дата цен сбыта в локальной БД: %s (возраст: %s)" % (
+                    fmt_data_date(o.data_date), AGE_LABELS.get(o.age_flag, o.age_flag)),
+            ]
+            if extra.get("status_footer"):
+                lines += ["", extra["status_footer"]]
+            return "\n".join(lines)
         dist_txt = ("%.1f ly" % o.distance_ly if o.distance_ly is not None
                     else "— (маршрут внутри одной системы)")
         lines = []
@@ -3067,6 +3171,8 @@ class MainWindow(QMainWindow):
                                                AGE_LABELS.get(o.age_flag, o.age_flag)),
             "  переходов: %d; дистанция: %s" % (o.hops, dist_txt),
         ]
+        if extra.get("status_footer"):
+            lines += ["", extra["status_footer"]]
         return "\n".join(lines)
 
     # ------------------------------------------------------ сложные маршруты
@@ -3282,7 +3388,7 @@ class MainWindow(QMainWindow):
             min_profit_cr=float(s.min_profit_cr),
             strict_demand=self.strict_demand_chk.isChecked(),
             strict_stock=self.strict_stock_chk.isChecked(),
-            jump_range_ly=float(s.jump_range_ly),
+            jump_range_ly=effective_jump_range_ly(s),
             t_jump_min=float(s.t_jump_min),
             t_intra_min=float(s.t_intra_min),
             t_dock_min=float(s.t_dock_min),
@@ -4041,6 +4147,43 @@ class MainWindow(QMainWindow):
                          self.set_t_intra)
         form_time.addRow("Время на посадку и торговлю [оценка]",
                          self.set_t_dock)
+        self.set_t_jump = QDoubleSpinBox()
+        self.set_t_jump.setRange(0.0, 300.0)
+        self.set_t_jump.setSingleStep(0.5)
+        self.set_t_jump.setSuffix(" мин")
+        self.set_t_jump.setToolTip("Время одного межсистемного прыжка с последующим "
+                                   "подлётом до станции [оценка] — используется для "
+                                   "расчёта времени перелёта между системами и CR/ч.")
+        form_time.addRow("Время прыжка с суперкрузом [оценка]", self.set_t_jump)
+        self.set_jump_reserve = QDoubleSpinBox()
+        self.set_jump_reserve.setRange(0.0, 50.0)
+        self.set_jump_reserve.setSingleStep(1.0)
+        self.set_jump_reserve.setSuffix(" %")
+        self.set_jump_reserve.setToolTip(
+            "Запас дальности прыжка под полный груз, %. Дальность MaxJumpRange из "
+            "файла игры — максимум карточки; с гружёным трюмом реальный прыжок короче. "
+            "При расчётах числа прыжков берётся дальность = jump_range × (1 − запас/100). "
+            "0 % — без поправки.")
+        form_time.addRow("Запас дальности прыжка под груз", self.set_jump_reserve)
+        self.calib_time_btn = QPushButton("Мои фактические времена из журнала")
+        self.calib_time_btn.setToolTip(
+            "Анализирует события текущего файла журнала игры (без сети) и считает "
+            "МЕДИАНЫ реальных интервалов: пребывание на станции (Docked→Undocked), "
+            "перелёт между станциями без прыжков (Undocked→Docked), подлёт после "
+            "прыжка (FSDJump→Docked). Отсекает длинные простои (>25–30 мин). Параметр "
+            "меняется только если найдено ≥3 замеров; значения сразу подставляются "
+            "и сохраняются с пересчётом поиска.")
+        self.calib_time_btn.clicked.connect(self._calibrate_times_from_journal)
+        form_time.addRow(self.calib_time_btn)
+        self.session_profit_btn = QPushButton("Фактический заработок этой сессии")
+        self.session_profit_btn.setToolTip(
+            "Считает реальный финансовый результат текущей игровой сессии по "
+            "новейшему журналу (события MarketSell: цена продажи минус реальная "
+            "средняя цена вашей закупки AvgPricePaid; и награды MissionCompleted), "
+            "реальный CR/ч за сессию и сравнивает его с прогнозом последних "
+            "результатов в окне. Только чтение файла — настройки не меняет.")
+        self.session_profit_btn.clicked.connect(self._show_session_profit)
+        form_time.addRow(self.session_profit_btn)
         root.addWidget(grp_time)
 
         grp_notify = QGroupBox("Уведомления")
@@ -4327,16 +4470,19 @@ class MainWindow(QMainWindow):
         """Тик авто-слежения: применяем позицию только при ИЗМЕНЕНИИ системы
         или станции (не дёргаем поля и не сохраняем на каждом тике)."""
         loc = journal_tracker.read_current_location()
-        if not loc:
-            return
-        key = (loc.get("system"), loc.get("station"))
-        if key != self._last_journal_key:
-            self._last_journal_key = key
-            self._apply_game_location(loc)
-            try:
-                save_settings(self._settings)
-            except OSError:
-                pass
+        if loc:
+            key = (loc.get("system"), loc.get("station"))
+            if key != self._last_journal_key:
+                self._last_journal_key = key
+                self._apply_game_location(loc)
+                try:
+                    save_settings(self._settings)
+                except OSError:
+                    pass
+        # Статус игры (топливо, баланс, LegalState, цель навигатора) читаем из
+        # крошечного Status.json каждый тик — индикатор всегда актуален.
+        self._status_extras = game_session.read_player_status_extras()
+        self._refresh_game_fuel_label()
 
     def _toggle_journal_auto(self, checked: bool):
         self._settings.journal_auto_follow = bool(checked)
@@ -4705,6 +4851,63 @@ class MainWindow(QMainWindow):
                 "собранном варианте). Там записаны причины ошибок синхронизации (например, код возврата sync-скрипта)."
             )),
         ]
+        self._help_topics.append((
+            "14. Факты сессии: сбыт груза, калибровка времени и цель навигатора", (
+                "НОВЫЕ ИНСТРУМЕНТЫ НА ОСНОВЕ ВАШИХ ЛОКАЛЬНЫХ ФАЙЛОВ ИГРЫ (без сети)\n\n"
+                "1) КНОПКА «ПРОДАТЬ ГРУЗ ИЗ ТРЮМА (CARGO.JSON)» (на вкладке поиска под фильтрами):\n"
+                "   • Читает Cargo.json — точные товары и тонны, которые физически лежат в вашем трюме сейчас.\n"
+                "   • Объём сбыта = ваши реальные тонны этого товара (НЕ весь размер трюма), ограниченные "
+                "спросом рынка покупки: если у вас 8 т, а станция покупает только 5 т, программа честно "
+                "покажет сбыт 5 т и предупредит в деталях, что 3 т останутся нераспроданными.\n"
+                "   • Если ваше последнее событие MarketBuy этой покупки есть в прочитанном журнале — "
+                "прибыль считается от вашей реальной закупочной цены. Если событие закупки не найдено "
+                "(например, покупка была давно или файл лога старый) — программа показывает ТОЛЬКО ВЫРУЧКУ "
+                "с прямой пометкой, что закупка не вычтена и это не чистая прибыль. Варианты с известной "
+                "прибылью всегда стоят в списке выше вариантов-выручек.\n"
+                "   • Охват поиска рынка сбыта берётся из полей блока «От текущей точки»: «Радиус» (ly) и "
+                "«Макс. прыжков до цели». Если включена «Только система якоря» — сбыт ищется внутри вашей системы.\n\n"
+                "2) КНОПКА «МОИ ФАКТИЧЕСКИЕ ВРЕМЕНА ИЗ ЖУРНАЛА» (в Настройках, группа временных моделей):\n"
+                "   • Считает МЕДИАНЫ реальных интервалов вашей игровой сессии (по новейшему файлу журнала): "
+                "посадка/торговля (Docked→Undocked), перелёт между станциями без прыжков (Undocked→Docked), "
+                "подлёт после прыжка (FSDJump→Docked).\n"
+                "   • Простои и AFK отсекаются: интервалы длиннее 25–30 мин в выборку не берутся. Если по "
+                "параметру меньше 3 подходящих замеров — поле остаётся прежним (чтобы не подставлять случайность).\n"
+                "   • Прошедшие порог значения сразу подставляются, сохраняются и пересчитывают поиск.\n\n"
+                "3) КНОПКА «ФАКТИЧЕСКИЙ ЗАРАБОТОК ЭТОЙ СЕССИИ» (там же в Настройках):\n"
+                "   • Считает по событиям журнала сессии реальную выручку и фактический торговый результат "
+                "(TotalSale − AvgPricePaid×Count — цена продажи минус реальная цена вашей закупки из игры) "
+                "и награды за выполненные задания (MissionCompleted.Reward).\n"
+                "   • Показывает реальный CR/ч за всё время от старта сессии до последней сделки (в это время "
+                "честно входят перелёты и простои) и сравнивает с медианным прогнозом модели из таблицы, "
+                "объясняя причину разницы.\n\n"
+                "4) ЗАПАС ДАЛЬНОСТИ ПРЫЖКА ПОД ГРУЗ (поле в % в Настройках):\n"
+                "   MaxJumpRange из Loadout — максимальная дальность карточки корабля. С полным трюмом прыжок "
+                "короче. Задайте запас (например 10–15 %) — при расчёте числа прыжков дальность берётся "
+                "уменьшенной на этот процент, а исходная дальность настроек не портится.\n\n"
+                "5) ЦЕЛЬ НАВИГАТОРА И ИНДИКАТОР ИЗ STATUS.JSON:\n"
+                "   Под голубой строкой позиции есть серая строка, обновляемая каждые 15 секунд из Status.json: "
+                "баланс в игре, остаток топлива (основной бак + резерв) и цель, проложенная в вашем навигаторе. "
+                "Кнопка «Якорь = цель навигатора из игры» ставит якорь поиска на СИСТЕМУ вашей цели (система "
+                "находится по точному System id64; если система неизвестна локально — программа честно покажет "
+                "её id, не подставляя случайное имя). Поле Destination.Name в Status.json — это имя точки "
+                "цели (станции/тела), а не обязательно имя системы — поэтому мы опираемся на id64 системы.\n\n"
+                "6) ДЕТАЛИ СДЕЛКИ: ЧЁРНЫЙ РЫНОК, СТАТУС, ТОПЛИВО, ПЕРМИТЫ:\n"
+                "   Внизу детального расчёта теперь блок «Состояние игрока»: остаток топлива с датой снимка, "
+                "ваш юридический статус LegalState (с предупреждением, если он не Clean) и сведение о чёрном "
+                "рынке станции продажи по вашему журналу (признак 'blackmarket' в услугах при посадке Docked). "
+                "Отсутствие записи о чёрном рынке в логе НЕ доказывает его отсутствие — так и написано. "
+                "Также честно указано, что признаки пермитов (разрешений на вход в системы) в нашем источнике "
+                "систем их нет (проверено на живом ответе EDSM и схеме БД 27.12.2026 — GAPS ED-26), поэтому "
+                "нужен ли для маршрута пермит — приложение не проверяет.\n\n"
+                "7) АВТОПЕРЕСЧЁТ И ЗАПОМИНАНИЕ ШИРИН:\n"
+                "   • Если изменить вручную трюм, капитал, лимит прыжков на панели или параметры модели на "
+                "вкладке «Добыча», открытая таблица сама пересчитывается через ~0,7 с по УЖЕ загруженным "
+                "данным — БЕЗ сети и без перезагрузки регионов/сканов. Это исключает ситуацию, когда в поле "
+                "один трюм, а таблица всё ещё показывает прибыль для старого.\n"
+                "   • Ширины всех колонок, которые вы подгоняете мышью, и размер окна запоминаются и "
+                "восстанавливаются после перезапуска приложения. Файл settings.json теперь пишется "
+                "атомарно (через временный файл и подмену) — исключён сбой настроек при одновременной записи."
+            )))
         self.help_list.currentRowChanged.connect(self._show_help_row)
         self.help_tab = page
         self.tabs.addTab(page, "Помощь")
@@ -4753,6 +4956,408 @@ class MainWindow(QMainWindow):
                 btn.setToolTip(by_label.get(
                     label, "Выполнить действие «%s». Подробнее — на вкладке «Помощь»." % label))
 
+    # ------------------------------------ layout, автопересчёт, факты игры
+
+    _LAYOUT_TABLES = ("results_table", "region_table", "chain_table",
+                      "sync_table", "mining_table")
+
+    def _collect_layout_to_settings(self):
+        s = self._settings
+        tmap = {}
+        for name in self._LAYOUT_TABLES:
+            tbl = getattr(self, name, None)
+            if tbl is not None:
+                tmap[name] = {str(c): int(tbl.columnWidth(c))
+                              for c in range(tbl.columnCount())}
+        s.table_widths = tmap
+        s.window_width = int(self.width())
+        s.window_height = int(self.height())
+
+    def _restore_layout_from_settings(self):
+        s = self._settings
+        tmap = s.table_widths if isinstance(s.table_widths, dict) else {}
+        for name, cmap in tmap.items():
+            tbl = getattr(self, name, None)
+            if tbl is None or not isinstance(cmap, dict):
+                continue
+            for ck, w in cmap.items():
+                try:
+                    col, width = int(ck), int(w)
+                except (TypeError, ValueError):
+                    continue
+                if 0 <= col < tbl.columnCount() and width >= 48:
+                    tbl.setColumnWidth(col, width)
+        if s.window_width and s.window_height:
+            if 640 <= int(s.window_width) <= 10000 and 400 <= int(s.window_height) <= 10000:
+                self.resize(int(s.window_width), int(s.window_height))
+
+    def _save_layout_silent(self):
+        try:
+            self._collect_layout_to_settings()
+            save_settings(self._settings)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Не удалось сохранить размеры таблиц/окна: %s", exc)
+
+    def _schedule_recalc_if_ready(self, *_args):
+        if getattr(self, "_loading_filters", False) or getattr(self, "_loading_cargo", False):
+            return
+        if hasattr(self, "_recalc_timer"):
+            self._recalc_timer.start()  # перезапускает 700 мс дебаунс
+
+    def _auto_rerun_filtered(self):
+        """Тихий пересчёт по УЖЕ загруженным данным (без сети и без диалогов)
+        после ручной правки трюма/капитала/лимита прыжков/параметров добычи."""
+        if self._search_running or self._region_running or self._mining_running:
+            # занято — повторим ещё раз через дебаунс
+            self._recalc_timer.start()
+            return
+        cur_tab = self.tabs.currentWidget()
+        if cur_tab is getattr(self, "mining_tab", None):
+            if not self._mining_last_sites or self.mining_table.rowCount() == 0:
+                return
+            cfg = self._mining_config_from_ui()
+            self._mining_last_cfg = cfg
+            offers, _stats = evaluate_sites(
+                self._mining_last_sites, cfg,
+                self._mining_symbol_lookup, self._mining_market_lookup)
+            self._mining_offers = offers
+            self._sort_mining_offers()
+            self._populate_mining_results()
+            self.mining_status_label.setText(
+                self.mining_status_label.text().split(" (пересчитано")[0]
+                + " (пересчитано по новым параметрам без сети — прежние сканы колец)")
+            return
+        if cur_tab is not self.search_tab:
+            return
+        page = self.states.currentWidget()
+        if page is self._results_page and self._offers:
+            if str(getattr(self._offers[0], "source", "") or "").startswith("cargo_sell"):
+                self.run_cargo_sell()
+            else:
+                self.run_search()
+        elif page is self._region_results_page and self._region_offers:
+            cache = (self._last_region or {}).get("cache")
+            anchor = (self._last_region or {}).get("anchor")
+            if not cache or not anchor or not _region_cache_fresh(cache):
+                return
+            cfg = self._v2_cfg_from_form(float(self.region_radius_spin.value()))
+            if cfg is None:
+                return
+            warnings = []
+            amode = getattr(self, "_region_area_mode", "anchor") or "anchor"
+            if amode != "anchor":
+                offers = find_area_offers(
+                    cache, cfg, area_mode=amode,
+                    area_jumps=int(self.area_jumps_spin.value()),
+                    on_warning=warnings.append)
+            else:
+                offers = find_interstellar_offers(
+                    cache, cfg, on_warning=warnings.append,
+                    include_intra=self.region_only_anchor_chk.isChecked())
+            ranked = rank_interstellar_offers(offers)
+            idx = _price_index(cache)
+            rows = [_RegionRow(o, *_prices_of(idx, o)) for o in ranked]
+            self._region_offers = rows
+            self._region_sort_col = None
+            self._populate_region_results(rows)
+            if not rows:
+                self._show_region_empty({"anchor": anchor,
+                                         "radius_ly": float(self.region_radius_spin.value()),
+                                         "only_anchor": self.region_only_anchor_chk.isChecked(),
+                                         "area_mode": amode,
+                                         "area_jumps": int(self.area_jumps_spin.value())})
+            log.info("Офлайн-пересчёт региона после правки фильтров: %d строк", len(rows))
+
+    def _v2_cfg_from_form(self, radius: float):
+        ship = self.ship_combo.currentData()
+        if ship is None:
+            return None
+        age_h = float(self.age_edit.value()) if self.age_check.isChecked() else None
+        amode = self.area_mode_combo.currentData() or "anchor"
+        horizon = radius
+        try:
+            cfg = replace(to_trade_config(replace(
+                self._settings, ship_name=ship.name,
+                capital_cr=int(self.capital_edit.text() or 0),
+                max_price_age_h=age_h, min_profit_cr=self.min_profit_edit.value(),
+                min_margin_pct=self.min_margin_edit.value(),
+                horizon_radius_ly=horizon,
+                max_hops=(int(self.region_max_hops_spin.value())
+                          if self.region_max_hops_spin.value() > 0 else None),
+            ), ship), strict_demand=self.strict_demand_chk.isChecked(),
+                strict_stock=self.strict_stock_chk.isChecked(),
+                cargo_max_t=int(self.search_cargo_spin.value()))
+            return cfg
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Пересчёт cfg региона не удался: %s", exc)
+            return None
+
+    def _status_footer_text(self, sell_station_name: str) -> str:
+        st = getattr(self, "_status_extras", None)
+        if st is None:
+            st = game_session.read_player_status_extras()
+            self._status_extras = st
+        lines = ["Состояние игрока и ограничения данных (проверка честности):"]
+        if st and st.get("fuel_main_t") is not None:
+            fr = st.get("fuel_reserve_t")
+            lines.append(
+                "  топливо по Status.json (на %s): основной бак %g т%s — расход "
+                "топлива в CR расчёта НЕ вычтен, на длинных перелётах учитывайте "
+                "дозаправку сами" % (
+                    st.get("timestamp") or "—", st["fuel_main_t"],
+                    (", резерв %g т" % fr) if fr is not None else ""))
+        else:
+            lines.append("  топливо по Status.json: данных нет (файл не найден)")
+        legal = (st or {}).get("legal_state")
+        if legal:
+            warn = (" ⚠ Статус НЕ Clean — проверьте доступ к станциям/сбыту и риски штрафов."
+                    if str(legal).lower() != "clean" else "")
+            lines.append("  юридический статус в игре (LegalState, на %s): %s%s" % (
+                st.get("timestamp") or "—", legal, warn))
+        bm = getattr(self, "_bm_stations", None)
+        if bm is None:
+            try:
+                bm = game_session.read_blackmarket_stations()
+            except Exception:  # noqa: BLE001
+                bm = {}
+            self._bm_stations = bm
+        rec = (bm or {}).get(str(sell_station_name or "").strip().lower())
+        if rec:
+            lines.append("  чёрный рынок на станции сбыта: ЗАФИКСИРОВАН вашим журналом "
+                         "игры (услуга 'blackmarket' в Docked, посадка %s)" % (rec.get("last_docked") or "—"))
+        else:
+            lines.append("  чёрный рынок на станции сбыта: в вашем журнале посадок не "
+                         "зафиксирован (это НЕ доказывает отсутствие чёрного рынка)")
+        lines.append("  разрешения на вход в системы (permits): в используемой выгрузке "
+                     "EDSM sphere-systems их НЕТ (проверено 2026-12-27, GAPS ED-26) — "
+                     "нужен ли для маршрута permit, программа НЕ проверяет")
+        return "\n".join(lines)
+
+    def _refresh_game_fuel_label(self):
+        lbl = getattr(self, "game_fuel_label", None)
+        if lbl is None:
+            return
+        st = game_session.read_player_status_extras()
+        self._status_extras = st
+        if not st:
+            lbl.setText("Status.json игры не прочитан — топливо/баланс/цель навигатора недоступны.")
+            return
+        parts = []
+        if st.get("balance_cr") is not None:
+            parts.append("баланс в игре %s CR" % "{:,}".format(st["balance_cr"]).replace(",", " "))
+        if st.get("fuel_main_t") is not None:
+            ftxt = "топливо %g т" % st["fuel_main_t"]
+            if st.get("fuel_reserve_t") is not None:
+                ftxt += " (+ резерв %g т)" % st["fuel_reserve_t"]
+            parts.append(ftxt)
+        if st.get("dest_name"):
+            dn = st["dest_name"]
+            if dn.startswith("$"):
+                parts.append("цель навигатора — особая точка в космосе (код %s, не станция)" % dn)
+            else:
+                parts.append("цель навигатора: «%s»" % dn)
+        lbl.setText("Из Status.json (снимок %s): %s." % (
+            st.get("timestamp") or "—", "; ".join(parts) if parts else "ключи не найдены"))
+
+    def _anchor_from_nav_dest(self):
+        st = game_session.read_player_status_extras()
+        self._status_extras = st
+        self._refresh_game_fuel_label()
+        did64 = (st or {}).get("dest_system_id64")
+        dname = (st or {}).get("dest_name") or "—"
+        if not did64:
+            self.game_pos_label.setText(
+                "Цель навигатора не найдена в Status.json (Destination.System пуст) — "
+                "в игре сейчас нет проложенного маршрута или Status.json устарел.")
+            return
+        sys_name = None
+        if self._data is not None:
+            try:
+                for s in self._data.get_systems():
+                    if s.id64 == did64:
+                        sys_name = s.name
+                        break
+            except DataLayerError:
+                pass
+        if not sys_name:
+            sys_name = cache_db.find_system_name_by_id64(
+                sync_service.local_cache_db_path(), did64)
+        if sys_name:
+            self._loading_filters = True
+            try:
+                self.region_anchor_combo.setCurrentText(sys_name)
+            finally:
+                self._loading_filters = False
+            self._update_region_cache_label()
+            dest_desc = ("особая точка (код %s, не станция)" % dname
+                         if str(dname).startswith("$") else "«%s»" % dname)
+            self.game_pos_label.setText(
+                "Якорь поставлен по цели вашего навигатора: система «%s» (в игре цель — %s, "
+                "Status.json на %s). Нажмите «Лучшие контракты отсюда» для поиска." % (
+                    sys_name, dest_desc, st.get("timestamp") or "—"))
+        else:
+            self.game_pos_label.setText(
+                "В навигаторе цель «%s» (id системы %s), но эта система пока не "
+                "синхронизирована локально (ни в БД, ни в кэшах) — имя системы без "
+                "догрузки неизвестно. Синхронизируйте регион/систему или введите "
+                "название системы вручную." % (dname, did64))
+
+    def run_cargo_sell(self):
+        """Кнопка «Продать груз из трюма (Cargo.json)» — сбыт реально лежащего груза."""
+        if self._data is None:
+            QMessageBox.information(self, "Сбыт груза из трюма",
+                                    "Локальная база данных недоступна — выполните синхронизацию.")
+            return
+        inv = game_session.read_cargo_inventory()
+        loc = journal_tracker.read_current_location()
+        origin_sys_name = ((loc or {}).get("system")
+                           or self.system_combo.currentText().strip()
+                           or self._settings.player_system or "").strip()
+        if not inv.get("items"):
+            msg = ("По файлу Cargo.json в вашем трюме сейчас нет груза "
+                   "(Count=%s, файл от %s). Файл Cargo.json игра перезаписывает при "
+                   "покупке/продаже/сбросе груза — купите или загрузите товар и повторите."
+                   % (inv.get("count_t"), inv.get("timestamp") or "—"))
+            QMessageBox.information(self, "Сбыт груза из трюма", msg)
+            return
+        origin_id64 = self.system_combo.currentData()
+        origin_coords = None
+        try:
+            for s in self._data.get_systems():
+                if str(s.name).strip().lower() == origin_sys_name.lower():
+                    origin_id64 = s.id64
+                    if s.x is not None and s.y is not None and s.z is not None:
+                        origin_coords = (float(s.x), float(s.y), float(s.z))
+                    break
+        except DataLayerError:
+            pass
+        cfg = self._v2_cfg_from_form(float(self.region_radius_spin.value()))
+        if cfg is None:
+            QMessageBox.information(self, "Сбыт груза из трюма",
+                                    "Проверьте корабль и фильтры на панели поиска.")
+            return
+        max_rad = float(self.region_radius_spin.value()) \
+            if not self.region_only_anchor_chk.isChecked() else None
+        max_j = int(self.region_max_hops_spin.value()) \
+            if self.region_max_hops_spin.value() > 0 else None
+        prices = game_session.read_last_buy_prices()
+        offers, dmap = game_session.evaluate_cargo_offers(
+            inv["items"], prices,
+            lambda tok, ru: (self._data.commodity_symbol_for_token(tok, ru)
+                             if hasattr(self._data, "commodity_symbol_for_token") else None),
+            self._mining_market_lookup,
+            origin_coords, origin_sys_name, int(origin_id64 or 0), cfg,
+            max_radius_ly=max_rad, max_jumps=max_j)
+        self._cargo_detail_map = dmap
+        self._offers = offers
+        self.tabs.setCurrentWidget(self.search_tab)
+        self._populate_results(offers)
+        self.states.setCurrentWidget(self._results_page)
+        scope_txt = ("только текущая система «%s» (галочка «Только система якоря»)" % origin_sys_name
+                     if max_rad is None else "радиус %g ly от вашей системы%s" % (
+                         max_rad, (" и до %d прыжков до рынка" % max_j) if max_j else ""))
+        known_n = sum(1 for o in offers if o.source == "cargo_sell")
+        self.disclaimer.setText(
+            "СБЫТ ГРУЗА ИЗ ТРЮМА (Cargo.json от %s, в трюме %s т): показано %d вариантов "
+            "сбыта %d товаров в охвате %s. Объём в строке — реальные тонны ЭТОГО товара "
+            "(не весь трюм), ограниченные спросом рынка. Вариантов с известной ценой "
+            "вашей закупки из журнала (чистая прибыль) — %d; остальные в колонке прибыли "
+            "показывают ВЫРУЧКУ (подписано в деталях). Двойной клик — подробный расчёт."
+            % (inv.get("timestamp") or "—", inv.get("count_t"), len(offers),
+               len(inv["items"]), scope_txt, known_n))
+        log.info("Сбыт груза из трюма: %d позиций Cargo.json -> %d вариантов", len(inv["items"]), len(offers))
+
+    def _calibrate_times_from_journal(self):
+        data = game_session.read_session_events()
+        cal = game_session.compute_time_calibration(data["events"])
+        labels = (("t_dock_min", "Время на посадку и торговлю", self.set_t_dock),
+                  ("t_intra_min", "Время перелёта между станциями", self.set_t_intra),
+                  ("t_jump_min", "Время прыжка с суперкрузом", self.set_t_jump))
+        applied_lines = []
+        report = [
+            "Источник: %s (события текущей игровой сессии%s)" % (
+                data.get("file") or "не найден",
+                "; файл большой — прочитан только последний хвост" if data.get("truncated") else ""),
+            "Методика: медиана интервалов между фактическими событиями журнала с отсечением "
+            "простоев (для посадки/перелёта 0,2–30 мин, для прыжка до стыковки 0,2–25 мин). "
+            "Параметр обновляется только при наличии не менее 3 подходящих замеров.", ""]
+        for key, title, spin in labels:
+            item = cal.get(key) or {}
+            med, n, val = item.get("median"), item.get("n", 0), item.get("value")
+            report.append("%s: медиана %s мин по %d замерам." % (
+                title, ("%g" % med) if med is not None else "—", n))
+            if val is not None:
+                spin.setValue(float(val))
+                applied_lines.append((key, val))
+            else:
+                report.append("   → значение НЕ изменено (нужно ≥3 замеров в пределах окна отбора).")
+        s = self._settings
+        if applied_lines:
+            now_s = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            s.time_calibration_info = "Калибровано по журналу %s (%s)" % (
+                data.get("file") or "", now_s)
+        report += ["", "Новые значения, прошедшие порог замеров, уже подставлены в поля выше. "
+                   "Нажмите «Сохранить» (или поле ниже применит автоматически) — кнопка "
+                   "сохраняет и пересчитывает поиск сразу."]
+        if applied_lines:
+            self._save_settings()
+        _show_text_dialog(self, "Калибровка времени по вашему журналу", "\n".join(report))
+
+    def _show_session_profit(self):
+        data = game_session.read_session_events()
+        st = game_session.compute_session_profit(
+            data["events"], data.get("file"), data.get("truncated"))
+        cr_h_t = ("{:,.0f}".format(st["cr_per_h_trade"]).replace(",", " ") + " CR/ч")
+        if st["cr_per_h_trade"] is None:
+            cr_h_t = "не считается (мало времени охвата <3 мин или нет продаж)"
+        cr_h_all = ("{:,.0f}".format(st["cr_per_h_total"]).replace(",", " ") + " CR/ч")
+        if st["cr_per_h_total"] is None:
+            cr_h_all = "не считается"
+        lines = [
+            "ФАКТИЧЕСКИЙ ЗАРАБОТОК ПО ЖУРНАЛУ ИГРЫ (только факты событий)",
+            "Файл журнала сессии: %s%s" % (
+                st.get("file") or "не найден",
+                " (прочитан хвост большого файла)" if st.get("truncated") else ""),
+            "Первое событие в журнале: %s" % (st.get("first_ts") or "—"),
+            "Последняя сделка/награда: %s" % (st.get("last_ts") or "—"),
+            "",
+            "1. Торговля (события MarketSell):",
+            "   продаж совершено: %d (на суммарно %g т)" % (st["trades_n"], st["sold_t"]),
+            "   выручка от продаж: %s CR" % "{:,}".format(st["trade_revenue_cr"]).replace(",", " "),
+            "   фактический торговый результат (TotalSale − AvgPricePaid×Count): %s CR" % (
+                ("{:+,.0f}".format(st["trade_profit_cr"]).replace(",", " "))),
+            ("   сделок без поля AvgPricePaid (не вошли в расчёт прибыли): %d" % st["no_cost_n"])
+            if st["no_cost_n"] else "",
+            "2. Награды за задания (MissionCompleted, поле Reward): %s CR за %d заданий" % (
+                "{:,}".format(st["missions_cr"]).replace(",", " "), st["missions_n"]),
+            "3. Итого торговля + награды за задания: %s CR" % (
+                "{:+,.0f}".format(st["trade_profit_cr"] + st["missions_cr"]).replace(",", " ")),
+            "",
+            "Время охвата (от первого события журнала до последней сделки/награды): %.2f ч" % st["span_h"],
+            "   Реальный CR/ч по торговле: %s" % cr_h_t,
+            "   Реальный CR/ч по торговле + заданиям: %s" % cr_h_all,
+            "   ВНИМАНИЕ: в этот интервал времени входят и все перелёты, стыковки и простои "
+            "между сделками — это честная скорость заработка за время жизни сессии, а не "
+            "идеализированный цикл «купил-продал».",
+        ]
+        lines = [x for x in lines if x != ""]
+        # Сравнение с прогнозом — медиана прогнозных CR/ч сейчас показанной таблицы
+        preds = [o.cr_per_h for o in (self._offers or [])]
+        preds += [r.offer.cr_per_h for r in (self._region_offers or [])]
+        if preds and st["cr_per_h_trade"] is not None:
+            import statistics as _stat
+            med_p = _stat.median(preds)
+            lines += [
+                "",
+                "Сравнение с прогнозом приложения:",
+                "  медианный прогноз CR/ч по сейчас показанным в таблице маршрутам: %s CR/ч"
+                % "{:,.0f}".format(med_p).replace(",", " "),
+                "  Почему числа различаются: прогноз считает чистое модельное время маршрута "
+                "([ОЦЕНКА] — можно уточнить кнопкой «Мои фактические времена из журнала» выше), "
+                "а факт сессии делит реальные деньги на ВСЁ время сессии (перелёты, поиск, стоянки).",
+            ]
+        _show_text_dialog(self, "Фактический заработок сессии из журнала", "\n".join(lines))
+
     def _on_main_tab_changed(self, index: int):
         """При открытии вкладки «Настройки» перечитываем поля из settings —
         список кораблей всегда актуален из ship_combo (после пересборок БД)."""
@@ -4781,6 +5386,8 @@ class MainWindow(QMainWindow):
         self.set_forbidden_edit.setText(", ".join(s.forbidden_commodities))
         self.set_t_intra.setValue(s.t_intra_min)
         self.set_t_dock.setValue(s.t_dock_min)
+        self.set_t_jump.setValue(float(s.t_jump_min))
+        self.set_jump_reserve.setValue(float(s.jump_range_reserve_pct or 0.0))
         self.set_notify.setText(
             "" if s.notify_threshold_cr_per_h is None
             else str(s.notify_threshold_cr_per_h))
@@ -4805,6 +5412,9 @@ class MainWindow(QMainWindow):
             t.strip() for t in self.set_forbidden_edit.text().split(",") if t.strip()]
         s.t_intra_min = self.set_t_intra.value()
         s.t_dock_min = self.set_t_dock.value()
+        s.t_jump_min = self.set_t_jump.value()
+        s.jump_range_reserve_pct = self.set_jump_reserve.value()
+        self._collect_layout_to_settings()
         notify_txt = self.set_notify.text().strip()
         if notify_txt:
             try:
@@ -4835,6 +5445,7 @@ class MainWindow(QMainWindow):
     def _build_mining_tab(self):
         self._mining_running = False
         self._mining_offers = []
+        self._mining_last_sites = []
         self._mining_meta = {}
         self._mining_sort_col = 8
         self._mining_sort_order = Qt.DescendingOrder
@@ -5103,7 +5714,7 @@ class MainWindow(QMainWindow):
             cargo_max_t=float(self.mining_cargo_spin.value()),
             yield_t_per_h=float(self.mining_yield_spin.value()),
             t_jump_min=float(s.t_jump_min), t_intra_min=float(s.t_intra_min),
-            t_dock_min=float(s.t_dock_min), jump_range_ly=float(s.jump_range_ly),
+            t_dock_min=float(s.t_dock_min), jump_range_ly=effective_jump_range_ly(s),
             max_sell_jumps=(mj if mj > 0 else None),
             max_sell_dist_ly=(sd if sd > 0 else None),
             sell_system_name=sell_sys)
@@ -5155,8 +5766,9 @@ class MainWindow(QMainWindow):
         self._mining_meta = data.get("meta") or {}
         cfg = self._mining_config_from_ui()
         self._mining_last_cfg = cfg
+        self._mining_last_sites = list(data.get("sites") or [])
         offers, stats = evaluate_sites(
-            data.get("sites") or [], cfg,
+            self._mining_last_sites, cfg,
             self._mining_symbol_lookup, self._mining_market_lookup)
         self._mining_offers = offers
         self._sort_mining_offers()
@@ -5261,6 +5873,7 @@ class MainWindow(QMainWindow):
         self._bg_timer.stop()
         if hasattr(self, "_journal_timer"):
             self._journal_timer.stop()
+        self._save_layout_silent()
         if self._data is not None and hasattr(self._data, "close"):
             try:
                 self._data.close()

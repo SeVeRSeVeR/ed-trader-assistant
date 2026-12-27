@@ -36,6 +36,13 @@ class AppSettings:
     t_jump_min: float = 4.0
     t_dock_min: float = 3.0
     jump_range_ly: float = 15.0
+    # Запас дальности прыжка под груз, % (MaxJumpRange в игре — максимум без
+    # учёта полного трюма; эффективная дальность = jump_range_ly*(1 - pct/100)).
+    jump_range_reserve_pct: float = 0.0
+    time_calibration_info: str = ""
+    table_widths: dict = field(default_factory=dict)
+    window_width: int | None = None
+    window_height: int | None = None
     sco_multiplier: float = 0.5
     scouting: bool = False
     # фильтры/поиск (M3)
@@ -74,6 +81,8 @@ def default_settings() -> AppSettings:
 _NULLABLE_FIELDS = {
     "player_station_id": (int,),
     "cargo_capacity_t": (int, float),
+    "window_width": (int,),
+    "window_height": (int,),
     "max_hops": (int,),
     "max_price_age_h": (int, float),
     "horizon_radius_ly": (int, float),
@@ -192,9 +201,22 @@ def load_settings(path: Path | None = None) -> tuple[AppSettings, list[str]]:
 
 
 def save_settings(s: AppSettings, path: Path | None = None) -> None:
+    """Атомарная запись settings.json: временный файл в той же папке + replace.
+    Защищает от частично записанного JSON при одновременной записи из фонового
+    тика журнала и кнопок окна (а также от чтения пустого файла в момент записи)."""
+    import os
     p = Path(path) if path is not None else _default_settings_path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(asdict(s), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp = p.with_name(p.name + ".tmp")
+    tmp.write_text(json.dumps(asdict(s), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(str(tmp), str(p))
+
+
+def effective_jump_range_ly(s: AppSettings) -> float:
+    """Дальность прыжка с учётом заданного игроком запаса под груз, ly."""
+    base = float(s.jump_range_ly)
+    pct = max(0.0, min(90.0, float(s.jump_range_reserve_pct or 0.0)))
+    return base * (1.0 - pct / 100.0)
 
 
 def to_trade_config(s: AppSettings, ship):
@@ -214,7 +236,7 @@ def to_trade_config(s: AppSettings, ship):
         t_intra_min=s.t_intra_min,
         t_jump_min=s.t_jump_min,
         t_dock_min=s.t_dock_min,
-        jump_range_ly=s.jump_range_ly,
+        jump_range_ly=effective_jump_range_ly(s),
         sco_multiplier=s.sco_multiplier,
         scouting=s.scouting,
         max_hops=s.max_hops,

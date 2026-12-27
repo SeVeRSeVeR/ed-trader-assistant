@@ -946,3 +946,39 @@ fail-fast; time-зависимые данные — снимками `knowledge/
     Новый тест `test_area_position_help.py` (28 проверок); run_all 17/17 зелёный с pipefail;
     дистрибутив пересобран и запущен — в боевом окне проверено, что авто-слежение подхватило
     перелёт на Ross Silo (id 87580), а кнопка полного снимка подтянула Hauler и CargoCapacity=10 т.
+
+- 2026-12-27 — все 8 пунктов рекомендаций «что улучшить по последним данным» (без сабагентов):
+  Новый чистый модуль `app/game_session.py` (без Qt/сети; форматы проверены на живых файлах игрока
+  2026-12-27: в MarketSell НЕТ поля Profit — считается `TotalSale − AvgPricePaid×Count`; Type в
+  MarketBuy/MarketSell — внутренний символ в нижнем регистре 'lepidolite' + Type_Localised рус.;
+  FSDJump за последние 15 файлов журнала не встретился — на непроверенные JumpDist/StarPos/FuelUsed
+  код НЕ опирается; в Cargo.json Inventory ключи Name/Type и Name_Localised/Type_Localised
+  поддержаны оба варианта). Функции: read_session_events (новейший Journal.*.log = текущая игровая
+  сессия), compute_time_calibration (медианы Docked→Undocked 0.2–30 мин, Undocked→Docked без
+  FSDJump 0.2–30, FSDJump→Docked 0.2–25; n<3 → None), compute_session_profit (MarketSell +
+  MissionCompleted.Reward + реальный CR/ч за span_h), read_cargo_inventory, read_last_buy_prices,
+  read_blackmarket_stations ('blackmarket' в StationServices Docked — отсутствие записи не
+  доказывает отсутствие рынка, так подписано в UI), read_player_status_extras (Fuel.FuelMain/
+  FuelReservoir, LegalState, Destination.Name/System — Destination.Name может быть токеном
+  '$USS_HighGradeEmissions;' — поэтому имя системы ищем строго по Destination.System id64 через
+  `cache_db.find_system_name_by_id64`), evaluate_cargo_offers -> (offers, details) (volume =
+  min(тонны_товара_в_Cargo, demand рынка), цена закупки из последнего MarketBuy, при неизвестной
+  закупке source='cargo_sell_nocost' с margin_pct=0 и явным текстом «ВЫРУЧКА, не прибыль»).
+  DataLayer.commodity_symbol_for_token (по fdev_commodity symbol/name + словарь commodity_ru.json
+  по id/en/ru). AppSettings: jump_range_reserve_pct (0..50 %, effective_jump_range_ly используется
+  в to_trade_config, ChainConfig, MiningConfig), time_calibration_info, table_widths, window_width/
+  height. save_settings — атомарный (tmp + os.replace). В Настройках grp_time добавлены set_t_jump,
+  set_jump_reserve, кнопки «Мои фактические времена из журнала» и «Фактический заработок этой сессии».
+  Автопересчёт по дебаунсу 0.7 с (`_auto_rerun_filtered`) пересчитывает открытую таблицу v1 / v2
+  (по кэшу в памяти при `_region_cache_fresh`) / добычи (по `_mining_last_sites`) БЕЗ сети.
+  Layout (ширины 5 таблиц + размер окна) сохраняется в closeEvent, aboutToQuit и _save_settings.
+  В деталях v1/v2 добавлен `status_footer` (топливо, LegalState, чёрный рынок, честное отсутствие
+  permit в источнике — EDSM api-v1/sphere-systems отдаёт только bodyCount/coords/coordsLocked/
+  distance/name, проверено живым GET 2026-12-27; записано GAPS ED-26). ПОПУТНЫЙ КРИТИЧНЫЙ ФИКС:
+  двойной клик деталей обычного поиска v1 падал в живом окне — `_v1_body_extra` имел лишний
+  `@staticmethod` при параметре `(self, o)`, а `_offer_details_text` не имел `@staticmethod`
+  (тесты вызывали их через класс `MainWindow._...` и баг не ловили). Исправлены декораторы,
+  добавлен прогон `win._open_details(0)` в новом `test_session_and_cargo.py` (28 проверок).
+  run_all 18/18 зелёные с pipefail. Живой прогон анализаторов по реальному журналу игрока:
+  его медиана t_dock=6.6 мин (n=5), t_intra=10.7 мин (n=6), FSDJump n=0; за сессию торговый
+  результат +32 050 CR при заданиях +145 544 CR — наглядно объясняет разрыв модели и факта.
