@@ -1133,4 +1133,21 @@
   без дат, /stations 0.38 с, dict+массив stations, 70 станций, древние updateTime
   2024/2025 на месте), MarketID игры 3221821952 = Hoffman Installation (в Market.json;
   в диалогах якорь назывался Chamberlain's Rest — расхождение зафиксировано, не
-  выдумывать). Грабли: ответ EDSM /stations — dict с ключом stations, не список.
+  выдумывать). Грабли: ответ EDSM /stations — dict с ключом stations, не список.- 2026-12-28 (этап 01, волна A завершена + сверка ГЧ + запуск раунда C): все 5
+  независимых отчётов r1 на диске и закоммичены (0aaa2b6, 3d04bab), CJK-скан чист.
+  Ключевые живые факты подтверждены лично ГЧ: Spansh `GET /api/station/{marketId}`
+  существует (~1.7 с, 36 КБ), весь ответ в обёртке `record`; `record.market` = 109
+  позиций snake_case БЕЗ symbol (маппинг через data/fdevids/commodity.csv),
+  `record.market_updated_at` ISO, `record.prohibited_commodities` ЕСТЬ per-station
+  (закрывает открытый вопрос E2 о контрабанде). Chamberlain's Rest marketId=
+  128981216 (EDSM), 3221821952 = Hoffman Installation — marketId только из ответа
+  источника. E1: loops within=20/age=24ч → 20 петель ~12 с (периферия thin: при
+  age=6ч/within=15 — 1 петля), route ~12 с, терминальное состояние job `completed`
+  (не `ready`); EDSM market без дат (0.33–0.82 с). E4 предложил 3 режима
+  (hybrid/offline/sync_first) и отклонил отдельный режим Spansh API — против живых
+  замеров E1; E3 — ранжирование только локальное CR/ч (app-spec:208), офлайн-пересчёт
+  трюма уже реализован (дебаунс 700 мс), пробел: цепочки не в автопересчёте.
+  Раунд C (r2): resume всех пяти (БЕЗ model), файлы night28-01-E<i>-r2.md;
+  resume-id: E1=agent-185 (task agent-sl1lmrxd), E2=agent-184 (zswe616j),
+  E3=agent-186 (ihkzlcac), E4=agent-187 (1d1mo1ud), E5=agent-188 (nss1swe4).
+  Валидные resume только этих id и только без параметра model.
