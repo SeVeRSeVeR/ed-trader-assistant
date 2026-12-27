@@ -789,3 +789,36 @@
 2026-12-27T08:08:05Z [INFO] [ed_db] объединение с кэшами региона: +1 систем, +3 станций, +2 строк commodities (всего систем 2, станций 4)
 2026-12-27T08:08:05Z [WARN] [ed_db] кэш региона region_broken_5.json пропущен (Expecting property name enclosed in double quotes: line 1 column 2 (char 1))
 2026-12-27T08:08:05Z [INFO] [ed_db] объединение с кэшами региона: +2 систем, +3 станций, +3 строк commodities (всего систем 3, станций 4)
+2026-12-27T08:20:49Z [WARN] [ed_db] кэш региона region_broken_5.json пропущен (Expecting property name enclosed in double quotes: line 1 column 2 (char 1))
+2026-12-27T08:20:49Z [INFO] [ed_db] объединение с кэшами региона: +1 систем, +3 станций, +2 строк commodities (всего систем 2, станций 4)
+2026-12-27T08:20:49Z [WARN] [ed_db] кэш региона region_broken_5.json пропущен (Expecting property name enclosed in double quotes: line 1 column 2 (char 1))
+2026-12-27T08:20:49Z [INFO] [ed_db] объединение с кэшами региона: +1 систем, +3 станций, +2 строк commodities (всего систем 2, станций 4)
+2026-12-27T08:20:49Z [WARN] [ed_db] кэш региона region_broken_5.json пропущен (Expecting property name enclosed in double quotes: line 1 column 2 (char 1))
+2026-12-27T08:20:49Z [INFO] [ed_db] объединение с кэшами региона: +2 систем, +3 станций, +3 строк commodities (всего систем 3, станций 4)
+2026-12-27T08:21:12Z [INFO] [edsm_region] режим «только система якоря»: сфера не запрашивается, цель — только 'HIP 97950'
+2026-12-27T08:21:13Z [INFO] [edsm_region] estimated: 1 systems, оценка ~0 мин (2 запроса/систему, pacing 2.0 с)
+2026-12-27T08:21:19Z [INFO] [edsm_region] HIP 97950: рынки -> Spansh dump (id64=2557619442410, станций=2)
+2026-12-27T08:21:26Z [INFO] [edsm_region] HIP 97950: добрано из EDSM вне дампа Spansh станций с рынком: 3 (всего станций 5)
+2026-12-27T08:21:26Z [INFO] [edsm_region] прогресс: 1/1 систем (ok=1 empty=0 errors=0 skipped=0, запросов=6)
+2026-12-27T08:21:26Z [INFO] [edsm_region] ok: 1/1 систем ok (empty=0, errors=0, skipped=0, spansh=1, edsm=0, carriers_skipped=0) -> C:\Users\sever\PyCharm\EliteDangerous\data\economy\region_hip_97950_anchor.json
+2026-12-27T08:21:37Z [INFO] [ed_db] start (skip_fetch=True)
+2026-12-27T08:21:37Z [WARN] [ed_db] модули: 61 дублей symbol (разные class/rating при одном symbol; естественный ключ — category+grp+id)
+2026-12-27T08:21:37Z [INFO] [ed_db] объединение с кэшами региона: +289 систем, +585 станций, +89945 строк commodities (всего систем 290, станций 595)
+2026-12-27T08:21:37Z [INFO] [ed_db] ships: 49 строк
+2026-12-27T08:21:37Z [INFO] [ed_db] modules: 1019 строк
+2026-12-27T08:21:37Z [INFO] [ed_db] ship_slots: 1388 строк
+2026-12-27T08:21:37Z [INFO] [ed_db] fdev_outfitting: 1260 строк
+2026-12-27T08:21:37Z [INFO] [ed_db] fdev_shipyard: 50 строк
+2026-12-27T08:21:37Z [INFO] [ed_db] fdev_commodity: 270 строк
+2026-12-27T08:21:37Z [INFO] [ed_db] fdev_economy: 17 строк
+2026-12-27T08:21:37Z [INFO] [ed_db] econ_systems: 290 строк
+2026-12-27T08:21:37Z [INFO] [ed_db] econ_factions: 6 строк
+2026-12-27T08:21:37Z [INFO] [ed_db] econ_markets: 595 строк
+2026-12-27T08:21:38Z [INFO] [ed_db] econ_commodities: 90879 строк
+2026-12-27T08:21:38Z [INFO] [ed_db] ok: knowledge/ed.db пересобран, sha256=529ebb94d255602032f0d1deeeaf98f2ca1aa44610ec083a52f08301ee25c228
+2026-12-27T08:22:05Z [WARN] [ed_db] кэш региона region_broken_5.json пропущен (Expecting property name enclosed in double quotes: line 1 column 2 (char 1))
+2026-12-27T08:22:05Z [INFO] [ed_db] объединение с кэшами региона: +1 систем, +3 станций, +2 строк commodities (всего систем 2, станций 4)
+2026-12-27T08:22:05Z [WARN] [ed_db] кэш региона region_broken_5.json пропущен (Expecting property name enclosed in double quotes: line 1 column 2 (char 1))
+2026-12-27T08:22:05Z [INFO] [ed_db] объединение с кэшами региона: +1 систем, +3 станций, +2 строк commodities (всего систем 2, станций 4)
+2026-12-27T08:22:05Z [WARN] [ed_db] кэш региона region_broken_5.json пропущен (Expecting property name enclosed in double quotes: line 1 column 2 (char 1))
+2026-12-27T08:22:05Z [INFO] [ed_db] объединение с кэшами региона: +2 систем, +3 станций, +3 строк commodities (всего систем 3, станций 4)
