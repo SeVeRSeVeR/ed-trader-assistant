@@ -929,3 +929,4 @@
 2026-12-27T10:03:19Z [INFO] [ed_db] ok: knowledge/ed.db пересобран, sha256=0a449301c413351c4a454bb6512e1f00f0bb9ae57bb4be0ae86e93c85fbeb038
 2026-12-27T11:51:29Z [INFO] [mining_spansh] готово: 6 колец-кандидатов (тел найдено Spansh: 8205, страниц: 2) -> mining_58c5239fb777.json
 2026-12-27T11:51:29Z [INFO] [mining_spansh] кэш сканов колец свежий (TTL 24 ч) — без сети -> mining_d6010777d992.json
+2026-12-27T12:46:26Z [INFO] [mining_spansh] готово: 4 колец-кандидатов (тел найдено Spansh: 822, страниц: 2) -> mining_269407b1cbd8.json
