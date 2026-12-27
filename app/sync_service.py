@@ -21,7 +21,9 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+from app.paths import project_root, python_executable
+
+ROOT = project_root()
 STATE_FILE = ROOT / "data" / "sync_state.json"
 APP_LOG = ROOT / "logs" / "app.log"
 SYNC_DIR = ROOT / "tools" / "sync"
@@ -171,9 +173,11 @@ def _status_from_state(module: str, state: dict, rc: int) -> str:
 
 
 def _run_subprocess(script: Path, timeout_s: int) -> tuple[int, str, str]:
-    """[sys.executable, script] из корня проекта; stdout/stderr перехватываются."""
+    """[python_executable(), script] из корня проекта; stdout/stderr перехватываются.
+    В packaged-режиме python_executable() берёт python из PATH (sys.executable —
+    наш GUI-exe, скрипты он не исполняет)."""
     proc = subprocess.run(
-        [sys.executable, str(script)],
+        [python_executable(), str(script)],
         cwd=str(ROOT),
         capture_output=True, text=True,
         encoding="utf-8", errors="replace",
@@ -239,7 +243,7 @@ def rebuild_db(timeout_s: int = REBUILD_TIMEOUT_S, data_layer=None,
 
 def _run_build(timeout_s: int) -> tuple[int, str, str]:
     proc = subprocess.run(
-        [sys.executable, str(BUILD_DB), "--skip-fetch"],
+        [python_executable(), str(BUILD_DB), "--skip-fetch"],
         cwd=str(ROOT),
         capture_output=True, text=True,
         encoding="utf-8", errors="replace",

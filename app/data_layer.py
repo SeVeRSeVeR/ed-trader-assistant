@@ -28,7 +28,9 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-ROOT: Path = Path(__file__).resolve().parents[1]
+from app.paths import project_root
+
+ROOT: Path = project_root()
 
 # --- валидация market_update_time ---
 UPDATE_TIME_MIN = datetime(2015, 1, 1, tzinfo=timezone.utc)

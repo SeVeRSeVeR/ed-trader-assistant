@@ -216,3 +216,15 @@ M3 включает permits-фильтр, но данных о permit-стату
 - `tools/sync/README.md` — скрипты синхронизации
 - `knowledge/economy_update_cadence.md` — частота обновления экономики
 - `_expert_reports/night-06a-decomposition.md` — план реализации (пакеты A–D)
+
+## Сборка Windows-дистрибутива
+
+Из корня проекта: `python tools/build/make_dist.py` (нужен установленный
+PyInstaller; в runtime-зависимости приложения его нет — `app/requirements.txt`).
+Результат — `dist/EDTraderAssistant/EDTraderAssistant.exe` (onedir, без консоли).
+Данные проекта кладутся РЯДОМ с exe: `knowledge/` (MD-источники + ed.db), `data/`
+(снимки, sync_state), `tools/` (sync-скрипты), `guide/`, `logs/`. В packaged-режиме
+корень проекта берётся от каталога exe (`app/paths.py`), а sync-скрипты запускаются
+интерпретатором python из PATH (наш exe — GUI, скрипты он не исполняет); если python
+в PATH отсутствует — синхронизация вернёт ошибку модуля, офлайн-поиск продолжит
+работать на ed.db рядом с exe.

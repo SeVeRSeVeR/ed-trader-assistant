@@ -13,3 +13,5 @@ kimi-file-history/
 
 .app.lock
 logs/
+dist/
+build/

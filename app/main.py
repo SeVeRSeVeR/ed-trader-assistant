@@ -21,7 +21,8 @@ from __future__ import annotations
 import logging
 import sys
 
-from PySide6.QtCore import QObject, QRunnable, QLockFile, QTimer, Signal, Slot
+from PySide6.QtCore import (QObject, QRunnable, QLockFile, QTimer, QThreadPool,
+                            Signal, Slot)
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 
 from app import sync_service

@@ -13,7 +13,9 @@ import json
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+from app.paths import project_root
+
+ROOT = project_root()
 SETTINGS_PATH = ROOT / "app" / "settings.json"
 
 

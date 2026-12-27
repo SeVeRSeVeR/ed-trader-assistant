@@ -10,6 +10,7 @@ clock (без сети и подпроцессов); configure_logging на tmp-
 Реальный economy-прогон в тест НЕ входит (данные проектаrefreshятся отдельно).
 """
 import logging
+import os
 import sys
 import tempfile
 import time
@@ -20,8 +21,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from app import sync_service
-from app.sync_service import (BackgroundEconomySync, configure_logging,
-                              economy_age_hours, get_status)
+from app.sync_service import (BackgroundEconomySync, SyncResult,
+                              configure_logging, economy_age_hours, get_status)
 
 CHECKS = 0
 T0 = datetime(2026, 12, 27, 12, 0, 0, tzinfo=timezone.utc)
@@ -285,6 +286,35 @@ def live_ships():
     check(time.monotonic() - t0 < sync_service.DEFAULT_TIMEOUT_S, "в пределах таймаута")
 
 
+def test_sync_bridge_worker():
+    """Регресс NameError (QThreadPool): SyncBridge.sync должен реально запускать
+    воркер в пуле потоков (run_sync вызывается), а не падать на старте."""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from app.main import SyncBridge
+    calls = []
+    orig = sync_service.run_sync
+
+    def fake_run_sync(module, data_layer=None):
+        calls.append(module)
+        return SyncResult(module=module, rc=0, status="ok",
+                          detail="fake", duration_s=0.0)
+
+    sync_service.run_sync = fake_run_sync
+    try:
+        app = QApplication.instance() or QApplication([])
+        bridge = SyncBridge()
+        check(bridge.sync("ships") is True, "SyncBridge.sync вернул True")
+        t0 = time.time()
+        while bridge.is_busy and time.time() - t0 < 10:
+            app.processEvents()
+            time.sleep(0.02)
+        check(calls == ["ships"], "воркер вызвал run_sync('ships'): %s" % calls)
+        check(not bridge.is_busy, "после завершения bridge не busy")
+    finally:
+        sync_service.run_sync = orig
+
+
 def main():
     live = "--live" in sys.argv[1:]
     with tempfile.TemporaryDirectory() as td:
@@ -299,6 +329,7 @@ def main():
     test_module_all_status_and_rebuild()
     test_rebuild_protocol_cr1()
     test_run_if_due_offline()
+    test_sync_bridge_worker()
     if live:
         live_ships()
     else:
