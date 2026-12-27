@@ -1003,3 +1003,22 @@ fail-fast; time-зависимые данные — снимками `knowledge/
   Оставлено пользователю на решение: два параллельных блока фильтров (284 и 222 px высоты) → минимум
   высоты окна 796 px и таблица результатов 156 px (~4 строки); предложен вариант единого режима поиска
   с одним показанным блоком фильтров (подробнее в findings.md). Тесты 18/18 зелёные, dist пересобран.
+
+- 2026-12-27 — реализован вариант A по выбору пользователя («делаем A»): _build_search_tab перестроен —
+  common_grp «Ваш корабль и общие фильтры (действуют в любом режиме)» (ship_combo, search_cargo_spin,
+  capital_edit, min_profit_edit, min_margin_edit, age_edit с age_check в одном HBox рядом, strict_stock/
+  strict_demand, кнопки search_pos_now_btn и cargo_sell_btn — все исходные объекты с теми же именами),
+  строка «Режим поиска» с QRadioButton search_mode_region_rb / search_mode_v1_rb и кнопкой reset_btn;
+  ниже одна из двух панелей: filters_group (v1, заголовок «Фильтры текущей системы…», свои system_combo/
+  station_combo/mode_combo/pad_combo и search_btn) или grp_region_group (прежняя v2 с region_search_btn) —
+  методы `_apply_search_ui_mode_visibility` и `_on_search_ui_mode_changed` переключают `setVisible`
+  (скрытые группы исключаются layout'ом из расчёта высоты), выбор пишется в `AppSettings.search_ui_mode`
+  (дефолт `'region'`) и сохраняется при переключении пользователем. ВАЖНАЯ НАХОДКА Qt: после скрытия одной
+  группы min высота окна всё равно оставалась 796 px, потому что `QTabWidget.minimumSizeHint` считает
+  МАКСИМУМ по всем вкладкам, а вкладка «Настройки» имела 744 px. Решение: внутри `_build_settings_tab`
+  `root` вынесен во внутренний `inner` внутри `QScrollArea` (NoFrame, widgetResizable=True) с внешним
+  layout прежнего `page` — `self.settings_tab` остаётся тем же объектом в tabs (setCurrentWidget(
+  win.settings_tab) и тесты не меняются). Итог: минимальная высота окна упала с 796 до 578 px (region) /
+  512 px (system), окно 1100×720 не раздувается до 797, таблица в режиме system высотой 326 px (~10–12
+  строк против 4). Значок ↺ из ячейки маршрута убран (Arial рисовал его квадратиком — оставлен чистый
+  `A → B`, тултип == текст по U1 тесту). Помощь обновлена под переключатель. run_all 18/18 зелёные.

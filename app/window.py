@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFormLayout, QGridLayout,
     QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
     QListWidget, QListWidgetItem, QMenu, QMessageBox, QPushButton, QRadioButton,
-    QSpinBox, QStackedWidget, QTabWidget, QTableWidget, QTableWidgetItem,
+    QScrollArea, QSpinBox, QStackedWidget, QTabWidget, QTableWidget, QTableWidgetItem,
     QTextEdit, QVBoxLayout, QWidget,
 )
 
@@ -1237,36 +1237,10 @@ class MainWindow(QMainWindow):
             "во вкладке «Настройки». Сам поиск не запускает.")
         self.reset_btn.clicked.connect(self._reset_filters_to_settings)
 
-        # D4: сетка 2×N с ровными правыми краями ячеек; чекбокс возраста —
-        # отдельной строкой (row 5), выровнен по левому краю ячеек (col 1).
-        grid.addWidget(QLabel("Система игрока"), 0, 0)
-        grid.addWidget(self.system_combo, 0, 1)
-        grid.addWidget(QLabel("Станция игрока"), 0, 2)
-        grid.addWidget(self.station_combo, 0, 3)
-        grid.addWidget(QLabel("Корабль"), 1, 0)
-        grid.addWidget(self.ship_combo, 1, 1)
-        grid.addWidget(QLabel("Капитал, CR"), 1, 2)
-        grid.addWidget(self.capital_edit, 1, 3)
-        grid.addWidget(QLabel("Схема поиска"), 2, 0)
-        grid.addWidget(self.mode_combo, 2, 1)
-        grid.addWidget(QLabel("Макс. возраст данных"), 2, 2)
-        grid.addWidget(self.age_edit, 2, 3)
-        grid.addWidget(QLabel("Мин. прибыль, CR"), 3, 0)
-        grid.addWidget(self.min_profit_edit, 3, 1)
-        grid.addWidget(QLabel("Мин. маржа"), 3, 2)
-        grid.addWidget(self.min_margin_edit, 3, 3)
-        grid.addWidget(QLabel("Класс палы станций"), 4, 0)
-        grid.addWidget(self.pad_combo, 4, 1)
-        btn_row = QHBoxLayout()
-        btn_row.addStretch()
-        btn_row.addWidget(self.reset_btn)
-        btn_row.addWidget(self.search_btn)
-        grid.addLayout(btn_row, 4, 3)
-        grid.addWidget(self.age_check, 5, 1)
-        grid.addWidget(self.strict_demand_chk, 5, 2, 1, 2)
-        grid.addWidget(self.strict_stock_chk, 6, 1, 1, 2)
-        grid.addWidget(QLabel("Трюм с модулями"), 7, 0)
-        grid.addWidget(self.search_cargo_spin, 7, 1)
+        # Вариант A (UX-ревизия 2026-12-27): одна общая группа полей, действующих
+        # в ОБОИХ режимах, + переключатель режима + ОДНА видимая панель режима.
+        # Все объекты контролов (ship_combo, system_combo и т.д.) те же — внутренние
+        # методы поиска run_search / run_region_search не менялись.
         self.search_pos_now_btn = QPushButton("Определить позицию из игры сейчас")
         self.search_pos_now_btn.setToolTip(
             "Прочитать локальные файлы игры (без сети): журнал (система, станция, "
@@ -1276,7 +1250,6 @@ class MainWindow(QMainWindow):
             "капитал сразу в эти поля и в Настройки. А ещё поля позиции сами "
             "обновляются при каждом вашем перелёте/посадке (каждые 15 с).")
         self.search_pos_now_btn.clicked.connect(self._apply_full_game_snapshot)
-        grid.addWidget(self.search_pos_now_btn, 7, 2, 1, 2, Qt.AlignmentFlag.AlignLeft)
         self.cargo_sell_btn = QPushButton("Продать груз из трюма (Cargo.json)")
         self.cargo_sell_btn.setToolTip(
             "Оценить сбыт УЖЕ ЛЕЖАЩЕГО в вашем трюме груза по файлу Cargo.json: "
@@ -1284,10 +1257,79 @@ class MainWindow(QMainWindow):
             "спросом рынка покупки. Цена вашей закупки ищется в журнале (события "
             "MarketBuy) — если она найдена, считается чистая прибыль партии; если "
             "нет — честно считается только выручка с подписью. Охват поиска сбыта "
-            "берёт радиус (ly) и лимит прыжков из блока «От текущей точки».")
+            "берёт радиус (ly) и лимит прыжков из панели «От текущей точки».")
         self.cargo_sell_btn.clicked.connect(self.run_cargo_sell)
-        grid.addWidget(self.cargo_sell_btn, 8, 0, 1, 2, Qt.AlignmentFlag.AlignLeft)
         self.capital_edit.textChanged.connect(self._schedule_recalc_if_ready)
+
+        common_grp = QGroupBox("Ваш корабль и общие фильтры (действуют в любом режиме)")
+        cg = QGridLayout(common_grp)
+        cg.setVerticalSpacing(4)
+        cg.addWidget(QLabel("Корабль"), 0, 0)
+        cg.addWidget(self.ship_combo, 0, 1)
+        cg.addWidget(QLabel("Трюм с модулями"), 0, 2)
+        cg.addWidget(self.search_cargo_spin, 0, 3)
+        cg.addWidget(QLabel("Капитал, CR"), 1, 0)
+        cg.addWidget(self.capital_edit, 1, 1)
+        cg.addWidget(QLabel("Мин. прибыль, CR"), 1, 2)
+        cg.addWidget(self.min_profit_edit, 1, 3)
+        cg.addWidget(QLabel("Мин. маржа"), 2, 0)
+        cg.addWidget(self.min_margin_edit, 2, 1)
+        cg.addWidget(QLabel("Макс. возраст данных"), 2, 2)
+        age_hbox = QHBoxLayout()
+        age_hbox.setContentsMargins(0, 0, 0, 0)
+        age_hbox.addWidget(self.age_edit)
+        age_hbox.addWidget(self.age_check)
+        age_hbox.addStretch()
+        cg.addLayout(age_hbox, 2, 3)
+        stock_row = QHBoxLayout()
+        stock_row.setContentsMargins(0, 0, 0, 0)
+        stock_row.addWidget(self.strict_stock_chk)
+        stock_row.addWidget(self.strict_demand_chk)
+        stock_row.addStretch()
+        cg.addLayout(stock_row, 3, 0, 1, 2)
+        cg.addWidget(self.search_pos_now_btn, 3, 2, Qt.AlignmentFlag.AlignLeft)
+        cg.addWidget(self.cargo_sell_btn, 3, 3, Qt.AlignmentFlag.AlignLeft)
+        root.addWidget(common_grp)
+
+        # Строка переключения активного режима поиска
+        mode_bar = QWidget()
+        mb = QHBoxLayout(mode_bar)
+        mb.setContentsMargins(2, 0, 2, 0)
+        mb.addWidget(QLabel("Режим поиска:"))
+        self.search_mode_region_rb = QRadioButton("От текущей точки (по региону)")
+        self.search_mode_region_rb.setToolTip(
+            "Показывает панель межзвёздного поиска «От текущей точки» (регион вокруг "
+            "системы-якоря, охваты, радиус и прыжки). Кнопка запуска — «Лучшие контракты отсюда».")
+        self.search_mode_v1_rb = QRadioButton("В текущей системе (обычный поиск)")
+        self.search_mode_v1_rb.setToolTip(
+            "Показывает панель обычного поиска по локальной базе ed.db внутри выбранной "
+            "«Системы игрока» (петли между станциями или рейсы от выбранной станции). "
+            "Кнопка запуска — «Найти контракты». Работает офлайн без кэша региона.")
+        is_reg = (getattr(self._settings, "search_ui_mode", "region") == "region")
+        self.search_mode_region_rb.setChecked(is_reg)
+        self.search_mode_v1_rb.setChecked(not is_reg)
+        mb.addWidget(self.search_mode_region_rb)
+        mb.addWidget(self.search_mode_v1_rb)
+        mb.addStretch()
+        mb.addWidget(self.reset_btn)
+        root.addWidget(mode_bar)
+        self.search_mode_region_rb.toggled.connect(self._on_search_ui_mode_changed)
+
+        # Панель режима «В текущей системе» — только поля v1 и её кнопка запуска
+        filters.setTitle("Фильтры текущей системы (офлайн-поиск в базе ed.db)")
+        grid.setVerticalSpacing(4)
+        grid.addWidget(QLabel("Система игрока"), 0, 0)
+        grid.addWidget(self.system_combo, 0, 1)
+        grid.addWidget(QLabel("Станция игрока"), 0, 2)
+        grid.addWidget(self.station_combo, 0, 3)
+        grid.addWidget(QLabel("Схема поиска"), 1, 0)
+        grid.addWidget(self.mode_combo, 1, 1)
+        grid.addWidget(QLabel("Класс палы станций"), 1, 2)
+        grid.addWidget(self.pad_combo, 1, 3)
+        grid.addWidget(self.search_btn, 0, 4, 2, 1)
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(3, 1)
+        self.filters_group = filters
         root.addWidget(filters)
 
         # v2 «От текущей точки» (interstellar-spec §4 Q1/Q4): радиус-поиск
@@ -1439,8 +1481,10 @@ class MainWindow(QMainWindow):
         self.area_hint_label.setStyleSheet("color: #5b6570;")
         reg.addWidget(self.area_hint_label, 5, 0, 1, 6)
         self._on_area_mode_changed(0)
-        reg.setVerticalSpacing(6)
+        reg.setVerticalSpacing(4)
+        self.grp_region_group = grp_region
         root.addWidget(grp_region)
+        self._apply_search_ui_mode_visibility()
 
         # Состояния: busy (loading) / error / empty / results.
         self.states = QStackedWidget()
@@ -2742,6 +2786,25 @@ class MainWindow(QMainWindow):
                 self.mode_combo.setCurrentIndex(idx)
                 self.mode_combo.blockSignals(False)
 
+    def _on_search_ui_mode_changed(self, *_args):
+        self._apply_search_ui_mode_visibility()
+        is_reg = self.search_mode_region_rb.isChecked()
+        self._settings.search_ui_mode = "region" if is_reg else "system"
+        if not getattr(self, "_loading_filters", False):
+            try:
+                save_settings(self._settings)
+            except OSError as exc:
+                log.warning("search_ui_mode: настройки не сохранены: %s", exc)
+
+    def _apply_search_ui_mode_visibility(self):
+        is_reg = self.search_mode_region_rb.isChecked()
+        self.filters_group.setVisible(not is_reg)
+        self.grp_region_group.setVisible(is_reg)
+        # Компоновка должна пересчитать минимальную высоту окна под одну панель
+        page = self.search_tab if hasattr(self, "search_tab") else self.tabs.widget(0)
+        if page is not None and page.layout() is not None:
+            page.layout().activate()
+
     def _on_area_mode_changed(self, _idx):
         mode = self.area_mode_combo.currentData() or "anchor"
         self.area_jumps_spin.setEnabled(mode == "jumps")
@@ -2894,8 +2957,6 @@ class MainWindow(QMainWindow):
             # одинаковые по числам сделки РАЗНЫХ станций различимы шириной
             # колонки «Маршрут» (не дедуплицируются — станции легитимны).
             route = "%s → %s" % (o.buy_station_name, o.sell_station_name)
-            if o.legs == 2:
-                route += " (петля)"
             age_txt = age_flag_label(o.data_age_h, o.age_flag)
             values = (route,
                       _commodity_cell(o.commodity_name, o.category,
@@ -4081,8 +4142,22 @@ class MainWindow(QMainWindow):
     # -------------------------------------------------------------- settings
 
     def _build_settings_tab(self):
+        # Внутренняя прокрутка внутри самого settings_tab: QTabWidget в Qt берёт
+        # минимальную высоту по ВСЕМ вкладкам — из-за длинной формы настроек (744 px)
+        # окно не могло сжаться ниже ~796 px. Внешний page и ссылка settings_tab
+        # остаются прежними (все тесты/переключатели работают без изменений), а при
+        # нехватке высоты окна настройки прокручиваются внутри.
         page = QWidget()
-        root = QVBoxLayout(page)
+        outer = QVBoxLayout(page)
+        outer.setContentsMargins(0, 0, 0, 0)
+        inner = QWidget()
+        root = QVBoxLayout(inner)
+        root.setSpacing(5)
+        scroll = QScrollArea(page)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        scroll.setWidget(inner)
+        outer.addWidget(scroll)
         # D13: поля сгруппированы секциями с подзаголовками
         grp_player = QGroupBox("Игрок")
         form_player = QFormLayout(grp_player)
@@ -4566,11 +4641,15 @@ class MainWindow(QMainWindow):
                 "2) Если цены региона ещё не загружены — на вкладке «Синхронизация» нажмите синхронизацию региона "
                 "«от текущей позиции» (или прямо здесь запустите поиск «От текущей точки»: при отсутствии/старости "
                 "кэша региона старше 6 часов программа загрузит его сама через sync-модуль).\n\n"
-                "3) Выберите, как искать:\n"
-                "   • «Лучшие контракты отсюда» (блок «От текущей точки») — ищет по данным регионального кэша "
-                "(EDSM/Spansh), можно задавать радиус, лимит прыжков и разный охват сделок.\n"
-                "   • «Найти контракты» (верхний блок «Фильтры») — быстрый офлайн-поиск по локальной БД ed.db "
-                "строго внутри выбранной «Системы игрока».\n\n"
+                "3) Выберите режим переключателем «Режим поиска» (между группой «Ваш корабль и общие фильтры» и панелью "
+                "фильтров). На экране показывается ТОЛЬКО ОДНА панель выбранного режима — вторая скрыта, чтобы отдать "
+                "больше места таблице:\n"
+                "   • «От текущей точки (по региону)» → кнопка «Лучшие контракты отсюда» — ищет по данным "
+                "регионального кэша (EDSM/Spansh), можно задавать радиус, лимит прыжков и разный охват сделок.\n"
+                "   • «В текущей системе (обычный поиск)» → кнопка «Найти контракты» — быстрый офлайн-поиск по "
+                "локальной БД ed.db строго внутри выбранной «Системы игрока».\n"
+                "Поля корабля, трюма, капитала, минимальной прибыли/маржи, возраста и наличия собраны в верхней общей "
+                "группе и действуют в обоих режимах. Выбранный режим запоминается между запусками.\n\n"
                 "4) Кликните по заголовку любой колонки — таблица отсортируется (повторный клик меняет порядок). "
                 "По умолчанию сделки уже отсортированы по доходности CR/час (денег в час), а не просто по цене товара.\n\n"
                 "5) Двойной клик по строке (или Enter) открывает детальный расчёт: цены покупки и продажи, "
@@ -4600,7 +4679,8 @@ class MainWindow(QMainWindow):
                 "Если журнал не найден — проверьте, что игра запускалась на этом компьютере под вашей учётной записью Windows."
             )),
             ("3. «Фильтры» и «Найти контракты» (поиск по ed.db)", (
-                "ОБЫЧНЫЙ ПОИСК КОНТРАКТОВ (верхняя панель «Фильтры», кнопка «Найти контракты»)\n\n"
+                "ОБЫЧНЫЙ ПОИСК КОНТРАКТОВ (переключатель режима «В текущей системе (обычный поиск)», "
+                "кнопка «Найти контракты» в панели «Фильтры текущей системы»)\n\n"
                 "• Источник данных — только локальная база проекта knowledge/ed.db (сеть не вызывается). Поиск "
                 "ограничен выбранной вами «Системой игрока» — не разбредается по сотням других систем.\n"
                 "• «Станция игрока» — список содержит станции ТОЛЬКО выбранной системы (плюс пункт «любая станция системы»). "
@@ -4621,7 +4701,7 @@ class MainWindow(QMainWindow):
                 "• «Сбросить к настройкам» возвращает фильтры к сохранённым в Настройках значениям (сам поиск не запускает)."
             )),
             ("4. «От текущей точки»: охваты и прыжки", (
-                "БЛОК «ОТ ТЕКУЩЕЙ ТОЧКИ» — МЕЖЗВЁЗДНЫЙ ПОИСК\n\n"
+                "РЕЖИМ «ОТ ТЕКУЩЕЙ ТОЧКИ (ПО РЕГИОНУ)» — МЕЖЗВЁЗДНЫЙ ПОИСК (включается переключателем «Режим поиска»)\n\n"
                 "Данные — региональный кэш (TTL «живого» кэша 6 часов) вокруг системы-якоря в заданном радиусе R ly. "
                 "Хранится в локальной SQLite-БД local_cache.db. При свежем кэше поиск идёт БЕЗ сети.\n\n"
                 "ПОЛЕ «ОХВАТ КОНТРАКТОВ» — 4 варианта (ответ «как искать не от товаров якоря»):\n"

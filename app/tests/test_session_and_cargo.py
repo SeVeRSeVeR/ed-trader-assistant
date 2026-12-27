@@ -321,6 +321,24 @@ def main() -> int:
             finally:
                 wm.sync_service.fetch_mining_data = orig_fm
 
+            # вариант A: переключатель режима показывает ровно одну панель и запоминает режим
+            win.search_mode_region_rb.setChecked(True)
+            win._apply_search_ui_mode_visibility()
+            ok(not win.grp_region_group.isHidden() and win.filters_group.isHidden()
+               and win._settings.search_ui_mode == "region",
+               "вариант A: в режиме region видна только панель «От текущей точки», панель системы скрыта")
+            win.search_mode_v1_rb.setChecked(True)
+            win._apply_search_ui_mode_visibility()
+            ok(win.grp_region_group.isHidden() and not win.filters_group.isHidden()
+               and win._settings.search_ui_mode == "system",
+               "вариант A: в режиме system видна только панель текущей системы, панель региона скрыта")
+            win.resize(1100, 600)
+            app.processEvents()
+            ok(win.minimumHeight() < 620,
+               "вариант A: минимальная высота окна снижена (получено %d px < 620, было 796)" % win.minimumHeight())
+            win.tabs.setCurrentWidget(win.settings_tab)
+            win.tabs.setCurrentWidget(win.search_tab)
+
             # у всех кнопок (включая новые) непустые тултипы
             missing = [b.text() for b in win.findChildren(QPushButton) if not (b.toolTip() or "").strip()]
             ok(not missing, "все кнопки с новыми функциями имеют тултипы: без тултипа %s" % missing)

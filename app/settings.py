@@ -42,6 +42,7 @@ class AppSettings:
     time_calibration_info: str = ""
     table_widths: dict = field(default_factory=dict)
     layout_version: int = 0   # 2 — выверенные ширины после UX-аудита (разовая миграция)
+    search_ui_mode: str = "region"   # вариант A: 'region' («От текущей точки») | 'system' (в текущей системе)
     window_width: int | None = None
     window_height: int | None = None
     sco_multiplier: float = 0.5
