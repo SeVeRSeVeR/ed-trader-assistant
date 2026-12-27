@@ -185,7 +185,21 @@ def main():
     from PySide6.QtWidgets import QSpinBox
     from app.data_layer import DataLayerError  # noqa: F401 (проверка импорта)
     from app.settings import default_settings
-    from app.window import AGE_COLORS, MainWindow, fmt_data_date
+    from app.window import (AGE_COLORS, MainWindow, economy_age_level,
+                            fmt_data_date)
+
+    # --- 0. Пороги баннера возраста канон-экономики (спека §6.4, night-18):
+    # 5 ч — баннера нет, 7 ч — маркер (>6 ч), 25 ч — предупреждение (>24 ч) ---
+    check(economy_age_level(5.0) == "fresh",
+          "баннер: 5 ч -> fresh (маркер не показывается)")
+    check(economy_age_level(7.0) == "marker",
+          "баннер: 7 ч -> marker (> 6 ч)")
+    check(economy_age_level(25.0) == "warning",
+          "баннер: 25 ч -> warning (> 24 ч)")
+    check(economy_age_level(None) is None
+          and economy_age_level(6.0) == "marker"
+          and economy_age_level(24.0) == "marker",
+          "баннер: границы 6/24 ч inclusive (aged), None -> None")
 
     # --- 1. loading-состояние до первого поиска ---
     settings = default_settings()

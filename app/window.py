@@ -202,6 +202,21 @@ def age_flag_label(age_h: float, flag: str) -> str:
     return "%s, %.1f ч" % (label, age_h)
 
 
+def economy_age_level(age_h: float | None) -> str | None:
+    """Уровень баннера возраста канон-экономики (спека interstellar §6.4,
+    night-18): None — возраст неизвестен; 'fresh' (< 6 ч) — баннер не
+    показывается; 'marker' (6–24 ч) — заметный маркер в статус-баре;
+    'warning' (> 24 ч) — явное предупреждение + кнопка синка. Пороги —
+    FRESH_LIMIT_H/STALE_LIMIT_H trade_engine (единый источник)."""
+    if age_h is None:
+        return None
+    if age_h < FRESH_LIMIT_H:
+        return "fresh"
+    if age_h <= STALE_LIMIT_H:
+        return "marker"
+    return "warning"
+
+
 def _parse_iso(ts: str | None) -> datetime | None:
     """ISO-метка -> aware datetime; naive-метка (без Z) считается UTC (CR-10) —
     иначе вычитание aware-now − naive бросает TypeError (третьё/tray/status)."""
@@ -487,6 +502,42 @@ class RegionWorker(QRunnable, QObject):
         except Exception as exc:  # noqa: BLE001 — любая ошибка -> состояние error
             log.exception("RegionWorker: ошибка межзвёздного поиска")
             self._emit(error=str(exc))
+
+
+class SphereCoverageWorker(QRunnable, QObject):
+    """Зонд покрытия радиуса (спека interstellar §6.3, night-18): ОДИН
+    sphere-запрос EDSM (подпроцесс fetch_region.py --sphere-only; ответ
+    кэшируется на 60 с) + офлайн-сверка с ed.db (канон, возраст по data_date)
+    и кэшем региона — В пуле потоков: UI-поток не блокируется, сети в UI нет.
+    Сигнал — dict {"summary", "anchor", "radius_ly", "error"}; summary —
+    sync_service.coverage_summary ({"total","fresh","aged","stale","missing"});
+    error != "" — зонд не состоялся (поиск НЕ блокируется)."""
+
+    finished = Signal(object)
+
+    def __init__(self, anchor: str, radius_ly: float, ed_ages: dict):
+        super().__init__()
+        QObject.__init__(self)  # PySide6 6.12: база QObject инициализировать явно
+        self.anchor = anchor
+        self.radius_ly = radius_ly
+        self._ed_ages = ed_ages
+
+    def run(self):
+        try:
+            entries = sync_service.sphere_systems(self.anchor, self.radius_ly)
+            if entries is None:
+                raise RuntimeError("sphere-зонд не вернул список систем")
+            # Пустой список систем — кэш не читаем (сверка нечего сравнивать)
+            cache = (sync_service.load_region_cache_any(
+                self.anchor, self.radius_ly) if entries else None)
+            summary = sync_service.coverage_summary(
+                entries, ed_ages=self._ed_ages, region_cache=cache)
+            self.finished.emit({"summary": summary, "anchor": self.anchor,
+                                "radius_ly": self.radius_ly, "error": ""})
+        except Exception as exc:  # noqa: BLE001 — сбой зонда не фатален
+            log.exception("SphereCoverageWorker: ошибка зонда покрытия")
+            self.finished.emit({"summary": None, "anchor": self.anchor,
+                                "radius_ly": self.radius_ly, "error": str(exc)})
 
 
 class RegionSyncWorker(QRunnable, QObject):
@@ -802,6 +853,14 @@ class MainWindow(QMainWindow):
         self._chain_anchor: tuple | None = None  # (system, station)
         self._last_chain_params: dict | None = None
         self._pending_chain: dict | None = None  # params, ждущие синка региона
+        # «Свежесть экономики» (interstellar-spec §6, night-18)
+        self._coverage_running = False       # зонд покрытия радиуса идёт
+        self._coverage_for_search = False    # зонд запущен из кнопки поиска
+        self._loading_filters = False        # программная установка комбо
+        self._coverage_debounce = QTimer(self)
+        self._coverage_debounce.setSingleShot(True)
+        self._coverage_debounce.setInterval(800)
+        self._coverage_debounce.timeout.connect(self._on_coverage_debounce)
 
         self.setWindowTitle("Помощник торговца — Elite Dangerous")
         self.resize(1100, 720)
@@ -809,6 +868,9 @@ class MainWindow(QMainWindow):
         tabs = QTabWidget(self)
         self.setCentralWidget(tabs)
         self.tabs = tabs
+        # Глобальный баннер возраста канон-экономики (спека §6.4): статус-бар
+        self._age_banner = QLabel("")
+        self.statusBar().addWidget(self._age_banner)
         self._build_search_tab()
         self._build_sync_tab()
         self._build_settings_tab()
@@ -821,6 +883,7 @@ class MainWindow(QMainWindow):
         self._bg_timer.timeout.connect(self._bg_tick)
         self._bg_timer.start()
         self._update_bg_status()
+        self._update_age_banner()
 
         self._load_filters()
         self._load_settings_tab()
@@ -834,6 +897,22 @@ class MainWindow(QMainWindow):
     def _build_search_tab(self):
         page = QWidget()
         root = QVBoxLayout(page)
+
+        # Явное предупреждение возраста канон-экономики >24 ч (спека §6.4):
+        # немодалный баннер + кнопка синка (запуск поиска не блокируется)
+        self._econ_warn_bar = QWidget()
+        warn_layout = QHBoxLayout(self._econ_warn_bar)
+        warn_layout.setContentsMargins(0, 0, 0, 0)
+        self._econ_warn_label = QLabel("")
+        self._econ_warn_label.setWordWrap(True)
+        self._econ_warn_label.setStyleSheet(
+            "color: #b00020; font-weight: bold;")
+        warn_layout.addWidget(self._econ_warn_label, 1)
+        self._econ_warn_btn = QPushButton("Синхронизировать экономику")
+        self._econ_warn_btn.clicked.connect(lambda: self._start_sync("economy"))
+        warn_layout.addWidget(self._econ_warn_btn)
+        self._econ_warn_bar.setVisible(False)
+        root.addWidget(self._econ_warn_bar)
 
         filters = QGroupBox("Фильтры")
         grid = QGridLayout(filters)
@@ -911,6 +990,9 @@ class MainWindow(QMainWindow):
         self.region_anchor_combo.setEditable(True)
         self.region_anchor_combo.setToolTip(
             "Система-якорь: синхронизированная или ввод вручную")
+        # Смена якоря -> проверка покрытия радиуса (§6.3, дебаунс 800 мс)
+        self.region_anchor_combo.currentTextChanged.connect(
+            self._on_anchor_text_changed)
         self.region_radius_spin = QSpinBox()
         self.region_radius_spin.setRange(
             1, int(sync_service.REGION_MAX_RADIUS_LY))   # максимум 100 ly (Q4)
@@ -924,12 +1006,14 @@ class MainWindow(QMainWindow):
         # settings.region_radius_ly; программная установка в _load_filters
         # идёт через blockSignals (срабатывает только изменение пользователем)
         self.region_radius_spin.valueChanged.connect(self._persist_region_radius)
+        self.region_radius_spin.valueChanged.connect(
+            self._update_region_cache_label)
         self.region_radius_hint = QLabel("")
         self.region_radius_hint.setStyleSheet("color: #b0b8bf;")
         self.region_search_btn = QPushButton("Лучшие контракты отсюда")
         self.region_search_btn.setToolTip(
             "Межзвёздный поиск: кэш региона от якоря (TTL 6 ч) + ранжир CR/час")
-        self.region_search_btn.clicked.connect(self.run_region_search)
+        self.region_search_btn.clicked.connect(lambda: self.run_region_search())
         reg.addWidget(QLabel("Система-якорь"), 0, 0)
         reg.addWidget(self.region_anchor_combo, 0, 1)
         reg.addWidget(QLabel("Радиус"), 0, 2)
@@ -939,6 +1023,11 @@ class MainWindow(QMainWindow):
         reg_info.addStretch()
         reg_info.addWidget(self.region_search_btn)
         reg.addLayout(reg_info, 1, 0, 1, 4)
+        # Возраст кэша региона per-system (§6.4 п. «г»): «X из N систем свежи»
+        self.region_cache_label = QLabel("")
+        self.region_cache_label.setWordWrap(True)
+        self.region_cache_label.setStyleSheet("color: #b0b8bf;")
+        reg.addWidget(self.region_cache_label, 2, 0, 1, 4)
         root.addWidget(grp_region)
 
         # Состояния: busy (loading) / error / empty / results.
@@ -1141,12 +1230,15 @@ class MainWindow(QMainWindow):
         return answer == QMessageBox.StandardButton.Yes
 
     @Slot()
-    def run_region_search(self):
+    def run_region_search(self, skip_coverage: bool = False):
         """v2 «Лучшие контракты от текущей точки» (interstellar-spec §4):
-        кэш региона (TTL 6 ч, подпроцесс fetch_region при необходимости) ->
-        find_interstellar_offers + rank_interstellar_offers. Воркер —
-        QThreadPool; фильтры вкладны общие с v1 (возраст/прибыль/маржа/
-        запрещёнки/категории/капитал/корабль)."""
+        проверка покрытия радиуса (§6.3: зонд-воркер + диалог только при
+        stale/missing) -> подтверждение Q4b -> кэш региона (TTL 6 ч,
+        подпроцесс fetch_region при необходимости) -> find_interstellar_offers
+        + rank_interstellar_offers. Воркеры — QThreadPool; фильтры вкладки
+        общие с v1 (возраст/прибыль/маржа/запрещёнки/категории/капитал/корабль).
+        skip_coverage=True — зонд уже пройден (кнопка «Всё равно искать»
+        в диалоге покрытия из контекста смены якоря)."""
         if self._region_running:
             return
         anchor = self.region_anchor_combo.currentText().strip()
@@ -1173,6 +1265,28 @@ class MainWindow(QMainWindow):
         # Q4b (решение 2026-12-27): радиус > 60 ly — подтверждение с оценкой
         # догрузки ПЕРЕД сетевым прогоном (только если кэш не свежий).
         if not self._confirm_region_reload(anchor, radius):
+            return
+        if not skip_coverage:
+            # §6.3: проверка покрытия перед поиском. Пайплайн считается
+            # активным (_region_running=True) на время зонда — повторный
+            # клик не дублирует запуск.
+            self._coverage_for_search = True
+            if self._start_coverage_check(anchor):
+                self._region_running = True
+                self.region_search_btn.setEnabled(False)
+                return
+            self._coverage_for_search = False
+        self._proceed_region_search()
+
+    def _proceed_region_search(self):
+        """Запуск RegionWorker после подтверждений (Q4b + покрытие §6.3):
+        cfg из текущих полей формы + busy-состояние."""
+        anchor = self.region_anchor_combo.currentText().strip()
+        radius = float(self.region_radius_spin.value())
+        ship = self.ship_combo.currentData()
+        if ship is None:
+            self._set_error("Корабль не выбран — уточните данные (вкладка "
+                            "«Синхронизация»).")
             return
         age_on = self.age_check.isChecked()
         age_val = float(self.age_edit.value())
@@ -1203,6 +1317,152 @@ class MainWindow(QMainWindow):
         worker.finished.connect(lambda *a: self._active_workers.remove(worker))
         from PySide6.QtCore import QThreadPool
         QThreadPool.globalInstance().start(worker)
+
+    # ------------------------------------------------- свежесть (§6, night-18)
+
+    def _on_anchor_text_changed(self, _text: str):
+        """Смена якорной системы (спека §6.3): проверка покрытия радиуса —
+        с дебаунсом 800 мс (ввод в редактируемом комбо); диалог только если
+        есть что догружать (stale/missing)."""
+        if self._loading_filters:
+            return
+        self._update_region_cache_label()
+        self._coverage_debounce.start()
+
+    def _on_coverage_debounce(self):
+        if (self._region_running or self._region_sync_running
+                or self._coverage_running):
+            return
+        anchor = (self.region_anchor_combo.currentText() or "").strip()
+        if not anchor:
+            return
+        self._coverage_for_search = False
+        self._start_coverage_check(anchor)
+
+    def _start_coverage_check(self, anchor: str) -> bool:
+        """Зонд покрытия радиуса (спека §6.3) — ЧЕРЕЗ ВОРКЕР (сеть в
+        подпроцессе, UI-поток не блокируется): один sphere-запрос +
+        офлайн-сверка с ed.db (канон, возраст по data_date) и кэшем региона.
+        False — зонд не запущен (уже идёт / нет данных)."""
+        if self._coverage_running or self._data is None:
+            return False
+        try:
+            systems = self._data.get_systems()
+        except DataLayerError:
+            systems = []
+        ed_ages = {s.name.lower(): s.data_date for s in systems}
+        radius = float(self.region_radius_spin.value())
+        self._coverage_running = True
+        worker = SphereCoverageWorker(anchor, radius, ed_ages)
+        worker.finished.connect(self._on_coverage_finished)
+        self._active_workers.append(worker)
+        worker.finished.connect(lambda *a: self._active_workers.remove(worker))
+        from PySide6.QtCore import QThreadPool
+        QThreadPool.globalInstance().start(worker)
+        return True
+
+    @Slot(object)
+    def _on_coverage_finished(self, result):
+        self._coverage_running = False
+        anchor = result.get("anchor", "")
+        radius = float(result.get("radius_ly") or 0.0)
+        summary = result.get("summary")
+        if result.get("error") or summary is None:
+            # Зонд не состоялся (сеть/парсинг) — поиск НЕ блокируем
+            log.warning("Проверка покрытия региона «%s» не удалась: %s",
+                        anchor, result.get("error"))
+            if self._coverage_for_search:
+                self._coverage_for_search = False
+                self._proceed_region_search()
+            return
+        if summary["stale"] + summary["missing"] == 0:
+            # stale/missing отсутствуют — диалог НЕ показываем, ищем сразу
+            if self._coverage_for_search:
+                self._coverage_for_search = False
+                self._proceed_region_search()
+            return
+        # Есть что догружать — предложение синка (спека §6.3: показывается
+        # всегда, если есть stale/missing)
+        was_search = self._coverage_for_search
+        self._coverage_for_search = False
+        if was_search:
+            # Пайплайн поиска приостановлен до решения пользователя
+            self._region_running = False
+            self.region_search_btn.setEnabled(True)
+            on_search = self._proceed_region_search
+        else:
+            on_search = lambda: self.run_region_search(skip_coverage=True)
+        self._show_coverage_dialog(anchor, radius, summary, on_search)
+
+    def _coverage_dialog_text(self, anchor: str, radius: float, s: dict) -> str:
+        lines = [
+            "В радиусе %g ly от «%s»: %s."
+            % (radius, anchor,
+               plural(s["total"], "система", "системы", "систем")),
+            "%s свежих (<%.0f ч), %s устаревших (%.0f–%.0f ч), %s без данных."
+            % (plural(s["fresh"], "система", "системы", "систем"),
+               FRESH_LIMIT_H,
+               plural(s["aged"], "система", "системы", "систем"),
+               FRESH_LIMIT_H, STALE_LIMIT_H,
+               plural(s["missing"], "система", "системы", "систем")),
+        ]
+        if s["stale"]:
+            lines.append(
+                "%s устарело (>%.0f ч) — данные ненадёжны для ранжирования."
+                % (plural(s["stale"], "система", "системы", "систем"),
+                   STALE_LIMIT_H))
+        lines.append(
+            "Рекомендуется синхронизация региона: инкрементально — системы "
+            "со свежими данными пропускаются.")
+        return "\n".join(lines)
+
+    def _show_coverage_dialog(self, anchor: str, radius: float, s: dict,
+                              on_search):
+        """Диалог покрытия (§6.3): [Синхронизировать регион] — инкрементальный
+        sync через существующий мост (sync_region -> RegionSyncWorker);
+        [Всё равно искать] — поиск по имеющимся данным."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("Покрытие данных региона")
+        box.setText(self._coverage_dialog_text(anchor, radius, s))
+        sync_btn = box.addButton("Синхронизировать регион",
+                                 QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Всё равно искать", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is sync_btn:
+            self.sync_region()
+        elif clicked is not None:
+            on_search()
+
+    def _update_region_cache_label(self):
+        """Возраст кэша региона в блоке «От текущей точки» (спека §6.4
+        п. «г»): per-system «X из N систем свежи». Чтение ЛЁГКОЕ для кэша
+        вне памяти (region_cache_head — голова файла, BD-4)."""
+        anchor = (self.region_anchor_combo.currentText() or "").strip()
+        radius = float(self.region_radius_spin.value())
+        cache = None
+        last = self._last_region
+        if (last and last.get("cache") is not None
+                and last.get("anchor") == anchor
+                and abs(float(last.get("radius") or 0.0) - radius) < 1e-9):
+            cache = last["cache"]
+        if cache is not None:
+            fresh, total = sync_service.region_fresh_systems_count(cache)
+            text = "Кэш региона «%s» r=%g: %s свежи" % (
+                anchor, radius, "%d из %d систем" % (fresh, total))
+        else:
+            head = sync_service.region_cache_head(anchor, radius)
+            if head and head.get("generated_at"):
+                fresh = sync_service.region_cache_fresh(anchor, radius)
+                text = "Кэш региона «%s» r=%g: создан %s — %s" % (
+                    anchor, radius, fmt_data_date(head["generated_at"]),
+                    "свежий (TTL %.0f ч)" % sync_service.REGION_CACHE_TTL_H
+                    if fresh else "устарел — будет догрузка")
+            else:
+                text = ("Кэш региона «%s» r=%g: нет данных — поиск выполнит "
+                        "загрузку" % (anchor, radius))
+        self.region_cache_label.setText(text)
 
     @Slot(object)
     def _on_region_search_finished(self, result):
@@ -1493,8 +1753,12 @@ class MainWindow(QMainWindow):
 
     def _load_filters(self):
         """Заполнение комбо из DataLayer (или фейка). Данные могут быть
-        недоступны — тогда комбо пустые, состояние error."""
+        недоступны — тогда комбо пустые, состояние error. Программная
+        установка комбо — под флагом _loading_filters: зонд покрытия (§6.3)
+        НЕ запускается на программную смену якоря."""
+        self._loading_filters = True
         if self._data is None:
+            self._loading_filters = False
             return
         try:
             systems = self._data.get_systems()
@@ -1551,6 +1815,8 @@ class MainWindow(QMainWindow):
             self.age_edit.setValue(int(round(s.max_price_age_h)))
         self.min_profit_edit.setValue(s.min_profit_cr)
         self.min_margin_edit.setValue(s.min_margin_pct)
+        self._loading_filters = False
+        self._update_region_cache_label()
 
     def _populate_stations(self):
         """Комбо станций: «любая» + станции всех синхронизированных систем
@@ -2485,6 +2751,9 @@ class MainWindow(QMainWindow):
                 if entry.get("systems_ok") is not None:
                     detail_parts.append(plural(entry["systems_ok"], "система",
                                                "системы", "систем"))
+                if entry.get("systems_fresh_skipped"):
+                    detail_parts.append(
+                        "пропущено свежих: %d" % entry["systems_fresh_skipped"])
             elif key == "ed_db" and entry.get("rows"):
                 detail_parts.append(plural(len(entry["rows"]), "таблица",
                                            "таблицы", "таблиц"))
@@ -2529,11 +2798,14 @@ class MainWindow(QMainWindow):
             elif age_h <= STALE_LIMIT_H:
                 color, note = "#b07d00", "возможно устарело (>%.0f ч)" % FRESH_LIMIT_H
             else:
-                color, note = "#b00020", "устарело (>%.0f ч)" % STALE_LIMIT_H
+                color, note = ("#b00020",
+                               "устарело (>%.0f ч) — рекомендуется синхронизация"
+                               % STALE_LIMIT_H)
             self.economy_age_label.setText(
                 "Возраст данных экономики: %s — %s." % (fmt_hours(age_h), note))
             self.economy_age_label.setStyleSheet("color: %s;" % color)
         self._update_bg_status()
+        self._update_age_banner()
 
     def _update_bg_status(self):
         """Статус фонового потока экономики (BackgroundEconomySync.due())."""
@@ -2554,6 +2826,35 @@ class MainWindow(QMainWindow):
         self.bg_status_label.setText(
             "Фоновая синхронизация экономики %s%s." % (due_txt, running))
 
+    def _update_age_banner(self):
+        """Глобальный баннер возраста канон-экономики (спека §6.4):
+        статус-бар — маркер >6 ч («экономика обновлялась N ч назад»);
+        >24 ч — явное предупреждение (баннер на вкладке поиска) + кнопка
+        [Синхронизировать экономику] через существующий мост (_start_sync).
+        Немодально — запуск поиска не блокируется."""
+        try:
+            age_h = sync_service.economy_age_hours()
+        except Exception:  # noqa: BLE001
+            age_h = None
+        level = economy_age_level(age_h)
+        if level in (None, "fresh"):
+            self._age_banner.setText("")
+            self._econ_warn_bar.setVisible(False)
+            return
+        word = "возможно устарело" if level == "marker" else "устарело"
+        self._age_banner.setText(
+            "Экономика: %s — обновлялась %s" % (word, fmt_hours(age_h)))
+        bold = "; font-weight: bold" if level == "warning" else ""
+        self._age_banner.setStyleSheet("color: %s%s" % (AGE_COLORS[level],
+                                                        bold))
+        if level == "warning":
+            self._econ_warn_label.setText(
+                "База экономики не обновлялась %s — рекомендуется "
+                "синхронизация." % fmt_hours(age_h))
+            self._econ_warn_bar.setVisible(True)
+        else:
+            self._econ_warn_bar.setVisible(False)
+
     @Slot()
     def _bg_tick(self):
         """QTimer ~раз в минуту: только обновление статуса фонового потока.
@@ -2561,6 +2862,7 @@ class MainWindow(QMainWindow):
         check_background), чтобы учёт состояний BackgroundEconomySync жил в
         месте (контракт 06a §1.3: планировщик — sync_service, потоки — UI)."""
         self._update_bg_status()
+        self._update_age_banner()
 
     # -------------------------------------------------------------- settings
 

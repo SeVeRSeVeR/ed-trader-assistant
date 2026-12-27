@@ -397,7 +397,18 @@ REGION_SCRIPT = "fetch_region.py"
 REGION_TIMEOUT_S = 5400.0      # = fetch_region.REGION_TIMEOUT_S (худший случай r=100 ly)
 REGION_CONFIRM_LY = 60.0       # порог диалога подтверждения в UI (спека Q4)
 REGION_MAX_RADIUS_LY = 100.0   # лимит EDSM sphere-systems за один запрос (спека Q4)
-REGION_TTL_S = 6 * 3600.0      # TTL кэша региона (sources.md №28: порог надёжности ~6 ч)
+# TTL «живого кэша» — ЕДИНЫЙ источник tools/sync/fetch_region.py (спека
+# interstellar §6.1, night-18). Guarded-импорт: в frozen-режиме импорт
+# tools-скриптов может быть недоступен — fallback то же значение 6.0;
+# согласованность источников проверяет test_sync_service. UI берёт TTL
+# ОТСЮДА (window.py не дублирует магией чисел).
+try:
+    if str(SYNC_DIR) not in sys.path:
+        sys.path.insert(0, str(SYNC_DIR))
+    from fetch_region import REGION_CACHE_TTL_H  # noqa: E402
+except Exception:  # noqa: BLE001
+    REGION_CACHE_TTL_H = 6.0
+REGION_TTL_S = REGION_CACHE_TTL_H * 3600.0   # TTL кэша региона (sources.md №28)
 REGION_SEC_PER_SYSTEM = 2.2    # ~2.2 с на систему (pacing 2.0 с + накладные, fetch_region)
 REGION_CACHE_KEEP = 5          # решение ГА 2026-12-27: хранить НОВЕЙШИЕ 5 кэшей региона
 REGION_HEAD_BYTES = 64 * 1024  # BD-4: лёгкая оценка — читаем только голову файла
@@ -420,10 +431,9 @@ def region_cache_path(anchor: str, radius_ly: float) -> Path:
         "region_%s_%s.json" % (_region_slug(anchor), "%g" % float(radius_ly)))
 
 
-def load_region_cache(anchor: str, radius_ly: float,
-                      now: datetime | None = None) -> dict | None:
-    """Свежий TTL-кэш региона того же якоря/радиуса; None — нужен прогон
-    fetch_region (кэша нет / устарел / битый / другой якорь или радиус)."""
+def load_region_cache_any(anchor: str, radius_ly: float) -> dict | None:
+    """Кэш региона того же якоря/радиуса ЛЮБОГО возраста (сверка покрытия,
+    спека interstellar §6.3); None — файла нет/битый/другой якорь или радиус."""
     path = region_cache_path(anchor, radius_ly)
     if not path.exists():
         return None
@@ -435,7 +445,17 @@ def load_region_cache(anchor: str, radius_ly: float,
     if meta.get("anchor") != anchor \
             or float(meta.get("radius_ly", -1)) != float(radius_ly):
         return None
-    generated = _parse_iso(meta.get("generated_at"))
+    return cache
+
+
+def load_region_cache(anchor: str, radius_ly: float,
+                      now: datetime | None = None) -> dict | None:
+    """Свежий TTL-кэш региона того же якоря/радиуса; None — нужен прогон
+    fetch_region (кэша нет / устарел / битый / другой якорь или радиус)."""
+    cache = load_region_cache_any(anchor, radius_ly)
+    if cache is None:
+        return None
+    generated = _parse_iso((cache.get("meta") or {}).get("generated_at"))
     if generated is None:
         return None
     now = now or _utcnow()
@@ -519,6 +539,133 @@ def estimate_region_load(anchor: str, radius_ly: float) -> tuple[int, float]:
         n = int(round(REGION_DENSITY_REF_N
                       * (radius_ly / REGION_DENSITY_REF_R_LY) ** 3))
     return n, n * REGION_SEC_PER_SYSTEM
+
+
+# ------------------------------------------------- зонд покрытия (§6.3, night-18)
+# Сеть — ТОЛЬКО в подпроцессе tools/sync/fetch_region.py --sphere-only
+# (принцип offline-first модуля). Ответ кэшируется на минуту — EDSM не
+# долбится при каждом клике по якорю/кнопке поиска.
+
+SPHERE_PROBE_TIMEOUT_S = 120.0   # один sphere-запрос с backoff (подпроцесс)
+SPHERE_CACHE_TTL_S = 60.0        # кэш sphere-ответа (спека §6.3: «на минуту»)
+_SPHERE_CACHE: dict = {}         # (anchor, radius) -> (monotonic, entries|[])
+
+
+def _default_runner(cmd, timeout):
+    proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=timeout)
+    return proc.returncode, proc.stdout or "", proc.stderr or ""
+
+
+def sphere_systems(anchor: str, radius_ly: float, runner=None, mono=None):
+    """Список систем радиуса (EDSM sphere-systems) — ОДИН запрос через
+    подпроцесс fetch_region.py --sphere-only. Кэш ответа SPHERE_CACHE_TTL_S
+    (60 с). None — сбой зонда (сеть/rc/парсинг/пустой якорь); вызывающая
+    сторона обязана пережить сбой (поиск не блокируется)."""
+    anchor = (anchor or "").strip()
+    if not anchor:
+        return None
+    radius_ly = float(radius_ly)
+    key = (anchor, radius_ly)
+    mono = mono or time.monotonic
+    hit = _SPHERE_CACHE.get(key)
+    if hit is not None and mono() - hit[0] < SPHERE_CACHE_TTL_S:
+        return hit[1]
+    cmd = [python_executable(), str(SYNC_DIR / REGION_SCRIPT),
+           "--anchor", anchor, "--radius-ly", "%g" % radius_ly,
+           "--sphere-only"]
+    if runner is None:
+        runner = _default_runner
+    log = _logger("region")
+    try:
+        rc, out, err = runner(cmd, SPHERE_PROBE_TIMEOUT_S)
+    except Exception as exc:  # noqa: BLE001 — таймаут/ОС: зонд не фатален
+        log.warning("sphere_systems: сбой подпроцесса: %s", exc)
+        return None
+    if rc != 0:
+        log.warning("sphere_systems: rc=%d (%s)", rc, (err or "").strip()[:200])
+        return None
+    try:
+        entries = json.loads(out)
+    except (json.JSONDecodeError, TypeError):
+        log.warning("sphere_systems: stdout не разобран как JSON")
+        return None
+    if not isinstance(entries, list):
+        log.warning("sphere_systems: ответ не список (%s)",
+                    type(entries).__name__)
+        return None
+    _SPHERE_CACHE[key] = (mono(), entries)
+    return entries
+
+
+def coverage_summary(sphere_entries, ed_ages=None, region_cache=None,
+                     now=None, fresh_h=None, stale_h=None):
+    """Офлайн-сверка покрытия радиуса (спека interstellar §6.3) — ЧИСТАЯ
+    тестируемая функция: список систем радиуса (sphere) × канон ed.db ×
+    кэш региона -> {"total", "fresh", "aged", "stale", "missing"}.
+
+    Иерархия источников: системы ed.db — КАНОН (возраст по data_date);
+    системы вне ed.db — по кэшу региона (per-system fetched_at; при его
+    отсутствии — cache-level generated_at, обратная совместимость).
+    Пороги по умолчанию — trade_engine FRESH_LIMIT_H/STALE_LIMIT_H
+    (единый источник age-порогов: fresh <6 ч, aged 6–24 ч, stale >24 ч)."""
+    from app.trade_engine import FRESH_LIMIT_H, STALE_LIMIT_H
+    fresh_h = FRESH_LIMIT_H if fresh_h is None else float(fresh_h)
+    stale_h = STALE_LIMIT_H if stale_h is None else float(stale_h)
+    now = now or _utcnow()
+    ed = {str(k).lower(): v for k, v in (ed_ages or {}).items()}
+    gen = None
+    cache_sys = {}
+    if isinstance(region_cache, dict):
+        gen = _parse_iso((region_cache.get("meta") or {}).get("generated_at"))
+        for rec in region_cache.get("systems") or []:
+            if isinstance(rec, dict) and rec.get("name"):
+                cache_sys[str(rec["name"]).lower()] = rec
+    counts = {"fresh": 0, "aged": 0, "stale": 0, "missing": 0}
+    total = 0
+    for entry in sphere_entries or []:
+        name = entry.get("name") if isinstance(entry, dict) else entry
+        if not name:
+            continue
+        total += 1
+        key = str(name).lower()
+        dt = _parse_iso(str(ed[key])) if ed.get(key) else None
+        if dt is None and key in cache_sys:
+            rec = cache_sys[key]
+            dt = _parse_iso(rec.get("fetched_at")) or gen
+        if dt is None:
+            counts["missing"] += 1
+            continue
+        age_h = (now - dt).total_seconds() / 3600.0
+        if age_h < fresh_h:
+            counts["fresh"] += 1     # вкл. отрицательный возраст (часы)
+        elif age_h <= stale_h:
+            counts["aged"] += 1
+        else:
+            counts["stale"] += 1
+    counts["total"] = total
+    return counts
+
+
+def region_fresh_systems_count(cache: dict | None,
+                               now: datetime | None = None) -> tuple[int, int]:
+    """(fresh, total) — per-system свежесть кэша региона (спека §6.4 п. «г»:
+    «X из N систем свежи» в блоке «От текущей точки»). Вектор возраста —
+    fetched_at системы; при его отсутствии (старый кэш) — generated_at кэша."""
+    now = now or _utcnow()
+    if not isinstance(cache, dict):
+        return 0, 0
+    gen = _parse_iso((cache.get("meta") or {}).get("generated_at"))
+    systems = [s for s in (cache.get("systems") or []) if isinstance(s, dict)]
+    fresh = 0
+    for rec in systems:
+        dt = _parse_iso(rec.get("fetched_at")) or gen
+        if dt is None:
+            continue
+        age_s = (now - dt).total_seconds()
+        if 0 <= age_s < REGION_TTL_S:
+            fresh += 1
+    return fresh, len(systems)
 
 
 def prune_region_caches(keep: int = REGION_CACHE_KEEP,

@@ -315,6 +315,140 @@ def test_sync_bridge_worker():
         sync_service.run_sync = orig
 
 
+def test_region_ttl_single_source():
+    """night-18 §4: TTL «живого кэша» — ЕДИНЫЙ источник
+    tools/sync/fetch_region.py (sync_service импортирует константу;
+    window.py берёт из sync_service — магии чисел в UI нет)."""
+    tools = str(ROOT / "tools" / "sync")
+    if tools not in sys.path:
+        sys.path.insert(0, tools)
+    import fetch_region
+    check(sync_service.REGION_CACHE_TTL_H == fetch_region.REGION_CACHE_TTL_H
+          == 6.0,
+          "TTL из одного источника: sync_service == fetch_region == 6.0 "
+          "(%r / %r)" % (sync_service.REGION_CACHE_TTL_H,
+                         fetch_region.REGION_CACHE_TTL_H))
+    check(sync_service.REGION_TTL_S == fetch_region.REGION_TTL_S
+          == sync_service.REGION_CACHE_TTL_H * 3600.0,
+          "REGION_TTL_S производна от TTL_H: %r" % sync_service.REGION_TTL_S)
+
+
+def _iso(hours_ago, t0=T0):
+    return (t0 - timedelta(hours=hours_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def test_coverage_summary():
+    """Сводка покрытия (§6.3) — ЧИСТАЯ функция: sphere × ed.db (канон,
+    возраст по data_date) × кэш региона (per-system fetched_at, fallback
+    cache-level generated_at) -> fresh/aged/stale/missing."""
+    sphere = [{"name": "Sol"}, {"name": "Sirius"}, {"name": "Daedalus"},
+              {"name": "Hip 10559"}, {"name": "Legacy Nebula"},
+              {"name": "New System"}, {"name": "Broken Date"},
+              {"name": "Both"}]
+    ed_ages = {"sol": _iso(1), "sirius": _iso(10), "daedalus": _iso(30),
+               "broken date": None, "both": _iso(30)}
+    cache = {"meta": {"generated_at": _iso(7)},
+             "systems": [
+                 {"name": "Hip 10559", "fetched_at": _iso(3),
+                  "stations": [{"commodities": [1]}]},
+                 {"name": "Legacy Nebula", "fetched_at": _iso(30),
+                  "stations": []},
+                 {"name": "Broken Date", "stations": []},   # без fetched_at
+                 {"name": "Both", "fetched_at": _iso(1),
+                  "stations": [{"commodities": [1]}]},
+             ]}
+    s = sync_service.coverage_summary(sphere, ed_ages=ed_ages,
+                                      region_cache=cache, now=T0)
+    # Sol(ed 1ч)+Hip 10559(кэш 3ч) — fresh; Sirius(ed 10ч)+Broken Date
+    # (fallback generated 7ч) — aged; Daedalus(ed 30ч)+Legacy(кэш 30ч)
+    # +Both(канон ed.db 30ч перекрывает свежий кэш) — stale; New — missing
+    check(s == {"total": 8, "fresh": 2, "aged": 2, "stale": 3, "missing": 1},
+          "покрытие: %s" % s)
+    # Пороги — из trade_engine (единый источник): 5.9 ч fresh / 6.1 ч aged
+    s2 = sync_service.coverage_summary([{"name": "Sol"}],
+                                       ed_ages={"sol": _iso(5.9)}, now=T0)
+    check(s2["fresh"] == 1 and s2["aged"] == 0, "5.9 ч -> fresh: %s" % s2)
+    s3 = sync_service.coverage_summary([{"name": "Sol"}],
+                                       ed_ages={"sol": _iso(6.1)}, now=T0)
+    check(s3["aged"] == 1 and s3["fresh"] == 0, "6.1 ч -> aged: %s" % s3)
+    s4 = sync_service.coverage_summary([{"name": "Sol"}],
+                                       ed_ages={"sol": _iso(24.1)}, now=T0)
+    check(s4["stale"] == 1, "24.1 ч -> stale: %s" % s4)
+    # Пустой вход (диалог покрытия не показывается) и кэш без fetched_at
+    s5 = sync_service.coverage_summary([], now=T0)
+    check(s5 == {"total": 0, "fresh": 0, "aged": 0, "stale": 0,
+                 "missing": 0}, "пустой sphere -> нули: %s" % s5)
+    s6 = sync_service.coverage_summary(
+        [{"name": "X"}], region_cache={"meta": {"generated_at": _iso(2)},
+                                       "systems": [{"name": "X"}]}, now=T0)
+    check(s6["fresh"] == 1, "кэш без per-system fetched_at: вектор "
+                            "generated_at (2 ч) -> fresh: %s" % s6)
+
+
+def test_region_fresh_count():
+    """Per-system счётчик свежести (§6.4 п. «г»): «X из N систем свежи»."""
+    cache = {"meta": {"generated_at": _iso(7)},
+             "systems": [{"name": "A", "fetched_at": _iso(2)},
+                         {"name": "B"},                      # fallback 7 ч
+                         {"name": "C", "fetched_at": _iso(30)}]}
+    check(sync_service.region_fresh_systems_count(cache, now=T0) == (1, 3),
+          "per-system свежесть: 1 из 3 (A fresh; B fallback устарел; "
+          "C stale)")
+    check(sync_service.region_fresh_systems_count(None) == (0, 0),
+          "None-кэш -> (0, 0)")
+
+
+def test_sphere_systems_mocked():
+    """sphere-зонд (§6.3): подпроцесс через инъекцию runner, кэш ответа
+    60 с, сбой -> None (поиск не блокируется). Живых запросов нет."""
+    import json as _json
+    sync_service._SPHERE_CACHE.clear()
+    calls = []
+
+    def runner(cmd, timeout):
+        calls.append(list(cmd))
+        return 0, _json.dumps([{"name": "Sol", "distance_ly": 0.0}]), ""
+
+    entries = sync_service.sphere_systems("Sol", 30.0, runner=runner)
+    check(entries == [{"name": "Sol", "distance_ly": 0.0}],
+          "sphere: список систем разобран: %s" % entries)
+    check(len(calls) == 1 and "--sphere-only" in calls[0],
+          "sphere: подпроцесс fetch_region.py --sphere-only: %s" % calls[0])
+    entries2 = sync_service.sphere_systems("Sol", 30.0, runner=runner)
+    check(entries2 == entries and len(calls) == 1,
+          "sphere: кэш 60 с — повторный вызов БЕЗ подпроцесса")
+    # истечение кэша (инъекция mono)
+    t = [0.0]
+    sync_service._SPHERE_CACHE.clear()
+
+    def runner_empty(cmd, timeout):
+        calls.append(list(cmd))
+        return 0, "[]", ""
+
+    sync_service.sphere_systems("Y", 10.0, runner=runner_empty,
+                                mono=lambda: t[0])
+    t[0] = 61.0
+    sync_service.sphere_systems("Y", 10.0, runner=runner_empty,
+                                mono=lambda: t[0])
+    check(sum(1 for c in calls if "--anchor" in c and "Y" in c) == 2,
+          "sphere: кэш истёк (61 с) — повторный подпроцесс")
+    # сбой подпроцесса -> None, кэш НЕ заполняется
+    def bad(cmd, timeout):
+        return 1, "", "boom"
+    check(sync_service.sphere_systems("X", 30.0, runner=bad) is None,
+          "sphere: rc!=0 -> None")
+    check(("X", 30.0) not in sync_service._SPHERE_CACHE,
+          "sphere: сбой не кэшируется")
+    check(sync_service.sphere_systems("", 30.0, runner=runner) is None,
+          "sphere: пустой якорь -> None")
+
+    def boom(cmd, timeout):
+        raise OSError("нет сети")
+    check(sync_service.sphere_systems("Z", 30.0, runner=boom) is None,
+          "sphere: исключение runner -> None")
+    sync_service._SPHERE_CACHE.clear()
+
+
 def main():
     live = "--live" in sys.argv[1:]
     with tempfile.TemporaryDirectory() as td:
@@ -330,6 +464,10 @@ def main():
     test_rebuild_protocol_cr1()
     test_run_if_due_offline()
     test_sync_bridge_worker()
+    test_region_ttl_single_source()
+    test_coverage_summary()
+    test_region_fresh_count()
+    test_sphere_systems_mocked()
     if live:
         live_ships()
     else:

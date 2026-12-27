@@ -67,6 +67,15 @@ def wait_until(cond, timeout=10.0):
     return cond()
 
 
+# Зонд покрытия радиуса (спека §6.3, night-18): по умолчанию БЕЗ сети —
+# пустой список систем => сводка нулевая => кэш не читается и диалог
+# покрытия не показывается (поисковые тесты идут прежнее поведение).
+# Тест зонда (test_region_coverage_probe) подменяет синглтоны точечно.
+from app import sync_service as _ss_region_mod  # noqa: E402
+
+_ss_region_mod.sphere_systems = lambda anchor, radius_ly, **kw: []
+
+
 # --- синтетический региональный кэш (схема tools/sync/fetch_region.py) ---
 
 _ISO_FMT = "%Y-%m-%dT%H:%M:%SZ"
@@ -1036,6 +1045,198 @@ def test_tray_region_sync_builds_pending_chain(bridge):
     win.close()
 
 
+def test_region_coverage_probe(bridge):
+    """§6.3 (night-18): зонд покрытия перед поиском — воркер (подпроцесс
+    фетчится моком), диалог ТОЛЬКО при stale/missing; кнопки
+    [Синхронизировать регион] / [Всё равно искать]. Живых HTTP-запросов нет."""
+    from app import sync_service
+    from app.settings import default_settings
+    from app.window import MainWindow
+    import app.window as window_module
+    from test_ui_smoke import FakeDataLayer
+
+    win = MainWindow(FakeDataLayer(), default_settings(), bridge)
+    win.show()
+    check(wait_until(lambda: not win._search_running), "поиск v1 завершился")
+
+    proceeded = []
+    synced = []
+    win._proceed_region_search = lambda: proceeded.append("search")
+    win.sync_region = lambda: (synced.append("sync"), True)[1]
+
+    class Btn:
+        pass
+
+    class FakeCovBox:
+        answer = "search"
+        created = []
+
+        class Icon:            # window.py: QMessageBox.Icon.Warning
+            Warning = 4
+
+        class ButtonRole:      # window.py: QMessageBox.ButtonRole.Accept/Reject
+            AcceptRole = 1
+            RejectRole = 2
+
+        def __init__(self, parent=None):
+            self._sync_btn = Btn()
+            self._other_btn = Btn()
+            FakeCovBox.created.append(self)
+            self.text = ""
+
+        def setIcon(self, icon):
+            pass
+
+        def setWindowTitle(self, t):
+            pass
+
+        def setText(self, t):
+            self.text = t
+
+        def addButton(self, text, role):
+            return (self._sync_btn if "Синхронизировать" in text
+                    else self._other_btn)
+
+        def clickedButton(self):
+            if FakeCovBox.answer == "sync":
+                return self._sync_btn
+            if FakeCovBox.answer == "search":
+                return self._other_btn
+            return None
+
+        def exec(self):
+            return 0
+
+    def iso(h):
+        return (datetime.now(timezone.utc) - timedelta(hours=h)) \
+            .strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    orig_sphere = sync_service.sphere_systems
+    orig_cache_any = sync_service.load_region_cache_any
+    orig_box = window_module.QMessageBox
+    window_module.QMessageBox = FakeCovBox   # диалог покрытия — фейк (без модального exec)
+    try:
+        # (а) всё свежее (Sol — ed.db, DATA_DATE ~2 ч) — диалога НЕТ,
+        #     поиск запускается сразу
+        sync_service.sphere_systems = \
+            lambda anchor, radius_ly, **kw: [{"name": "Sol",
+                                              "distance_ly": 0.0}]
+        sync_service.load_region_cache_any = lambda anchor, radius_ly: None
+        win._region_running = False  # тестовый proceed не сбрасывает флаг
+        win.run_region_search()
+        check(wait_until(lambda: proceeded == ["search"]
+                         and not win._coverage_running),
+              "(а) всё свежее -> поиск запущен без диалога покрытия")
+        check(not FakeCovBox.created, "(а) диалог покрытия НЕ показан")
+
+        # (б) aged (6–24 ч) без stale/missing — диалога НЕТ (ищем сразу)
+        sync_service.sphere_systems = \
+            lambda anchor, radius_ly, **kw: [{"name": "Hip 10559"}]
+        sync_service.load_region_cache_any = \
+            lambda anchor, radius_ly: {
+                "meta": {"generated_at": iso(12)},
+                "systems": [{"name": "Hip 10559", "fetched_at": iso(10),
+                             "stations": []}]}
+        proceeded.clear()
+        win._region_running = False  # тестовый proceed не сбрасывает флаг
+        win.run_region_search()
+        check(wait_until(lambda: proceeded == ["search"]),
+              "(б) aged без stale/missing -> диалога нет, поиск идёт")
+        check(len(FakeCovBox.created) == 0, "(б) диалог не показан")
+
+        # (в) есть missing -> диалог; «Всё равно искать» -> поиск
+        sync_service.sphere_systems = \
+            lambda anchor, radius_ly, **kw: [{"name": "New System"}]
+        sync_service.load_region_cache_any = lambda anchor, radius_ly: None
+        proceeded.clear()
+        FakeCovBox.answer = "search"
+        win._region_running = False  # тестовый proceed не сбрасывает флаг
+        win.run_region_search()
+        check(wait_until(lambda: len(FakeCovBox.created) == 1
+                         and proceeded == ["search"]),
+              "(в) missing -> диалог + «Всё равно искать» -> поиск")
+        check("без данных" in FakeCovBox.created[0].text,
+              "(в) текст сводки: %s" % FakeCovBox.created[0].text[:160])
+
+        # (г) stale -> диалог; «Синхронизировать регион» -> sync_region
+        sync_service.sphere_systems = \
+            lambda anchor, radius_ly, **kw: [{"name": "Old System"}]
+        sync_service.load_region_cache_any = \
+            lambda anchor, radius_ly: {
+                "meta": {"generated_at": iso(30)},
+                "systems": [{"name": "Old System", "fetched_at": iso(30),
+                             "stations": []}]}
+        proceeded.clear()
+        synced.clear()
+        FakeCovBox.answer = "sync"
+        win._region_running = False  # тестовый proceed не сбрасывает флаг
+        win.run_region_search()
+        check(wait_until(lambda: synced == ["sync"]
+                         and not win._coverage_running),
+              "(г) stale -> [Синхронизировать регион] -> sync_region")
+        check(proceeded == [], "(г) поиск НЕ запущен после выбора синка")
+
+        # (д) сбой зонда (sphere -> None) — поиск НЕ блокируется
+        sync_service.sphere_systems = \
+            lambda anchor, radius_ly, **kw: None
+        proceeded.clear()
+        win._region_running = False  # тестовый proceed не сбрасывает флаг
+        win.run_region_search()
+        check(wait_until(lambda: proceeded == ["search"]
+                         and not win._coverage_running),
+              "(д) сбой зонда -> поиск продолжается (не блокируется)")
+        check(len(FakeCovBox.created) == 2,
+              "(д) сбой зонда — без НОВОГО диалога покрытия (создано %d: "
+              "(в)+(г))" % len(FakeCovBox.created))
+    finally:
+        sync_service.sphere_systems = orig_sphere
+        sync_service.load_region_cache_any = orig_cache_any
+        window_module.QMessageBox = orig_box
+    win.close()
+
+
+def test_region_cache_label(bridge):
+    """§6.4 п. «г»: возраст кэша региона в блоке «От текущей точки» —
+    per-system «X из N систем свежи» (in-memory кэш) / голова файла (лента)."""
+    from app import sync_service
+    from app.settings import default_settings
+    from app.window import MainWindow
+    from test_ui_smoke import FakeDataLayer
+
+    win = MainWindow(FakeDataLayer(), default_settings(), bridge)
+    try:
+        # кэша нет — лёгкое чтение головы (реальный data/economy может
+        # содержать region_sol_30.json — текст допустим любой из веток)
+        win._update_region_cache_label()
+        check("Кэш региона" in win.region_cache_label.text(),
+              "нет кэша: подпись о загрузке: %s"
+              % win.region_cache_label.text())
+        # in-memory кэш того же якоря/радиуса: per-system счётчик
+        now = datetime.now(timezone.utc)
+        iso = lambda h: (now - timedelta(hours=h)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ")
+        cache = {"meta": {"anchor": "Sol", "radius_ly": 30.0,
+                          "generated_at": iso(7)},
+                 "systems": [{"name": "Sol", "fetched_at": iso(1),
+                              "stations": []},
+                             {"name": "Beta", "fetched_at": iso(30),
+                              "stations": []},
+                             {"name": "Gamma", "stations": []}]}
+        win._last_region = {"anchor": "Sol", "radius": 30.0, "cache": cache}
+        win._update_region_cache_label()
+        check("1 из 3 систем свежи" in win.region_cache_label.text(),
+              "per-system возраст: %s" % win.region_cache_label.text())
+        # кэш ДРУГОГО якоря — не показывается как текущий
+        win._last_region = {"anchor": "Sirius", "radius": 30.0,
+                            "cache": cache}
+        win._update_region_cache_label()
+        check("Sirius" not in win.region_cache_label.text(),
+              "чужой якорь: подпись не о нём: %s"
+              % win.region_cache_label.text())
+    finally:
+        win.close()
+
+
 # ------------------------------------------------------------------ запуск
 
 
@@ -1060,6 +1261,9 @@ def main():
     test_sync_tab_edsm_region_row(bridge)
     test_window_sync_region(bridge)
     test_tray_region_sync_builds_pending_chain(bridge)
+    # Свежесть экономики (спека interstellar §6, night-18)
+    test_region_coverage_probe(bridge)
+    test_region_cache_label(bridge)
 
     # offline-first: в UI/мост-файлах нет сетевых импортов (сеть — только
     # в подпроцессах tools/sync)

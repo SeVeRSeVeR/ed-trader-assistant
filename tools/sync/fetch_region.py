@@ -33,6 +33,13 @@
      дизайн-ревью предлагало "spansh_region" под вариант (а) — он не выбран).
      TTL-кэш 6 ч (REGION_TTL_S, sources.md №28): повторный запуск при свежем
      кэше того же якоря/радиуса — без сети (--force — игнорировать кэш).
+     Инкрементальный прогон (спека interstellar §6.2, night-18): кэш того же
+     якоря/радиуса устарел -> системы с пер-системным fetched_at свежее TTL
+     ПРОПУСКАЮТСЯ (данные переносятся в новый кэш без запросов; лог
+     «skipped: N fresh, догружаем M»); у записей БЕЗ fetched_at вектором
+     считается cache-level generated_at (обратная совместимость: старый кэш
+     фонового прогона — легитимный вход). --force — полный перезапуск
+     (инкремент-пропуск выключен).
   5. Логирование в logs/sync.log (sc.log) + прогресс каждые PROGRESS_EVERY
      систем; строка "estimated: N systems" до экономики (D2.4/R8).
   6. Таймаут: REGION_TIMEOUT_S по умолчанию — оценка r=100 ly (~2000+ систем
@@ -43,9 +50,12 @@
   {"meta": {"anchor", "radius_ly", "generated_at", "source": "edsm",
             "endpoints": {...}, "ttl_h", "timeout_s",
             "stats": {"systems_total", "systems_ok", "systems_empty",
+                      "systems_fetched", "systems_fresh_skipped",
                       "errors": [...], "requests", "elapsed_s"}},
    "anchor": {"name", "coords": {"x","y","z"}, "distance_ly": 0.0},
    "systems": [{"name", "id64": None, "coords": {...}|None, "distance_ly": float|None,
+                "fetched_at": str (момент догрузки системы; в старом кэше
+                              отсутствует — вектором служит generated_at),
                 "stations": [{"id", "name", "type", "landing_pads": dict|None,
                               "market_update_time": str|None, "data_date": str|None,
                               "commodities": [{"symbol","name","category",
@@ -85,7 +95,11 @@ RETRIES = 3                     # попыток на запрос при 429/5x
 BACKOFF_BASE = 2.0              # backoff: 2, 4, 8 с (образец fetch_coords.py)
 REQUEST_TIMEOUT = 40            # сек на один HTTP-запрос
 PROGRESS_EVERY = 10             # прогресс в лог каждые N систем
-REGION_TTL_S = 6 * 3600         # TTL кэша региона (sources.md №28: ~6 ч порог)
+# Единый источник TTL «живого кэша» региона (спека interstellar §6.1: 6 ч —
+# порог fresh; sources.md №28). sync_service.REGION_CACHE_TTL_H импортируется
+# ОТСЮДА (единый источник для скрипта и моста, задача night-18).
+REGION_CACHE_TTL_H = 6.0
+REGION_TTL_S = REGION_CACHE_TTL_H * 3600   # TTL кэша региона, с
 # Оценка прогона: N систем × ~2.2 с + запас; r=100 (~2000+ систем) => 45–75 мин.
 REGION_TIMEOUT_S = 5400.0       # 90 мин — покрывает худший случай r=100
 REGION_CONFIRM_LY = 60.0        # порог диалога подтверждения в UI (спека Q4;
@@ -178,21 +192,30 @@ def _parse_ts_iso(value):
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
-def load_fresh_cache(path, anchor, radius_ly, now, logfn):
-    """TTL-кэш: файл есть, якорь/радиус совпадают, generated_at свежее TTL —
-    вернуть распарсенный кэш; иначе None (нужен сетевой прогон)."""
+def load_incremental_cache(path, anchor, radius_ly, logfn):
+    """Кэш того же якоря/радиуса ЛЮБОГО возраста (инкрементальный прогон,
+    спека interstellar §6.2); None — файла нет/битый/другой якорь или радиус."""
     if not path.exists():
         return None
     try:
         cache = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as e:
-        logfn("кэш %s не разобран (%s) — перезаписываю" % (path.name, e), "WARN")
+        logfn("кэш %s не разобран (%s)" % (path.name, e), "WARN")
         return None
     meta = cache.get("meta") or {}
     if meta.get("anchor") != anchor or float(meta.get("radius_ly", -1)) \
             != float(radius_ly):
         return None
-    generated = _parse_ts_iso(meta.get("generated_at"))
+    return cache
+
+
+def load_fresh_cache(path, anchor, radius_ly, now, logfn):
+    """TTL-кэш: файл есть, якорь/радиус совпадают, generated_at свежее TTL —
+    вернуть распарсенный кэш; иначе None (нужен сетевой прогон)."""
+    cache = load_incremental_cache(path, anchor, radius_ly, logfn)
+    if cache is None:
+        return None
+    generated = _parse_ts_iso((cache.get("meta") or {}).get("generated_at"))
     if generated is None:
         return None
     age_s = (now - generated).total_seconds()
@@ -203,6 +226,21 @@ def load_fresh_cache(path, anchor, radius_ly, now, logfn):
     logfn("кэш %s свежий (возраст %.1f ч < TTL %.0f ч) — сеть не дёргается"
           % (path.name, age_s / 3600.0, REGION_TTL_S / 3600.0))
     return cache
+
+
+def record_fresh(rec, generated_old, now):
+    """Пер-системная свежесть (спека interstellar §6.2): fetched_at записи;
+    при его отсутствии (старый кэш без per-system меток) — вектором служит
+    cache-level generated_at. Свежа, если 0 <= возраст < REGION_TTL_S."""
+    if not isinstance(rec, dict):
+        return False
+    vec = _parse_ts_iso(rec.get("fetched_at"))
+    if vec is None:
+        vec = generated_old
+    if vec is None:
+        return False
+    age_s = (now - vec).total_seconds()
+    return 0 <= age_s < REGION_TTL_S
 # ---------------------------------------------------------------- парсинг
 
 import math
@@ -341,11 +379,24 @@ def fetch_region(anchor, radius_ly, *, http=None, sleep=time.sleep,
     t0 = monotonic()
     stats = {"requests": 0}
 
+    old_cache = None
     if not force:
         cached = load_fresh_cache(path, anchor, radius_ly, now, log)
         if cached is not None:
             return {"status": "cache_hit", "cache": cached, "path": path,
                     "stats": dict((cached.get("meta") or {}).get("stats") or {})}
+        # Инкрементальный прогон (спека interstellar §6.2): кэш того же
+        # якоря/радиуса устарел — системы со свежим per-system fetched_at
+        # переносятся в новый кэш БЕЗ запросов; --force этот путь выключает.
+        old_cache = load_incremental_cache(path, anchor, radius_ly, log)
+    old_by_name = {}
+    generated_old = None
+    if old_cache is not None:
+        generated_old = _parse_ts_iso(
+            (old_cache.get("meta") or {}).get("generated_at"))
+        for rec in old_cache.get("systems") or []:
+            if isinstance(rec, dict) and rec.get("name"):
+                old_by_name[str(rec["name"])] = rec
 
     pacer = _Pacer(sleep)
 
@@ -366,10 +417,25 @@ def fetch_region(anchor, radius_ly, *, http=None, sleep=time.sleep,
     log("sphere: %d систем в радиусе %.4g ly от '%s'"
         % (len(systems), radius_ly, anchor))
 
+    # Инкрементальный пропуск (спека §6.2): системы радиуса, чьи записи в
+    # старом кэше свежи (fetched_at, fallback generated_old), — БЕЗ запросов.
+    skip = set()
+    if old_by_name:
+        for s in systems:
+            if record_fresh(old_by_name.get(s["name"]), generated_old, now):
+                skip.add(s["name"])
+        if record_fresh(old_by_name.get(anchor), generated_old, now):
+            skip.add(anchor)
+
     # 2) якорь: coords из sphere-ответа или один дополнительный запрос
+    #    (fresh-пропуск якоря: coords берутся из переносимой записи)
     anchor_entry = next((s for s in systems if s["name"] == anchor), None)
     anchor_coords = anchor_entry["coords"] if anchor_entry else None
-    if anchor_coords is None:
+    if anchor_coords is None and anchor in skip:
+        rec_coords = (old_by_name.get(anchor) or {}).get("coords")
+        if isinstance(rec_coords, dict):
+            anchor_coords = rec_coords
+    if anchor_coords is None and anchor not in skip:
         try:
             coords_url = ("%s/system?systemName=%s&showCoordinates=1"
                           % (EDSM_V1, urllib.parse.quote(anchor)))
@@ -395,17 +461,24 @@ def fetch_region(anchor, radius_ly, *, http=None, sleep=time.sleep,
     if anchor_coords is None:
         log("координаты якоря недоступны — дистанции систем не вычислить",
             "ERROR")
+    if skip:
+        log("инкрементально: skipped: %d fresh, догружаем %d"
+            % (len(skip), len(systems) - len(skip)))
 
     # оценка до экономической фазы (D2.4/R8)
     est_min = len(systems) * (PAUSE_S + 0.2) / 60.0
     log("estimated: %d systems, оценка ~%.0f мин (pacing %.1f с/запрос)"
         % (len(systems), est_min, PAUSE_S))
 
-    # 3) экономики по системам (вариант (б): EDSM-рынки по именам)
+    # 3) экономики по системам (вариант (б): EDSM-рынки по именам);
+    #    инкрементально: системы из skip переносятся из старого кэша БЕЗ запросов
     ok_n = empty_n = 0
     errors = []
     out_systems = []
     timed_out = False
+    fresh_skipped = 0
+    fetched_n = 0
+    now_str = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     for i, sysrec in enumerate(systems, 1):
         if monotonic() - t0 > timeout_s:
             timed_out = True
@@ -413,68 +486,94 @@ def fetch_region(anchor, radius_ly, *, http=None, sleep=time.sleep,
                 % (timeout_s, i, len(systems)), "WARN")
             break
         name = sysrec["name"]
-        try:
-            stations_url = ("%s/stations?systemName=%s"
-                            % (EDSM_SYS_V1, urllib.parse.quote(name)))
-            stations = parse_stations(_get_with_backoff(
-                counted, stations_url, "stations/%s" % name, pacer, log))
-            has_market_field = any("marketId" in st for st in stations)
-            station_out = []
-            for st in stations:
-                if has_market_field and not st.get("marketId"):
-                    continue  # станция без рынка (поле присутствует и пусто)
-                sname = st["name"]
-                market_url = ("%s/stations/market?systemName=%s&stationName=%s"
-                              % (EDSM_SYS_V1, urllib.parse.quote(name),
-                                 urllib.parse.quote(sname)))
-                parsed = parse_market(_get_with_backoff(
-                    counted, market_url, "market/%s/%s" % (name, sname),
-                    pacer, log))
-                if parsed is None:
-                    continue  # "{}" — у станции нет данных рынка
-                coms, updated = parsed
-                station_out.append({
-                    "id": _station_id(st), "name": sname,
-                    "type": st.get("type"),
-                    "landing_pads": normalize_pads(st),
-                    "market_update_time": st.get("updateTime") or updated,
-                    "data_date": updated,
-                    "commodities": [normalize_commodity(c) for c in coms
-                                    if isinstance(c, dict)],
-                })
-            dist = sysrec.get("distance_ly")
-            if dist is None and anchor_coords and sysrec.get("coords"):
-                dist = _euclid(anchor_coords, sysrec["coords"])
+        if name in skip:
+            # fresh-пропуск (спека §6.2): запись переносится из старого кэша
+            # как есть — fetched_at сохраняется (свежесть от момента догрузки)
+            rec_out = dict(old_by_name[name])
             if name == anchor:
-                dist = 0.0
-            n_com = sum(len(s["commodities"]) for s in station_out)
-            if station_out and n_com > 0:
+                rec_out["distance_ly"] = 0.0
+                if anchor_coords:
+                    rec_out["coords"] = anchor_coords
+            stations_old = [s for s in (rec_out.get("stations") or [])
+                            if isinstance(s, dict)]
+            n_com = sum(len(s.get("commodities") or []) for s in stations_old)
+            if stations_old and n_com > 0:
                 ok_n += 1
             else:
-                empty_n += 1  # Q4(в): системы без рынков отбрасывает ранжир
-            out_systems.append({
-                "name": name, "id64": None,  # вариант (б): id64 не требуется
-                "coords": sysrec.get("coords"),
-                "distance_ly": dist,
-                "stations": station_out,
-            })
-        except RegionFetchError as e:
-            errors.append(name)
-            log("%s: error %s" % (name, e), "ERROR")
+                empty_n += 1
+            fresh_skipped += 1
+            out_systems.append(rec_out)
+        else:
+            fetched_n += 1
+            try:
+                stations_url = ("%s/stations?systemName=%s"
+                                % (EDSM_SYS_V1, urllib.parse.quote(name)))
+                stations = parse_stations(_get_with_backoff(
+                    counted, stations_url, "stations/%s" % name, pacer, log))
+                has_market_field = any("marketId" in st for st in stations)
+                station_out = []
+                for st in stations:
+                    if has_market_field and not st.get("marketId"):
+                        continue  # станция без рынка (поле присутствует и пусто)
+                    sname = st["name"]
+                    market_url = ("%s/stations/market?systemName=%s&stationName=%s"
+                                  % (EDSM_SYS_V1, urllib.parse.quote(name),
+                                     urllib.parse.quote(sname)))
+                    parsed = parse_market(_get_with_backoff(
+                        counted, market_url, "market/%s/%s" % (name, sname),
+                        pacer, log))
+                    if parsed is None:
+                        continue  # "{}" — у станции нет данных рынка
+                    coms, updated = parsed
+                    station_out.append({
+                        "id": _station_id(st), "name": sname,
+                        "type": st.get("type"),
+                        "landing_pads": normalize_pads(st),
+                        "market_update_time": st.get("updateTime") or updated,
+                        "data_date": updated,
+                        "commodities": [normalize_commodity(c) for c in coms
+                                        if isinstance(c, dict)],
+                    })
+                dist = sysrec.get("distance_ly")
+                if dist is None and anchor_coords and sysrec.get("coords"):
+                    dist = _euclid(anchor_coords, sysrec["coords"])
+                if name == anchor:
+                    dist = 0.0
+                n_com = sum(len(s["commodities"]) for s in station_out)
+                if station_out and n_com > 0:
+                    ok_n += 1
+                else:
+                    empty_n += 1  # Q4(в): системы без рынков отбрасывает ранжир
+                out_systems.append({
+                    "name": name, "id64": None,  # вариант (б): id64 не требуется
+                    "coords": sysrec.get("coords"),
+                    "distance_ly": dist,
+                    # момент догрузки системы (спека §6.2; гранулярность —
+                    # старт прогона, достаточна для TTL 6 ч)
+                    "fetched_at": now_str,
+                    "stations": station_out,
+                })
+            except RegionFetchError as e:
+                errors.append(name)
+                log("%s: error %s" % (name, e), "ERROR")
         if i % PROGRESS_EVERY == 0 or i == len(systems):
-            log("прогресс: %d/%d систем (ok=%d empty=%d errors=%d, запросов=%d)"
-                % (i, len(systems), ok_n, empty_n, len(errors),
+            log("прогресс: %d/%d систем (ok=%d empty=%d errors=%d skipped=%d,"
+                " запросов=%d)"
+                % (i, len(systems), ok_n, empty_n, len(errors), fresh_skipped,
                    stats["requests"]))
 
     if ok_n == 0:
         mark("error", anchor=anchor, radius_ly=radius_ly,
-             error="ни одна система не загружена (errors=%d)" % len(errors),
-             systems_total=len(systems))
-        log("error: не загружена ни одна система из %d" % len(systems),
-            "ERROR")
+             error="ни одна система не загружена (errors=%d, skipped=%d)"
+                   % (len(errors), fresh_skipped),
+             systems_total=len(systems), systems_fresh_skipped=fresh_skipped,
+             systems_fetched=fetched_n)
+        log("error: не загружена ни одна система из %d (skipped=%d)"
+            % (len(systems), fresh_skipped), "ERROR")
         return {"status": "error", "cache": None, "path": path,
                 "stats": dict(stats, systems_total=len(systems),
-                              errors=errors)}
+                              systems_fresh_skipped=fresh_skipped,
+                              systems_fetched=fetched_n, errors=errors)}
 
     status = "timeout" if timed_out else ("partial" if errors else "ok")
     cache = {
@@ -491,7 +590,10 @@ def fetch_region(anchor, radius_ly, *, http=None, sleep=time.sleep,
             "retries": RETRIES,
             "backoff_base_s": BACKOFF_BASE,
             "stats": {"systems_total": len(systems), "systems_ok": ok_n,
-                      "systems_empty": empty_n, "errors": errors,
+                      "systems_empty": empty_n,
+                      "systems_fetched": fetched_n,
+                      "systems_fresh_skipped": fresh_skipped,
+                      "errors": errors,
                       "requests": stats["requests"],
                       "elapsed_s": round(monotonic() - t0, 1)},
         },
@@ -503,12 +605,31 @@ def fetch_region(anchor, radius_ly, *, http=None, sleep=time.sleep,
     path.write_text(json.dumps(cache, ensure_ascii=False,
                                separators=(",", ":")), encoding="utf-8")
     mark(status, anchor=anchor, radius_ly=radius_ly, systems_ok=ok_n,
-         systems_empty=empty_n, errors=errors, path=str(path),
-         ttl_h=cache["meta"]["ttl_h"])
-    log("%s: %d/%d систем ok (empty=%d, errors=%d) -> %s"
-        % (status, ok_n, len(systems), empty_n, len(errors), path))
+         systems_empty=empty_n, systems_fetched=fetched_n,
+         systems_fresh_skipped=fresh_skipped, errors=errors,
+         path=str(path), ttl_h=cache["meta"]["ttl_h"])
+    log("%s: %d/%d систем ok (empty=%d, errors=%d, skipped=%d) -> %s"
+        % (status, ok_n, len(systems), empty_n, len(errors), fresh_skipped,
+           path))
     return {"status": status, "cache": cache, "path": path,
             "stats": cache["meta"]["stats"]}
+
+
+def sphere_only(anchor, radius_ly, *, http=None, sleep=time.sleep, log=None):
+    """--sphere-only (зонд покрытия, спека interstellar §6.3, night-18):
+    список систем радиуса (parse_sphere) — вызывающая сторона читает его из
+    stdout. БЕЗ догрузки экономик, БЕЗ записи кэша, БЕЗ mark (sync_state не
+    загрязняется). Служебные логи — только в stderr (stdout занят JSON)."""
+    if log is None:
+        def log(msg, level="INFO"):
+            print("%s: %s" % (level, msg), file=sys.stderr)
+    http = http or _default_http
+    radius_ly = validate_radius(radius_ly)
+    pacer = _Pacer(sleep)
+    sphere_url = ("%s/sphere-systems?systemName=%s&radius=%s&showCoordinates=1"
+                  % (EDSM_V1, urllib.parse.quote(anchor), ("%g" % radius_ly)))
+    return parse_sphere(_get_with_backoff(
+        http, sphere_url, "sphere-systems", pacer, log))
 
 
 def build_arg_parser():
@@ -525,13 +646,27 @@ def build_arg_parser():
                    help="путь кэша (дефолт data/economy/"
                         "region_<anchor>_<radius>.json)")
     p.add_argument("--force", action="store_true",
-                   help="игнорировать свежий TTL-кэш (по умолчанию < %.0f ч — "
-                        "cache hit без сети)" % (REGION_TTL_S / 3600.0))
+                   help="полный перезапуск: игнорировать и свежий TTL-кэш "
+                        "(по умолчанию < %.0f ч — cache hit без сети), и "
+                        "инкрементальный пропуск свежих систем"
+                        % (REGION_TTL_S / 3600.0))
+    p.add_argument("--sphere-only", action="store_true",
+                   help="зонд покрытия (спека §6.3): только список систем "
+                        "радиуса (JSON в stdout), без догрузки экономик и "
+                        "записи кэша")
     return p
 
 
 def main(argv=None):
     args = build_arg_parser().parse_args(argv)
+    if args.sphere_only:
+        try:
+            entries = sphere_only(args.anchor, args.radius_ly)
+        except RegionFetchError as e:
+            print("error: %s" % e, file=sys.stderr)
+            return 1
+        print(json.dumps(entries, ensure_ascii=False))
+        return 0
     try:
         result = fetch_region(args.anchor, args.radius_ly, force=args.force,
                               timeout_s=args.timeout, out=args.out)

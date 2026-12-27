@@ -365,6 +365,163 @@ def main() -> int:
         ok(len(result["cache"]["systems"]) == 1, "частичный кэш: 1 из 3 систем")
         ok(any("таймаут" in m for _, m in logs), "таймаут залогирован")
 
+    # ===== Инкрементальный прогон + per-system fetched_at (спека §6.2, night-18) =====
+    ok(fr.REGION_CACHE_TTL_H == 6.0
+       and fr.REGION_TTL_S == fr.REGION_CACHE_TTL_H * 3600,
+       "TTL-константа: REGION_CACHE_TTL_H=6.0, REGION_TTL_S производна (%s)"
+       % fr.REGION_TTL_S)
+
+    def _iso(dt):
+        return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def _old_cache(systems_recs):
+        """Кэш «старого» прогона: cache-level generated_at устарел (7 ч);
+        per-system fetched_at — у кого задан."""
+        return {
+            "meta": {"anchor": "Alpha", "radius_ly": 25.0,
+                     "generated_at": _iso(NOW - timedelta(hours=7)),
+                     "source": "edsm", "ttl_h": 6.0,
+                     "stats": {"systems_total": 2, "systems_ok": 2,
+                               "systems_empty": 0, "errors": [],
+                               "requests": 5, "elapsed_s": 1.0}},
+            "anchor": {"name": "Alpha",
+                       "coords": {"x": 0.0, "y": 0.0, "z": 0.0},
+                       "distance_ly": 0.0},
+            "systems": systems_recs,
+        }
+
+    def _sys_rec(name, fetched_hours_ago=None, with_market=True):
+        rec = {"name": name, "id64": None,
+               "coords": {"x": 0.0, "y": 0.0, "z": 0.0},
+               "distance_ly": 1.0, "stations": []}
+        if fetched_hours_ago is not None:
+            rec["fetched_at"] = _iso(NOW - timedelta(hours=fetched_hours_ago))
+        if with_market:
+            rec["stations"] = [{"id": 1, "name": "%s Station" % name,
+                                "type": "Orbis", "landing_pads": None,
+                                "market_update_time": None, "data_date": None,
+                                "commodities": [_com("Gold", 100, 150)]}]
+        return rec
+
+    sphere3 = [_sphere_entry("Alpha", 0, 0, 0, 0.0),
+               _sphere_entry("Beta", 15, 0, 0, 15.0),
+               _sphere_entry("Gamma", 30, 0, 0, 30.0)]
+    stations3 = {"Alpha": [{"id": 101, "name": "Alpha Station 1",
+                            "marketId": 555}],
+                 "Beta": [{"id": 202, "name": "Beta Station 1",
+                           "marketId": 556}],
+                 "Gamma": [{"id": 303, "name": "Gamma Station 1",
+                            "marketId": 557}]}
+    markets3 = {("Alpha", "Alpha Station 1"):
+                    _market_payload(_com("Gold", 100, 150)),
+                ("Beta", "Beta Station 1"):
+                    _market_payload(_com("Gold", 100, 160)),
+                ("Gamma", "Gamma Station 1"):
+                    _market_payload(_com("Titanium", 200, 260))}
+
+    with tempfile.TemporaryDirectory() as tmp:
+        out_path = Path(tmp) / "region_Alpha_25.json"
+
+        # (а) skip fresh: Alpha свежа (fetched_at 2 ч) -> пропуск БЕЗ запросов;
+        # Beta без fetched_at (вектор = generated_at 7 ч -> устарела) ->
+        # перезагрузка; Gamma нет в старом кэше -> догрузка
+        old = _old_cache([_sys_rec("Alpha", 2.0), _sys_rec("Beta")])
+        out_path.write_text(json.dumps(old, ensure_ascii=False),
+                            encoding="utf-8")
+        http_inc = MockHttp(sphere=sphere3, stations=stations3,
+                            markets=markets3)
+        result, sleeps, logs, marks = _run(tmp, http=http_inc)
+        st = result["cache"]["meta"]["stats"]
+        ok(result["status"] == "ok", "инкремент: статус ok")
+        ok(st["systems_fresh_skipped"] == 1 and st["systems_fetched"] == 2,
+           "инкремент: skipped=1 (Alpha), fetched=2 (Beta+Gamma): %s" % st)
+        ok(http_inc.count("/api-system-v1/stations?systemName=Alpha") == 0,
+           "инкремент: stations Alpha НЕ запрашивались (skip fresh)")
+        ok(http_inc.count("systemName=Beta") >= 1
+           and http_inc.count("systemName=Gamma") >= 1,
+           "инкремент: Beta/Gamma догружены")
+        alpha_new = next(s for s in result["cache"]["systems"]
+                         if s["name"] == "Alpha")
+        ok(alpha_new["stations"] == old["systems"][0]["stations"],
+           "инкремент: данные Alpha перенесены без изменений")
+        ok(alpha_new.get("fetched_at") == old["systems"][0]["fetched_at"],
+           "инкремент: fetched_at Alpha сохранён (свежесть от момента догрузки)")
+        ok(any("skipped: 1 fresh, догружаем 2" in m for _, m in logs),
+           "лог «skipped: 1 fresh, догружаем 2»: %s"
+           % [m for _, m in logs if "skipped" in m])
+        ok(all(s.get("fetched_at") for s in result["cache"]["systems"]
+               if s["name"] != "Alpha"),
+           "инкремент: у догруженных систем есть fetched_at")
+        on_disk = json.loads(out_path.read_text(encoding="utf-8"))
+        ok(on_disk["meta"]["generated_at"] == _iso(NOW),
+           "инкремент: cache-level generated_at — время записи")
+
+        # (б) старый кэш БЕЗ per-system fetched_at (фоновый прогон r=30 —
+        # легитимный вход): вектор возраста — generated_at (7 ч) -> все
+        # системы устарели -> полный сетевой прогон (обратная совместимость)
+        old2 = _old_cache([_sys_rec("Alpha"), _sys_rec("Beta")])
+        out_path.write_text(json.dumps(old2, ensure_ascii=False),
+                            encoding="utf-8")
+        http_old = MockHttp(sphere=sphere3, stations=stations3,
+                            markets=markets3)
+        result2, _, _, _ = _run(tmp, http=http_old)
+        st2 = result2["cache"]["meta"]["stats"]
+        ok(st2["systems_fresh_skipped"] == 0 and st2["systems_fetched"] == 3,
+           "старый кэш без fetched_at: fallback generated_at -> все догружены")
+        ok(http_old.count("/api-system-v1/stations?systemName=Alpha") == 1,
+           "старый кэш: Alpha перезагружена (fallback не fresh)")
+
+        # (в) --force: полный перезапуск — инкремент-пропуск выключен
+        # (Alpha свежа по fetched_at, но force перезагружает всё)
+        old3 = _old_cache([_sys_rec("Alpha", 2.0), _sys_rec("Beta", 1.0)])
+        out_path.write_text(json.dumps(old3, ensure_ascii=False),
+                            encoding="utf-8")
+        http_f = MockHttp(sphere=sphere3, stations=stations3,
+                          markets=markets3)
+        result3, _, _, _ = _run(tmp, http=http_f, force=True)
+        st3 = result3["cache"]["meta"]["stats"]
+        ok(st3["systems_fresh_skipped"] == 0 and st3["systems_fetched"] == 3,
+           "--force: инкремент-пропуск выключен, все системы догружены")
+        ok(http_f.count("/api-system-v1/stations?systemName=Alpha") == 1,
+           "--force: Alpha перезагружена, несмотря на свежий fetched_at")
+
+        # (г) все системы свежи -> только sphere-запрос, экономики НЕ дёргаются
+        old4 = _old_cache([_sys_rec("Alpha", 1.0), _sys_rec("Beta", 2.0),
+                           _sys_rec("Gamma", 3.0)])
+        out_path.write_text(json.dumps(old4, ensure_ascii=False),
+                            encoding="utf-8")
+        http_all = MockHttp(sphere=sphere3, stations=stations3,
+                            markets=markets3)
+        result4, _, logs4, _ = _run(tmp, http=http_all)
+        st4 = result4["cache"]["meta"]["stats"]
+        ok(result4["status"] == "ok", "все свежие: статус ok")
+        ok(st4["systems_fresh_skipped"] == 3 and st4["systems_fetched"] == 0
+           and st4["requests"] == 1,
+           "все свежие: skipped=3, fetched=0, запросов=1 (только sphere): %s"
+           % st4)
+        ok(http_all.count("/api-system-v1/") == 0,
+           "все свежие: ни одного запроса экономик")
+        ok(any("skipped: 3 fresh, догружаем 0" in m for _, m in logs4),
+           "все свежие: лог «skipped: 3 fresh, догружаем 0»")
+
+    # ===== sphere_only (зонд покрытия, спека §6.3) =====
+    http_s = MockHttp(sphere=sphere3)
+    entries = fr.sphere_only("Alpha", 25.0, http=http_s,
+                             sleep=lambda s: None,
+                             log=lambda m, level="INFO": None)
+    ok([e["name"] for e in entries] == ["Alpha", "Beta", "Gamma"],
+       "sphere_only: список систем радиуса: %s" % entries)
+    ok(http_s.count("/api-v1/sphere-systems") == 1
+       and http_s.count("/api-system-v1/") == 0,
+       "sphere_only: РОВНО один sphere-запрос, экономик нет")
+    try:
+        fr.sphere_only("Alpha", 150.0, http=Forbidden(),
+                       sleep=lambda s: None,
+                       log=lambda m, level="INFO": None)
+        ok(False, "sphere_only: радиус >100 -> ошибка до сети")
+    except fr.RegionFetchError:
+        ok(True, "sphere_only: радиус >100 -> RegionFetchError")
+
     print(f"OK test_fetch_region: {checks} checks")
     return 0
 
