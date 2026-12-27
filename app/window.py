@@ -1015,15 +1015,22 @@ class MainWindow(QMainWindow):
         self.region_search_btn.setToolTip(
             "Межзвёздный поиск: кэш региона от якоря (TTL 6 ч) + ранжир CR/час")
         self.region_search_btn.clicked.connect(lambda: self.run_region_search())
+        self.region_use_player_btn = QPushButton("Система игрока")
+        self.region_use_player_btn.setToolTip(
+            "Подставить в якорь «Систему игрока» из вкладки «Настройки» "
+            "без ручного ввода")
+        self.region_use_player_btn.clicked.connect(
+            self._use_player_system_as_anchor)
         reg.addWidget(QLabel("Система-якорь"), 0, 0)
         reg.addWidget(self.region_anchor_combo, 0, 1)
         reg.addWidget(QLabel("Радиус"), 0, 2)
         reg.addWidget(self.region_radius_spin, 0, 3)
+        reg.addWidget(self.region_use_player_btn, 0, 4)
         reg_info = QHBoxLayout()
         reg_info.addWidget(self.region_radius_hint)
         reg_info.addStretch()
         reg_info.addWidget(self.region_search_btn)
-        reg.addLayout(reg_info, 1, 0, 1, 4)
+        reg.addLayout(reg_info, 1, 0, 1, 5)
         # Возраст кэша региона per-system (§6.4 п. «г»): «X из N систем свежи»
         self.region_cache_label = QLabel("")
         self.region_cache_label.setWordWrap(True)
@@ -1320,6 +1327,16 @@ class MainWindow(QMainWindow):
         QThreadPool.globalInstance().start(worker)
 
     # ------------------------------------------------- свежесть (§6, night-18)
+
+    def _use_player_system_as_anchor(self):
+        """Кнопка «Система игрока» рядом с якорем: подставляет settings.
+        player_system (не обязана быть в списке синхронизированных)."""
+        ps = (self._settings.player_system or "").strip()
+        if not ps:
+            return
+        if self.region_anchor_combo.findText(ps) < 0:
+            self.region_anchor_combo.addItem(ps)
+        self.region_anchor_combo.setCurrentText(ps)
 
     def _on_anchor_text_changed(self, _text: str):
         """Смена якорной системы (спека §6.3): проверка покрытия радиуса —
@@ -1800,10 +1817,14 @@ class MainWindow(QMainWindow):
         for sys_info in systems:
             self.system_combo.addItem(sys_info.name, sys_info.id64)
         # v2: система-якорь — синхронизированные системы (комбо редактируемое:
-        # можно ввести любую систему вручную)
+        # можно ввести любую систему вручную) + «Система игрока» из настроек
+        # всегда в списке (даже если её нет в ed.db) и по умолчанию выбрана
         self.region_anchor_combo.clear()
         self.region_anchor_combo.addItems(
             [sys_info.name for sys_info in systems])
+        player_sys = (self._settings.player_system or "").strip()
+        if player_sys and self.region_anchor_combo.findText(player_sys) < 0:
+            self.region_anchor_combo.insertItem(0, player_sys)
         try:
             ships = self._data.get_ships()
         except DataLayerError:

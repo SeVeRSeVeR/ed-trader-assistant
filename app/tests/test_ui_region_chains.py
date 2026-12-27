@@ -1315,6 +1315,48 @@ def test_region_sync_tray_balloons(bridge):
         win.close()
 
 
+def test_region_use_player_system_anchor(bridge):
+    """«Система игрока» из настроек без ручного ввода: доступна в списке якоря
+    (хотя её нет в ed.db) и подставляется кнопкой «Система игрока»."""
+    from app.settings import default_settings
+    from app.window import MainWindow
+    from test_ui_smoke import FakeDataLayer
+
+    import app.window as window_module
+    orig_save = window_module.save_settings
+    window_module.save_settings = lambda s_, path=None: None
+    s = default_settings()
+    s.player_system = "HIP 97950"
+    win = MainWindow(FakeDataLayer(), s, bridge)
+    try:
+        items = [win.region_anchor_combo.itemText(i)
+                 for i in range(win.region_anchor_combo.count())]
+        check("HIP 97950" in items,
+              "player_system присутствует в списке якоря даже без ed.db: %s" % items)
+        check(win.region_anchor_combo.currentText() == "HIP 97950",
+              "якорь по умолчанию = player_system из настроек")
+        win.region_anchor_combo.setCurrentText("Sol")
+        check(win.region_anchor_combo.currentText() == "Sol", "якорь сменился")
+        win.region_use_player_btn.click()
+        check(win.region_anchor_combo.currentText() == "HIP 97950",
+              "клик «Система игрока» подставляет player_system без ввода")
+        win._coverage_debounce.stop()
+
+        # Сохранение новой «Системы игрока» в настройках обновляет и якорь
+        win.set_system_edit.setText("Dromi")
+        win.set_station_combo.clear()
+        win._save_settings()
+        win._coverage_debounce.stop()
+        check(win._settings.player_system == "Dromi"
+              and win.region_anchor_combo.currentText() == "Dromi",
+              "после сохранения настроек якорь следует за новым player_system")
+        win._coverage_debounce.stop()
+    finally:
+        window_module.save_settings = orig_save
+        win._coverage_debounce.stop()
+        win.close()
+
+
 # ------------------------------------------------------------------ запуск
 
 
@@ -1344,6 +1386,7 @@ def main():
     test_region_cache_label(bridge)
     test_settings_station_combo_region_cache(bridge)
     test_region_sync_tray_balloons(bridge)
+    test_region_use_player_system_anchor(bridge)
 
     # offline-first: в UI/мост-файлах нет сетевых импортов (сеть — только
     # в подпроцессах tools/sync)
