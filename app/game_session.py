@@ -12,12 +12,19 @@
 
 Никаких выдуманных полей (JumpDist/StarPos/FuelUsed на локальных журналах игрока
 2026-12-27 не обнаружены — на них код НЕ опирается).
+
+История рейсов (list_trip_history): сессия = файл Journal.*.log; разбираются ТОЛЬКО
+те же события, что уже читает этот модуль (граница R10-safe), майнинг-события
+(MiningRefined и пр.) НЕ парсятся; время CR/ч — та же модель, что у
+compute_session_profit.
 """
 from __future__ import annotations
 
 import json
 import math
+import re
 import statistics
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from app import journal_tracker
@@ -567,3 +574,230 @@ def read_scanned_ring_confirmations(journal_dir=None) -> dict:
                 if rname not in out or ts >= out[rname]:
                     out[rname] = ts
     return out
+
+
+# === История рейсов из журнала (пункт 10 этапа 06B; R10-safe граница) =========
+
+TRIP_FILE_MAX_BYTES = 8 * 1024 * 1024
+
+_CR_PER_H_MODEL_NOTE = ("CR/ч — [ОЦЕНКА]: прибыль строки делится на длительность сессии "
+                        "(первое событие → последняя сделка; та же модель времени, что "
+                        "у compute_session_profit)")
+
+
+@dataclass
+class TripRow:
+    """Одна строка истории рейсов: сессия (файл Journal.*.log) × товар.
+
+    system/station — последняя разобранные события положения файла (Location/
+    FSDJump/CarrierJump/Docked/Undocked через journal_tracker.parse_player_location;
+    если сессия закончилась вне станции — последняя Docked этого файла); если не
+    разбирается — пустая строка (честно, без домыслов).
+    profit_cr = None, если у продаж файла нет AvgPricePaid (прибыль неизвестна).
+    """
+    file: str
+    date_iso: str = ""
+    system: str = ""
+    station: str = ""
+    commodity: str = ""
+    volume_t: float = 0.0
+    revenue_cr: float = 0.0
+    profit_cr: float | None = None
+    cr_per_h: float | None = None
+    model_note: str = ""
+    warnings: list = field(default_factory=list)
+
+
+def _commodity_names_from_db(db_path) -> dict:
+    """{symbol.lower(): имя} из таблицы fdev_commodity ed.db (только чтение).
+    Используется как резервное имя товара, если в событии журнала нет
+    Type_Localised. При недоступной БД — пустой словарь (имена из журнала)."""
+    out: dict = {}
+    if not db_path:
+        return out
+    try:
+        import sqlite3 as _sqlite3
+        from pathlib import Path as _Path
+        p = _Path(db_path)
+        if not p.exists():
+            return out
+        con = _sqlite3.connect(p.resolve().as_uri() + "?mode=ro", uri=True)
+        try:
+            for sym, name in con.execute(
+                    "SELECT symbol, name FROM fdev_commodity "
+                    "WHERE symbol IS NOT NULL AND name IS NOT NULL"):
+                key = str(sym).strip().lower()
+                if key:
+                    out.setdefault(key, str(name).strip())
+        finally:
+            con.close()
+    except Exception:  # noqa: BLE001 — имена товара не должны ронять историю рейсов
+        return {}
+    return out
+
+
+def _trip_rows_from_file(path, commodity_names: dict) -> list[TripRow]:
+    """Строки истории рейсов ОДНОГО файла журнала (сессия = файл). Обрезанный
+    или битый файл не роняет разбор: хвост читается с бюджетом TRIP_FILE_MAX_BYTES,
+    первая (возможно обрезанная) строка после seek отбрасывается, битые строки
+    JSON пропускаются с честной пометкой в warnings."""
+    warns: list[str] = []
+    truncated = False
+    try:
+        size = path.stat().st_size
+        with open(path, "rb") as fh:
+            if size > TRIP_FILE_MAX_BYTES:
+                fh.seek(size - TRIP_FILE_MAX_BYTES)
+                raw = fh.read().decode("utf-8", errors="replace")
+                truncated = True
+            else:
+                raw = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return [TripRow(file=path.name,
+                        warnings=["файл не читается (ошибка доступа) — данные рейса пропущены"])]
+    lines = raw.splitlines()
+    if truncated:
+        lines = lines[1:]
+        warns.append("файл больше %d МБ — прочитан только хвост, старые события могут отсутствовать"
+                     % (TRIP_FILE_MAX_BYTES // (1024 * 1024)))
+    # Те же события, что уже читает read_session_events (R10-safe: майнинг НЕ парсим)
+    wanted = ("MarketBuy", "MarketSell", "MissionCompleted", "Docked", "Undocked",
+              "FSDJump", "Loadout")
+    events = []
+    broken_n = 0
+    first_any_ts = None
+    for line in lines:
+        s = line.strip()
+        if not s or '"event"' not in s:
+            continue
+        try:
+            ev = json.loads(s)
+        except (ValueError, TypeError):
+            broken_n += 1
+            continue
+        if not isinstance(ev, dict):
+            continue
+        ts = ev.get("timestamp")
+        if first_any_ts is None and isinstance(ts, str) and ts:
+            first_any_ts = ts
+        if ev.get("event") in wanted:
+            events.append(ev)
+    if broken_n:
+        warns.append("%d повреждённых/недописанных строк пропущено (журнал пишется живьём)" % broken_n)
+    # Позиция (система/станция) — существующий парсер положения журнала; если
+    # сессия закончилась в космосе (Undocked сбросил станцию) — последняя
+    # разобранная стыковка (Docked) файла, честно из тех же событий
+    loc = journal_tracker.parse_player_location(lines)
+    last_docked = ""
+    for ev in events:
+        if ev.get("event") == "Docked":
+            sn = ev.get("StationName")
+            if isinstance(sn, str) and sn.strip():
+                last_docked = sn.strip()
+    station = (loc or {}).get("station") or last_docked
+    date_iso = first_any_ts[:10] if (first_any_ts and len(first_any_ts) >= 10) else ""
+    if not date_iso:
+        m = re.search(r"Journal\.(\d{4}-\d{2}-\d{2})T\d{6}", path.name)
+        if m:
+            date_iso = m.group(1)
+    # Группировка продаж по товару (поля — те же, что проверял compute_session_profit)
+    agg: dict = {}
+    order: list = []
+    for ev in events:
+        if ev.get("event") != "MarketSell":
+            continue
+        sell_p = _num(ev.get("SellPrice"))
+        cnt = _num(ev.get("Count"))
+        if sell_p is None or cnt is None:
+            continue
+        total_sale = _num(ev.get("TotalSale"))
+        rev = total_sale if total_sale is not None else sell_p * cnt
+        avg_paid = _num(ev.get("AvgPricePaid"))
+        token = str(ev.get("Type") or "").strip()
+        key = token.lower()
+        if key not in agg:
+            agg[key] = {"token": token, "ru": str(ev.get("Type_Localised") or "").strip(),
+                        "volume_t": 0.0, "revenue_cr": 0.0,
+                        "profit_cr": 0.0, "has_cost": False, "no_cost_n": 0}
+            order.append(key)
+        a = agg[key]
+        a["volume_t"] += cnt
+        a["revenue_cr"] += rev
+        if avg_paid is not None:
+            a["profit_cr"] += rev - avg_paid * cnt
+            a["has_cost"] = True
+        else:
+            a["no_cost_n"] += 1
+    if not order:
+        return []
+    # Длительность сессии — ТА ЖЕ модель, что у compute_session_profit (не изобретаем)
+    prof = compute_session_profit(events, path.name, truncated)
+    span_h = prof.get("span_h") or 0.0
+    rows: list[TripRow] = []
+    for key in order:
+        a = agg[key]
+        name = a["ru"] or commodity_names.get(key) or a["token"]
+        profit = a["profit_cr"] if a["has_cost"] else None
+        row_warns = list(warns)
+        if a["no_cost_n"]:
+            row_warns.append("%d продажа(ы) без AvgPricePaid — в прибыль не вошли "
+                             "(выручка учтена)" % a["no_cost_n"])
+        cr_h = round(profit / span_h) if (profit is not None and span_h >= 0.05) else None
+        rows.append(TripRow(
+            file=path.name, date_iso=date_iso,
+            system=(loc or {}).get("system") or "",
+            station=station,
+            commodity=name, volume_t=round(a["volume_t"], 2),
+            revenue_cr=round(a["revenue_cr"]),
+            profit_cr=round(profit) if profit is not None else None,
+            cr_per_h=cr_h, model_note=_CR_PER_H_MODEL_NOTE,
+            warnings=row_warns))
+    return rows
+
+
+def list_trip_history(journal_dir=None, db_path=None) -> list[TripRow]:
+    """История рейсов из ВСЕХ файлов Journal.*.log каталога журнала (те же пути,
+    что и у существующих кнопок: journal_dir по умолчанию = ED_JOURNAL_DIR /
+    папка игры). Сессия = файл; строки — по товару (группировка MarketSell).
+    Разбираются ТОЛЬКО уже читаемые этим модулем события (R10-safe); майнинг-
+    события (MiningRefined и пр.) игнорируются. Обрезанные/старые/битые файлы
+    не роняют разбор — честные пометки в warnings. db_path (ed.db, только
+    чтение) — резервные имена товара из fdev_commodity, если в журнале нет
+    Type_Localised. Пустой журнал/каталог — пустой список (сообщение даёт
+    format_trip_history_text)."""
+    from pathlib import Path
+    d = journal_tracker.default_journal_dir() if journal_dir is None else Path(journal_dir)
+    if d is None or not d.is_dir():
+        return []
+    try:
+        files = sorted(d.glob("Journal.*.log"), key=lambda p: p.name)
+    except OSError:
+        return []
+    names = _commodity_names_from_db(db_path)
+    rows: list[TripRow] = []
+    for p in files:
+        rows.extend(_trip_rows_from_file(p, names))
+    rows.sort(key=lambda r: (r.date_iso or "", r.file), reverse=True)
+    return rows
+
+
+def format_trip_history_text(rows) -> str:
+    """Текст диалога «История рейсов из журнала» для интегратора (window.py)."""
+    if not rows:
+        return ("Рейсы не найдены: в каталоге журнала нет файлов Journal.*.log "
+                "с событиями продажи на рынке (MarketSell) — либо каталог журнала "
+                "не найден/пуст. Разбираются только события рынка; майнинг и "
+                "прочие события в этот отчёт не входят.")
+    lines = ["История рейсов из игрового журнала (сессия = один файл Journal.*.log).",
+             "Модель времени: " + _CR_PER_H_MODEL_NOTE, ""]
+    for r in rows:
+        place = " / ".join(x for x in (r.system, r.station) if x) or "система/станция не разобрана"
+        profit_s = ("%d CR" % r.profit_cr) if r.profit_cr is not None \
+            else "неизвестна (нет AvgPricePaid)"
+        crh_s = ("%d CR/ч [ОЦЕНКА]" % r.cr_per_h) if r.cr_per_h is not None else "—"
+        lines.append("%s | %s | %s" % (r.date_iso or "дата неизвестна", r.file, place))
+        lines.append("    %s: %g т, выручка %d CR, прибыль %s, %s"
+                     % (r.commodity, r.volume_t, round(r.revenue_cr), profit_s, crh_s))
+        for w in r.warnings:
+            lines.append("    ! %s" % w)
+    return "\n".join(lines)

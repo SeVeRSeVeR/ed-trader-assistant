@@ -87,7 +87,9 @@ def rarity_marks_by_symbol(db_path) -> dict:
     - «преинженерный/CG» — extra_json.preEngineered.
 
     При недоступной/старой БД возвращает пустой словарь: метки не показываются,
-    поиск наличия не ломается (метки — дополнение, а не условие выдачи)."""
+    поиск наличия не ломается (метки — дополнение, а не условие выдачи).
+    Дубли меток (несколько строк ed.db на один symbol) схлопываются без дублей,
+    порядок вставки сохраняется (F-EQ-2)."""
     marks: dict = {}
     try:
         import sqlite3 as _sqlite3
@@ -136,7 +138,10 @@ def rarity_marks_by_symbol(db_path) -> dict:
             con.close()
     except Exception:  # noqa: BLE001 — метки редкости не должны ронять UI
         return {}
-    return marks
+    # F-EQ-2 (2026-12-28): в ed.db на один symbol может приходиться несколько строк
+    # (модулей) — дедуп меток с СОХРАНЕНИЕМ порядка вставки (dict.fromkeys).
+    # Модель «метка на вариант vs на символ» не меняется.
+    return {k: list(dict.fromkeys(v)) for k, v in marks.items()}
 
 
 def extra_fields_by_symbol(db_path, keys) -> dict:
