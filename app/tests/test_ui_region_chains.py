@@ -322,6 +322,10 @@ def test_ui_region_block(bridge):
     from test_ui_smoke import FakeDataLayer
 
     settings = default_settings()
+    # §1.12 (план E1-r2 §7): точечная параметризация режимом — сценарии
+    # клика поиска этого теста ждут традиционный путь fetch_region
+    # (sync_first); дефолтный hybrid проверяет test_ui_economy_modes.py
+    settings.economy_mode = "sync_first"
     win = MainWindow(FakeDataLayer(), settings, bridge)
     # B1: блок «От текущей точки»
     check(win.region_anchor_combo.currentText() == "Sol",
@@ -621,7 +625,10 @@ def test_chains_tab(bridge):
     from app.window import CHAIN_COLUMNS, MainWindow
     from test_ui_smoke import FakeDataLayer
 
-    win = MainWindow(FakeDataLayer(), default_settings(), bridge)
+    settings = default_settings()
+    # §1.12 (план E1-r2 §7): клик поиска ждёт традиционный путь fetch_region
+    settings.economy_mode = "sync_first"
+    win = MainWindow(FakeDataLayer(), settings, bridge)
     check(win.tabs.tabText(3) == "Сложные маршруты",
           "4-я вкладка «Сложные маршруты»")
     check(win.chain_table.columnCount() == len(CHAIN_COLUMNS),
@@ -771,7 +778,10 @@ def test_pending_chain_after_empty_region(bridge):
     import app.window as window_module
     from test_ui_smoke import FakeDataLayer
 
-    win = MainWindow(FakeDataLayer(), default_settings(), bridge)
+    settings = default_settings()
+    # §1.12 (план E1-r2 §7): клик поиска ждёт традиционный путь fetch_region
+    settings.economy_mode = "sync_first"
+    win = MainWindow(FakeDataLayer(), settings, bridge)
     win.show()
     check(wait_until(lambda: not win._search_running), "поиск v1 завершился")
     # Кэша нет: запрос сохранён как pending (error-страница обещает автопостроение)
@@ -1059,7 +1069,11 @@ def test_region_coverage_probe(bridge):
     import app.window as window_module
     from test_ui_smoke import FakeDataLayer
 
-    win = MainWindow(FakeDataLayer(), default_settings(), bridge)
+    settings = default_settings()
+    # §1.12 (план E1-r2 §7): зонд покрытия — путь sync_first (гибрид зонд
+    # пропускает, N-10); сценарий проверяет именно зонд+Q4b-модалки
+    settings.economy_mode = "sync_first"
+    win = MainWindow(FakeDataLayer(), settings, bridge)
     win.show()
     check(wait_until(lambda: not win._search_running), "поиск v1 завершился")
 
