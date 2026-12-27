@@ -6064,6 +6064,17 @@ class MainWindow(QMainWindow):
         self.session_profit_btn.clicked.connect(self._show_session_profit)
         sp_row = QHBoxLayout()
         sp_row.addWidget(self.session_profit_btn)
+        # Пункт 10 (волна 6): «История рейсов из журнала» (game_session.list_trip_history)
+        self.trip_history_btn = QPushButton("История рейсов из журнала")
+        self.trip_history_btn.setToolTip(
+            "История рейсов по ВСЕМ файлам Journal.*.log каталога журнала игры "
+            "(те же пути, что и у соседних кнопок): сессия = один файл; строки — "
+            "по товару (дата, система/станция, объём, выручка, прибыль по "
+            "AvgPricePaid, CR/ч [ОЦЕНКА] — модель времени). Обрезанные/старые/"
+            "битые журналы — честные пометки, без падения. Только разбор уже "
+            "читаемых событий рынка — без сети, новое хранилище не растёт.")
+        self.trip_history_btn.clicked.connect(self._trip_history_clicked)
+        sp_row.addWidget(self.trip_history_btn)
         sp_row.addStretch()
         form_time.addRow(sp_row)
         root.addWidget(grp_time)
@@ -7426,6 +7437,18 @@ class MainWindow(QMainWindow):
             "типа урона). Только данные каталога — без синтетических коэффициентов.")
         self.ft_surv_btn.clicked.connect(self.show_fit_survivability)
         pp_bar.addWidget(self.ft_surv_btn)
+        # Пункт 19 (волна 6): сырой DPS по оружию фита (app/combat_math.py)
+        self.ft_dps_btn = QPushButton("Сырой DPS: агрегация")
+        self.ft_dps_btn.setToolTip(
+            "Сырая агрегация DPS по оружию текущего фита — по типам урона T/K/E "
+            "(каталожные damagedist/fireint/reload ed.db). БЕЗ модели "
+            "проникновения брони/резистов противника — полная боевая модель не "
+            "строится. Майнинг-лазеры (группа 'ml') ИСКЛЮЧЕНЫ: их damage "
+            "относится к добыче, а не к бою. Оружие без damagedist в ed.db — "
+            "честное предупреждение; пустой агрегат — честный текст. Только "
+            "каталог ed.db — без сети.")
+        self.ft_dps_btn.clicked.connect(self._ft_dps_clicked)
+        pp_bar.addWidget(self.ft_dps_btn)
         pnote = QLabel("Считается для ВСЕХ включённых одновременно модулей (пиковый случай), без тепла/нагрева.")
         pnote.setStyleSheet(_muted_style())
         pnote.setWordWrap(True)
@@ -7556,6 +7579,18 @@ class MainWindow(QMainWindow):
             "экспортируется — честное сообщение.")
         self.ft_export_fit_btn.clicked.connect(self._export_fit_clicked)
         lo_row.addWidget(self.ft_export_fit_btn)
+        # Пункт 16 (волна 6): «Сравнить сборки» (app/fit_compare.py)
+        self.ft_compare_btn = QPushButton("Сравнить сборки")
+        self.ft_compare_btn.setToolTip(
+            "Сравнение ДВУХ сборок бок-о-бок (пресет+корабль A vs B): дельта-"
+            "таблица мощность/баланс, сухая масса, трюм, прыжок [ОЦЕНКА], "
+            "каталожная цена, живучесть [ОЦЕНКА] + строка «что выигрывает B». "
+            "ВНИМАНИЕ: прыжок — оценка от базового FSD пресета (явный FSD из "
+            "фита сравнение не поддерживает); цены каталожные (ed.db), не "
+            "станционные; это не метамодель и не симуляция. Только локальные "
+            "данные — без сети.")
+        self.ft_compare_btn.clicked.connect(self._ft_compare_clicked)
+        lo_row.addWidget(self.ft_compare_btn)
         lo_row.addStretch()
         v1.addLayout(lo_row)
         self.ft_loadout_label = QLabel("")
@@ -7985,6 +8020,163 @@ class MainWindow(QMainWindow):
             self.region_tray_message.emit("Экспорт плана", msg)
         else:
             QMessageBox.warning(self, "Экспорт плана", msg)
+
+    def _trip_history_clicked(self):
+        """Пункт 10 (волна 6): «История рейсов из журнала» — сессии/рейсы по
+        ВСЕМ файлам Journal.*.log каталога журнала (те же пути, что у соседних
+        кнопок; game_session.list_trip_history). Пустой журнал — честное
+        сообщение format_trip_history_text. CR/ч — модель, как есть (model_note)."""
+        try:
+            db_path = None
+            try:
+                from app.paths import project_root
+                _p = project_root() / "knowledge" / "ed.db"
+                db_path = _p if _p.is_file() else None
+            except Exception:  # noqa: BLE001 — нет ed.db — имена товара из журнала
+                db_path = None
+            rows = game_session.list_trip_history(db_path=db_path)
+            text = game_session.format_trip_history_text(rows)
+        except Exception as exc:  # noqa: BLE001 — сбой чтения не роняет блок
+            QMessageBox.information(
+                self, "История рейсов из журнала",
+                "Не удалось прочитать историю рейсов: %s" % exc)
+            return
+        _show_text_dialog(
+            self, "История рейсов из журнала (сессия = файл Journal.*.log)", text)
+
+    def _ft_compare_clicked(self):
+        """Пункт 16 (волна 6): «Сравнить сборки» — диалог с ДВУМЯ селекторами
+        (пресет+корабль A vs B) и дельта-таблица (app/fit_compare.compare_fits).
+        Прыжок — оценка от базового FSD пресета (spec НЕ поддерживает явный
+        FSD из фита); цены каталожные; расчётные величины — [ОЦЕНКА]."""
+        try:
+            from app import fit_compare
+        except ImportError:
+            QMessageBox.warning(
+                self, "Сравнить сборки",
+                "Модуль app/fit_compare.py ещё не готов — появится после "
+                "интеграции волной 5B.")
+            return
+        ships = self._equip_catalog().get("ships") or []
+        if not ships:
+            QMessageBox.warning(
+                self, "Сравнить сборки",
+                "Каталог кораблей ed.db недоступен — сравнивать нечего. "
+                "Выполните синхронизацию/пересборку каталога.")
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Сравнить сборки (дельта B − A)")
+        dlg.resize(780, 540)
+        lay = QVBoxLayout(dlg)
+        sel_lay = QGridLayout()
+        combo_a_preset = QComboBox()
+        combo_b_preset = QComboBox()
+        combo_a_ship = QComboBox()
+        combo_b_ship = QComboBox()
+        for combo in (combo_a_preset, combo_b_preset):
+            for k, title in fit_engine.preset_choices_meta():
+                combo.addItem(title, k)
+        for combo in (combo_a_ship, combo_b_ship):
+            for s in ships:
+                combo.addItem(str(s.get("name") or s.get("id") or "?"),
+                              s.get("id"))
+        cur_pk = self.ft_preset_combo.currentData()
+        for combo in (combo_a_preset, combo_b_preset):
+            idx = combo.findData(cur_pk)
+            combo.setCurrentIndex(idx if idx >= 0 else 0)
+        cur_ship = self.ft_ship_combo.currentData()
+        ia = combo_a_ship.findData(cur_ship)
+        combo_a_ship.setCurrentIndex(ia if ia >= 0 else 0)
+        ib = combo_b_ship.findData(cur_ship)
+        if ib < 0:
+            ib = 1 if combo_b_ship.count() > 1 else 0
+        combo_b_ship.setCurrentIndex(ib)
+        sel_lay.addWidget(QLabel("Сборка A — пресет:"), 0, 0)
+        sel_lay.addWidget(combo_a_preset, 0, 1)
+        sel_lay.addWidget(QLabel("корабль:"), 0, 2)
+        sel_lay.addWidget(combo_a_ship, 0, 3)
+        sel_lay.addWidget(QLabel("Сборка B — пресет:"), 1, 0)
+        sel_lay.addWidget(combo_b_preset, 1, 1)
+        sel_lay.addWidget(QLabel("корабль:"), 1, 2)
+        sel_lay.addWidget(combo_b_ship, 1, 3)
+        lay.addLayout(sel_lay)
+        result = QTextEdit()
+        result.setReadOnly(True)
+        status = QLabel("")
+        status.setWordWrap(True)
+        status.setStyleSheet(_muted_style())
+        status.setText("Выберите пресеты и корабли A/B и нажмите «Сравнить». "
+                       "Прыжок — оценка от базового FSD пресета.")
+
+        def _run():
+            spec_a = {"preset": combo_a_preset.currentData(),
+                      "ship": combo_a_ship.currentData()}
+            spec_b = {"preset": combo_b_preset.currentData(),
+                      "ship": combo_b_ship.currentData()}
+            try:
+                cmp_ = fit_compare.compare_fits(spec_a, spec_b)
+            except ValueError as exc:
+                result.setPlainText("")
+                status.setText("Сравнение не выполнено: %s" % exc)
+                return
+            except Exception as exc:  # noqa: BLE001
+                result.setPlainText("")
+                status.setText("Сравнение: ошибка расчёта — %s" % exc)
+                return
+            result.setPlainText(fit_compare.format_comparison_text(cmp_))
+            status.setText("Готово: дельта B − A; расчётные величины — [ОЦЕНКА]; "
+                           "прыжок — оценка от базового FSD пресета; цены "
+                           "каталожные (не станционные).")
+
+        btn = QPushButton("Сравнить")
+        btn.setToolTip("Посчитать дельта-таблицу двух выбранных сборок "
+                       "(каталог ed.db + локальные данные, без сети).")
+        btn.clicked.connect(_run)
+        lay.addWidget(btn)
+        lay.addWidget(status)
+        lay.addWidget(result, 1)
+        # Ссылки для тестов (offscreen-проверка без модального exec)
+        dlg._cmp_run_btn = btn
+        dlg._cmp_status = status
+        dlg._cmp_result = result
+        dlg._cmp_combo_a_preset = combo_a_preset
+        dlg._cmp_combo_b_preset = combo_b_preset
+        self._ft_compare_dlg = dlg
+        dlg.show()
+
+    def _ft_dps_clicked(self):
+        """Пункт 19 (волна 6): «Сырой DPS: агрегация» — сырая агрегация DPS по
+        оружию текущего фита (app/combat_math.aggregate_dps), БЕЗ модели
+        проникновения брони/резистов. Майнинг-лазеры (grp 'ml') исключены —
+        пометка в тултипе кнопки. Пустой агрегат — честный текст."""
+        res = getattr(self, "_fit_result", None)
+        if res is None:
+            res = self.ft_rebuild_fit()
+        if res is None:
+            QMessageBox.warning(
+                self, "Сырой DPS",
+                "Фит не построен — агрегировать DPS не из чего. Выберите "
+                "корабль/пресет и нажмите «Пересобрать».")
+            return
+        try:
+            from app import combat_math
+        except ImportError:
+            QMessageBox.warning(
+                self, "Сырой DPS",
+                "Модуль app/combat_math.py ещё не готов — появится после "
+                "интеграции волной 5B.")
+            return
+        positions = [p for p in (res.get("positions") or [])
+                     if isinstance(p, dict) and p.get("grp") != "ml"]
+        try:
+            summary = combat_math.aggregate_dps(positions)
+            text = combat_math.format_dps_text(summary)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "Сырой DPS",
+                                "Ошибка агрегации DPS — %s" % exc)
+            return
+        _show_text_dialog(
+            self, "Сырой DPS по оружию фита (без модели брони/резистов)", text)
 
     def _ft_short_pos_label(self, p: dict) -> str:
         m = p.get("module") or {}
@@ -9743,6 +9935,46 @@ class MainWindow(QMainWindow):
             "Тоннаж добычи (MiningRefined и пр.) пока не парсится — имена событий "
             "с живым журналом не сверены. Классификация — по каталогу commodity "
             "ed.db; ничего не выдумывается."
+        ))
+        # Волна 6 (пункты 10/16/19): новые кнопки — реальные имена
+        self._help_topics.append((
+            "29. «История рейсов из журнала» — все сессии сразу",
+            "Кнопка «История рейсов из журнала» (вкладка «Настройки», блок "
+            "«Временные модели [ОЦЕНКА]», рядом с «Мои фактические времена из "
+            "журнала» и «Фактический заработок этой сессии») обходит ВСЕ файлы "
+            "Journal.*.log каталога журнала игры (те же пути, что у соседних "
+            "кнопок): сессия = один файл; строки — по товару (дата, система/"
+            "станция, объём, выручка, прибыль по AvgPricePaid, CR/ч [ОЦЕНКА] — "
+            "модель времени). Обрезанные/старые/битые журналы Frontier — "
+            "честные пометки без падения; майнинг-события в отчёт не входят. "
+            "Пустой журнал — честное сообщение. Только чтение файлов — без "
+            "сети, новое хранилище не растёт."
+        ))
+        self._help_topics.append((
+            "30. «Сравнить сборки» — две сборки бок-о-бок (дельта B − A)",
+            "Кнопка «Сравнить сборки» (вкладка «Оснащение (фит)», подвкладка "
+            "«1. Состав фита», рядом с «Мой корабль: подтянуть Loadout») "
+            "открывает диалог с ДВУМЯ селекторами (пресет+корабль A vs B) и "
+            "дельта-таблицей: мощность/баланс, сухая масса, трюм, прыжок "
+            "[ОЦЕНКА], каталожная цена, живучесть [ОЦЕНКА] + строка «что "
+            "выигрывает B». Ответ на «стоит ли менять корабль под ту же роль» "
+            "без выхода в Coriolis. ВНИМАНИЕ: прыжок — оценка от базового FSD "
+            "пресета (явный FSD из фита сравнение не поддерживает); цены "
+            "каталожные ed.db (не станционные); это сравнение показателей, а "
+            "не метамодель и не симуляция. Только локальные данные — без сети."
+        ))
+        self._help_topics.append((
+            "31. «Сырой DPS: агрегация» — урон по типам T/K/E без модели брони",
+            "Кнопка «Сырой DPS: агрегация» (вкладка «Оснащение (фит)», строка "
+            "«Энергия и масса» рядом с «Живучесть: оценка») агрегирует DPS "
+            "оружия ТЕКУЩЕГО фита по типам урона T/K/E из каталога ed.db "
+            "(damagedist/fireint/clip/reload) — БЕЗ модели проникновения "
+            "брони/резистов противника (полная боевая модель — будущее). "
+            "Майнинг-лазеры (группа 'ml') ИСКЛЮЧЕНЫ: их damage относится к "
+            "добыче, а не к бою. Оружие без damagedist в ed.db — честное "
+            "предупреждение; пустой агрегат — честный текст; выдуманные DPS не "
+            "показываются. Числа каталожные: сравнивать можно порядок "
+            "величины, не «эффективность» оружия. Только ed.db — без сети."
         ))
         self.help_list.currentRowChanged.connect(self._show_help_row)
         self.help_tab = page

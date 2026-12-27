@@ -238,10 +238,72 @@ def upsert_mining_objects(db_path: Path, sites: list, fetched_at: str | None = N
     return len(rows)
 
 
+# Сколько ПОСЛЕДНИХ сканов (охватов) якорной системы хранить в mining_area_scans
+# (F-MI-5, этап 06B): при записи нового охвата старые сканы этого якоря
+# вычиляются, а из mining_rings удаляются кольца, которые покрывал только
+# вычищенный охват. N=3 — компромисс: свежие варианты радиуса/фильтра остаются
+# для cache_hit, рост таблиц ограничен.
+MINING_SCANS_KEEP_PER_ANCHOR = 3
+
+
+def _scan_covers(scan: tuple, ring: tuple) -> bool:
+    """Покрывает ли охват кольцо: sphere-охват — 3D-евклид <= radius_ly (+1e-6);
+    only_system-охват — system_name кольца == имя якоря (без учёта регистра).
+    scan: (scan_key, x, y, z, radius_ly, only_system, anchor_name);
+    ring: (ring_key, system_name, x, y, z)."""
+    _, sx, sy, sz, rad, only_sys, aname = scan
+    _, rname, rx, ry, rz = ring
+    if only_sys:
+        return str(rname or "").strip().lower() == str(aname or "").strip().lower()
+    if None in (sx, sy, sz, rx, ry, rz):
+        return False
+    d2 = ((rx - sx) ** 2 + (ry - sy) ** 2 + (rz - sz) ** 2)
+    return d2 <= (float(rad) + 1e-6) ** 2
+
+
+def _prune_mining_for_anchor(con: sqlite3.Connection,
+                             anchor_name: str) -> tuple[int, int]:
+    """Prune старых mining-записей при записи нового охвата (F-MI-5).
+
+    Для якорной системы anchor_name оставляет MINING_SCANS_KEEP_PER_ANCHOR=3
+    последних скана (ORDER BY fetched_at DESC), остальные удаляет. Из
+    mining_rings удаляет только кольца, которые покрывал ВЫЧИЩЕННЫЙ охват и не
+    покрыт ни одним оставшимся охватом (любого якоря) — кольца без покрытия
+    сканами (прямая запись объектов) не трогаются. Возвращает
+    (удалено_сканов, удалено_колец). Вызывается внутри транзакции
+    upsert_mining_scan после записи нового охвата."""
+    key = str(anchor_name or "").strip().lower()
+    rows = con.execute(
+        "SELECT scan_key, x, y, z, radius_ly, only_system, anchor_name "
+        "FROM mining_area_scans WHERE lower(anchor_name) = lower(?) "
+        "ORDER BY fetched_at DESC, scan_key", (key,)).fetchall()
+    drop = rows[MINING_SCANS_KEEP_PER_ANCHOR:]
+    if not drop:
+        return 0, 0
+    con.executemany("DELETE FROM mining_area_scans WHERE scan_key = ?",
+                    [(r[0],) for r in drop])
+    kept = con.execute(
+        "SELECT scan_key, x, y, z, radius_ly, only_system, anchor_name "
+        "FROM mining_area_scans").fetchall()
+    rings = con.execute(
+        "SELECT ring_key, system_name, x, y, z FROM mining_rings").fetchall()
+    doomed = [rk for (rk, rname, rx, ry, rz) in rings
+              if any(_scan_covers(s, (rk, rname, rx, ry, rz)) for s in drop)
+              and not any(_scan_covers(s, (rk, rname, rx, ry, rz))
+                          for s in kept)]
+    if doomed:
+        con.executemany("DELETE FROM mining_rings WHERE ring_key = ?",
+                        [(k,) for k in doomed])
+    return len(drop), len(doomed)
+
+
 def upsert_mining_scan(db_path: Path, anchor_name: str, coords: dict | None,
                       radius_ly: float, only_system: bool, mineral: str | None,
                       ring_type: str | None, reserves: list | None,
                       fetched_at: str | None = None) -> None:
+    """Учёт нового охвата сканов + prune старых (F-MI-5): на якорную систему
+    остаются MINING_SCANS_KEEP_PER_ANCHOR=3 последних скана, кольца, покрытые
+    только вычищенными охватами, удаляются из mining_rings."""
     c = coords or {}
     ts = fetched_at or _now_iso()
     skey = _scan_key(anchor_name, radius_ly, only_system, mineral, ring_type, reserves)
@@ -260,6 +322,7 @@ def upsert_mining_scan(db_path: Path, anchor_name: str, coords: dict | None,
                  1 if only_system else 0, (mineral or "").strip(),
                  ring_type or "",
                  json.dumps(sorted(reserves or [])), ts))
+            _prune_mining_for_anchor(con, anchor_name)
     finally:
         con.close()
 

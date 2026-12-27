@@ -981,29 +981,6 @@ def import_local_equipment_files(catalog: dict, journal_dir=None) -> dict:
             "issues": built.get("issues") or []}
 
 
-def _load_fresh_mining_from_db(db_path: Path, cache_key: str,
-                               json_path: Path) -> dict | None:
-    """Свежий (<24 ч) кэш сканов ИЗ local_cache.db. Если записи в БД ещё нет,
-    но свежий JSON-файл кэша существует — переносит его в БД и читает из БД."""
-    data = cache_db.load_mining(db_path, cache_key)
-    if data is None and json_path.exists():
-        try:
-            raw = json.loads(json_path.read_text(encoding="utf-8"))
-            cache_db.save_mining(db_path, cache_key, raw)
-            data = cache_db.load_mining(db_path, cache_key)
-        except Exception:  # noqa: BLE001
-            return None
-    if not data:
-        return None
-    generated = _parse_iso((data.get("meta") or {}).get("generated_at"))
-    if generated is None:
-        return None
-    age_s = (_utcnow() - generated).total_seconds()
-    if age_s < 0 or age_s >= 24 * 3600.0:
-        return None
-    return data
-
-
 def stations_from_region_caches(system_name: str,
                                 economy_dir: Path | None = None) -> list[dict]:
     """Станции системы из локальной SQLite-БД local_cache.db (region_cache).

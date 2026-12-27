@@ -2,6 +2,13 @@
 
 Все сетевые вызовы отсутствуют: fetch_mining вызывается с инъекцией http/sleep/
 log/mark, а fetch_mining_data тестируется замоканным subprocess.run.
+
+Сам-изоляция (F-MI-4, этап 06B): ED_TRADER_USER_DATA/ED_JOURNAL_DIR — временный
+каталог (setdefault ДО импорта app.*; run_all.py выставляет их сам и setdefault
+бережёт его значения). Standalone-прогон зелёный на машине с живым журналом:
+живой журнал не читается; реальные data/sync_state.json и settings.json не
+пишутся. Пути кэшей добычи в разделе 4 дополнительно подменяются на tmp
+(mining_cache_dir/local_cache_db_path).
 """
 from __future__ import annotations
 
@@ -13,6 +20,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+_UD_TMP = tempfile.mkdtemp(prefix="ed_mining_ud_")
+os.environ.setdefault("ED_TRADER_USER_DATA", _UD_TMP)
+_JDIR = os.path.join(_UD_TMP, "empty_journal")
+os.makedirs(_JDIR, exist_ok=True)
+os.environ.setdefault("ED_JOURNAL_DIR", _JDIR)
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
