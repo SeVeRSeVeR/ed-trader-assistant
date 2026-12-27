@@ -66,6 +66,23 @@ class AppSettings:
     # Авто-слежение за позицией из журнала игры (каждые 15 с, только локальный
     # файл журнала; поля позиции обновляются при фактическом перелёте/посадке).
     journal_auto_follow: bool = True
+    # Режимы экономики (этап 02, вердикт 01 §1.1): 'hybrid' (дефолт — быстрый
+    # поиск + онлайн-доверка лучших станций) | 'offline' (только сохранённые
+    # данные, 0 сетевых подпроцессов) | 'sync_first' (полный синк региона
+    # перед поиском — текущее поведение). Валидация значений — _validate_values
+    # (ниже): unknown -> дефолт + warning.
+    economy_mode: str = "hybrid"
+    # Число станций онлайн-доверки /api/station в гибриде (3–10; рантайм-гард
+    # N>=3 по бюджету — в потребителях, арбитраж C вердикта).
+    quick_check_count: int = 5
+    # TTL повторной онлайн-доверки станции, мин (15/30/60) — «не качать раньше»,
+    # не хранение (find_fresh_fast_system(ttl_s=minutes*60)).
+    quick_check_ttl_min: int = 30
+    # Игровой MarketID станции игрока из журнала (Docked.MarketID,
+    # journal_tracker.py:79–103). ОТДЕЛЬНО от player_station_id (другой домен
+    # id — подмена запрещена, вердикт §1.1/E5 R3: 3221821952 = Hoffman
+    # Installation, а не Chamberlain's Rest=128981216). None = не задан.
+    player_market_id: int | None = None
     notify_threshold_cr_per_h: float | None = None   # S4, опц.
     # templates (S3)
     saved_searches: dict = field(default_factory=dict)
@@ -90,6 +107,10 @@ _NULLABLE_FIELDS = {
     "horizon_radius_ly": (int, float),
     "region_radius_ly": (int,),
     "notify_threshold_cr_per_h": (int, float),
+    # ОБЯЗАТЕЛЬНАЯ регистрация (вердикт §1.1, правка A QA-plan-r1 / K-1(a)):
+    # без неё _type_ok при default is None отвергает ЛЮБОЕ значение, включая
+    # любой int (_NULLABLE_FIELDS.get(key, ()) -> пустой кортеж).
+    "player_market_id": (int,),
 }
 
 
@@ -158,7 +179,39 @@ def _coerce(data: dict, defaults: AppSettings, warnings: list[str]) -> AppSettin
                 "взят default %r" % (key, value, default))
             continue
         setattr(s, key, _normalize_value(key, value, default))
+    _validate_values(s, warnings)
     return s
+
+
+# Валидация ЗНАЧЕНИЙ (вердикт §1.1, правка A QA-plan-r1 / K-1(b)): в
+# settings.py её НЕ было — _type_ok/_normalize_value проверяют только ТИП.
+# Поведение: значение вне набора/диапазона -> дефолт + warning (не raise).
+_ECONOMY_MODES = ("hybrid", "offline", "sync_first")
+_QUICK_CHECK_COUNT_RANGE = (3, 10)
+_QUICK_CHECK_TTL_MIN_VALUES = (15, 30, 60)
+
+
+def _validate_values(s: AppSettings, warnings: list) -> None:
+    """Явная валидация значений новых ключей режимов экономики (вызывается
+    из _coerce после проверки типов; дефолты валидны по построению)."""
+    if s.economy_mode not in _ECONOMY_MODES:
+        warnings.append(
+            "settings.json: economy_mode=%r вне набора %s — взят default "
+            "'hybrid'" % (s.economy_mode, "/".join(_ECONOMY_MODES)))
+        s.economy_mode = "hybrid"
+    lo, hi = _QUICK_CHECK_COUNT_RANGE
+    if not isinstance(s.quick_check_count, int) \
+            or isinstance(s.quick_check_count, bool) \
+            or not (lo <= s.quick_check_count <= hi):
+        warnings.append(
+            "settings.json: quick_check_count=%r вне диапазона %d–%d — "
+            "взят default 5" % (s.quick_check_count, lo, hi))
+        s.quick_check_count = 5
+    if s.quick_check_ttl_min not in _QUICK_CHECK_TTL_MIN_VALUES:
+        warnings.append(
+            "settings.json: quick_check_ttl_min=%r вне набора 15/30/60 — "
+            "взят default 30" % (s.quick_check_ttl_min,))
+        s.quick_check_ttl_min = 30
 
 
 def _default_settings_path() -> Path:

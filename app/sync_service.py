@@ -17,6 +17,7 @@ import logging
 import re
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -1203,3 +1204,132 @@ def fetch_region_data(anchor: str, radius_ly: float,
     log.info("fetch_region_data: %s (%.1f с)", status, duration)
     return {"status": status, "cache": cache, "duration_s": duration,
             "detail": detail}
+
+
+# ---------------------------------------------------------------- быстрый режим
+# Этап 02, задача 2A (вердикт 01 §1.3): ЕДИНСТВЕННЫЙ сетевой путь быстрого
+# режима — подпроцесс tools/sync/fetch_economy_fast.py (весь HTTP — в нём;
+# из app/ прямых http-вызовов нет — приёмочный скан импортов, арбитраж A).
+# Модуль потоков НЕ создаёт: UI-слой дёргает fetch_economy_fast() из
+# QThreadPool/QRunnable (образец RegionWorker). Защита от двойного запуска —
+# модульный флаг под.lock(); корректное завершение при закрытии окна ограничено
+# таймаутом подпроцесса (полный terminate-путь aboutToQuit — задача 2B/window).
+
+FAST_ECONOMY_SCRIPT = "fetch_economy_fast.py"
+# [ОЦЕНКА] таймаут подпроцесса: вердикт §1.10 — типичный цикл 25–32 с, худший
+# случай <= 50 с (кап loops 30 с + доверка ~20 с) + запас на старт интерпретатора
+# и разбор JSON.
+FAST_ECONOMY_TIMEOUT_S = 90.0
+_FAST_ECONOMY_LOCK = threading.Lock()
+_FAST_ECONOMY_RUNNING = False
+
+
+def _fast_market_id(v):
+    """Нормализация MarketID (ints vs strings — вердикт §1.2 п.1):
+    int/digit-str/целый float -> положительный int; мусор/bool -> None."""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, int):
+        return v if v > 0 else None
+    if isinstance(v, float) and float(v).is_integer():
+        return int(v) if int(v) > 0 else None
+    if isinstance(v, str) and v.strip().isdigit():
+        n = int(v.strip())
+        return n if n > 0 else None
+    return None
+
+
+def fetch_economy_fast(near_market_id, within_ly: float = 25.0,
+                       verify_count: int = 5,
+                       requires_large_pad: bool = False,
+                       verify_ids=None, economy_mode: str | None = None,
+                       timeout_s: float = FAST_ECONOMY_TIMEOUT_S) -> dict:
+    """Запускает tools/sync/fetch_economy_fast.py подпроцессом и возвращает
+    структурированный результат без зависания GUI.
+
+    {"status": "ok"|"partial"|"error"|"offline", "result": dict|None,
+     "detail": str, "duration_s": float} — result — разобранный JSON-выход
+    скрипта (loops-кандидаты + доверенные станции; схема — шапка скрипта и
+    отчёт 02-task-2A-report.md).
+
+    economy_mode == "offline" — 0 запусков подпроцессов при ЛЮБОМ состоянии
+    кэша (инвариант 0 сети, вердикт §1.5; тест test_economy_modes_offline).
+    Прочие режимы ('hybrid'/'sync_first'/None) — запуск разрешён; решение о
+    ВЫЗове в быстрых режимах принимает UI-ветвление (задача 2B): в быстрых
+    режимах этот метод НЕ запускает fetch_region.py (инвариант 2).
+
+    Двойной запуск защищён модульным флагом (второй вызов -> status "error",
+    подпроцесс не запускается). rc подпроцесса: 0 -> ok, 2 -> partial,
+    прочее/таймаут -> error. UI-слой дёргает ТОЛЬКО из QThreadPool/QRunnable."""
+    global _FAST_ECONOMY_RUNNING
+    log = _logger("fast_economy")
+    t0 = time.monotonic()
+    mode = str(economy_mode or "").strip().lower()
+    if mode == "offline":
+        log.info("fetch_economy_fast: режим 'offline' — сеть не используется")
+        return {"status": "offline", "result": None, "duration_s": 0.0,
+                "detail": "режим экономики 'offline': сетевые запросы "
+                          "не выполняются"}
+    mid = _fast_market_id(near_market_id)
+    if mid is None:
+        return {"status": "error", "result": None, "duration_s": 0.0,
+                "detail": "near_market_id не является корректным MarketID: "
+                          "%r" % (near_market_id,)}
+    with _FAST_ECONOMY_LOCK:
+        if _FAST_ECONOMY_RUNNING:
+            return {"status": "error", "result": None,
+                    "duration_s": time.monotonic() - t0,
+                    "detail": "быстрый запрос экономики уже идёт — дождитесь "
+                              "завершения"}
+        _FAST_ECONOMY_RUNNING = True
+    try:
+        cmd = [python_executable(), str(SYNC_DIR / FAST_ECONOMY_SCRIPT),
+               "--near-market-id", str(mid),
+               "--within", "%g" % float(within_ly),
+               "--verify-count", "%d" % max(1, int(verify_count))]
+        if requires_large_pad:
+            cmd.append("--requires-large-pad")
+        vids = [m for m in (_fast_market_id(v) for v in (verify_ids or []))
+                if m is not None]
+        if vids:
+            cmd += ["--verify-ids", ",".join(str(v) for v in vids)]
+        log.info("fetch_economy_fast: запуск %s market_id=%d within=%g "
+                 "verify_count=%d (timeout=%g с)", FAST_ECONOMY_SCRIPT, mid,
+                 float(within_ly), max(1, int(verify_count)), timeout_s)
+        try:
+            proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True,
+                                  text=True, encoding="utf-8",
+                                  errors="replace", timeout=timeout_s)
+            rc, out, err = (proc.returncode, proc.stdout or "",
+                            proc.stderr or "")
+        except subprocess.TimeoutExpired:
+            rc, out, err = -1, "", "fetch_economy_fast: таймаут %g с" % timeout_s
+    finally:
+        with _FAST_ECONOMY_LOCK:
+            _FAST_ECONOMY_RUNNING = False
+    for line in (out or "").splitlines():
+        log.info("[stdout:fast_economy] %s", line)
+    for line in (err or "").splitlines():
+        log.error("[stderr:fast_economy] %s", line)
+    duration = time.monotonic() - t0
+    detail = _tail((out or "") + "\n" + (err or ""))
+    if rc not in (0, 2):
+        log.error("fetch_economy_fast: rc=%d — быстрый режим не выполнен", rc)
+        return {"status": "error", "result": None, "duration_s": duration,
+                "detail": detail or "подпроцесс завершился с rc=%d" % rc}
+    result = None
+    try:
+        parsed = json.loads(out or "")
+        if isinstance(parsed, dict):
+            result = parsed
+    except ValueError:
+        result = None
+    if result is None:
+        return {"status": "error", "result": None, "duration_s": duration,
+                "detail": detail or "скрипт не вернул JSON-результат"}
+    status = str(result.get("status") or ("ok" if rc == 0 else "partial"))
+    if status not in ("ok", "partial", "error"):
+        status = "ok" if rc == 0 else "partial"
+    log.info("fetch_economy_fast: %s (%.1f с)", status, duration)
+    return {"status": status, "result": result, "duration_s": duration,
+            "detail": str(result.get("detail") or detail or "")}

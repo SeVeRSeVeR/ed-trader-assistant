@@ -17,7 +17,7 @@ import hashlib
 import json
 import math
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 _DDL = (
@@ -121,6 +121,44 @@ _DDL = (
     "CREATE INDEX IF NOT EXISTS idx_equip_st_sys ON equip_stations(system_name)",
     "CREATE INDEX IF NOT EXISTS idx_equip_mod_sym ON equip_modules(symbol)",
     "CREATE INDEX IF NOT EXISTS idx_equip_mod_name ON equip_modules(name)",
+    # Быстрый режим экономики (этап 02, вердикт 01 §1.4): полные срезы рынков
+    # станций. price_ts — ВРЕМЯ РЫНКА В ИСТОЧНИКЕ (nullable — честная метка
+    # «неизвестно»); fetched_at — ВРЕМЯ СКАЧИВАНИЯ (раздельно, никогда не
+    # подменяет price_ts). PK — по именам (арбитраж G); market_id — атрибут
+    # с индексом (пространство игрового MarketID: журнал/EDSM marketId/Spansh).
+    """CREATE TABLE IF NOT EXISTS fast_markets (
+        system_key   TEXT NOT NULL,
+        station_key  TEXT NOT NULL,
+        system_name  TEXT NOT NULL,
+        station_name TEXT NOT NULL,
+        market_id    INTEGER,
+        system_id64  INTEGER,
+        station_type TEXT,
+        pads_large   INTEGER,
+        pads_medium  INTEGER,
+        pads_small   INTEGER,
+        x REAL, y REAL, z REAL,
+        price_ts     TEXT,
+        fetched_at   TEXT NOT NULL,
+        source       TEXT NOT NULL,
+        prohibited_json TEXT NOT NULL DEFAULT '[]',
+        PRIMARY KEY (system_key, station_key)
+    )""",
+    """CREATE TABLE IF NOT EXISTS fast_prices (
+        system_key  TEXT NOT NULL,
+        station_key TEXT NOT NULL,
+        symbol      TEXT NOT NULL,
+        buy_price   INTEGER,
+        sell_price  INTEGER,
+        demand      INTEGER,
+        supply      INTEGER,
+        fetched_at  TEXT NOT NULL,
+        source      TEXT NOT NULL,
+        PRIMARY KEY (system_key, station_key, symbol)
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_fast_mkt_mid ON fast_markets(market_id)",
+    "CREATE INDEX IF NOT EXISTS idx_fast_mkt_fetched ON fast_markets(fetched_at)",
+    "CREATE INDEX IF NOT EXISTS idx_fast_prices_sym ON fast_prices(symbol)",
 )
 
 
@@ -841,5 +879,395 @@ def equip_stats(db_path: Path) -> dict:
         sh = con.execute("SELECT COUNT(*) FROM equip_ships").fetchone()[0]
         return {"stations": int(st[0]), "systems": int(st[1] or 0),
                 "module_rows": int(mo), "ship_rows": int(sh)}
+    finally:
+        con.close()
+
+
+# ------------------------------------------------- быстрый режим экономики
+# Вердикт этапа 01 §1.4 (задача 2A): fast_markets/fast_prices в local_cache.db.
+# Ключевые правила: PK по именам (арбитраж G); market_id — атрибут с индексом
+# (пространство игрового MarketID, НИКОГДА из player_station_id); price_ts —
+# время рынка в ИСТОЧНИКЕ (nullable), fetched_at — время скачивания (раздельно);
+# шапка станции БЕЗ рынка НЕ пишется; только актуальный срез (REPLACE по станции);
+# одна транзакция на ВЫЗОВ upsert_fast_prices (N-4 QA-plan-r1).
+
+
+def _fast_int(v):
+    """Целое из int/digit-str/целого float; bool/мусор -> None."""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, int):
+        return v
+    if isinstance(v, float) and float(v).is_integer():
+        return int(v)
+    if isinstance(v, str) and v.strip().isdigit():
+        return int(v.strip())
+    return None
+
+
+def _fast_norm_ts(v):
+    """Метка времени источника -> ISO Z (вердикт §1.4 правило 2: guard '>='
+    над TEXT корректен только при едином формате). Spansh market_updated_at
+    уже ISO; EDSM 'YYYY-MM-DD HH:MM:SS' -> ISO Z. Непарсимое/пустое -> None
+    (честная метка «время рынка неизвестно»; fetched_at под свежесть НЕ
+    подставляется)."""
+    if v is None:
+        return None
+    s = str(v).strip()
+    if not s:
+        return None
+    if " " in s and "T" not in s:
+        s = s.replace(" ", "T", 1)
+    if not s.endswith("Z") and "+" not in s[10:]:
+        s += "Z"
+    try:
+        datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return s
+
+
+def _fast_pads_int(landing_pads):
+    """{"large","medium","small": bool|None} -> (pads_large, pads_medium,
+    pads_small) со значениями 1/0/None (как equip_stations)."""
+    if not isinstance(landing_pads, dict):
+        return None, None, None
+    out = []
+    for size in ("large", "medium", "small"):
+        v = landing_pads.get(size)
+        out.append(1 if v is True else (0 if v is False else None))
+    return tuple(out)
+
+
+def upsert_fast_prices(db_path: Path, systems: list,
+                       fetched_at: str | None = None,
+                       source: str = "unknown") -> dict:
+    """Атомарно сохраняет ПОЛНЫЕ срезы рынков станций быстрого режима
+    (вердикт §1.4 API-1; одна транзакция `with con:` на вызов).
+
+    Вход — список систем в форме region_cache: systems[].stations[] с полями
+    id(=market_id)/name/type/landing_pads/market_update_time/
+    prohibited_commodities/commodities[{symbol,buy_price,sell_price,demand,
+    supply}]; опционально x/y/z (координаты системы из record.system_*).
+
+    Правила (вердикт §1.4): станция БЕЗ commodities — шапка НЕ пишется
+    (правило 3); market_id/system_id64/type/пады/координаты — COALESCE
+    (частичный источник не затирает известное); price_ts обновляется только
+    если новое >= старого ИЛИ старое NULL (защита отката метки);
+    fetched_at/source — всегда новые; fast_prices заменяются ПОЛНЫМ срезом
+    станции (DELETE + INSERT). Немаппящееся symbol-имя пишется КАК ЕСТЬ
+    (строка НЕ отбрасывается — вердикт §1.2)."""
+    ts = fetched_at or _now_iso()
+    src = str(source or "unknown")
+    mkt_rows = []
+    price_rows = []
+    pair_keys = set()
+    for sysrec in systems or []:
+        if not isinstance(sysrec, dict):
+            continue
+        sys_name = str(sysrec.get("name") or "").strip()
+        if not sys_name:
+            continue
+        skey = sys_name.lower()
+        sys_id64 = _fast_int(sysrec.get("id64"))
+        for st in sysrec.get("stations") or []:
+            if not isinstance(st, dict):
+                continue
+            st_name = str(st.get("name") or "").strip()
+            if not st_name:
+                continue
+            coms = [c for c in (st.get("commodities") or [])
+                    if isinstance(c, dict)]
+            if not coms:
+                continue  # станция без данных рынка — пропуск (правило 3)
+            stkey = st_name.lower()
+            mid = _fast_int(st.get("id"))
+            if mid is None:
+                mid = _fast_int(st.get("market_id"))
+            if mid is None:
+                mid = _fast_int(st.get("marketId"))  # сырой EDSM-контракт
+            pl, pm, ps = _fast_pads_int(st.get("landing_pads"))
+            prohibited = st.get("prohibited_commodities")
+            mkt_rows.append((
+                skey, stkey, sys_name, st_name, mid,
+                sys_id64 if sys_id64 is not None
+                else _fast_int(st.get("system_id64")),
+                st.get("type") if isinstance(st.get("type"), str) else None,
+                pl, pm, ps,
+                _fnum(st.get("x")), _fnum(st.get("y")), _fnum(st.get("z")),
+                _fast_norm_ts(st.get("market_update_time")), ts, src,
+                json.dumps([str(x) for x in prohibited
+                            if str(x or "").strip()], ensure_ascii=False)
+                if isinstance(prohibited, list) else "[]",
+            ))
+            pair_keys.add((skey, stkey))
+            for c in coms:
+                sym = str(c.get("symbol") or c.get("name") or "").strip()
+                if not sym:
+                    continue
+                price_rows.append((
+                    skey, stkey, sym,
+                    _fast_int(c.get("buy_price")),
+                    _fast_int(c.get("sell_price")),
+                    _fast_int(c.get("demand")),
+                    _fast_int(c.get("supply")),
+                    ts, src))
+    con = _connect(db_path)
+    try:
+        _ensure_schema(con)
+        with con:
+            if mkt_rows:
+                con.executemany(
+                    """INSERT INTO fast_markets (
+                        system_key, station_key, system_name, station_name,
+                        market_id, system_id64, station_type,
+                        pads_large, pads_medium, pads_small, x, y, z,
+                        price_ts, fetched_at, source, prohibited_json
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    ON CONFLICT(system_key, station_key) DO UPDATE SET
+                        system_name=excluded.system_name,
+                        station_name=excluded.station_name,
+                        market_id=COALESCE(excluded.market_id,
+                                           fast_markets.market_id),
+                        system_id64=COALESCE(excluded.system_id64,
+                                             fast_markets.system_id64),
+                        station_type=COALESCE(excluded.station_type,
+                                              fast_markets.station_type),
+                        pads_large=COALESCE(excluded.pads_large,
+                                            fast_markets.pads_large),
+                        pads_medium=COALESCE(excluded.pads_medium,
+                                             fast_markets.pads_medium),
+                        pads_small=COALESCE(excluded.pads_small,
+                                            fast_markets.pads_small),
+                        x=COALESCE(excluded.x, fast_markets.x),
+                        y=COALESCE(excluded.y, fast_markets.y),
+                        z=COALESCE(excluded.z, fast_markets.z),
+                        price_ts=CASE
+                            WHEN fast_markets.price_ts IS NULL
+                                THEN excluded.price_ts
+                            WHEN excluded.price_ts IS NULL
+                                THEN fast_markets.price_ts
+                            WHEN excluded.price_ts >= fast_markets.price_ts
+                                THEN excluded.price_ts
+                            ELSE fast_markets.price_ts END,
+                        fetched_at=excluded.fetched_at,
+                        source=excluded.source,
+                        prohibited_json=excluded.prohibited_json""",
+                    mkt_rows)
+            if pair_keys:
+                con.executemany(
+                    "DELETE FROM fast_prices WHERE system_key=? "
+                    "AND station_key=?", sorted(pair_keys))
+            if price_rows:
+                con.executemany(
+                    "INSERT OR REPLACE INTO fast_prices "
+                    "(system_key, station_key, symbol, buy_price, sell_price, "
+                    " demand, supply, fetched_at, source) "
+                    "VALUES (?,?,?,?,?,?,?,?,?)", price_rows)
+    finally:
+        con.close()
+    return {"markets": len(mkt_rows), "prices": len(price_rows)}
+
+
+def query_fast_prices(db_path: Path, system_names=None, symbols=None,
+                      market_ids=None, max_age_h=None, limit=None) -> list:
+    """Чтение для движков (вердикт §1.4 API-2): плоские dict-строки
+    fast_prices JOIN fast_markets. Фильтры system_names/symbols/market_ids —
+    IN-чанками по 400 (образец market_store.load_fresh). max_age_h отсекает
+    по price_ts: строка с price_ts NULL при заданном max_age_h НЕ проходит
+    («свежесть неизвестна» — честная семантика). Возраст считается по
+    _iso_age_s (naive -> UTC, как везде в проекте)."""
+    con = _connect(db_path)
+    try:
+        _ensure_schema(con)
+        con.row_factory = sqlite3.Row
+        sql = ("SELECT m.system_name, m.station_name, m.market_id, "
+               "m.price_ts, m.fetched_at, m.source, p.symbol, p.buy_price, "
+               "p.sell_price, p.demand, p.supply FROM fast_prices p "
+               "JOIN fast_markets m ON m.system_key=p.system_key "
+               "AND m.station_key=p.station_key")
+        where = []
+        args = []
+
+        def _chunks(values):
+            values = list(values)
+            for i in range(0, len(values), 400):
+                yield values[i:i + 400]
+
+        if system_names:
+            names = [str(x).strip().lower() for x in system_names
+                     if str(x or "").strip()]
+            for chunk in _chunks(names):
+                where.append("m.system_key IN (%s)" % ",".join("?" * len(chunk)))
+                args.extend(chunk)
+        if symbols:
+            syms = [str(x).strip() for x in symbols if str(x or "").strip()]
+            for chunk in _chunks(syms):
+                where.append("p.symbol IN (%s)" % ",".join("?" * len(chunk)))
+                args.extend(chunk)
+        if market_ids:
+            mids = [m for m in (_fast_int(x) for x in market_ids)
+                    if m is not None]
+            for chunk in _chunks(mids):
+                where.append("m.market_id IN (%s)" % ",".join("?" * len(chunk)))
+                args.extend(chunk)
+        if max_age_h is not None:
+            where.append("m.price_ts IS NOT NULL")
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY m.system_key, m.station_key, p.symbol"
+        rows = [dict(r) for r in con.execute(sql, args).fetchall()]
+        if max_age_h is not None:
+            limit_s = float(max_age_h) * 3600.0
+            kept = []
+            for r in rows:
+                age = _iso_age_s(r["price_ts"])
+                if age is not None and age <= limit_s:
+                    kept.append(r)
+            rows = kept
+        if limit is not None:
+            rows = rows[:int(limit)]
+        return rows
+    finally:
+        con.close()
+
+
+def fast_market_age_hours(db_path: Path, system_name: str,
+                          station_name: str | None = None,
+                          market_id=None) -> float | None:
+    """Возраст цены станции в ЧАСАХ по price_ts (вердикт §1.4 API-3).
+    None: нет записи / price_ts NULL / битая метка (позже now+1 день — окно
+    валидности как data_layer.UPDATE_TIME_MAX_OFFSET). Древний рынок (2024 г.)
+    — валидная метка, просто устаревшая: возвращается большой возраст, НЕ None
+    (E2 §5.2: честнее показать «данные старые», чем потерять станцию).
+    Станция выбирается по (system, station) либо по (system, market_id),
+    иначе — самая свежая по fetched_at в системе."""
+    con = _connect(db_path)
+    try:
+        _ensure_schema(con)
+        skey = str(system_name or "").strip().lower()
+        if not skey:
+            return None
+        sql = "SELECT price_ts FROM fast_markets WHERE system_key=?"
+        args = [skey]
+        if station_name and str(station_name).strip():
+            sql += " AND station_key=?"
+            args.append(str(station_name).strip().lower())
+        else:
+            mid = _fast_int(market_id)
+            if mid is not None:
+                sql += " AND market_id=?"
+                args.append(mid)
+        sql += " ORDER BY fetched_at DESC LIMIT 1"
+        row = con.execute(sql, args).fetchone()
+        if not row:
+            return None
+        age_s = _iso_age_s(row[0])
+        if age_s is None or age_s < -86400.0:
+            return None
+        return age_s / 3600.0
+    finally:
+        con.close()
+
+
+def find_fresh_fast_system(db_path: Path, system_name: str,
+                           ttl_s: float = 1800.0) -> dict | None:
+    """Есть ли в fast_markets запись системы, свежая по ВРЕМЕНИ СКАЧИВАНИЯ
+    (fetched_at) — решение «не качать систему заново раньше ttl_s»
+    (quick_check_ttl_min; вердикт §1.1/§1.4 API-4). Возвращает
+    {"fetched_at", "price_ts", "markets": число станций системы} или None.
+    Битая/будущая метка fetched_at -> None (не «свежая»)."""
+    con = _connect(db_path)
+    try:
+        _ensure_schema(con)
+        skey = str(system_name or "").strip().lower()
+        if not skey:
+            return None
+        n = con.execute(
+            "SELECT COUNT(*) FROM fast_markets WHERE system_key=?",
+            (skey,)).fetchone()[0]
+        row = con.execute(
+            "SELECT price_ts, fetched_at FROM fast_markets WHERE system_key=? "
+            "ORDER BY fetched_at DESC LIMIT 1", (skey,)).fetchone()
+        if not row:
+            return None
+        age = _iso_age_s(row[1])
+        if age is None or age < 0 or age > float(ttl_s):
+            return None
+        return {"fetched_at": row[1], "price_ts": row[0], "markets": int(n)}
+    finally:
+        con.close()
+
+
+def prune_fast_cache(db_path: Path, max_age_s: float = 7 * 24 * 3600,
+                     max_rows: int = 400_000,
+                     vacuum_threshold: int = 50_000) -> dict:
+    """Очистка fast_* (вердикт §1.4 API-5): удаление по fetched_at старше
+    max_age_s (дефолт 7 суток); лимит строк max_rows (дефолт 400 тыс. —
+    удаление САМЫХ СТАРЫХ батчами fetched_at до порога); VACUUM только если
+    удалено больше vacuum_threshold строк (VACUUM дорог — полное переписывание
+    файла; в WAL-режиме допустим вне транзакции). Запускается только после
+    успешного upsert (в offline НЕ запускается — это запись; N-11 QA-plan-r1:
+    триггер — после успешного сетевого upsert в hybrid / после прогона
+    fetch_region в sync_first)."""
+    cutoff = (datetime.now(timezone.utc)
+              - timedelta(seconds=float(max_age_s))
+              ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    deleted_p = 0
+    deleted_m = 0
+    con = _connect(db_path)
+    try:
+        _ensure_schema(con)
+        with con:
+            cur = con.execute("DELETE FROM fast_prices WHERE fetched_at < ?",
+                              (cutoff,))
+            deleted_p += max(cur.rowcount, 0)
+            cur = con.execute("DELETE FROM fast_markets WHERE fetched_at < ?",
+                              (cutoff,))
+            deleted_m += max(cur.rowcount, 0)
+            guard = 0
+            while guard < 1000:
+                count = con.execute(
+                    "SELECT COUNT(*) FROM fast_prices").fetchone()[0]
+                if count <= int(max_rows):
+                    break
+                batch = con.execute(
+                    "SELECT fetched_at FROM fast_prices "
+                    "ORDER BY fetched_at ASC LIMIT 1").fetchone()
+                if not batch or not batch[0]:
+                    break
+                cur = con.execute(
+                    "DELETE FROM fast_prices WHERE fetched_at <= ?",
+                    (batch[0],))
+                deleted_p += max(cur.rowcount, 0)
+                cur = con.execute(
+                    "DELETE FROM fast_markets WHERE fetched_at <= ?",
+                    (batch[0],))
+                deleted_m += max(cur.rowcount, 0)
+                guard += 1
+            left = con.execute(
+                "SELECT COUNT(*) FROM fast_prices").fetchone()[0]
+        vacuumed = (deleted_p + deleted_m) > int(vacuum_threshold)
+        if vacuumed:
+            con.execute("VACUUM")
+        return {"deleted_prices": deleted_p, "deleted_markets": deleted_m,
+                "rows_left": int(left), "vacuumed": vacuumed}
+    finally:
+        con.close()
+
+
+def fast_stats(db_path: Path) -> dict:
+    """Диагностика быстрого кэша (вердикт §1.4 API-6; образец equip_stats):
+    строки/станции/системы/самый старый fetched_at — раздувание видно до
+    потолка БД (E2 §5.6)."""
+    con = _connect(db_path)
+    try:
+        _ensure_schema(con)
+        m = con.execute(
+            "SELECT COUNT(*), COUNT(DISTINCT system_key), MIN(fetched_at) "
+            "FROM fast_markets").fetchone()
+        p = con.execute("SELECT COUNT(*) FROM fast_prices").fetchone()[0]
+        return {"markets": int(m[0] or 0), "prices": int(p),
+                "systems": int(m[1] or 0), "oldest_fetched_at": m[2]}
     finally:
         con.close()
