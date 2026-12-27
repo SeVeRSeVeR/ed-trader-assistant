@@ -1171,3 +1171,5 @@
   instructions/2026-12-28/reports/01-economy-modes-consensus.md со статусом
   DRAFT_FOR_SIGNOFF; после него — подписи всех 5 экспертов (resume без model)
   в night28-01-signoff-<роль>.md и только затем CONSENSUS_REACHED.
+## Этап 01 закрыт: CONSENSUS_REACHED (ночь 2026-12-28)
+Вердикт `instructions/2026-12-28/reports/01-economy-modes-consensus.md` — статус CONSENSUS_REACHED, подписи E1–E5 заполнены (повторная подпись после QA-правок получена). Ключевые решения: 3 режима `economy_mode` (hybrid/offline/sync_first, дефолт hybrid), ключи quick_check_count=5, quick_check_ttl_min=30, player_market_id; HTTP только в tools/sync/fetch_economy_fast.py; таблицы fast_markets/fast_prices в local_cache.db; контрабанда по prohibited_json; ранжирование только локальное CR/ч. QA-цикл: 2 итерации, финал 0K/6N (qa1-A/qa1-B → правки → qa2-A/qa2-B оба «ВЕРДИКТ_QA: КРИТИЧЕСКИХ ЗАМЕЧАНИЙ НЕТ» + кросс-чек). Арбитры A–H закрыты. Коммиты: 237f8d7, 0aaa2b6, 3d04bab, c5efa0e, 664615b, acc4f8e, 7893918, d9c93c4, ce3d3cf, 605253f, 21815ce. Реестр resume: E1=agent-185, E2=agent-184, E3=agent-186, E4=agent-187, E5=agent-188.
