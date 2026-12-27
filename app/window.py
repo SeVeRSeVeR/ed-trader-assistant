@@ -4861,7 +4861,7 @@ class MainWindow(QMainWindow):
                 "на станциях этой системы, без перелёта в соседние системы.\n"
                 "   • Минерал (проверенные названия сигналов — LTD, Void Opal, Painite, Platinum, Alexandrite, "
                 "Monazite, Tritium — или свой английский вариант вручную; первый пункт — «Любой минерал»).\n"
-                "   • Тип кольца (любой / Icy — ледяное / Metal Rich — металлическое) и запасы (по умолчанию без Depleted — "
+                "   • Тип кольца (любой / Icy — ледяное / Metal Rich — металлическое) и запасы (по умолчанию без Depleted — включая Major, а не только Pristine — "
                 "истощённых; или только Pristine; или любые).\n"
                 "   • «Макс. прыжков до сбыта» — ограничивает число прыжков в ОДНУ сторону на повторяющемся перелёте "
                 "от кольца до станции продажи (по вашей дальности прыжка). «без лимита» — не ограничивать. Выбирается "
@@ -5702,8 +5702,12 @@ class MainWindow(QMainWindow):
         self.mining_ring_type_combo.addItem("Ледяное (Icy)", "Icy")
         self.mining_ring_type_combo.addItem("Металлическое (Metal Rich)", "Metal Rich")
         self.mining_reserves_combo = QComboBox()
+        self.mining_reserves_combo.setToolTip(
+            "Фильтр уровня запасов кольца по базе Spansh. «без Depleted» включает "
+            "Pristine, Major, Common и Low — раньше уровень Major ошибочно "
+            "отсутствовал в этом списке и отсекал кольца со средними запасами.")
         self.mining_reserves_combo.addItem(
-            "Запасы: без Depleted", ["Pristine", "Common", "Low"])
+            "Запасы: без Depleted", ["Pristine", "Major", "Common", "Low"])
         self.mining_reserves_combo.addItem("Только Pristine", ["Pristine"])
         self.mining_reserves_combo.addItem("Любые запасы (даже Depleted)", None)
         row_b.addWidget(QLabel("Минерал"))
@@ -5967,6 +5971,12 @@ class MainWindow(QMainWindow):
             return
         data = result["data"]
         self._mining_meta = data.get("meta") or {}
+        # Якорь обязан быть определён ДО расчёта RES: раньше строка
+        # only_system_name=(anchor if only_sys else None) брала необъявленную
+        # переменную и при включённой галочке падала с NameError ДО обновления
+        # таблицы — на экране оставались старые строки с чужими системами.
+        anchor = str(self._mining_meta.get("anchor")
+                     or self.mining_anchor_combo.currentText() or "").strip()
         mineral = self.mining_mineral_combo.currentData()
         if mineral is None and self.mining_mineral_combo.currentIndex() != 0:
             mineral = self.mining_mineral_combo.currentText().strip() or None
@@ -6053,7 +6063,7 @@ class MainWindow(QMainWindow):
             "«Место добычи ресурсов» из вашего журнала FSS — %d). Источник колец: %s. "
             "Охват: %s; минерал: %s. От источника получено колец-кандидатов: %d (отсев: "
             "символ не найден — %d, рынок сбыта не подошёл в локальной БД/лимитах — %d). "
-            "Дата сканов/снимка БД: %s. Цены сбыта — только из локальной ed.db.%s%s%s"
+            "Дата сканов/снимка БД: %s. Цены сбыта — только из локальной ed.db.%s%s"
             % (len(self._mining_offers), len(offers), len(res_offers),
                src_word, only_sys_txt, miner_txt, stats["input_sites"],
                stats["unmapped_symbol"], stats["no_local_market"],

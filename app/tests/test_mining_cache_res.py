@@ -157,6 +157,59 @@ def main() -> int:
            and "подтверждено игрой" in rtxt and "НАЗЕМНЫЕ" in rtxt,
            "детали кольца содержат навигацию на тело-владельца, факт подтверждения Scan и прояснение DSS/наземных сигналов")
 
+    # 5) Регресс на NameError в _on_mining_finished при only_sys=True и на фильтр запасов
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication([])
+    import app.window as wm
+    sys.path.insert(0, str(ROOT / "app" / "tests"))
+    from test_ui_smoke import FakeDataLayer
+    from app.settings import default_settings
+
+    wm.save_settings = lambda *a, **k: None
+    win = wm.MainWindow(FakeDataLayer(), default_settings(), None)
+    orig_res_fn = wm.game_session.read_res_sites
+    try:
+        # 1) уровень Major присутствует в пункте «без Depleted», Depleted — нет
+        win.mining_reserves_combo.setCurrentIndex(0)
+        res_list = win.mining_reserves_combo.currentData()
+        ok("Major" in res_list and "Depleted" not in res_list and "Pristine" in res_list,
+           "фильтр «без Depleted» теперь включает уровень Major и отсекает только Depleted: %s" % res_list)
+
+        # 2) предварительно кладём старые строки чужой системы в таблицу
+        win.mining_table.setRowCount(2)
+        win._mining_offers = []
+        win.mining_only_system_chk.setChecked(True)
+        win.mining_include_res_chk.setChecked(True)
+        win.mining_mineral_combo.setCurrentIndex(win.mining_mineral_combo.findData("Platinum"))
+        win.mining_anchor_combo.setCurrentText("CurSys")
+        # подменяем read_res_sites: точки из CurSys и чужой OtherSys — остаются только CurSys
+        wm.game_session.read_res_sites = lambda *a, **k: [
+            {"system_name": "CurSys", "system_id64": 1, "label": "Место добычи ресурсов [низк.]",
+             "timestamp": "2026-12-27T12:00:00Z", "x": 0.0, "y": 0.0, "z": 0.0},
+            {"system_name": "OtherSys", "system_id64": 2, "label": "Место добычи ресурсов [высок.]",
+             "timestamp": "2026-12-27T12:00:00Z", "x": 50.0, "y": 0.0, "z": 0.0},
+        ]
+        # кольца пришли из БД от текущей системы (контракт fetch_mining_data)
+        payload = {"meta": {"anchor": "CurSys", "generated_at": "2026-12-27T12:00:00Z"},
+                   "sites": [{"system_name": "CurSys", "ring_name": "Cur Ring A", "ring_type": "Icy",
+                              "reserve_level": "Major", "x": 0.0, "y": 0.0, "z": 0.0,
+                              "target_mineral": "Platinum", "hotspot_count": 1,
+                              "signals": [{"name": "Platinum", "count": 1}]}]}
+        win._mining_symbol_lookup = lambda n: "Platinum" if "platinum" in str(n).lower() else None
+        win._mining_market_lookup = lambda s: [
+            {"system_name": "CurSys", "station_name": "LocalPort", "x": 0.0, "y": 0.0, "z": 0.0,
+             "sell_price": 50000, "demand": 100, "data_date": "2026-12-27"}]
+        # вызов не должен бросать NameError — иначе assert ниже не выполнится
+        win._on_mining_finished({"status": "ok", "data": payload})
+        sys_names = {o.system_name for o in win._mining_offers}
+        ok(win.mining_table.rowCount() == len(win._mining_offers)
+           and sys_names == {"CurSys"} and win.mining_table.rowCount() >= 2,
+           "при включённой галочке таблица обновляется (без NameError) и содержит только текущую систему: %s (строк %d)" % (sys_names, win.mining_table.rowCount()))
+    finally:
+        wm.game_session.read_res_sites = orig_res_fn
+        win.close()
+
     print("OK test_mining_cache_res: %d checks" % checks)
     return 0
 
