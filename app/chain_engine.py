@@ -92,6 +92,7 @@ class ChainConfig:
     t_intra_min: float = 3.0
     t_dock_min: float = 3.0          # НА КАЖДОЙ леге
     top_n: int = 10                  # сколько лучших цепочек вернуть
+    strict_stock: bool = False       # True: лег покупки только при stock/supply>0
     strict_demand: bool = False      # True: явный demand=0 лег не допускается
 
 
@@ -335,6 +336,8 @@ def _build_edges(graph: _Graph, cfg: ChainConfig) -> None:
                         bucket = node.zero_edges
                     else:
                         continue
+                    if cfg.strict_stock and bc["supply"] == 0:
+                        continue  # нет остатка на складе продавца — лег невозможна
                     vmax = cfg.cargo_max_t
                     if bc["supply"] > 0:
                         vmax = min(vmax, bc["supply"])

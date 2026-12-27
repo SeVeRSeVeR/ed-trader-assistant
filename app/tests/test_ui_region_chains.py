@@ -83,7 +83,9 @@ _ISO_FMT = "%Y-%m-%dT%H:%M:%SZ"
 
 def _com(symbol, name, buy=0, sell=0, supply=0, demand=0):
     return {"symbol": symbol, "name": name, "category": "Metals",
-            "buy_price": buy, "sell_price": sell, "supply": supply,
+            "buy_price": buy, "sell_price": sell,
+            # позиции с ценой покупки в фикстуре задуманы как в наличии на складе
+            "supply": (500 if buy and buy > 0 and not supply else supply),
             "demand": demand}
 
 

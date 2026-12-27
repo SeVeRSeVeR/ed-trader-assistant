@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app import journal_tracker, sync_service
+from app import i18n, journal_tracker, market_import, sync_service
 from app.chain_engine import ChainConfig, build_chains
 from app.data_layer import DataLayerError
 from app.settings import AppSettings, save_settings, to_trade_config
@@ -72,11 +72,43 @@ def _chain_clipboard_text(chain) -> str:
     return "\n".join(lines)
 
 
-def _commodity_cell(name: str, category: str, margin_pct: float) -> str:
-    """Подпись товара в таблице; ⚠ — аномально высокая маржа (>=100 %):
-    проверить реальный спрос и цены в игре перед закупкой."""
+def _commodity_cell(name: str, category: str, margin_pct: float,
+                    symbol: str = "") -> str:
+    """Подпись товара в таблице: русское (английское), если перевод есть в
+    проверенном словаре (RU-локаль игрока), иначе английское (категория).
+    ⚠ — аномальная маржа >=100 %."""
     mark = "⚠ " if is_anomalous_margin(margin_pct) else ""
+    hit = i18n.lookup(symbol=symbol, name=name)
+    if hit:
+        return "%s%s (%s)" % (mark, hit["ru"], hit.get("en") or symbol or name)
     return "%s%s (%s)" % (mark, name, category)
+
+
+def _commodity_tooltip(name: str, symbol: str, category: str) -> str:
+    hit = i18n.lookup(symbol=symbol, name=name)
+    cat_ru = i18n.category_ru(category) if category else None
+    en = (hit or {}).get("en") or symbol or name
+    parts = ["Английское название: %s" % en, "Символ: %s" % (symbol or "—")]
+    if category:
+        parts.append("Категория: %s%s" % (
+            category, " / " + cat_ru if cat_ru else ""))
+    return "\n".join(parts)
+
+
+def _commodity_full_line(name: str, category: str, symbol: str) -> str:
+    """Строка товара в «Деталях расчёта»: RU + EN + символ + категория RU/EN."""
+    hit = i18n.lookup(symbol=symbol, name=name)
+    cat_ru = i18n.category_ru(category) if category else None
+    if hit:
+        base = "Товар: %s (%s, символ %s)" % (hit["ru"],
+                                               hit.get("en") or name, symbol)
+    else:
+        base = "Товар: %s (символ %s)" % (name, symbol or name)
+    if category or cat_ru:
+        base += " — категория: %s" % (
+            ("%s / %s" % (cat_ru, category)) if cat_ru and category
+            else (cat_ru or category))
+    return base
 
 log = logging.getLogger("app.ui")
 
@@ -1023,6 +1055,12 @@ class MainWindow(QMainWindow):
         # строки старше порога не скрываются, а помечаются «возможно
         # устарело» (пороги — общие константы trade_engine).
         self.age_check = QCheckBox("фильтровать по возрасту")
+        self.strict_stock_chk = QCheckBox("Только в наличии")
+        self.strict_stock_chk.setChecked(True)
+        self.strict_stock_chk.setToolTip(
+            "Включено: покупаем только товары, чей остаток на складе станции "
+            "(stock/supply) больше 0. Отсекает позиции с нулевым остатком и "
+            "старыми справочными ценами, которые в игре на рынке не продаются.")
         self.strict_demand_chk = QCheckBox("Строгий спрос")
         self.strict_demand_chk.setChecked(False)
         self.strict_demand_chk.setToolTip(
@@ -1076,6 +1114,7 @@ class MainWindow(QMainWindow):
         grid.addLayout(btn_row, 4, 3)
         grid.addWidget(self.age_check, 5, 1)
         grid.addWidget(self.strict_demand_chk, 5, 2, 1, 2)
+        grid.addWidget(self.strict_stock_chk, 6, 1, 1, 2)
         root.addWidget(filters)
 
         # v2 «От текущей точки» (interstellar-spec §4 Q1/Q4): радиус-поиск
@@ -1139,7 +1178,15 @@ class MainWindow(QMainWindow):
         reg_info = QHBoxLayout()
         reg_info.addWidget(self.region_only_anchor_chk)
         reg_info.addWidget(self.region_radius_hint)
+        self.region_market_json_btn = QPushButton("Рынок из игры")
+        self.region_market_json_btn.setToolTip(
+            "Обновить рынок станции, где вы пришвартованы, прямо из файла игры "
+            "Market.json (точные цены и реальный остаток Stock на складе, без "
+            "интернета). Предварительно откройте экран рынка в игре — тогда файл "
+            "гарантированно свежий. Работает для текущей станции из журнала.")
+        self.region_market_json_btn.clicked.connect(self._import_market_from_game)
         reg_info.addStretch()
+        reg_info.addWidget(self.region_market_json_btn)
         reg_info.addWidget(self.region_search_btn)
         reg.addLayout(reg_info, 1, 0, 1, 6)
         self.game_pos_label = QLabel(self._initial_game_pos_text())
@@ -1432,7 +1479,8 @@ class MainWindow(QMainWindow):
                 min_profit_cr=self.min_profit_edit.value(),
                 min_margin_pct=self.min_margin_edit.value(),
                 horizon_radius_ly=radius,
-            ), ship), strict_demand=self.strict_demand_chk.isChecked())
+            ), ship), strict_demand=self.strict_demand_chk.isChecked(),
+            strict_stock=self.strict_stock_chk.isChecked())
         except Exception as exc:  # noqa: BLE001
             self._set_error("Настройки поиска некорректны: %s" % exc)
             return
@@ -1894,7 +1942,8 @@ class MainWindow(QMainWindow):
         for row, r in enumerate(rows):
             o = r.offer
             values = (o.sell_system_name, o.sell_station_name,
-                      _commodity_cell(o.commodity_name, o.category, o.margin_pct),
+                      _commodity_cell(o.commodity_name, o.category,
+                                      o.margin_pct, o.symbol),
                       "{:,}".format(r.buy_price).replace(",", " ")
                       if r.buy_price else "—",
                       "{:,}".format(r.sell_price).replace(",", " ")
@@ -1908,8 +1957,11 @@ class MainWindow(QMainWindow):
                       age_flag_label(o.data_age_h, o.age_flag))
             for col, text in enumerate(values):
                 item = QTableWidgetItem(text)
-                if col in (0, 1, 2):
+                if col in (0, 1):
                     item.setToolTip(text)
+                elif col == 2:
+                    item.setToolTip(_commodity_tooltip(
+                        o.commodity_name, o.symbol, o.category))
                 elif col == 11:
                     item.setForeground(QColor(AGE_COLORS.get(o.age_flag,
                                                               "#000000")))
@@ -1936,8 +1988,84 @@ class MainWindow(QMainWindow):
     def _open_region_details(self, row: int):
         if row < 0 or row >= len(self._region_offers):
             return
+        r = self._region_offers[row]
+        extra = self._offer_cache_extra(r.offer)
+        extra["t_intra"] = float(self._settings.t_intra_min)
+        extra["t_dock"] = float(self._settings.t_dock_min)
         _show_text_dialog(self, "Детали контракта",
-                          self._region_offer_details_text(self._region_offers[row]))
+                          self._region_offer_details_text(r, extra))
+
+    def _offer_cache_extra(self, o) -> dict:
+        """Из последнего кэша региона достать для деталей реальные остаток/
+        спрос и время обновления рынка у обеих станций."""
+        out: dict = {}
+        try:
+            cache = (self._last_region or {}).get("cache") or {}
+            systems = cache.get("systems") or []
+            for sysname, stname, pkey in (
+                    (o.buy_system_name, o.buy_station_name, "buy"),
+                    (o.sell_system_name, o.sell_station_name, "sell")):
+                sysrec = next((s for s in systems
+                               if str(s.get("name")) == str(sysname)), None)
+                if not sysrec:
+                    continue
+                strec = next((s for s in (sysrec.get("stations") or [])
+                              if str(s.get("name")) == str(stname)), None)
+                if not strec:
+                    continue
+                out[pkey + "_updated"] = strec.get("market_update_time")
+                out[pkey + "_type"] = strec.get("station_type") or strec.get("type")
+                coms = strec.get("commodities") or []
+                crow = next((c for c in coms
+                             if str(c.get("symbol")) == str(o.symbol)), None)
+                if crow is not None:
+                    out[pkey + "_stock"] = crow.get("supply")
+                    out[pkey + "_demand"] = crow.get("demand")
+        except Exception:  # noqa: BLE001 — детали полезны и без обогащения
+            pass
+        return out
+
+    def _import_market_from_game(self):
+        """Кнопка «Рынок из игры»: проверить Market.json -> записать в кэш и
+        склад -> пересобрать БД и обновить поиск по свежему кэшу."""
+        market = market_import.load_market_json()
+        if market is None:
+            msg = ("Файл Market.json не найден в папке журнала игры. Зайдите на "
+                   "станцию в Elite Dangerous и откройте экран рынка — тогда "
+                   "клиент создаст или обновит Market.json.")
+            self.game_pos_label.setText("Рынок из игры: файл не найден")
+            QMessageBox.information(self, "Рынок из игры", msg)
+            return
+        issue = market_import.freshness_issue(market)
+        if issue:
+            self.game_pos_label.setText("Рынок из игры: нужен свежий Market.json")
+            QMessageBox.information(self, "Рынок из игры — проверка свежести", issue)
+            return
+        info = market_import.import_into_user_cache(market)
+        anchor_name = info["system"]
+        was_loading = self._loading_filters
+        self._loading_filters = True
+        try:
+            self.region_anchor_combo.setCurrentText(anchor_name)
+            self.sync_region_anchor_combo.setCurrentText(anchor_name)
+        finally:
+            self._loading_filters = was_loading
+        self._settings.player_system = anchor_name
+        self._update_region_cache_label()
+        self.game_pos_label.setText(
+            "Рынок из игры обновлён: %s / %s — активных позиций %d (Market.json, "
+            "%s)" % (anchor_name, info["station"], info["n_commodities"],
+                     fmt_data_date(info["timestamp"])))
+        self._schedule_db_rebuild("game_Market.json")
+        self.region_tray_message.emit(
+            "Рынок из игры загружен",
+            "Станция «%s» (%s): %d позиций с реальным остатком и спросом из "
+            "Market.json — без сетевых запросов." % (
+                info["station"], anchor_name, info["n_commodities"]))
+        log.info("Импорт Market.json выполнен: %s", info)
+        if (not self._region_running and self._data is not None
+                and self.ship_combo.currentData() is not None):
+            self._proceed_region_search()
 
     def _on_region_results_context_menu(self, pos):
         """Контекстное меню строки v2: «Детали расчёта…» + «Построить сложный
@@ -1963,47 +2091,87 @@ class MainWindow(QMainWindow):
                                     o.buy_station_id)
 
     @staticmethod
-    def _region_offer_details_text(r) -> str:
-        """Формула расчёта межзвёздного контракта (образец _offer_details_text:
-        подстановка чисел, человеческие подписи, источник данных)."""
+    def _region_offer_details_text(r, extra: dict | None = None) -> str:
+        """Детали контракта v2: смысл маршрута, предупреждения (аномалия/остаток 0),
+        подстановка чисел, реальный остаток/спрос из кэша и даты рынков станций."""
+        extra = extra or {}
         o = r.offer
-        lines = [
-            "Маршрут: покупка «%s» (%s) → продажа «%s» (%s), %.1f ly от якоря"
-            % (o.buy_station_name, o.buy_system_name, o.sell_station_name,
-               o.sell_system_name, o.distance_ly),
-            "Товар: %s (%s, символ %s)" % (o.commodity_name, o.category,
-                                            o.symbol),
+        same_sys = (str(o.buy_system_name) == str(o.sell_system_name))
+        lines = []
+        if is_anomalous_margin(o.margin_pct):
+            lines += [
+                "⚠ Аномально высокая маржа (≥100 %): сверьте цены и спрос на рынке "
+                "в игре перед крупной закупкой.", ""]
+        if extra.get("buy_stock") == 0:
+            lines += [
+                "⚠ ВНИМАНИЕ: в данных указан остаток на складе продавца 0 — в игре "
+                "этого товара сейчас может не быть в продаже.", ""]
+        route_line = ("Маршрут: покупка «%s» (%s) → продажа «%s» (%s)"
+                      % (o.buy_station_name, o.buy_system_name,
+                         o.sell_station_name, o.sell_system_name))
+        lines += [
+            route_line,
+            ("  Вид перелёта: внутри одной системы (без прыжков, дистанция %.1f ly)"
+             % o.distance_ly) if same_sys else
+            ("  Расстояние до системы продажи от якоря: %.1f ly" % o.distance_ly),
+            _commodity_full_line(o.commodity_name, o.category, o.symbol),
             "",
-            "Формула расчёта (подстановка чисел):",
+            "Цены и объём:",
         ]
         if r.buy_price or r.sell_price:
-            lines.append(
-                "  цены      = покупка %s CR / продажа %s CR"
-                % ("{:,}".format(r.buy_price).replace(",", " ")
-                   if r.buy_price else "—",
-                   "{:,}".format(r.sell_price).replace(",", " ")
-                   if r.sell_price else "—"))
+            lines.append("  цены        = купить по %s CR / продать по %s CR" % (
+                "{:,}".format(r.buy_price).replace(",", " ") if r.buy_price else "—",
+                "{:,}".format(r.sell_price).replace(",", " ") if r.sell_price else "—"))
         lines += [
-            "  маржа/т  = цена продажи − цена покупки = %d\u00A0CR"
-            % o.unit_margin_cr,
-            "  маржа, %% = %.1f\u00A0%% (спред к цене покупки)" % o.margin_pct,
-            "  объём    = минимум из: трюм, капитал/цена, предложение, "
-            "спрос = %d\u00A0т" % o.volume_t,
-            "  прибыль  = объём × маржа/т = %d × %d = %d\u00A0CR"
+            "  маржа/т     = %s − %s = %d\u00A0CR" % (
+                "{:,}".format(r.buy_price).replace(",", " ") if r.buy_price else "—",
+                "{:,}".format(r.sell_price).replace(",", " ") if r.sell_price else "—",
+                o.unit_margin_cr),
+            "  маржа, %%   = %.1f\u00A0%% (спред к цене покупки)" % o.margin_pct,
+        ]
+        if extra.get("buy_stock") is not None or extra.get("sell_demand") is not None:
+            lines.append(
+                "  на рынках   = остаток у продавца: %s т; спрос у покупателя: %s "
+                "(0 в данных модели = не ограничивает объём, если не включены "
+                "«Только в наличии» / «Строгий спрос»)" % (
+                    extra.get("buy_stock") if extra.get("buy_stock") is not None else "—",
+                    extra.get("sell_demand") if extra.get("sell_demand") is not None else "—"))
+        lines += [
+            "  объём       = минимум из: трюм, капитал/цена, предложение, спрос = "
+            "%d\u00A0т" % o.volume_t,
+            "  прибыль     = %d × %d = %d\u00A0CR"
             % (o.volume_t, o.unit_margin_cr, o.profit_cr),
-            "  время    = %.1f\u00A0мин (%d хопов туда-обратно; [ОЦЕНКА] время "
-            "перелёта и посадки — см. «Настройки»)" % (o.time_min, o.hops),
-            "  CR/час   = %d\u00A0CR / %.1f\u00A0мин × 60 = %s\u00A0CR/час"
-            % (o.profit_cr, o.time_min,
-               "{:,.0f}".format(o.cr_per_h).replace(",", " ")),
+        ]
+        if o.hops == 0:
+            if "t_intra" in extra and "t_dock" in extra:
+                lines.append(
+                    "  время       = %.1f\u00A0мин = 2×перелёт внутри системы (%.1f) "
+                    "+ 3×посадка/торговля (%.1f) — модель [ОЦЕНКА]"
+                    % (o.time_min, extra["t_intra"], extra["t_dock"]))
+            else:
+                lines.append(
+                    "  время       = %.1f\u00A0мин (перелёт внутри системы и "
+                    "посадки, без прыжков; [ОЦЕНКА])" % o.time_min)
+        else:
+            lines.append(
+                "  время       = %.1f\u00A0мин (%d хопов суммарно; [ОЦЕНКА] время "
+                "перелёта и посадки — см. «Настройки»)" % (o.time_min, o.hops))
+        lines += [
+            "  CR/час      = %d\u00A0CR / %.1f\u00A0мин × 60 = %s\u00A0CR/час" % (
+                o.profit_cr, o.time_min,
+                "{:,.0f}".format(o.cr_per_h).replace(",", " ")),
             "",
-            "Источник данных:",
+            "Источник и свежесть данных:",
             "  источник: %s" % o.source,
-            "  дата данных: %s" % fmt_data_date(o.data_date),
+        ]
+        if extra.get("buy_updated") or extra.get("sell_updated"):
+            lines.append("  рынок покупки обновлён: %s" % fmt_data_date(extra.get("buy_updated")))
+            lines.append("  рынок продажи обновлён: %s" % fmt_data_date(extra.get("sell_updated")))
+        lines += [
+            "  дата данных пары: %s" % fmt_data_date(o.data_date),
             "  возраст данных: %.1f ч (%s)" % (o.data_age_h,
-                                               AGE_LABELS.get(o.age_flag,
-                                                              o.age_flag)),
-            "  переходов: %d; дистанция: %.1f ly" % (o.hops, o.distance_ly),
+                                               AGE_LABELS.get(o.age_flag, o.age_flag)),
+            "  переходов между системами: %d" % o.hops,
         ]
         return "\n".join(lines)
 
@@ -2181,7 +2349,8 @@ class MainWindow(QMainWindow):
                 max_price_age_h=age_h,
                 min_profit_cr=self.min_profit_edit.value(),
                 min_margin_pct=self.min_margin_edit.value(),
-            ), ship), strict_demand=self.strict_demand_chk.isChecked())
+            ), ship), strict_demand=self.strict_demand_chk.isChecked(),
+            strict_stock=self.strict_stock_chk.isChecked())
         except Exception as exc:  # noqa: BLE001
             self._set_error("Настройки поиска некорректны: %s" % exc)
             return
@@ -2260,7 +2429,8 @@ class MainWindow(QMainWindow):
                 route += " → %s (петля)" % o.buy_station_name
             age_txt = age_flag_label(o.data_age_h, o.age_flag)
             values = (route,
-                      _commodity_cell(o.commodity_name, o.category, o.margin_pct),
+                      _commodity_cell(o.commodity_name, o.category,
+                                      o.margin_pct, o.symbol),
                       "{:,}".format(o.unit_margin_cr).replace(",", " "),
                       "%.1f" % o.margin_pct,
                       str(o.volume_t),
@@ -2277,7 +2447,8 @@ class MainWindow(QMainWindow):
                     # статусами свежести); U1: тултип полного значения.
                     item.setToolTip(route)
                 elif col == 1:
-                    item.setToolTip(text)
+                    item.setToolTip(_commodity_tooltip(
+                        o.commodity_name, o.symbol, o.category))
                 elif col == 7:
                     item.setToolTip("v1: только петли внутри одной системы "
                                     "(0 переходов)")
@@ -2420,11 +2591,16 @@ class MainWindow(QMainWindow):
         без жаргона «Provenance»/«hop'ов»/sell_B/buy_A)."""
         dist_txt = ("%.1f ly" % o.distance_ly if o.distance_ly is not None
                     else "— (маршрут внутри одной системы)")
-        lines = [
+        lines = []
+        if is_anomalous_margin(o.margin_pct):
+            lines += [
+                "⚠ Аномально высокая маржа (≥100 %): сверьте цены и реальный спрос "
+                "на рынке в игре перед закупкой.", ""]
+        lines += [
             "Маршрут: %s → %s%s" % (
                 o.buy_station_name, o.sell_station_name,
                 " → %s (петля A→B→A)" % o.buy_station_name if o.legs == 2 else ""),
-            "Товар: %s (%s, символ %s)" % (o.commodity_name, o.category, o.symbol),
+            _commodity_full_line(o.commodity_name, o.category, o.symbol),
             "",
             "Формула расчёта (подстановка чисел):",
             # D14: метки выровнены по ширине — в моноширинном шрифте знаки
@@ -2438,8 +2614,9 @@ class MainWindow(QMainWindow):
             "спрос B = %d\u00A0т" % o.volume_t,
             "  прибыль  = объём × маржа/т = %d × %d = %d\u00A0CR"
             % (o.volume_t, o.unit_margin_cr, o.profit_cr),
-            "  время    = %.1f\u00A0мин (ног: %d, [ОЦЕНКА] время перелёта и "
-            "посадки — см. «Настройки»)" % (o.time_min, o.legs),
+            "  время    = %.1f\u00A0мин (%s — перелёт внутри системы и посадки, "
+            "без прыжков; [ОЦЕНКА] модель времени см. в «Настройках»)" % (
+                o.time_min, "петля A→B→A" if o.legs == 2 else "одна нога туда"),
             "  CR/час   = %d\u00A0CR / %.1f\u00A0мин × 60 = %s\u00A0CR/час"
             % (o.profit_cr, o.time_min,
                "{:,.0f}".format(o.cr_per_h).replace(",", " ")),
@@ -2660,6 +2837,7 @@ class MainWindow(QMainWindow):
             continue_with_best=bool(params.get("continue_with_best")),
             min_profit_cr=float(s.min_profit_cr),
             strict_demand=self.strict_demand_chk.isChecked(),
+            strict_stock=self.strict_stock_chk.isChecked(),
             jump_range_ly=float(s.jump_range_ly),
             t_jump_min=float(s.t_jump_min),
             t_intra_min=float(s.t_intra_min),

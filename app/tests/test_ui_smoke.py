@@ -74,9 +74,11 @@ def _row(station_id, station_name, symbol, commodity, category,
 def fake_rows():
     A, B = _station(1, "Alpha Hub"), _station(2, "Beta Port")
     rows = [
-        # прибыльные: Platinum (supply/demand = 0 -> ∞), Silver, Gold
+        # прибыльные: Platinum (остаток на складе > 0, чтобы проходить
+        # включённую по умолчанию «Только в наличии»; объём ограничен трюмом 30),
+        # Silver, Gold
         _row(1, "Alpha Hub", "Platinum", "Platinum", "Metals",
-             30000, 0, 0, 0),
+             30000, 0, 500, 0),
         _row(2, "Beta Port", "Platinum", "Platinum", "Metals",
              0, 40000, 0, 0),
         _row(1, "Alpha Hub", "Silver", "Silver", "Metals",

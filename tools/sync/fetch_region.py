@@ -465,6 +465,57 @@ def _needs_edsm_gap_fill(st, present_names):
     return True
 
 
+_FDEV_CAT_MAP: dict | None = None
+
+
+def _fd_category_map() -> dict:
+    """symbol (нижний регистр, без пробелов) -> англ. category из FDEV CSV
+    (для per-station рынка EDSM, где поле category отсутствует)."""
+    global _FDEV_CAT_MAP
+    if _FDEV_CAT_MAP is not None:
+        return _FDEV_CAT_MAP
+    import csv as _csv
+    out = {}
+    p = sc.DATA / "fdevids" / "commodity.csv"
+    try:
+        with open(p, encoding="utf-8", newline="") as fh:
+            for r in _csv.DictReader(fh):
+                sym = (r.get("symbol") or "").replace(" ", "").lower()
+                if sym and r.get("category"):
+                    out.setdefault(sym, r["category"])
+    except OSError:
+        pass
+    _FDEV_CAT_MAP = out
+    return out
+
+
+def _edsm_market_commodities(coms) -> list[dict]:
+    """Комодити per-station EDSM -> схема кэша, БЕЗ мёртвых справочных позиций.
+
+    Реальный ответ EDSM (366–372 строки) включает ~280 позиций с 'id', stock=0 и
+    demand=0 — станция их НЕ торгует (Consumer/Producer=False в Market.json,
+    клиент игры их не показывает), а buyPrice у них — старая справочная цена
+    (пример: Benitoite 34 153 при stock=0 на Chamberlain's Rest — купить в игре
+    нельзя). Такие строки отсекаем. Строки без ключа 'id' (тестовые фикстуры и
+    иные формы) и активные (stock>0 ИЛИ demand>0) проходят как раньше.
+    Пустую category добиваем из FDEV CSV по symbol.
+    """
+    cat_map = _fd_category_map()
+    out = []
+    for c in coms:
+        if not isinstance(c, dict):
+            continue
+        if ("id" in c and (c.get("stock") or 0) == 0
+                and (c.get("demand") or 0) == 0):
+            continue
+        nc = normalize_commodity(c)
+        if not nc["category"]:
+            key = nc["symbol"].replace(" ", "").lower()
+            nc["category"] = cat_map.get(key, "")
+        out.append(nc)
+    return out
+
+
 def _fetch_edsm_station(st, sys_name, counted, pacer, log, now_str):
     """Один рынок станции через EDSM /stations/market -> dict записи кэша
     (схема fetch_region) или None, если рынок пуст/недоступен."""
@@ -487,8 +538,7 @@ def _fetch_edsm_station(st, sys_name, counted, pacer, log, now_str):
         "distance_to_arrival_ls": _dist_ls(st),
         "prohibited_commodities": None,
         "source": "edsm",
-        "commodities": [normalize_commodity(c) for c in coms
-                        if isinstance(c, dict)],
+        "commodities": _edsm_market_commodities(coms),
     }
 
 

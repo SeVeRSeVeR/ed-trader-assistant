@@ -80,6 +80,8 @@ class TradeConfig:
     mode: str = "loops"               # 'from_station' | 'loops' (v1; 'enroute' отложен)
     home_station_id: int | None = None
     horizon_radius_ly: float | None = None  # v1: distance_ly=None, фильтр no-op
+    strict_stock: bool = False        # True: покупка только при supply/stock > 0
+                                      # (0 — нет на складе, не «бесконечно»)
     strict_demand: bool = False       # True: явный demand=0 не считается ∞
                                       # (None — неизвестный спрос — остаётся ∞);
                                       # False — прежний контракт (0 = ∞)
@@ -297,6 +299,8 @@ def find_trades(rows: list[MarketRow], cfg: TradeConfig,
                 # 3) объём
                 volume = cfg.cargo_max_t
                 volume = min(volume, cfg.capital_cr // buy_price)
+                if cfg.strict_stock and br.supply == 0:
+                    continue  # strict_stock: товара на складе продавца 0 — не купить
                 if br.supply > 0:
                     volume = min(volume, br.supply)
                 if sr.demand > 0:
@@ -632,6 +636,8 @@ def find_interstellar_offers(region_cache: dict, cfg: TradeConfig,
                     demand = int(raw_dem or 0)
                     if cfg.strict_demand and raw_dem is not None and demand == 0:
                         continue  # явный demand=0: спроса нет (None — неизвестен, ∞)
+                    if cfg.strict_stock and supply == 0:
+                        continue  # strict_stock: остаток на складе продавца = 0
                     volume = cfg.cargo_max_t
                     volume = min(volume, cfg.capital_cr // buy_price)
                     if supply > 0:
