@@ -84,6 +84,28 @@ def _quick_fail_reason(detail: str) -> str:
     return "ошибка сервера"
 
 
+def _plate_btn_tooltip(text: str) -> str:
+    """QA-A N-1: непустые русские тултипы кнопок плашек §1.7."""
+    if text.startswith("Расширить радиус до"):
+        return ("Увеличить радиус поиска от якоря на 10 световых лет "
+                "(не более 100) и выполнить поиск заново.")
+    tips = {
+        "Повторить онлайн-проверку":
+            "Повторить поиск в режиме «Быстрый»: сначала сохранённые данные, "
+            "затем онлайн-проверка свежих цен у сервера.",
+        "Полная синхронизация региона":
+            "Полная синхронизация региона от якоря (занимает продолжительное "
+            "время, зато данные самые полные).",
+        "Перейти в режим «Только сохранённые данные»":
+            "Переключить режим экономики на «Только сохранённые данные (без "
+            "сети)» — поиск больше не использует интернет.",
+        "Показать сохранённые данные без фильтра возраста":
+            "Снять фильтр возраста данных и выполнить поиск заново — старые "
+            "сохранённые строки не будут скрыты фильтром.",
+    }
+    return tips.get(text, "Действие на панели результатов поиска.")
+
+
 def _fmt_age_hours(max_age_h: float | None) -> str:
     """Возраст для плашек: «<1 ч» / «3.5 ч» / «2.1 дн»; None — «неизвестен».
     НЕ fmt_hours (та приклеивает «назад» — здесь это «возраст ДО X»)."""
@@ -2164,6 +2186,8 @@ class MainWindow(QMainWindow):
                 w.deleteLater()
         for btn_text, slot in (buttons or []):
             btn = QPushButton(btn_text)
+            # QA-A N-1: непустые русские тултипы динамических кнопок плашек
+            btn.setToolTip(_plate_btn_tooltip(btn_text))
             btn.clicked.connect(slot)
             self.quick_plate_btns.addWidget(btn)
         self.quick_plate.setVisible(True)
@@ -2239,7 +2263,14 @@ class MainWindow(QMainWindow):
         (fast_* через нормализатор; busy-страница НЕ используется); фаза 1 —
         метка онлайн-проверки (QuickCheckWorker). Долгий fetch_region.py НЕ
         запускается (инвариант 2); зонд покрытия пропускается (N-10, §1.5
-        п.5: модалка поверх обещания фазы 0 недопустима)."""
+        п.5: модалка поверх обещания фазы 0 недопустима).
+
+        FIX-1 (§1.9, TTL quick_check_ttl_min): TTL-шлюз онлайн-перепроверки —
+        если по якорю ЕСТЬ свежие fast-данные (скачанные в пределах TTL,
+        cache_db.find_fresh_fast_system по fetched_at) и фаза 0 их отдала,
+        повторный поиск работает БЕЗ сетевых вызовов (мгновенная выдача
+        кэша); онлайн-слой — накладные расходы только при
+        устаревших/отсутствующих данных (§1.9 «спасение» периферии)."""
         anchor = self.region_anchor_combo.currentText().strip()
         radius = float(self.region_radius_spin.value())
         only_anchor = self.region_only_anchor_chk.isChecked()
@@ -2270,6 +2301,27 @@ class MainWindow(QMainWindow):
         overall_age_h, unknown_n = quick_check.fast_overall_age_h()
         self._quick_age_note = self._fast_age_note_text(overall_age_h,
                                                         unknown_n)
+        # FIX-1: TTL-шлюз — свежесть fast-данных по якорю (fetched_at <= TTL)
+        ttl_s = quick_check.fast_ttl_s(self._settings)
+        fresh = None
+        try:
+            fresh = cache_db.find_fresh_fast_system(
+                quick_check.local_db(), anchor, ttl_s)
+        except Exception as exc:  # noqa: BLE001 — не смогли определить -> онлайн
+            log.warning("TTL-шлюз: чтение fast-кэша не удалось: %s", exc)
+        ttl_skip_online = cache is not None and fresh is not None
+        if ttl_skip_online:
+            ttl_min = max(1, int(round(ttl_s / 60.0)))
+            due_txt = "—"
+            fdt = _parse_iso(str(fresh.get("fetched_at") or ""))
+            if fdt is not None:
+                age_min = max(0.0, (datetime.now(timezone.utc)
+                                    - fdt).total_seconds() / 60.0)
+                due_txt = "%d мин" % max(0, int(round(ttl_min - age_min)))
+            self._quick_age_note += (
+                "\nБез сети: онлайн-проверка выполнялась в пределах %d мин "
+                "(quick_check_ttl_min) — следующая доступна примерно через "
+                "%s." % (ttl_min, due_txt))
         if cache is not None:
             self._last_region = {"anchor": anchor, "radius": radius,
                                  "cache": cache}
@@ -2295,7 +2347,14 @@ class MainWindow(QMainWindow):
             self._empty_age_btn.setVisible(False)
             self._empty_sync_btn.setText("Синхронизировать регион «%s»" % anchor)
             self.states.setCurrentWidget(self._empty_page)
-        # Фаза 1 — онлайн-проверка: метка вместо busy-страницы (§1.7)
+        # Фаза 1 — онлайн-проверка: метка вместо busy-страницы (§1.7).
+        # FIX-1: в пределах TTL с данными на руках — подпроцесс НЕ
+        # запускается (0 сетевых вызовов, §1.9).
+        if ttl_skip_online:
+            self._quick_running = False
+            log.info("Hybrid «%s»: TTL-шлюз — онлайн-пропуск (данные свежи "
+                     "<= %g c), поиск по сохранённым данным", anchor, ttl_s)
+            return
         self._quick_running = True
         # ВАЖНО: отдельное имя — лямбда-удалитель захватывает ЯЧЕЙКУ переменной,
         # общее имя для двух воркеров склеила бы их (remove чужого объекта)
@@ -7788,14 +7847,19 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _stop_timers_on_quit(self):
-        """§1.7 (aboutToQuit): остановить таймеры окна. АКТИВНЫЕ СЕТЕВЫЕ
-        подпроцессы (sync_service.fetch_*) выполняются через subprocess.run
-        в пуле QThreadPool и из потока UI не terminate-ятся — требование
-        вердикта «Popen + terminate/taskkill /T» нереализуемо без перевода
-        sync_service на Popen (файл вне владения задачи 2B); препятствие
-        зафиксировано в instructions/2026-12-28/reports/02-implementation-
-        notes.md. Таймеры глушим, чтобы отложенные колбэки не стартовали
-        после закрытия окна."""
+        """§1.7 (aboutToQuit): СНАЧАЛА terminate активных sync-подпроцессов
+        (контракт FIX-2a: SyncService.terminate_active() — без аргументов,
+        идемпотентный, не бросает; Popen-трекинг ВСЕХ sync-воркеров —
+        реализация в app/sync_service.py; на Windows taskkill /T /F как
+        fallback), ПОСЛЕ — остановить таймеры окна, чтобы отложенные
+        колбэки не стартовали после закрытия."""
+        try:
+            terminate = getattr(sync_service, "terminate_active", None)
+            if callable(terminate):
+                terminate()
+        except Exception:  # noqa: BLE001 — контракт: не бросает; страховка
+            log.exception("terminate_active: непредвиденная ошибка при "
+                          "закрытии окна")
         for timer_name in ("_journal_timer", "_recalc_timer", "_bg_timer",
                            "_coverage_debounce"):
             timer = getattr(self, timer_name, None)

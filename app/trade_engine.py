@@ -71,6 +71,11 @@ class TradeConfig:
     # --- фильтры (M3) ---
     max_hops: int | None = None       # v1 intra-system: hops всегда 0 (no-op)
     forbidden_symbols: frozenset[str] = frozenset()
+    # вердикт §1.6: контрабанда. False (дефолт, ВЫКЛ жёстко) — пары с товаром
+    # из запрещённых станции ПРОДАЖИ отсеиваются; товар со статусом «неизвестно»
+    # (список станции None) НЕ отсеивается, а помечается (offer.contraband).
+    # True — запрещённая пара остаётся в выдаче с явной пометкой.
+    allow_prohibited: bool = False
     min_profit_cr: int = 0
     min_margin_pct: float = 0.0
     max_price_age_h: float | None = 6.0  # M2: старше -> offer отфильтровывается;
@@ -88,6 +93,41 @@ class TradeConfig:
 
 
 ANOMALY_MARGIN_PCT = 100.0
+
+
+# --- контрабанда (вердикт этапа 01 §1.6; FIX-3 QA-plan-02-r1) --------------
+CONTRABAND_OK = "ok"                # список запрещёнок станции продажи есть,
+                                    # товара в нём нет
+CONTRABAND_PROHIBITED = "prohibited"  # товар ∈ запрещённых станции продажи
+CONTRABAND_UNKNOWN = "unknown"      # списка у станции нет (None — например,
+                                    # EDSM-путь): «неизвестно» ≠ «чисто»
+
+
+def _prohibited_set(st: dict) -> frozenset[str] | None:
+    """Запрещённые товары станции из схемы кэша региона
+    (`prohibited_commodities`: список строк — fetch_region.py:597–608 /
+    quick_check normalize) -> frozenset в нижнем регистре. None/отсутствие/
+    не-список -> None («неизвестно» — вердикт §1.6.2)."""
+    prov = st.get("prohibited_commodities") if isinstance(st, dict) else None
+    if not isinstance(prov, (list, tuple)):
+        return None
+    return frozenset(str(x).strip().lower() for x in prov if str(x).strip())
+
+
+def contraband_status(prov: frozenset[str] | None, symbol: str,
+                      commodity_name: str) -> str:
+    """Статус пары по запрещёнкам СТАНЦИИ ПРОДАЖИ (вердикт §1.6.2):
+    prov=None -> CONTRABAND_UNKNOWN (отсутствие списка ≠ разрешение);
+    symbol или имя товара ∈ списка -> CONTRABAND_PROHIBITED; иначе OK.
+    Сравнение по и symbol, и имени, без учёта регистра: в `prohibitedCommodities`
+    дампа Spansh могут прийти имена, а symbol товара — его же FDEV-символ."""
+    if prov is None:
+        return CONTRABAND_UNKNOWN
+    for key in (symbol, commodity_name):
+        k = str(key or "").strip().lower()
+        if k and k in prov:
+            return CONTRABAND_PROHIBITED
+    return CONTRABAND_OK
 
 
 def is_anomalous_margin(margin_pct: float) -> bool:
@@ -428,6 +468,10 @@ class InterstellarOffer:
     data_date: str
     source: str
     age_flag: str            # 'fresh' | 'aged' | 'stale' | 'unknown'
+    # контрабанда (вердикт §1.6): 'ok' | 'prohibited' (явная метка при
+    # allow_prohibited=True; при False такие пары отсеиваются) | 'unknown'
+    # (список запрещёнок станции продажи отсутствует — «неизвестно» ≠ «чисто»)
+    contraband: str = CONTRABAND_OK
 
 
 def _v2_station_info(st: dict, system_id64: int | None, source_tag: str,
@@ -501,7 +545,10 @@ def find_interstellar_offers(region_cache: dict, cfg: TradeConfig,
          demand_B|инф) — семантика v1 (0 = «инф/неизвестно», НЕ «нет»);
          unit_margin = sell - buy > 0; фильтры min_margin_pct/min_profit_cr/
          forbidden_symbols (по symbol)/categories (по category; пустая
-         категория при активном фильтре не проходит);
+         category при активном фильтре не проходит); контрабанда (вердикт
+         §1.6): товар из prohibited_commodities станции ПРОДАЖИ отсеивается
+         при cfg.allow_prohibited=False; список станции None -> пометка
+         offer.contraband='unknown' (отсева нет);
       8) возраст: data_age_h = now - min(data_date buy/sell станций)
          (консервативно, как CR-7); cfg.max_price_age_h — жёсткий фильтр;
          age_flag — пороги 6/24 ч + market_update_time станций (_age_flag v1);
@@ -608,6 +655,7 @@ def find_interstellar_offers(region_cache: dict, cfg: TradeConfig,
             if not isinstance(st, dict) or not st.get("name"):
                 continue
             sell_info = _v2_station_info(st, s_id64, source_tag, now)
+            sell_prov = _prohibited_set(st)   # вердикт §1.6: запрещёнки сбыта
             pads = st.get("landing_pads")
             if isinstance(pads, dict) and not can_land(cfg.pad_size, sell_info):
                 continue
@@ -627,6 +675,14 @@ def find_interstellar_offers(region_cache: dict, cfg: TradeConfig,
                     if buy_price <= 0 or sell_price <= 0:
                         continue  # семантика v1: 0 = не продаётся/не покупается
                     if symbol in cfg.forbidden_symbols:
+                        continue
+                    # контрабанда (вердикт §1.6.2): товар из запрещённых
+                    # станции ПРОДАЖИ — отсев при allow_prohibited=False;
+                    # «неизвестно» (None) — пометка, не отсев
+                    contr = contraband_status(sell_prov, symbol,
+                                              str(sc_row.get("name") or symbol))
+                    if contr == CONTRABAND_PROHIBITED \
+                            and not cfg.allow_prohibited:
                         continue
                     category = str(bc.get("category") or "")
                     if cfg.categories is not None and category not in cfg.categories:
@@ -687,6 +743,7 @@ def find_interstellar_offers(region_cache: dict, cfg: TradeConfig,
                         data_age_h=data_age_h,
                         data_date=buy_info.data_date or "",
                         source=source_tag,
+                        contraband=contr,
                         age_flag=_age_flag(data_age_h, buy_info, sell_info,
                                            now),
                     ))
@@ -722,7 +779,10 @@ def find_area_offers(region_cache: dict, cfg: TradeConfig,
     o.hops / o.distance_ly — прыжки и дистанция плеча покупка→продажа.
     cfg.max_hops («Макс. прыжков до цели») ограничивает плечо A→B.
     Объём/прибыль/фильтры — контракт v2 (трюм, капитал, остаток/спрос,
-    strict_stock/strict_demand, возраст data_date по CR-7).
+    strict_stock/strict_demand, возраст data_date по CR-7). Контрабанда
+    (вердикт §1.6): запрещёнки станции ПРОДАЖИ отсеиваются при
+    cfg.allow_prohibited=False; список станции None -> offer.contraband=
+    'unknown' (отсева нет).
     """
     if now is None:
         now = datetime.now(timezone.utc)
@@ -788,15 +848,21 @@ def find_area_offers(region_cache: dict, cfg: TradeConfig,
             for c in st.get("commodities") or []:
                 if isinstance(c, dict):
                     coms[str(c.get("symbol") or c.get("name") or "")] = c
-            stations_area.append((sysrec, info, coms))
+            stations_area.append((sysrec, info, coms, _prohibited_set(st)))
     if len(stations_area) < 2:
         return []
     sells_by_sym: dict[str, list[tuple]] = {}
     max_sell_by_sym: dict[str, int] = {}
-    for sysrec, info, coms in stations_area:
+    for sysrec, info, coms, prov in stations_area:
         for symbol, row in coms.items():
             sell_p = int(row.get("sell_price") or 0)
             if sell_p <= 0 or symbol in cfg.forbidden_symbols:
+                continue
+            # контрабанда (вердикт §1.6.2): отсев по запрещёнкам станции
+            # ПРОДАЖИ при allow_prohibited=False; «неизвестно» — пометка
+            contr = contraband_status(prov, symbol,
+                                      str(row.get("name") or symbol))
+            if contr == CONTRABAND_PROHIBITED and not cfg.allow_prohibited:
                 continue
             raw_dem = row.get("demand")
             demand = int(raw_dem or 0)
@@ -804,14 +870,15 @@ def find_area_offers(region_cache: dict, cfg: TradeConfig,
                 continue
             sells_by_sym.setdefault(symbol, []).append(
                 (info.station_id, info.station_name, sysrec.get("name"),
-                 sysrec.get("id64"), sysrec.get("coords"), sell_p, demand, info))
+                 sysrec.get("id64"), sysrec.get("coords"), sell_p, demand,
+                 info, contr))
     for symbol, lst in sells_by_sym.items():
         lst.sort(key=lambda x: x[5], reverse=True)
         max_sell_by_sym[symbol] = lst[0][5]
 
     offers: list[InterstellarOffer] = []
     dist_cache: dict = {}
-    for b_sys, b_info, b_coms in stations_area:
+    for b_sys, b_info, b_coms, _b_prov in stations_area:
         good_buys = []
         for symbol, bc in b_coms.items():
             buy_p = int(bc.get("buy_price") or 0)
@@ -832,7 +899,7 @@ def find_area_offers(region_cache: dict, cfg: TradeConfig,
             b_id64 = b_sys.get("id64")
             b_coords = b_sys.get("coords")
             for (_sid, _sname_st, s_sys_name, s_id64, s_coords,
-                 sell_p, demand, s_info) in sells_by_sym[symbol]:
+                 sell_p, demand, s_info, s_contr) in sells_by_sym[symbol]:
                 if s_info.station_id == b_info.station_id and s_sys_name == b_sys.get("name"):
                     continue
                 if sell_p <= buy_p:
@@ -897,5 +964,6 @@ def find_area_offers(region_cache: dict, cfg: TradeConfig,
                     cr_per_h=profit_cr / time_min * 60.0 if time_min > 0 else 0.0,
                     legs=1, data_age_h=data_age_h,
                     data_date=b_info.data_date or "", source=source_tag,
+                    contraband=s_contr,
                     age_flag=_age_flag(data_age_h, b_info, s_info, now)))
     return offers

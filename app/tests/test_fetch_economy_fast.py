@@ -14,7 +14,10 @@
   - рантайм-гард бюджета доверки (арбитраж C): «проверено N из K систем»;
   - price_ts НЕ затирается fetched_at: цена 2025 г. не становится «свежей»
     от сегодняшнего скачивания (фильтр max_age_h, возраст по price_ts);
-  - upsert/query/prune/stats fast_* (вердикт §1.4 API-1..6).
+  - upsert/query/prune/stats fast_* (вердикт §1.4 API-1..6);
+  - FIX-2a (QA-plan-02-r1): sync-воркеры через _run_tracked — Popen-трекинг
+    живых подпроцессов, таймаут убивает процесс, мок-путь run-fallback
+    сохранён, terminate_active() доступна (подробно — test_sync_terminate.py).
 
 Инъекции: http(url, timeout, method, data) -> (status, body_bytes),
 sleep/monotonic — часы-фикстуа (образец test_fetch_region.py).
@@ -485,6 +488,187 @@ def test_cache_db_prune_and_stats(tmp: Path):
           and "oldest_fetched_at" in stats, "fast_stats: %r" % stats)
 
 
+# ------------------------------------------------ FIX-2a: Popen-трекинг
+# (QA-plan-02-r1 FIX-2): sync-воркеры запускаются через _run_tracked —
+# живой подпроцесс в реестре, terminate_active() убивает все живые.
+# Моки: фейковый модуль subprocess с ОРИГИНАЛЬНЫМ run (identity — форс
+# Popen-пути) и фейковым Popen; реальные процессы НЕ запускаются.
+
+import types  # noqa: E402
+import subprocess as _real_subprocess  # noqa: E402
+
+from app import sync_service as ss  # noqa: E402
+
+
+class _FakePopen:
+    """Фейк Popen: не запускает процесс; журнал трекинга/убийства."""
+    instances = []
+    mode_timeout = False
+
+    def __init__(self, cmd, **kw):
+        self.cmd = [str(c) for c in cmd]
+        self.kw = kw
+        self.pid = 90000 + len(_FakePopen.instances)
+        self.returncode = None
+        self.terminated = False
+        self.killed = False
+        self.live_during_communicate = None
+        _FakePopen.instances.append(self)
+
+    def communicate(self, timeout=None):
+        self.live_during_communicate = ss.live_proc_count()
+        if _FakePopen.mode_timeout:
+            raise _real_subprocess.TimeoutExpired(cmd=self.cmd,
+                                                  timeout=timeout)
+        self.returncode = 0
+        return ("{}", "")
+
+    def poll(self):
+        return self.returncode
+
+    def terminate(self):
+        self.terminated = True
+        if self.returncode is None:
+            self.returncode = -15
+
+    def kill(self):
+        self.killed = True
+        self.returncode = -9
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+
+def _fake_popen_module():
+    """Фейк-модуль subprocess, форсирующий Popen-путь _run_tracked:
+    run — ОРИГИНАЛЬНАЯ функция (identity со _ORIG_SUBPROC_RUN),
+    Popen/PIPE/TimeoutExpired/CompletedProcess — реальные/фейковые."""
+    return types.SimpleNamespace(
+        run=_real_subprocess.run, Popen=_FakePopen,
+        PIPE=_real_subprocess.PIPE,
+        TimeoutExpired=_real_subprocess.TimeoutExpired,
+        CompletedProcess=_real_subprocess.CompletedProcess)
+
+
+def _drain_registry():
+    ss.terminate_active()
+    _FakePopen.instances.clear()
+    _FakePopen.mode_timeout = False
+
+
+def test_sync_service_popen_tracking():
+    """fetch_economy_fast идёт Popen-путём: процесс в реестре во время
+    communicate и снят после завершения; cmd содержит MarketID."""
+    _drain_registry()
+    orig = ss.subprocess
+    ss.subprocess = _fake_popen_module()
+    try:
+        res = ss.fetch_economy_fast(128981216, within_ly=25.0,
+                                    verify_count=3, timeout_s=5.0)
+        check(res["status"] in ("ok", "partial"),
+              "результат через Popen: %s" % res["status"])
+        check(len(_FakePopen.instances) == 1, "Popen вызван один раз")
+        p = _FakePopen.instances[0]
+        check("--near-market-id" in p.cmd and "128981216" in p.cmd,
+              "cmd содержит MarketID: %s" % p.cmd[:4])
+        check(p.live_during_communicate == 1,
+              "процесс в реестре во время communicate: %s"
+              % p.live_during_communicate)
+        check(ss.live_proc_count() == 0 and not ss._ACTIVE_PROCS,
+              "реестр пуст после завершения")
+    finally:
+        ss.subprocess = orig
+        _drain_registry()
+
+
+def test_sync_service_popen_timeout_kill():
+    """Таймаут communicate: процесс убит (terminate), fetch_economy_fast
+    вернул error-статус (не падение), реестр пуст, _FAST_ECONOMY_RUNNING
+    сброшен."""
+    _drain_registry()
+    orig = ss.subprocess
+    ss.subprocess = _fake_popen_module()
+    _FakePopen.mode_timeout = True
+    try:
+        res = ss.fetch_economy_fast(128981216, timeout_s=1.0)
+        check(res["status"] == "error", "таймаут -> error: %s"
+              % res["status"])
+        check("таймаут" in res["detail"],
+              "detail содержит таймаут: %s" % res["detail"][:120])
+        check(len(_FakePopen.instances) == 1
+              and _FakePopen.instances[0].terminated,
+              "процесс terminated по таймауту")
+        check(ss.live_proc_count() == 0, "реестр пуст после таймаута")
+        check(ss._FAST_ECONOMY_RUNNING is False,
+              "_FAST_ECONOMY_RUNNING сброшен")
+    finally:
+        ss.subprocess = orig
+        _drain_registry()
+
+
+def test_run_tracked_wrappers_use_popen():
+    """_run_subprocess/_run_build/_default_runner — Popen-путь;
+    кортежные возвраты (rc, out, err) сохранены."""
+    _drain_registry()
+    orig = ss.subprocess
+    ss.subprocess = _fake_popen_module()
+    try:
+        rc, out, err = ss._run_subprocess(Path("script.py"), 5)
+        check((rc, out, err) == (0, "{}", ""),
+              "_run_subprocess кортеж: %r" % ((rc, out, err),))
+        rc2, out2, err2 = ss._run_build(5)
+        check((rc2, out2, err2) == (0, "{}", ""), "_run_build кортеж")
+        rc3, out3, err3 = ss._default_runner(["cmd"], 5)
+        check((rc3, out3, err3) == (0, "{}", ""), "_default_runner кортеж")
+        check(len(_FakePopen.instances) == 3,
+              "3 запуска Popen: %d" % len(_FakePopen.instances))
+        check(ss.live_proc_count() == 0, "реестр пуст")
+    finally:
+        ss.subprocess = orig
+        _drain_registry()
+
+
+def test_run_tracked_run_fallback_for_mocks():
+    """Мок-модуль БЕЗ Popen (контракт FakeSubprocess/ss.subprocess.run=):
+    fallback на run с ТЕМИ ЖЕ kwargs; Popen не вызывается."""
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append((list(cmd), kw))
+        return types.SimpleNamespace(returncode=0, stdout="o", stderr="e")
+
+    fake_mod = types.SimpleNamespace(run=fake_run)
+    orig = ss.subprocess
+    ss.subprocess = fake_mod
+    try:
+        proc = ss._run_tracked(["a", "b"], 7)
+        check((proc.returncode, proc.stdout, proc.stderr) == (0, "o", "e"),
+              "run-fallback результат")
+        check(len(calls) == 1, "run вызван один раз")
+        cmd, kw = calls[0]
+        check(cmd == ["a", "b"] and kw.get("timeout") == 7
+              and kw.get("capture_output") is True and kw.get("text") is True
+              and kw.get("encoding") == "utf-8" and kw.get("cwd") == str(ss.ROOT),
+              "run-fallback kwargs совпадают с subprocess.run: %s" % kw)
+    finally:
+        ss.subprocess = orig
+
+
+def test_all_workers_use_run_tracked():
+    """Контракт FIX-2a: ВСЕ sync-воркеры запускают подпроцессы через
+    _run_tracked (прямого subprocess.run( в телах функций нет)."""
+    import inspect
+    fns = (ss._run_subprocess, ss._run_build, ss._default_runner,
+           ss.fetch_mining_data, ss.fetch_equipment_data,
+           ss.fetch_region_data, ss.fetch_economy_fast)
+    for fn in fns:
+        src = inspect.getsource(fn)
+        check("_run_tracked" in src,
+              "%s: использует _run_tracked" % fn.__name__)
+        check("subprocess.run(" not in src,
+              "%s: нет прямого subprocess.run(" % fn.__name__)
+
+
 def main() -> int:
     script_tests = [test_loops_202_then_poll_completed,
                     test_ready_is_not_terminal, test_job_error_state,
@@ -499,6 +683,11 @@ def main() -> int:
                 test_cache_db_market_id_from_string,
                 test_cache_db_find_fresh,
                 test_cache_db_prune_and_stats]
+    fix2a_tests = [test_sync_service_popen_tracking,
+                   test_sync_service_popen_timeout_kill,
+                   test_run_tracked_wrappers_use_popen,
+                   test_run_tracked_run_fallback_for_mocks,
+                   test_all_workers_use_run_tracked]
     for fn in script_tests:
         fn()
         print("PASS %s" % fn.__name__)
@@ -507,6 +696,9 @@ def main() -> int:
         for fn in db_tests:
             fn(tmp)
             print("PASS %s" % fn.__name__)
+    for fn in fix2a_tests:
+        fn()
+        print("PASS %s" % fn.__name__)
     print("test_fetch_economy_fast: %d checks OK" % CHECKS)
     return 0
 

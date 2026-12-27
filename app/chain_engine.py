@@ -31,6 +31,10 @@ ChainConfig, ChainLeg, ChainOffer, build_chains(region, cfg, now).
   САМОЙ СТАРОЙ дате, CR-7; max_price_age_h — жёсткий фильтр); палы (данные
   есть -> can_land v1; landing_pads=None -> допуск — решение исполнителя A);
   min_profit_cr на торговую лега (на лега возврата НЕ распространяется);
+  контрабанда (вердикт §1.6): товар из prohibited_commodities станции
+  ПРОДАЖИ леги (target; для легги возврата — якорь) отсеивается при
+  allow_prohibited=False; список станции None -> ChainLeg.contraband=
+  'unknown' (отсева нет);
 - время леги: estimate_time_min v1 ([dist], 1 остановка) — перелёт
   (hops*t_jump, SCO x0.5 на плечах <= 15 ly) + t_dock НА КАЖДОЙ леге
   (решение 5 спеки); в ChainConfig нет SCO-полей — адаптер TradeConfig
@@ -60,7 +64,9 @@ from datetime import datetime, timezone
 
 from app.data_layer import _parse_ts
 from app.trade_engine import (_age_flag, _v2_station_info, TradeConfig,
-                              can_land, estimate_time_min)
+                              can_land, contraband_status, estimate_time_min,
+                              _prohibited_set, CONTRABAND_OK,
+                              CONTRABAND_PROHIBITED)
 
 _CRITERIA = frozenset({"cr_per_h", "profit", "time_budget"})
 BEAM_WIDTH = 64          # ~50–100 кандидатов на шаг (постановка задачи C)
@@ -85,6 +91,9 @@ class ChainConfig:
     pad_size: str | None = None     # "S"/"M"/"L" или None
     max_price_age_h: float | None = None
     forbidden_symbols: frozenset[str] = frozenset()
+    allow_prohibited: bool = False    # вердикт §1.6: товар из запрещённых
+    # станции ПРОДАЖИ леги отсеивается при False; «неизвестно» (список
+    # станции None) — пометка ChainLeg.contraband='unknown', не отсев
     continue_with_best: bool = False # True = достраивать с лучшим доступным при обрыве
     min_profit_cr: float = 0.0       # порог прибыли на каждую лега (0 = выкл)
     jump_range_ly: float = 15.0
@@ -117,6 +126,10 @@ class ChainLeg:
     data_date: str
     source: str
     note: str | None          # например «продолжено с лучшим доступным»
+    # контрабанда леги (вердикт §1.6): 'ok' | 'prohibited' (явная метка при
+    # allow_prohibited=True; при False такие пары отсеиваются в _make_leg/
+    # _return_leg) | 'unknown' (список запрещёнок станции продажи отсутствует)
+    contraband: str = CONTRABAND_OK
 
 
 @dataclass(frozen=True)
@@ -137,7 +150,7 @@ class ChainOffer:
 
 class _Node:
     __slots__ = ("key", "name", "system", "station_id", "info", "coms",
-                 "edges", "zero_edges")
+                 "edges", "zero_edges", "prohibited")
 
 
 class _Graph:
@@ -298,6 +311,7 @@ def _build_nodes(region: dict, cfg: ChainConfig, now: datetime):
             node.system = s_name
             node.station_id = st.get("id")
             node.info = info
+            node.prohibited = _prohibited_set(st)   # вердикт §1.6
             node.coms = coms
             node.edges = []
             node.zero_edges = []
@@ -390,6 +404,11 @@ def _make_leg(ctx: _Context, node, target, symbol, cname, buy, sell,
     age_h = _pair_age_h(node.info, target.info, ctx.now)
     if cfg.max_price_age_h is not None and age_h > cfg.max_price_age_h:
         return None
+    # контрабанда леги (вердикт §1.6): сбыт — на СТАНЦИИ ПРОДАЖИ (target);
+    # запрещёнка отсеивается при allow_prohibited=False, «неизвестно» — метка
+    contr = contraband_status(target.prohibited, symbol, cname)
+    if contr == CONTRABAND_PROHIBITED and not cfg.allow_prohibited:
+        return None
     return (ChainLeg(
         step=step, system_name=target.system, station_id=target.station_id,
         station_name=target.name, symbol=symbol, commodity_name=cname,
@@ -399,7 +418,7 @@ def _make_leg(ctx: _Context, node, target, symbol, cname, buy, sell,
         data_age_h=age_h,
         age_flag=_age_flag(age_h, node.info, target.info, ctx.now),
         data_date=node.info.data_date or "", source=ctx.source_tag,
-        note=note), capital + profit)
+        note=note, contraband=contr), capital + profit)
 
 
 def _expand(ctx: _Context, node, capital: float, step: int,
@@ -453,6 +472,11 @@ def _return_leg(ctx: _Context, node, capital: float, dist: float | None,
             ac = anchor.coms.get(symbol)
             if ac is None or ac["sell_price"] <= 0:
                 continue
+            # контрабанда леги возврата (вердикт §1.6): сбыт — в ЯКОРЕ
+            contr = contraband_status(anchor.prohibited, symbol,
+                                      str(ac.get("name") or symbol))
+            if contr == CONTRABAND_PROHIBITED and not cfg.allow_prohibited:
+                continue  # запрещёнка якоря — символ не кандидат сбыта
             volume = _volume(capital, cfg.cargo_max_t, bc["buy_price"],
                              bc["supply"], ac["demand"])
             if volume <= 0:
@@ -461,7 +485,7 @@ def _return_leg(ctx: _Context, node, capital: float, dist: float | None,
             profit = int(round(volume * margin))
             cand = (profit, symbol)
             if best is None or cand > best[0]:
-                best = (cand, symbol, bc, ac, volume, margin, profit)
+                best = (cand, symbol, bc, ac, volume, margin, profit, contr)
     time_min = estimate_time_min([dist], 1, ctx.adapter)
     if best is None:
         return ChainLeg(step=cfg.n_legs, system_name=anchor.system,
@@ -472,7 +496,7 @@ def _return_leg(ctx: _Context, node, capital: float, dist: float | None,
                         time_min=time_min, data_age_h=0.0,
                         age_flag="unknown", data_date="",
                         source=ctx.source_tag, note=NOTE_EMPTY_RETURN)
-    (_, symbol, bc, ac, volume, margin, profit) = best
+    (_, symbol, bc, ac, volume, margin, profit, contr) = best
     return ChainLeg(step=cfg.n_legs, system_name=anchor.system,
                     station_id=anchor.station_id, station_name=anchor.name,
                     symbol=symbol, commodity_name=ac["name"],
@@ -483,7 +507,7 @@ def _return_leg(ctx: _Context, node, capital: float, dist: float | None,
                     age_flag=_age_flag(age_h, node.info, anchor.info,
                                        ctx.now),
                     data_date=node.info.data_date or "",
-                    source=ctx.source_tag, note=None)
+                    source=ctx.source_tag, note=None, contraband=contr)
 
 
 def _finish(ctx: _Context, legs, truncated: bool,

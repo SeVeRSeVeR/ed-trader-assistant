@@ -31,6 +31,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -451,11 +452,19 @@ def test_price_ts_age_filter():
 # ------------------------------------------------- 5. fallback-плашка
 
 
-def _seed_fast_cache(td, systems):
+def _seed_fast_cache(td, systems, fetched_age_h=2.0):
+    """Сид fast_* с ДАВНИМ fetched_at (> TTL quick_check_ttl_min по умолчанию
+    30 мин): TTL-шлюз FIX-1 считает данные устаревшими -> онлайн-фаза
+    выполняется. Возраст по price_ts (рынок) при этом свежий — фазa 0
+    рендерит данные, а фильтр возраста их не отсекает."""
     from app import cache_db
     db = sync_service.local_cache_db_path()
     db.parent.mkdir(parents=True, exist_ok=True)
-    cache_db.upsert_fast_prices(db, systems, source="spansh_station")
+    fetched_at = (datetime.now(timezone.utc)
+                  - timedelta(hours=fetched_age_h)).strftime(
+                      "%Y-%m-%dT%H:%M:%SZ")
+    cache_db.upsert_fast_prices(db, systems, fetched_at=fetched_at,
+                                source="spansh_station")
     return db
 
 
@@ -804,6 +813,615 @@ def test_acceptance_scans():
               "%s: CJK-символов нет (N-7)" % name)
 
 
+def _verify_stations(seed_date):
+    """Плоские срезы verify.stations (контракт 2A: station-слайсы с
+    system_name/system_id64/x/y/z) из _two_system_fast."""
+    out = []
+    for sysrec in _two_system_fast(seed_date):
+        for st in sysrec["stations"]:
+            sl = dict(st)
+            sl["system_name"] = sysrec["name"]
+            sl["system_id64"] = sysrec["id64"]
+            out.append(sl)
+    return out
+
+
+# ------------------------------------- FIX-1: TTL-шлюз повторной проверки
+
+
+def test_ttl_second_search_no_network(bridge):
+    """FIX-1 (§1.9, вердикт §1.12 test_ttl_second_search_no_network): два
+    hybrid-поиска подряд в пределах quick_check_ttl_min — ВТОРОЙ без
+    сетевых вызовов (0/1 вызовов fetch_economy_fast), результаты из кэша."""
+    from app.window import MainWindow
+    from test_ui_smoke import FakeDataLayer
+
+    orig_fe = sync_service.fetch_economy_fast
+    fe_calls = []
+    seed_date = _now_iso()
+
+    def fake_fe(*a, **k):
+        fe_calls.append(a)
+        return {"status": "ok", "detail": "мок", "duration_s": 0.1,
+                "result": {"status": "ok", "detail": "",
+                           "loops": {"n": 0, "within": 30, "items": []},
+                           "loops_error": None,
+                           "verify": {"requested": 2, "attempted": 2,
+                                      "done": 2, "note": None,
+                                      "stations": _verify_stations(seed_date),
+                                      "errors": []},
+                           "meta": {}}}
+    sync_service.fetch_economy_fast = fake_fe
+    with tempfile.TemporaryDirectory() as td:
+        calls, restore = _isolated_sync(td)
+        try:
+            s = _settings(economy_mode="hybrid", player_market_id=128981216,
+                          quick_check_ttl_min=30)
+            win = MainWindow(FakeDataLayer(), s, bridge)
+            try:
+                win.show()
+                check(wait_until(lambda: not win._search_running),
+                      "первичный поиск v1 завершился")
+                # Поиск №1: fast-кэш пуст -> онлайн-проверка состояется
+                win.run_region_search()
+                check(wait_until(
+                    lambda: not win._region_running and not win._quick_running,
+                    timeout=15), "поиск №1 (онлайн) завершился")
+                check(len(fe_calls) == 1,
+                      "поиск №1: онлайн-проверка вызвана 1 раз: %d"
+                      % len(fe_calls))
+                check(not calls, "поиск №1: без сетевых подпроцессов: %s" % calls)
+                # Поиск №2 в пределах TTL: подпроцесс/сеть НЕ запускаются
+                win.run_region_search()
+                check(wait_until(
+                    lambda: not win._region_running and not win._quick_running,
+                    timeout=15), "поиск №2 (TTL-шлюз) завершился")
+                check(len(fe_calls) == 1,
+                      "поиск №2 в пределах TTL: fetch_economy_fast НЕ вызван "
+                      "повторно (итого %d)" % len(fe_calls))
+                check(not calls, "поиск №2: 0 сетевых подпроцессов: %s" % calls)
+                check("Без сети" in win.region_note_label.text(),
+                      "поиск №2 — выдача по сохранённым данным с честной "
+                      "меткой: %s" % win.region_note_label.text()[:160])
+                check(win._region_offers,
+                      "результаты №2 из кэша fast_*: %d"
+                      % len(win._region_offers))
+                check(win.region_search_btn.isEnabled(),
+                      "кнопка восстановлена после TTL-пропуска")
+                # Смена якоря вне TTL-данных -> онлайн снова разрешён
+                win.region_anchor_combo.setCurrentText("Other Anchor")
+                win.run_region_search()
+                check(wait_until(
+                    lambda: not win._region_running and not win._quick_running,
+                    timeout=15), "поиск №3 (другой якорь) завершился")
+                check(len(fe_calls) == 2,
+                      "другой якорь — онлайн-проверка выполнена: %d"
+                      % len(fe_calls))
+            finally:
+                win.close()
+        finally:
+            sync_service.fetch_economy_fast = orig_fe
+            restore()
+
+
+# ------------------------------------- FIX-2b: terminate при aboutToQuit
+
+
+def test_terminate_on_about_quit():
+    """FIX-2b (§1.7, вердикт §1.12 test_terminate_on_about_quit): при
+    aboutToQuit окно вызывает SyncService.terminate_active() ДО остановки
+    таймеров (контракт FIX-2a: без аргументов, идемпотентный, не бросает)."""
+    from PySide6.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication([])
+    from app.window import MainWindow
+    from test_ui_smoke import FakeDataLayer
+
+    term_calls = []
+    timer_state = {}
+    win_holder = {}
+
+    def fake_terminate():
+        # порядок: terminate ДО остановки таймеров
+        w = win_holder.get("win")
+        timer_state["journal_active"] = (w._journal_timer.isActive()
+                                         if w is not None else None)
+        term_calls.append(1)
+
+    orig_term = getattr(sync_service, "terminate_active", None)
+    sync_service.terminate_active = fake_terminate
+    try:
+        win = MainWindow(FakeDataLayer(),
+                         _settings(economy_mode="offline"), None)
+        win_holder["win"] = win
+        win._journal_timer.start()  # авто-поллинг мог не стартовать в env
+        app.aboutToQuit.emit()
+        check(term_calls, "aboutToQuit -> terminate_active вызван")
+        check(timer_state.get("journal_active") is True,
+              "terminate вызван ДО остановки таймеров: %s" % timer_state)
+        check(not win._journal_timer.isActive()
+              and not win._recalc_timer.isActive()
+              and not win._bg_timer.isActive(),
+              "таймеры остановлены при aboutToQuit")
+        # идемпотентность повторного вызова (контракт FIX-2a)
+        n0 = len(term_calls)
+        win._stop_timers_on_quit()
+        check(len(term_calls) == n0 + 1,
+              "повторный вызов не падает и не дублирует(side-эффекты)")
+        win.close()
+    finally:
+        if orig_term is None:
+            try:
+                del sync_service.terminate_active
+            except AttributeError:
+                pass
+        else:
+            sync_service.terminate_active = orig_term
+
+
+# ------------------------- FIX-4: R5 — hybrid пишет ТОЛЬКО в fast_*
+
+
+def test_hybrid_writes_fast_tables_only(bridge):
+    """FIX-4 (§1.12 test_hybrid_writes_fast_tables_only, изоляция R5):
+    быстрый прогон пишет fast_markets/fast_prices и fast_economy; регион-
+    JSON, market_store, ключ edsm_region НЕ изменены; ed.db НЕ пересобирается."""
+    from app import cache_db, quick_check as quick_check_mod
+    from app.window import MainWindow
+    from test_ui_smoke import FakeDataLayer
+
+    orig_fe = sync_service.fetch_economy_fast
+    seed_date = _now_iso()
+    sync_service.fetch_economy_fast = lambda *a, **k: {
+        "status": "ok", "detail": "мок", "duration_s": 0.1,
+        "result": {"status": "ok", "detail": "",
+                   "loops": {"n": 0, "within": 30, "items": []},
+                   "loops_error": None,
+                   "verify": {"requested": 2, "attempted": 2, "done": 2,
+                              "note": None,
+                              "stations": _verify_stations(seed_date),
+                              "errors": []},
+                   "meta": {}}}
+    with tempfile.TemporaryDirectory() as td:
+        calls, restore = _isolated_sync(td)
+        try:
+            # СЕНТИНЕЛЫ: регион-JSON + sync_state (edsm_region и верхний ключ)
+            region_path = sync_service.region_cache_path("Sol", 30.0)
+            region_path.parent.mkdir(parents=True, exist_ok=True)
+            region_sentinel = '{"meta": {"sentinel": "region", "anchor": "Sol"}}'
+            region_path.write_text(region_sentinel, encoding="utf-8")
+            state_path = Path(sync_service.STATE_FILE)
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            state_sentinel = {"edsm_region": {"status": "ok",
+                                              "last_sync": "2026-01-01T00:00:00Z",
+                                              "systems_ok": 7},
+                              "sentinel_top": 1}
+            state_path.write_text(json.dumps(state_sentinel), encoding="utf-8")
+            before = {p.relative_to(td).as_posix()
+                      for p in Path(td).rglob("*") if p.is_file()}
+            s = _settings(economy_mode="hybrid", player_market_id=128981216)
+            win = MainWindow(FakeDataLayer(), s, bridge)
+            try:
+                win.show()
+                check(wait_until(lambda: not win._search_running),
+                      "первичный поиск v1 завершился")
+                win.run_region_search()
+                check(wait_until(
+                    lambda: not win._region_running and not win._quick_running,
+                    timeout=15), "гибрид-прогон завершился")
+                # fast_* ЗАПИСАНЫ
+                db = sync_service.local_cache_db_path()
+                check(db.exists(), "local_cache.db создан")
+                heads = quick_check_mod._fast_markets_rows(db)
+                check(len(heads) == 2,
+                      "fast_markets: 2 станции: %d" % len(heads))
+                check(all(h["source"] == "spansh_station" for h in heads),
+                      "provenance source='spansh_station' честная")
+                prices = cache_db.query_fast_prices(db)
+                check(len(prices) >= 2, "fast_prices записаны: %d" % len(prices))
+                # fast_economy в sync_state; edsm_region НЕ тронут
+                state = json.loads(state_path.read_text(encoding="utf-8"))
+                fe = state.get("fast_economy") or {}
+                check(fe.get("stations_ok") == 2 and fe.get("anchor") == "Sol"
+                      and fe.get("mode") == "quick",
+                      "ключ fast_economy записан: %s" % fe)
+                check(state.get("edsm_region") == state_sentinel["edsm_region"],
+                      "ключ edsm_region НЕ изменён (арбитраж B)")
+                check(state.get("sentinel_top") == 1, "прочие ключи целы")
+                # регион-JSON НЕ тронут
+                check(region_path.read_text(encoding="utf-8") == region_sentinel,
+                      "регион-JSON не перезаписан быстрым прогоном")
+                # НОВЫЕ файлы — только fast-БД (market_store не создан)
+                after = {p.relative_to(td).as_posix()
+                         for p in Path(td).rglob("*") if p.is_file()}
+                new_files = after - before
+                allowed = ("data/local_cache.db", "data/local_cache.db-wal",
+                           "data/local_cache.db-shm",
+                           "data/local_cache.db-journal")
+                check(all(n.startswith(allowed) for n in new_files),
+                      "новые файлы — только fast-БД: %s" % sorted(new_files))
+                # ed.db НЕ пересобирался (R5)
+                check(not win._db_rebuild_running and not win._db_rebuild_pending,
+                      "ed.db не пересобирался (fast_* — не источник пересборки)")
+                check(not calls, "прогон без сетевых подпроцессов: %s" % calls)
+            finally:
+                win.close()
+        finally:
+            sync_service.fetch_economy_fast = orig_fe
+            restore()
+
+
+# --------------------- FIX-4: дистанция петли до якоря (арбитраж F)
+
+
+def test_loop_anchor_distance_shown(bridge):
+    """FIX-4 (§1.12 test_loop_anchor_distance_shown, арбитраж F): строка/
+    заметка петли содержит расстояние до якоря — ЛОКАльный 3D-евклид по
+    x/y/z; пер-хоп `distance` Spansh (999.0) НЕ используется."""
+    from app.window import MainWindow
+    from test_ui_smoke import FakeDataLayer
+
+    class _FakeDataLayerCoords(FakeDataLayer):
+        """FakeDataLayer с СИСТЕМОЙ-ЯКОРЕМ И КООРДИНАТАМИ (не фикция 0/0/0)."""
+
+        def get_systems(self):
+            from app.data_layer import SystemInfo
+            return [SystemInfo(777, "Test Anchor", 10.0, 20.0, 5.0,
+                               "High Security", _now_iso(), "test",
+                               _now_iso())]
+
+    orig_fe = sync_service.fetch_economy_fast
+    loops = [{"profit": 0, "average_profit": 0, "hops": [
+        {"commodity": {"name": "Gold"},
+         "source": {"station": "Near Port", "system": "Sys3",
+                    "market_id": 11, "market_updated_at":
+                    int(datetime.now(timezone.utc).timestamp()),
+                    "system_id64": 3, "x": 14.0, "y": 20.0, "z": 5.0,
+                    "source_commodity": {"name": "Gold", "buy_price": 5000,
+                                         "sell_price": 6000, "supply": 100000,
+                                         "demand": 0}},
+         "destination": {"station": "Far Port", "system": "Sys2",
+                         "market_id": 22,
+                         "market_updated_at":
+                         int(datetime.now(timezone.utc).timestamp()),
+                         "system_id64": 2, "x": 20.0, "y": 20.0, "z": 5.0,
+                         "destination_commodity": {"name": "Gold",
+                                                   "buy_price": 6000,
+                                                   "sell_price": 6500,
+                                                   "supply": 0, "demand": 50000}},
+         "distance": 999.0, "profit": 500}]}]
+    sync_service.fetch_economy_fast = lambda *a, **k: {
+        "status": "ok", "detail": "мок", "duration_s": 0.1,
+        "result": {"status": "ok", "detail": "",
+                   "loops": {"n": 1, "within": 30, "items": loops},
+                   "loops_error": None,
+                   "verify": {"requested": 0, "attempted": 0, "done": 0,
+                              "note": None, "stations": [], "errors": []},
+                   "meta": {}}}
+    with tempfile.TemporaryDirectory() as td:
+        calls, restore = _isolated_sync(td)
+        try:
+            s = _settings(economy_mode="hybrid", player_market_id=128981216)
+            win = MainWindow(_FakeDataLayerCoords(), s, bridge)
+            try:
+                win.show()
+                check(wait_until(lambda: not win._search_running),
+                      "первичный поиск v1 завершился")
+                win.region_anchor_combo.setCurrentText("Test Anchor")
+                win.run_region_search()
+                check(wait_until(
+                    lambda: not win._region_running and not win._quick_running,
+                    timeout=15), "гибрид с петлями завершился")
+                check(win._region_offers, "петля отрендерена")
+                offer = win._region_offers[0].offer
+                # лега: euclid((14,20,5),(20,20,5)) = 6 ly; НЕ 999 (Spansh)
+                check(abs(offer.distance_ly - 6.0) < 1e-6,
+                      "дистанция леги — локальный евклид 6 ly: %s"
+                      % offer.distance_ly)
+                note = win.region_note_label.text()
+                # якорь (10,20,5): source в 4 ly, destination в 10 ly
+                check("Ближайшая петля в 4 ly от якоря" in note,
+                      "расстояние петли до якоря показано: %s" % note[:160])
+                check("999" not in note,
+                      "пер-хоп distance Spansh НЕ протёк в выдачу")
+                check(win._quick_last is not None,
+                      "_quick_last сохранён для офлайн-пересчёта")
+            finally:
+                win.close()
+        finally:
+            sync_service.fetch_economy_fast = orig_fe
+            restore()
+
+
+# ------------------ FIX-4: thin-выдача предлагает реальные действия
+
+
+def test_thin_loops_offers_suggestions(bridge):
+    """FIX-4 (§1.12 test_thin_loops_offers_suggestions, правка B): тонкий
+    список петель -> плашка 3 с набором кнопок [Расширить радиус]
+    [Синхронизировать регион полностью] [Перейти в режим «Только
+    сохранённые данные»]; [Показать сохранённые данные без фильтра
+    возраста] — ТОЛЬКО при включённом age_check; кнопка поиска не зависает
+    disabled."""
+    from app import window as window_module
+    from app.window import MainWindow
+    from test_ui_smoke import FakeDataLayer
+
+    orig_fe = sync_service.fetch_economy_fast
+    sync_service.fetch_economy_fast = lambda *a, **k: {
+        "status": "ok", "detail": "мок", "duration_s": 0.1,
+        "result": {"status": "ok", "detail": "",
+                   "loops": {"n": 0, "within": 30, "items": []},
+                   "loops_error": None,
+                   "verify": {"requested": 0, "attempted": 0, "done": 0,
+                              "note": None, "stations": [], "errors": []},
+                   "meta": {}}}
+    orig_save = window_module.save_settings
+    window_module.save_settings = lambda s, path=None: None
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            calls, restore = _isolated_sync(td)
+            try:
+                _seed_fast_cache(td, _two_system_fast(_now_iso()))
+                s = _settings(economy_mode="hybrid",
+                              player_market_id=128981216)
+                win = MainWindow(FakeDataLayer(), s, bridge)
+                try:
+                    win.show()
+                    check(wait_until(lambda: not win._search_running),
+                          "первичный поиск v1 завершился")
+                    # age_check ВЫКЛ -> ровно 3 кнопки
+                    check(not win.age_check.isChecked(), "age_check по умолчанию выкл")
+                    win.run_region_search()
+                    check(wait_until(
+                        lambda: not win._region_running
+                        and not win._quick_running, timeout=15),
+                        "thin-поиск завершился")
+                    check(win.quick_plate.isVisible()
+                          and "онлайн-петель не найдено"
+                          in win.quick_plate_label.text(),
+                          "плашка 3 видима: %s" % win.quick_plate_label.text()[:140])
+                    btns = [win.quick_plate_btns.itemAt(i).widget()
+                            for i in range(win.quick_plate_btns.count())]
+                    labels = [b.text() for b in btns]
+                    check(labels == ["Расширить радиус до 40 ly",
+                                     "Синхронизировать регион полностью",
+                                     "Перейти в режим «Только сохранённые данные»"],
+                          "набор кнопок плашки 3 (age_check выкл): %s" % labels)
+                    check(all(b.isEnabled() for b in btns),
+                          "кнопки плашки не disabled")
+                    check(all(b.toolTip().strip() for b in btns),
+                          "N-1: у кнопок плашки непустые тултипы")
+                    check(win.region_search_btn.isEnabled(),
+                          "кнопка поиска НЕ зависла disabled (инвариант 6)")
+                    # [Расширить радиус до 40 ly] — реальное действие
+                    btns[0].click()
+                    check(int(win.region_radius_spin.value()) == 40,
+                          "радиус расширен до 40 ly: %d"
+                          % win.region_radius_spin.value())
+                    check(wait_until(
+                        lambda: not win._region_running and not win._quick_running,
+                        timeout=15), "поиск с расширенным радиусом завершился")
+                    check(win.quick_plate.isVisible()
+                          and "Расширить радиус до 50 ly"
+                          in [win.quick_plate_btns.itemAt(i).widget().text()
+                              for i in range(win.quick_plate_btns.count())],
+                          "повторная плашка 3 с новым радиусом (50)")
+                    win.region_radius_spin.setValue(30)
+                    # age_check ВКЛ -> опциональная кнопка ДОБАВЛЯЕТСЯ
+                    win.age_check.setChecked(True)
+                    win.run_region_search()
+                    check(wait_until(
+                        lambda: not win._region_running and not win._quick_running,
+                        timeout=15), "thin-поиск с age_check завершился")
+                    labels2 = [win.quick_plate_btns.itemAt(i).widget().text()
+                               for i in range(win.quick_plate_btns.count())]
+                    check(labels2 == ["Расширить радиус до 40 ly",
+                                      "Синхронизировать регион полностью",
+                                      "Перейти в режим «Только сохранённые данные»",
+                                      "Показать сохранённые данные без фильтра возраста"],
+                          "4-я кнопка только при age_check ВКЛ: %s" % labels2)
+                    btn4 = win.quick_plate_btns.itemAt(3).widget()
+                    check(btn4.isEnabled(),
+                          "опциональная кнопка активна при age_check")
+                    btn4.click()
+                    check(not win.age_check.isChecked(),
+                          "клик снял фильтр возраста")
+                    check(wait_until(
+                        lambda: not win._region_running and not win._quick_running,
+                        timeout=15), "поиск без фильтра возраста завершился")
+                    check(win.region_search_btn.isEnabled(),
+                          "кнопка поиска снова активна")
+                    # [Перейти в режим «Только сохранённые данные»]
+                    idx_mode = next((i for i in range(win.quick_plate_btns.count())
+                                     if win.quick_plate_btns.itemAt(i).widget().text()
+                                     == "Перейти в режим «Только сохранённые данные»"),
+                                    None)
+                    if idx_mode is None:
+                        win.run_region_search()
+                        check(wait_until(
+                            lambda: not win._region_running
+                            and not win._quick_running, timeout=15),
+                            "thin-поиск для кнопки режима завершился")
+                        idx_mode = next((i for i in range(win.quick_plate_btns.count())
+                                         if win.quick_plate_btns.itemAt(i).widget().text()
+                                         == "Перейти в режим «Только сохранённые данные»"),
+                                        None)
+                    check(idx_mode is not None, "кнопка перехода в offline на месте")
+                    win.quick_plate_btns.itemAt(idx_mode).widget().click()
+                    check(win._settings.economy_mode == "offline",
+                          "режим переключён на offline")
+                    check("Только сохранённые данные"
+                          in win.economy_mode_label.text(),
+                          "метка режима обновлена: %s"
+                          % win.economy_mode_label.text())
+                    check(not win.quick_plate.isVisible(),
+                          "плашка скрыта после действия")
+                    check(not calls, "thin-сценарий без сетевых подпроцессов: %s"
+                          % calls)
+                finally:
+                    win.close()
+            finally:
+                restore()
+    finally:
+        window_module.save_settings = orig_save
+        sync_service.fetch_economy_fast = orig_fe
+
+
+# ---------------- FIX-4: смена режима во время прогона (R2)
+
+
+def _ok_loops_fe_mock():
+    return {"status": "ok", "detail": "мок", "duration_s": 0.1,
+            "result": {"status": "ok", "detail": "",
+                       "loops": {"n": 1, "within": 30, "items": _synth_loops()},
+                       "loops_error": None,
+                       "verify": {"requested": 0, "attempted": 0, "done": 0,
+                                  "note": None, "stations": [], "errors": []},
+                       "meta": {}}}
+
+
+def test_mode_switch_during_job_poll(bridge):
+    """FIX-4 (§1.12 test_mode_switch_during_job_poll, R2): смена режима
+    во время онлайн-проверки — результат ОТБРАСЫВАЕТСЯ (check-and-discard
+    по снимку режима), в выдачу не применяется, окно не падает; поллинг
+    на стороне подпроцесса (владение sync_service/fetch-скрипта)."""
+    from app import window as window_module
+    from app.window import MainWindow
+    from test_ui_smoke import FakeDataLayer
+
+    started = threading.Event()
+    gate = threading.Event()
+    orig_fe = sync_service.fetch_economy_fast
+
+    def slow_fe(*a, **k):
+        started.set()
+        gate.wait(timeout=15)
+        return _ok_loops_fe_mock()
+
+    sync_service.fetch_economy_fast = slow_fe
+    orig_save = window_module.save_settings
+    window_module.save_settings = lambda s, path=None: None
+    with tempfile.TemporaryDirectory() as td:
+        calls, restore = _isolated_sync(td)
+        try:
+            s = _settings(economy_mode="hybrid", player_market_id=128981216)
+            win = MainWindow(FakeDataLayer(), s, bridge)
+            try:
+                win.show()
+                check(wait_until(lambda: not win._search_running),
+                      "первичный поиск v1 завершился")
+                win.run_region_search()
+                check(started.wait(timeout=10),
+                      "онлайн-проверка началась (job «опрашивается»)")
+                # СМЕНА РЕЖИМА во время прогона
+                idx = win.set_economy_combo.findData("offline")
+                win.set_economy_combo.setCurrentIndex(idx)
+                check(win._settings.economy_mode == "offline",
+                      "режим сменился во время прогона")
+                gate.set()
+                check(wait_until(
+                    lambda: not win._quick_running and not win._region_running,
+                    timeout=15), "воркеры завершились после смены режима")
+                check("не будет применён к новому режиму"
+                      in win.region_note_label.text(),
+                      "результат отброшен (R2): %s"
+                      % win.region_note_label.text()[:160])
+                check(win._quick_last is None,
+                      "loops НЕ применены к _quick_last")
+                check(not win._region_offers,
+                      "таблица результатов НЕ обновлена отброшенным прогоном")
+                check(win.region_search_btn.isEnabled(),
+                      "кнопка восстановлена, окно живо")
+            finally:
+                win.close()
+        finally:
+            window_module.save_settings = orig_save
+            sync_service.fetch_economy_fast = orig_fe
+            restore()
+
+
+def test_mode_switch_during_running_sync(bridge):
+    """FIX-4 (§1.12 test_mode_switch_during_running_sync, R2): смена
+    режима во время ИДУЩЕГО синка региона — результат синка применяется
+    к UI, окно не падает; terminate-путь (terminate_active — контракт
+    FIX-2a, реализация E1) мокается и вызывается во время синка."""
+    from app import window as window_module
+    from app.window import MainWindow
+    from test_ui_smoke import FakeDataLayer
+
+    started = threading.Event()
+    gate = threading.Event()
+    term_calls = []
+    orig_fetch = sync_service.fetch_region_data
+    orig_term = getattr(sync_service, "terminate_active", None)
+
+    def fake_terminate():
+        term_calls.append(1)
+
+    def blocking_fetch(anchor, radius_ly, **kw):
+        started.set()
+        gate.wait(timeout=15)
+        return {"status": "ok", "detail": "", "duration_s": 0.1,
+                "cache": {"meta": {"anchor": anchor, "radius_ly": radius_ly,
+                                   "generated_at": _now_iso(),
+                                   "source": "edsm",
+                                   "stats": {"systems_total": 0,
+                                             "systems_ok": 0}},
+                          "anchor": {"name": anchor}, "systems": []}}
+
+    sync_service.terminate_active = fake_terminate
+    sync_service.fetch_region_data = blocking_fetch
+    orig_save = window_module.save_settings
+    window_module.save_settings = lambda s, path=None: None
+    tray = []
+    with tempfile.TemporaryDirectory() as td:
+        calls, restore = _isolated_sync(td)
+        try:
+            s = _settings(economy_mode="sync_first",
+                          player_market_id=128981216)
+            win = MainWindow(FakeDataLayer(), s, bridge)
+            try:
+                win.show()
+                check(wait_until(lambda: not win._search_running),
+                      "первичный поиск v1 завершился")
+                win.region_tray_message.connect(lambda *a: tray.append(a))
+                check(win.sync_region() is True, "синк региона запущен")
+                check(started.wait(timeout=10), "синк идёт (fetch блокирован)")
+                # СМЕНА РЕЖИМА во время running-синка + terminate-путь (мок)
+                idx = win.set_economy_combo.findData("offline")
+                win.set_economy_combo.setCurrentIndex(idx)
+                sync_service.terminate_active()
+                check(term_calls == [1],
+                      "terminate_active вызван во время синка (мок): %s"
+                      % term_calls)
+                gate.set()
+                check(wait_until(lambda: not win._region_sync_running,
+                                 timeout=15),
+                      "синк завершился после смены режима")
+                check("Только сохранённые данные"
+                      in win.economy_mode_label.text(),
+                      "метка режима — offline: %s"
+                      % win.economy_mode_label.text()[:120])
+                check(tray, "результат синка применён к UI (трей-сообщение)")
+                check(not win._region_sync_running and not win._region_running,
+                      "состояние не зависло")
+                check(win.region_search_btn.isEnabled(),
+                      "кнопка поиска активна")
+            finally:
+                win.close()
+        finally:
+            window_module.save_settings = orig_save
+            sync_service.fetch_region_data = orig_fetch
+            if orig_term is None:
+                try:
+                    del sync_service.terminate_active
+                except AttributeError:
+                    pass
+            else:
+                sync_service.terminate_active = orig_term
+            restore()
+
+
 # ---------------------------------------------------------------- запуск
 
 
@@ -825,6 +1443,16 @@ def main():
     test_fallback_empty_state_no_saved(bridge)
     test_cargo_recalc_without_network(bridge)
     test_sync_tab_fast_row(bridge)
+    # FIX-1/2b/4 (QA-plan-02-r1): TTL-шлюз, terminate при aboutToQuit,
+    # регрессионные якоря §1.12
+    test_ttl_second_search_no_network(bridge)
+    test_hybrid_writes_fast_tables_only(bridge)
+    test_loop_anchor_distance_shown(bridge)
+    test_thin_loops_offers_suggestions(bridge)
+    test_mode_switch_during_job_poll(bridge)
+    test_mode_switch_during_running_sync(bridge)
+    # aboutToQuit-эмиссия — последней (задевает все созданные окна)
+    test_terminate_on_about_quit()
 
     print("OK test_ui_economy_modes: %d checks" % CHECKS)
     return 0

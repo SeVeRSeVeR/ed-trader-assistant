@@ -182,13 +182,7 @@ def _run_subprocess(script: Path, timeout_s: int) -> tuple[int, str, str]:
     """[python_executable(), script] из корня проекта; stdout/stderr перехватываются.
     В packaged-режиме python_executable() берёт python из PATH (sys.executable —
     наш GUI-exe, скрипты он не исполняет)."""
-    proc = subprocess.run(
-        [python_executable(), str(script)],
-        cwd=str(ROOT),
-        capture_output=True, text=True,
-        encoding="utf-8", errors="replace",
-        timeout=timeout_s,
-    )
+    proc = _run_tracked([python_executable(), str(script)], timeout_s)
     return proc.returncode, proc.stdout or "", proc.stderr or ""
 
 
@@ -248,14 +242,140 @@ def rebuild_db(timeout_s: int = REBUILD_TIMEOUT_S, data_layer=None,
 
 
 def _run_build(timeout_s: int) -> tuple[int, str, str]:
-    proc = subprocess.run(
-        [python_executable(), str(BUILD_DB), "--skip-fetch"],
-        cwd=str(ROOT),
-        capture_output=True, text=True,
-        encoding="utf-8", errors="replace",
-        timeout=timeout_s,
-    )
+    proc = _run_tracked([python_executable(), str(BUILD_DB), "--skip-fetch"],
+                        timeout_s)
     return proc.returncode, proc.stdout or "", proc.stderr or ""
+
+
+# ---------------------------------------------------------------- FIX-2a
+# (QA-plan-02-r1 FIX-2): Popen-трекинг ВСЕХ sync-подпроцессов +
+# terminate_active() для aboutToQuit (вердикт §1.7 «ОБЯЗАТЕЛЬНО в этапе 02»,
+# прецедент WinError 32). Все sync-воркеры запускают подпроцессы через
+# _run_tracked: живой процесс попадает в реестр, при таймауте убивается,
+# затем повторно бросается TimeoutExpired (семантика subprocess.run сохранена).
+
+_ORIG_SUBPROC_RUN = subprocess.run
+_ORIG_SUBPROC_POPEN = subprocess.Popen
+
+_PROC_REGISTRY_LOCK = threading.Lock()
+_ACTIVE_PROCS: list = []
+TERMINATE_WAIT_S = 5.0
+
+
+def _track_proc(proc) -> None:
+    with _PROC_REGISTRY_LOCK:
+        _ACTIVE_PROCS.append(proc)
+
+
+def _untrack_proc(proc) -> None:
+    with _PROC_REGISTRY_LOCK:
+        try:
+            _ACTIVE_PROCS.remove(proc)
+        except ValueError:
+            pass
+
+
+def live_proc_count() -> int:
+    """Число ЖИВЫХ sync-подпроцессов в реестре (диагностика/тесты)."""
+    with _PROC_REGISTRY_LOCK:
+        return sum(1 for p in _ACTIVE_PROCS if p.poll() is None)
+
+
+def _run_tracked(cmd, timeout_s):
+    """Запуск, совместимый с subprocess.run, с трекингом живых подпроцессов.
+
+    Popen-путь — только в реальном окружении: subprocess.run — ОРИГИНАЛЬНАЯ
+    функция и у модуля есть Popen. Если run или весь модуль subprocess
+    подменён моком (контракт тестов: FakeSubprocess / FakeSubprocessModule /
+    ss.subprocess.run = ...) — fallback на run с ТЕМИ ЖЕ kwargs; трекинг не
+    выполняется (мок-путь не падает). Возврат — CompletedProcess
+    (returncode/stdout/stderr). Таймаут: процесс убит, затем повторно
+    бросается subprocess.TimeoutExpired (как у subprocess.run)."""
+    sub = subprocess
+    popen = getattr(sub, "Popen", None)
+    if getattr(sub, "run", None) is not _ORIG_SUBPROC_RUN or popen is None:
+        return sub.run(cmd, cwd=str(ROOT), capture_output=True, text=True,
+                       encoding="utf-8", errors="replace",
+                       timeout=timeout_s)
+    proc = popen(cmd, cwd=str(ROOT), stdout=sub.PIPE, stderr=sub.PIPE,
+                 text=True, encoding="utf-8", errors="replace")
+    _track_proc(proc)
+    try:
+        out, err = proc.communicate(timeout=timeout_s)
+        return sub.CompletedProcess(cmd, proc.returncode, out, err)
+    except sub.TimeoutExpired:
+        _force_kill(proc)
+        raise
+    finally:
+        _untrack_proc(proc)
+
+
+def _force_kill(proc) -> None:
+    """terminate() -> wait -> kill() -> wait -> (Windows) taskkill /T /F.
+    НЕ бросает исключений (контракт terminate_active и таймаут-пути)."""
+    log = _logger("terminate")
+    pid = getattr(proc, "pid", None)
+    try:
+        proc.terminate()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("terminate: proc.terminate() failed (pid=%s): %s",
+                    pid, exc)
+    try:
+        proc.wait(timeout=TERMINATE_WAIT_S)
+        return
+    except Exception:  # noqa: BLE001 — TimeoutExpired/особенности моков
+        pass
+    try:
+        proc.kill()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("terminate: proc.kill() failed (pid=%s): %s", pid, exc)
+    try:
+        proc.wait(timeout=TERMINATE_WAIT_S)
+        return
+    except Exception:  # noqa: BLE001
+        pass
+    if sys.platform == "win32" and pid:
+        try:
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                           capture_output=True, timeout=10.0)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("terminate: taskkill failed (pid=%s): %s", pid, exc)
+
+
+def terminate_active() -> int:
+    """Контракт FIX-2a (QA-plan-02-r1): завершить ВСЕ живые sync-подпроцессы.
+
+    Без аргументов, идемпотентен, НЕ бросает исключений (нет активных
+    процессов, уже завершены, сбой kill — штатные случаи). Порядок:
+    terminate() -> kill() -> (Windows) taskkill /T /F. Потокобезопасен:
+    реестр под замком, итерация по снимку (воркеры в QThreadPool, вызов из
+    UI-потока при aboutToQuit). Возвращает число завершённых процессов."""
+    with _PROC_REGISTRY_LOCK:
+        procs = list(_ACTIVE_PROCS)
+        _ACTIVE_PROCS.clear()
+    killed = 0
+    log = _logger("terminate")
+    for proc in procs:
+        try:
+            if proc.poll() is not None:
+                continue  # уже завершён — идемпотентность, завершать нечего
+            killed += 1
+            _force_kill(proc)
+        except Exception as exc:  # noqa: BLE001 — контракт: не бросать
+            log.warning("terminate_active: процесс пропущен: %s", exc)
+    if killed:
+        log.info("terminate_active: завершено sync-подпроцессов: %d", killed)
+    return killed
+
+
+class SyncService:
+    """Фасад sync-сервиса (контракт FIX-2a, QA-plan-02-r1): aboutToQuit
+    вызывает SyncService.terminate_active(). Бессостоятелен — вся логика на
+    уровне модуля (terminate_active); фасад существует ради контракта."""
+
+    @staticmethod
+    def terminate_active() -> int:
+        return terminate_active()
 
 
 def run_sync(module: str, timeout_s: int = DEFAULT_TIMEOUT_S,
@@ -584,9 +704,7 @@ def fetch_mining_data(anchor: str, radius_ly: float = 60.0,
     log.info("fetch_mining_data: запуск %s --anchor '%s' --radius %g (refresh=%s, only_system=%s)",
              script.name, anchor, radius_ly, refresh, only_system)
     try:
-        proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True,
-                              text=True, encoding="utf-8", errors="replace",
-                              timeout=timeout_s)
+        proc = _run_tracked(cmd, timeout_s)
     except subprocess.TimeoutExpired:
         return {"status": "error", "data": None,
                 "detail": "таймаут загрузки сканов колец (%g с)" % timeout_s}
@@ -685,9 +803,7 @@ def fetch_equipment_data(anchor: str, radius_ly: float = 20.0,
     log.info("fetch_equipment_data: запуск %s --anchor '%s' --radius %g (only_sys=%s, refresh=%s)",
              script.name, anchor, radius_ly, only_system, refresh)
     try:
-        proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True,
-                              text=True, encoding="utf-8", errors="replace",
-                              timeout=timeout_s)
+        proc = _run_tracked(cmd, timeout_s)
     except subprocess.TimeoutExpired:
         return {"status": "error", "data": None,
                 "detail": "таймаут загрузки наличия станций (%g с)" % timeout_s}
@@ -972,8 +1088,7 @@ _SPHERE_CACHE: dict = {}         # (anchor, radius) -> (monotonic, entries|[])
 
 
 def _default_runner(cmd, timeout):
-    proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True,
-                          encoding="utf-8", errors="replace", timeout=timeout)
+    proc = _run_tracked(cmd, timeout)
     return proc.returncode, proc.stdout or "", proc.stderr or ""
 
 
@@ -1173,9 +1288,7 @@ def fetch_region_data(anchor: str, radius_ly: float,
     log.info("fetch_region_data: запуск %s --anchor '%s' --radius-ly %g "
              "(timeout=%g с)", script.name, anchor, radius_ly, timeout_s)
     try:
-        proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True,
-                              text=True, encoding="utf-8", errors="replace",
-                              timeout=timeout_s)
+        proc = _run_tracked(cmd, timeout_s)
         rc, out, err = proc.returncode, proc.stdout or "", proc.stderr or ""
     except subprocess.TimeoutExpired:
         rc, out, err = -1, "", "fetch_region_data: таймаут %g с" % timeout_s
@@ -1297,9 +1410,7 @@ def fetch_economy_fast(near_market_id, within_ly: float = 25.0,
                  "verify_count=%d (timeout=%g с)", FAST_ECONOMY_SCRIPT, mid,
                  float(within_ly), max(1, int(verify_count)), timeout_s)
         try:
-            proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True,
-                                  text=True, encoding="utf-8",
-                                  errors="replace", timeout=timeout_s)
+            proc = _run_tracked(cmd, timeout_s)
             rc, out, err = (proc.returncode, proc.stdout or "",
                             proc.stderr or "")
         except subprocess.TimeoutExpired:
