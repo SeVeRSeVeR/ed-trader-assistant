@@ -182,7 +182,11 @@ class DataLayer:
                 f"База данных не найдена: {self.db_path}. "
                 "Выполните синхронизацию: python tools/sync/run_all.py")
         try:
-            self._conn = sqlite3.connect(self._uri(), uri=True)
+            # check_same_thread=False: CR-1 протокол вызывает release()/reopen()
+            # из воркера sync-потока, хотя соединение создаёт UI-поток; вся
+            # работа с соединением идёт под self._lock (RLock)
+            self._conn = sqlite3.connect(self._uri(), uri=True,
+                                         check_same_thread=False)
             self._check_tables()
         except (sqlite3.Error, DataLayerError) as exc:
             if self._conn is not None:

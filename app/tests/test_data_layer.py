@@ -175,6 +175,25 @@ def main() -> int:
     ok(True, "CR-1: повторный release() не падает (идемпотентен)")
     dl.reopen()
 
+    # --- CR-1 регресс: release/reopen из ДРУГОГО потока (воркер sync-потока
+    # вызывает их, хотя соединение создал UI-поток; раньше — ProgrammingError) ---
+    import threading as _th
+    errs = []
+
+    def _cross():
+        try:
+            dl.release()
+            dl.reopen()
+        except Exception as exc:  # noqa: BLE001
+            errs.append(exc)
+
+    _t = _th.Thread(target=_cross)
+    _t.start()
+    _t.join()
+    ok(not errs,
+       "CR-1: release/reopen из другого потока без ProgrammingError: %s" % errs)
+    dl.reopen()  # соединение снова на этом потоке для дальнейших проверок
+
     dl.close()
     dl.close()  # идемпотентность close
     ok(True, "CR-1: повторный close() не падает (идемпотентен)")

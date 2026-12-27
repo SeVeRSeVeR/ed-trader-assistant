@@ -22,3 +22,10 @@
   NameError QThreadPool в app/main.py (кнопка синхронизации в GUI падала молча — в
   исходном и в exe режиме; регресс-тест test_sync_bridge_worker добавлен); проверено
   лично: exe запускается, трей/окно/поиск работают, sync ships через UI — ok (0.8 с).
+- 2026-12-27 (фикс по запросу пользователя): sync «экономику» в GUI падал с ProgrammingError
+  (release/reopen CR-1 из воркер-потока при соединении, созданном в UI-потоке):
+  `app/data_layer.py` — `check_same_thread=False` (вся работа под RLock); регресс-тест
+  release/reopen из другого потока в `test_data_layer`. Проверено в exe: sync economy —
+  fetch ok (934 строк, снимок 27.12 03:35:56Z), автопересборка ed.db ok, статус ok.
+  Проектный ed.db пересобран с того же снимка (sha a2de188c); GAPS ED-21 обновлён
+  (порог acceptance снова достижим; 685 строк — временный всплеск upstream).
