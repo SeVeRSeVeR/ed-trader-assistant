@@ -86,10 +86,24 @@
 | 35 | 2026-12-27 | edmining.com | edmining.com | веб | — | ❌ ОТКЛОНЁН (устарел, night-02a) |
 | 36 | 2026-12-27 | **CMS JSON:API Frontier** — официальный таймлайн патчей с телами заметок | `https://cms.zaonce.net/en-GB/jsonapi/node/game_update` (фильтр field_game.id ED = `59e8f3e9-69a6-4b00-863c-da4bbb3667ac`) | curl/JSON | полный официальный история патчей: даты published, тела заметок — самый чистый способ сверки таймлайна/механик (night-01b лично проверил) | JSON-drilldown по links; дублирует elitedangerous.com/news/updates |
 
+## G. Межзвёздная разведка: граф систем и торговые API (2026-12-27, night-10a/10b/10c; отчёты в `_expert_reports/night-10{a,b,c}-*.md`)
+
+| № | Дата | Ресурс | URL / эндпоинт | Метод доступа | Что даёт | Ограничения |
+|---|---|---|---|---|---|---|
+| 37 | 2026-12-27 | **Spansh Trade API** — `POST /api/trade/route` (+ `/trade/loops`, `/trade/enroute`; результат — `GET /api/results/{job}`) | https://spansh.co.uk/api (OpenAPI v3.9.4, securitySchemes нет — ключ не нужен) | curl (живой тест: Sol Galileo, 2 hops → готовый маршрут с прибылью) | межзвёздный поиск лучших сделок от станции игрока: `starting_market_id`, `max_cargo`, `max_hop_distance` (=jump range), `max_hops` 1–10, `requires_large_pad`, `max_price_age`; loops — «петли» около станции (`near_market_id`+`within`) | асинхронный job (polling ~7 с); результаты job могут истекать; rate-limit не документирован (ED-8) |
+| 38 | 2026-12-27 | **Spansh галактические дампы** | https://downloads.spansh.co.uk/ (13 файлов; пересборка ~03:50–04:51 GMT) | curl/HEAD+Range (ночная сборка не скачивалась) | `galaxy_1day.json.gz` (1.18 ГБ — все системы за 24 ч С полными рынками buy/sell/demand/supply); `galaxy_stations.json.gz` (4.81 ГБ); `systems_1day.json.gz` (2.4 МБ — метаданные активности без рынков); `station_popularity.json.gz` (28.7 МБ, ~30-мин обновлений); схемы — `docs.spansh.co.uk/*.schema.json` (MIT © Gareth Harper) | гигабайтные размеры (трафик/место); ToS-текст не извлечён (JS SPA) → CLIENT C-9; UA-нюанс: night-10b видел 403 на curl-UA (station_popularity), главная сверка 2026-12-27 получила 200 и БЕЗ UA (systems_1day) — причина не установлена; практика: browser-like UA |
+| 39 | 2026-12-27 | **EDSM nightly-дампы — прямые URL** | `https://www.edsm.net/dump/systemsPopulated.json.gz` (~524 МиБ gz, Last-Modified 26.12.2026 — сверено лично HEAD 2026-12-27); паттерн `edsm.net/dump/<имя>.json.gz`; также `stations.json.gz`, `powerPlay.json.gz` (~2.3 МБ) | curl HEAD (страница-каталог `/en/nightly-dumps` — 403 бот-защита, но прямые URL отдают 200) | полный построчный gz-JSON каталога заселённых систем (формат подтверждён libs kayahr/edsm; сам файл не скачивался) → ядро локального графа координат | 550 МБ/сутки; «populated» — не все системы; координаты есть не у всех |
+| 40 | 2026-12-27 | **EDSM api-v1: соседство и инкремент** | `GET /api-v1/sphere-systems?systemName=X&radius=R&showCoordinates=1` (радиус ≤100 ly; сверено лично: Alpha Centauri r=5 → соседи с `distance`+`coords`); `cube-systems` (≤200 ly); `GET /api-v1/systems?startDateTime=…&endDateTime=…&onlyKnownCoordinates=1` (окно ≤3 дней; живьём 2 мин → 23 системы) | curl | граф соседств без локального дампа (1 запрос на якорь = радиус jump range); инкрементальный добор каталога координат | лимиты api-v1 НЕ документированы (X-RateLimit нет); эмпирика burst→503 (ED-8) → pacing ≥2 с; sphere возвращает все системы в радиусе (фильтрация по distance локальна) |
+| 41 | 2026-12-27 | **EDSM api-system-v1: станции/рынки** | `GET /api-system-v1/stations?systemName=Sol` (63 станции: marketId/тип/economy/distanceToArrival); `GET /api-system-v1/stations/market?systemName=…&stationName=…` (41 commodities с buy/sell/demand/stock) | curl (night-10a) | резервный/сверочный канал рынков (основной — Spansh); `distanceToArrival` станций (ls) | несуществующее имя станции → тихий `200 {}`; координат станций нет (только тело); свежесть vs Spansh не проверялась; в api-v1 этих эндпоинтов нет (404) |
+
 ## Примечания к методам
 
-- EDSM: батчить запросы, соблюдать паузы (rate-limit 503); для массовых данных — nightly-дампы
-  (но 403 из curl — нужен браузер/playwright).
+- EDSM: батчить запросы, соблюдать паузы (эмпирика burst→503; лимиты api-v1/api-system-v1
+  не документированы — уточнение night-10a, 2026-12-27); для массовых данных — nightly-дампы:
+  **прямые URL `edsm.net/dump/*.json.gz` отдают 200 из окружения** (сверено лично
+  2026-12-27: systemsPopulated.json.gz ~524 МиБ), страница-каталог `/en/nightly-dumps` — 403.
+- Spansh-дампы (`downloads.spansh.co.uk`) — публично доступны (№38); использовать
+  browser-like User-Agent как страховку (наблюдения по UA расходятся, см. №38).
 - Ресурсы с bot-защитой (Epic, EDSM-доки/дампы, Inara, wiki.gg 401, Fandom без UA) —
   использовать playwright MCP или браузер пользователя; Fandom — только с браузерным UA
   и слаг **с дефисом** (elite-dangerous.fandom.com). MediaWiki API Fandom работает через

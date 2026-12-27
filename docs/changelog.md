@@ -29,3 +29,15 @@
   fetch ok (934 строк, снимок 27.12 03:35:56Z), автопересборка ed.db ok, статус ok.
   Проектный ed.db пересобран с того же снимка (sha a2de188c); GAPS ED-21 обновлён
   (порог acceptance снова достижим; 685 строк — временный всплеск upstream).
+- 2026-12-27 (интеграция разведки night-10a/10b/10c «Лучшие контракты от текущей точки»):
+  три эксперта-сабагента разведали источники межзвёздного поиска (отчёты
+  `_expert_reports/night-10{a,b,c}-*.md`); личные сверки ГА: EDSM-дамп systemsPopulated
+  → 200 (~524 МиБ), sphere-systems → distance+coords, downloads.spansh.co.uk → 200
+  (UA-гипотеза не воспроизвелась). `docs/sources.md` — секция G, записи №37–41 (Spansh
+  Trade API route/loops/enroute; галактические дампы Spansh; прямые URL EDSM-дампов;
+  EDSM sphere/cube/инкремент-окно; EDSM api-system-v1 станции/рынки). `knowledge/GAPS.md` —
+  ED-8 уточнён, ED-20(а) обновлён (permits-сид Inara logbook 78774), новые ED-22 (формула
+  jump range из coriolis-данных) и ED-23 (лицензия дампов Spansh); CLIENT C-9 (ToS spansh
+  через браузер). Создан черновик спеки `docs/interstellar-spec.md` (модель «от текущей
+  точки»: on-demand Spansh trade/route + свой расчёт по радиусу + региональный sync;
+  4 открытых вопроса). Реализация не начиналась — ждёт решения пользователя.
