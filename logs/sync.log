@@ -759,3 +759,33 @@
 2026-12-27T07:58:48Z [INFO] [edsm_region] HIP 97950: рынки -> Spansh dump (id64=2557619442410, станций=2)
 2026-12-27T07:58:48Z [INFO] [edsm_region] прогресс: 1/1 систем (ok=1 empty=0 errors=0 skipped=0, запросов=3)
 2026-12-27T07:58:48Z [INFO] [edsm_region] ok: 1/1 систем ok (empty=0, errors=0, skipped=0, spansh=1, edsm=0, carriers_skipped=0) -> C:\Users\sever\PyCharm\EliteDangerous\data\economy\region_hip_97950_anchor.json
+2026-12-27T08:04:40Z [INFO] [ed_db] объединение с кэшами региона: +289 систем, +582 станций, +88835 строк commodities (всего систем 290, станций 592)
+2026-12-27T08:04:46Z [INFO] [ed_db] start (skip_fetch=True)
+2026-12-27T08:04:46Z [WARN] [ed_db] модули: 61 дублей symbol (разные class/rating при одном symbol; естественный ключ — category+grp+id)
+2026-12-27T08:04:46Z [INFO] [ed_db] объединение с кэшами региона: +289 систем, +582 станций, +88835 строк commodities (всего систем 290, станций 592)
+2026-12-27T08:04:46Z [INFO] [ed_db] ships: 49 строк
+2026-12-27T08:04:46Z [INFO] [ed_db] modules: 1019 строк
+2026-12-27T08:04:46Z [INFO] [ed_db] ship_slots: 1388 строк
+2026-12-27T08:04:46Z [INFO] [ed_db] fdev_outfitting: 1260 строк
+2026-12-27T08:04:46Z [INFO] [ed_db] fdev_shipyard: 50 строк
+2026-12-27T08:04:46Z [INFO] [ed_db] fdev_commodity: 270 строк
+2026-12-27T08:04:46Z [INFO] [ed_db] fdev_economy: 17 строк
+2026-12-27T08:04:46Z [INFO] [ed_db] econ_systems: 290 строк
+2026-12-27T08:04:46Z [INFO] [ed_db] econ_factions: 6 строк
+2026-12-27T08:04:46Z [INFO] [ed_db] econ_markets: 592 строк
+2026-12-27T08:04:46Z [INFO] [ed_db] econ_commodities: 89769 строк
+2026-12-27T08:04:47Z [INFO] [ed_db] ok: knowledge/ed.db пересобран, sha256=d23ab753884c9c926bfc68973757a7423fea433bde5cc8eb28f41fe0234b048d
+2026-12-27T08:07:24Z [WARN] [ed_db] кэш региона region_broken_5.json пропущен (Expecting property name enclosed in double quotes: line 1 column 2 (char 1))
+2026-12-27T08:07:24Z [INFO] [ed_db] объединение с кэшами региона: +1 систем, +3 станций, +2 строк commodities (всего систем 2, станций 4)
+2026-12-27T08:07:24Z [WARN] [ed_db] кэш региона region_broken_5.json пропущен (Expecting property name enclosed in double quotes: line 1 column 2 (char 1))
+2026-12-27T08:07:24Z [INFO] [ed_db] объединение с кэшами региона: +1 систем, +3 станций, +2 строк commodities (всего систем 2, станций 4)
+2026-12-27T08:07:48Z [WARN] [ed_db] кэш региона region_broken_5.json пропущен (Expecting property name enclosed in double quotes: line 1 column 2 (char 1))
+2026-12-27T08:07:48Z [INFO] [ed_db] объединение с кэшами региона: +1 систем, +3 станций, +2 строк commodities (всего систем 2, станций 4)
+2026-12-27T08:07:48Z [WARN] [ed_db] кэш региона region_broken_5.json пропущен (Expecting property name enclosed in double quotes: line 1 column 2 (char 1))
+2026-12-27T08:07:48Z [INFO] [ed_db] объединение с кэшами региона: +1 систем, +3 станций, +2 строк commodities (всего систем 2, станций 4)
+2026-12-27T08:08:05Z [WARN] [ed_db] кэш региона region_broken_5.json пропущен (Expecting property name enclosed in double quotes: line 1 column 2 (char 1))
+2026-12-27T08:08:05Z [INFO] [ed_db] объединение с кэшами региона: +1 систем, +3 станций, +2 строк commodities (всего систем 2, станций 4)
+2026-12-27T08:08:05Z [WARN] [ed_db] кэш региона region_broken_5.json пропущен (Expecting property name enclosed in double quotes: line 1 column 2 (char 1))
+2026-12-27T08:08:05Z [INFO] [ed_db] объединение с кэшами региона: +1 систем, +3 станций, +2 строк commodities (всего систем 2, станций 4)
+2026-12-27T08:08:05Z [WARN] [ed_db] кэш региона region_broken_5.json пропущен (Expecting property name enclosed in double quotes: line 1 column 2 (char 1))
+2026-12-27T08:08:05Z [INFO] [ed_db] объединение с кэшами региона: +2 систем, +3 станций, +3 строк commodities (всего систем 3, станций 4)
