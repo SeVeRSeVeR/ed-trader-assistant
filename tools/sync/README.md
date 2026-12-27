@@ -27,7 +27,22 @@ python tools/sync/run_all.py
 | EDCD/FDevIDs | `raw.githubusercontent.com/EDCD/FDevIDs/master/` | CSV: outfitting, shipyard, commodity, economy | `data/fdevids/*.csv` | справочник ID↔symbol, без цен и характеристик |
 | Spansh API | `https://spansh.co.uk/api` (`/search/systems`, `/dump/{id64}`) | цены/спрос/предложение рынков, фракции, экономика систем | `data/economy/snapshots/<дата>/` | условия использования API не проверены; rate-limit не документирован (ED-8) |
 
-Подробности — `docs/sources.md` (разделы A–C, примечания).
+Подробности — `docs/sources.md` (разделы A–C, примечания) и №42 про shipyard/outfitting.
+
+### Синхронизация наличия кораблей и модулей на станциях (по запросу из приложения)
+
+`tools/sync/fetch_equipment.py` **не входит в `run_all.py`**: он вызывается из приложения
+(`sync_service.fetch_equipment_data` / воркер вкладок «Где купить» и «Оснащение (фит)»)
+под конкретную систему-точку игрока. Источник — Spansh `POST /api/stations/search`
+(две серверные фазы `has_outfitting=True` и `has_shipyard=True, has_outfitting=False`,
+пауза ≥2 с, пагинация `page=0` размером до 200). Статус пишется в `sync_state.json` под
+ключом `equipment_spansh`; приложение сохраняет срез в `local_cache.db` (не в `ed.db`).
+Примеры CLI (после завершения сеть из приложения не нужна — поиск идёт по SQLite):
+
+```
+python tools/sync/fetch_equipment.py --anchor "HIP 97950" --radius 20
+python tools/sync/fetch_equipment.py --anchor "HIP 97950" --only-system --force
+```
 
 ## 3. Артефакты
 

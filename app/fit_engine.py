@@ -1,0 +1,421 @@
+"""Шаблоны оснащения (фитов) под механики фарма/боя и раскладка по слотам корабля.
+
+Чистый модуль без Qt и без сети. Данные модулей и слотов корабля — из каталога
+DataLayer.get_equipment_catalog() (таблицы modules и ships в knowledge/ed.db).
+
+Правила механики слотов Elite (проверены по вики и нашим таблицам 2026-12-27):
+- модуль класса (размера) K помещается в опциональный/оружейный слот размера S, если K <= S
+  (меньший модуль в больший слот ставится; больше в меньший — нет);
+- у контроллеров лимпетов Collector (grp='cc') есть только классы 1, 3, 5, 7;
+  у Prospector ('pc') тоже 1, 3, 5, 7, но множитель выхода зависит только от РЕЙТИНГА
+  буквы (A = ×3.5, B = ×3.0, C = ×2.5, D = ×2.0, E = ×1.5 — вики Prospector, 2026-12-27),
+  а не от класса-размера; поэтому размер-1 контроллер разведки (1A) предпочтителен
+  и не съедает большой слот;
+- Seismic Charge Launcher ('scl') существует только класса 2 — нужен слот Hardpoint
+  размера >= 2;
+- Cargo Rack ('cr') есть всех размеров 1..8 рейтинга E, грузоподъёмность cargo_t
+  берётся из extra_json.cargo БД (2, 4, 8, 16, 32, 64... т — по факту БД);
+- utility-модули в таблице modules имеют class == 0 и отдельные grp ('sb','kw','pwa' и др.).
+
+Шаблоны — БАЗОВЫЕ РЕКОМЕНДАЦИИ, а не «единственная мета» и не учёт инженерии,
+энергопотребления в бою и restricted-слотов отдельных кораблей (Type-11).
+"""
+from __future__ import annotations
+
+from collections import Counter
+
+PRESETS: dict = {
+    "laser_mining": {
+        "title": "Лазерная добыча (руда, LTD в ледяных кольцах)",
+        "fill_cargo_default": True,
+        "basis": ("Основано на цикле лазерной добычи (вики Miner/Refinery/Prospector, проверено "
+                  "27.12.2026): Mining Laser отбивает фрагменты -> Refinery превращает проценты "
+                  "во фракциях в 1 т товара в трюме; Prospector рейтинга A увеличивает выход "
+                  "фрагментов в 3.5 раза; Collector собирает фрагменты; DSS нужен для поиска и "
+                  "отображения хотспотов минералов кольца."),
+        "items": [
+            {"key": "pc1", "label": "Геологоразведчик (1A — выход фрагментов ×3.5)", "kind": "internal",
+             "grp": "pc", "min_mod_cls": 1, "max_mod_cls": 1, "pref_mod_cls": 1,
+             "pref_slot_size": 1, "rating_pref": "A", "default_on": True,
+             "why": "Рейтинг A даёт множитель фрагментов 3.5x (вики Prospector); модуль размера 1 занимает маленький слот."},
+            {"key": "cc1", "label": "Сборщик (Collector Limpet Controller)", "kind": "internal",
+             "grp": "cc", "min_mod_cls": 3, "max_mod_cls": 5, "pref_mod_cls": 5,
+             "pref_slot_size": 3, "rating_pref": "A", "default_on": True,
+             "why": "Без сборщика осколки собираются вручную ковшом (~15 м/с). Класс 3 ставится в слот 3+, класс 5 в 5+."},
+            {"key": "rf1", "label": "Очиститель (Refinery, много бункеров)", "kind": "internal",
+             "grp": "rf", "min_mod_cls": 1, "max_mod_cls": 3, "pref_mod_cls": 3,
+             "pref_slot_size": 2, "rating_pref": "C", "default_on": True,
+             "why": "Превращает фрагменты в продаваемые тонны; 2C — 4 бункера (больше слот — больше бункеров, 3A — 8)."},
+            {"key": "ss1", "label": "Детальный сканер поверхности (DSS — хотспоты)", "kind": "internal",
+             "grp": "ss", "min_mod_cls": 1, "max_mod_cls": 1, "pref_mod_cls": 1,
+             "pref_slot_size": 1, "rating_pref": "I", "default_on": True,
+             "why": "Зонды DSS в кольцо показывают минеральные хотспоты и открывают их локации в навигации. Без DSS можно бурить, но искать зоны сложнее."},
+            {"key": "sg1", "label": "Генератор щита (защита от камней/пиратов)", "kind": "internal",
+             "grp": "sg", "min_mod_cls": 2, "max_mod_cls": 3, "pref_mod_cls": 2,
+             "pref_slot_size": 2, "rating_pref": "E", "default_on": True,
+             "why": "Базовая защита при маневрировании между астероидами; рейтинг/класс можно поднять в игре."},
+            {"key": "ml1", "label": "Шахтёрский лазер №1 (Mining Laser, Fixed)", "kind": "hardpoint",
+             "grp": "ml", "min_mod_cls": 1, "max_mod_cls": 2, "pref_mod_cls": 2,
+             "pref_slot_size": 1, "rating_pref": "D", "default_on": True,
+             "why": "Основной инструмент лазерной добычи (предпочтён Fixed перед турелью — дешевле и меньше тепла)."},
+            {"key": "ml2", "label": "Шахтёрский лазер №2 (ускорение отбивки)", "kind": "hardpoint",
+             "grp": "ml", "min_mod_cls": 1, "max_mod_cls": 2, "pref_mod_cls": 2,
+             "pref_slot_size": None, "rating_pref": "D", "default_on": True,
+             "why": "Второй лазер ускоряет выбивание осколков; если у корабля один hardpoint — снимите галочку или оставьте как «не влезает»."},
+        ],
+    },
+    "core_mining": {
+        "title": "Добыча из ядер (Core: Void Opals, Benitoite, Monazite)",
+        "fill_cargo_default": True,
+        "basis": ("Ядерные минералы (Void Opals, Benitoite, Monazite и др. — таблица Miner на вики, "
+                  "2026-12-27) НЕ добываются одним лазером: нужен Seismic Charge Launcher (только "
+                  "класс 2) для взрыва трещин ядра, Abrasion Blaster / Mining Laser для поверхностных "
+                  "залежей, Refinery, лимпеты и трюм. Pulse Wave Analyser помогает находить астероиды с ядром."),
+        "items": [
+            {"key": "scl1", "label": "Пусковая сейсмических зарядов (только класс 2)", "kind": "hardpoint",
+             "grp": "scl", "min_mod_cls": 2, "max_mod_cls": 2, "pref_mod_cls": 2,
+             "pref_slot_size": 2, "rating_pref": "B", "default_on": True,
+             "why": "Без разрыва ядра ядерные кристаллы не получить. Требует Hardpoint размера >=2 (у Hauler его нет!)."},
+            {"key": "abl1", "label": "Абразивный бластер (поверхностные залежи)", "kind": "hardpoint",
+             "grp": "abl", "min_mod_cls": 1, "max_mod_cls": 1, "pref_mod_cls": 1,
+             "pref_slot_size": 1, "rating_pref": "D", "default_on": True,
+             "why": "Сбивает внешние отложения на астероиде (класс 1)."},
+            {"key": "ml1", "label": "Шахтёрский лазер (доп. обработка)", "kind": "hardpoint",
+             "grp": "ml", "min_mod_cls": 1, "max_mod_cls": 1, "pref_mod_cls": 1,
+             "pref_slot_size": None, "rating_pref": "D", "default_on": True,
+             "why": "Дополнительный инструмент для фрагментов."},
+            {"key": "pwa1", "label": "Pulse Wave Analyser (поиск ядерных астероидов, Utility)", "kind": "utility",
+             "grp": "pwa", "min_mod_cls": 0, "max_mod_cls": 0, "pref_mod_cls": 0,
+             "pref_slot_size": None, "rating_pref": "E", "default_on": True,
+             "why": "Импульс подсвечивает перспективные астероиды (в т.ч. с ядром); занимает слот Utility."},
+            {"key": "pc1", "label": "Геологоразведчик (Prospector 1A)", "kind": "internal",
+             "grp": "pc", "min_mod_cls": 1, "max_mod_cls": 1, "pref_mod_cls": 1,
+             "pref_slot_size": 1, "rating_pref": "A", "default_on": True,
+             "why": "Показывает наличие и состав, множитель фрагментов ×3.5 при рейтинге A."},
+            {"key": "cc1", "label": "Сборщик (Collector LC)", "kind": "internal",
+             "grp": "cc", "min_mod_cls": 3, "max_mod_cls": 5, "pref_mod_cls": 5,
+             "pref_slot_size": 3, "rating_pref": "A", "default_on": True,
+             "why": "После взрыва ядра осколков много — автоматический сбор критичен."},
+            {"key": "rf1", "label": "Очиститель (Refinery)", "kind": "internal",
+             "grp": "rf", "min_mod_cls": 1, "max_mod_cls": 3, "pref_mod_cls": 3,
+             "pref_slot_size": 2, "rating_pref": "C", "default_on": True,
+             "why": "Перерабатывает ядерные осколки в товарные тонны."},
+            {"key": "sg1", "label": "Генератор щита", "kind": "internal",
+             "grp": "sg", "min_mod_cls": 2, "max_mod_cls": 3, "pref_mod_cls": 2,
+             "pref_slot_size": 2, "rating_pref": "E", "default_on": True,
+             "why": "Близко к обломкам взрыва — щит обязателен на практике."},
+        ],
+    },
+    "trade": {
+        "title": "Торговля (максимум грузового трюма)",
+        "fill_cargo_default": True,
+        "basis": ("Для линейной торговли прибыль рейса пропорциональна числу тонн трюма: все "
+                  "свободные опциональные слоты занимаются Cargo Rack нужного размера (cr в БД: "
+                  "размер 1 = 2 т, 2 = 4 т, 3 = 8 т и т.д.). Остаётся малый щит и по желанию "
+                  "топливный ковш для дальних маршрутов."),
+        "items": [
+            {"key": "sg1", "label": "Генератор щита (компактный, в маленький слот)", "kind": "internal",
+             "grp": "sg", "min_mod_cls": 2, "max_mod_cls": 2, "pref_mod_cls": 2,
+             "pref_slot_size": 2, "rating_pref": "E", "default_on": True,
+             "why": "Защита трюма от пиратов в системах с низкой безопасностью; размер 2 оставляет большие слоты под трюмы."},
+            {"key": "fs1", "label": "Топливный ковш (Fuel Scoop — по галочке, для дальних рейсов)", "kind": "internal",
+             "grp": "fs", "min_mod_cls": 2, "max_mod_cls": 4, "pref_mod_cls": 2,
+             "pref_slot_size": 2, "rating_pref": "A", "default_on": False,
+             "why": "Необязателен, но экономит время на дозаправках при перелётах между торговыми системами; занимает слот вместо 1 Cargo Rack."},
+        ],
+    },
+    "combat_pve": {
+        "title": "Бой PvE (охота за головами / отбитие пиратов — не AX)",
+        "fill_cargo_default": False,
+        "basis": ("Базовый PvE-шаблон по каталогу модулей ed.db: связка оружия Multi-Cannon + "
+                  "Beam Laser (разные типы урона щитам/корпусу), щит и пакет усиления корпуса "
+                  "в опциональных слотах, Kill Warrant Scanner (сбор взяток за головы) и "
+                  "усилитель щита в слотах Utility. Это учебно-базовый шаблон, а не мета-сборка: "
+                  "без учёта инженерии, энергораспределения в бою и дистрибьютора класса A."),
+        "items": [
+            {"key": "sg1", "label": "Генератор щита (основная защита)", "kind": "internal",
+             "grp": "sg", "min_mod_cls": 2, "max_mod_cls": 4, "pref_mod_cls": 4,
+             "pref_slot_size": 4, "rating_pref": "C", "default_on": True,
+             "why": "Сильный щит в слот размера 4 (или меньшем доступном при тесном корпусе)."},
+            {"key": "hr1", "label": "Пакет усиления корпуса (Hull Reinforcement)", "kind": "internal",
+             "grp": "hr", "min_mod_cls": 1, "max_mod_cls": 2, "pref_mod_cls": 2,
+             "pref_slot_size": 2, "rating_pref": "E", "default_on": True,
+             "why": "Добавляет живучести корпусу, когда щит падает."},
+            {"key": "mc1", "label": "Multi-Cannon №1 (урон по корпусу, Fixed)", "kind": "hardpoint",
+             "grp": "mc", "min_mod_cls": 1, "max_mod_cls": 2, "pref_mod_cls": 2,
+             "pref_slot_size": None, "rating_pref": "C", "default_on": True,
+             "why": "Кинетический урон эффективнее добивает корпус."},
+            {"key": "mc2", "label": "Multi-Cannon №2", "kind": "hardpoint",
+             "grp": "mc", "min_mod_cls": 1, "max_mod_cls": 2, "pref_mod_cls": 1,
+             "pref_slot_size": None, "rating_pref": "C", "default_on": True,
+             "why": "Второй кинетический ствол (если не хватает слотов — снимите галочку)."},
+            {"key": "bl1", "label": "Beam Laser (сбивание щитов цели, Fixed)", "kind": "hardpoint",
+             "grp": "bl", "min_mod_cls": 1, "max_mod_cls": 2, "pref_mod_cls": 1,
+             "pref_slot_size": None, "rating_pref": "C", "default_on": True,
+             "why": "Лучевой лазер снимает щиты цели перед кинетическим добиванием."},
+            {"key": "kw1", "label": "Сканер взяток (Kill Warrant Scanner, Utility)", "kind": "utility",
+             "grp": "kw", "min_mod_cls": 0, "max_mod_cls": 0, "pref_mod_cls": 0,
+             "pref_slot_size": None, "rating_pref": "E", "default_on": True,
+             "why": "Дополнительные сканы взяток у целей — выплаты за банды/головы выше."},
+            {"key": "sb1", "label": "Усилитель щита (Shield Booster, Utility)", "kind": "utility",
+             "grp": "sb", "min_mod_cls": 0, "max_mod_cls": 0, "pref_mod_cls": 0,
+             "pref_slot_size": None, "rating_pref": "E", "default_on": True,
+             "why": "Усиливает максимальный щит; занимает слот Utility."},
+        ],
+    },
+    "exploration": {
+        "title": "Исследование и экспедиции (планеты, DSS, дальность)",
+        "fill_cargo_default": False,
+        "basis": ("Базовый шаблон исследователя из модулей ed.db: Fuel Scoop для самостоятельной "
+                  "дозаправки у звёзд без рейдеров/заправочных станций, DSS для картографирования "
+                  "поверхности планет и колец, AFMU для полевого ремонта модулей в экспедиции "
+                  "и малый щит/трюм под мелкие расходники."),
+        "items": [
+            {"key": "fs1", "label": "Топливный ковш (Fuel Scoop — заправка у звёзд)", "kind": "internal",
+             "grp": "fs", "min_mod_cls": 2, "max_mod_cls": 3, "pref_mod_cls": 2,
+             "pref_slot_size": 2, "rating_pref": "A", "default_on": True,
+             "why": "Позволяет заправляться от звёзд типов O, B, A, F, G, K, M — ключ к автономности вне обитаемого космоса."},
+            {"key": "ss1", "label": "Детальный сканер поверхности (DSS)", "kind": "internal",
+             "grp": "ss", "min_mod_cls": 1, "max_mod_cls": 1, "pref_mod_cls": 1,
+             "pref_slot_size": 1, "rating_pref": "I", "default_on": True,
+             "why": "Зонды для детального сканирования и картографирования планет/колец (дополнительные выплаты Universal Cartographics)."},
+            {"key": "am1", "label": "Ремкомплект модулей (Auto Field-Maintenance Unit)", "kind": "internal",
+             "grp": "am", "min_mod_cls": 1, "max_mod_cls": 2, "pref_mod_cls": 1,
+             "pref_slot_size": 1, "rating_pref": "E", "default_on": True,
+             "why": "В долгой экспедиции чинит изношенные модули за счёт ресурсов (Iron/Nickel и др.) — если включить ремонтные лимпеты не нужно."},
+            {"key": "sg1", "label": "Генератор щита (безопасный пролёт у звёзд/посадка)", "kind": "internal",
+             "grp": "sg", "min_mod_cls": 2, "max_mod_cls": 2, "pref_mod_cls": 2,
+             "pref_slot_size": 2, "rating_pref": "E", "default_on": True,
+             "why": "Компактная защита от столкновений и жара/столкновений при посадках."},
+            {"key": "cr1", "label": "Небольшой грузовой трюм (под лимпеты/запасы)", "kind": "internal",
+             "grp": "cr", "min_mod_cls": 1, "max_mod_cls": 2, "pref_mod_cls": 1,
+             "pref_slot_size": 1, "rating_pref": "E", "default_on": True, "filler": True,
+             "why": "Нужен для транспортировки расходных лимпетов и собранных материалов."},
+        ],
+    },
+}
+
+_RATING_ORDER = {"A": 1, "B": 2, "C": 3, "D": 4, "E": 5, "F": 6, "G": 7, "I": 0}
+
+
+def preset_choices_meta() -> list[tuple[str, str]]:
+    return [(k, v["title"]) for k, v in PRESETS.items()]
+
+
+def _main_name_by_grp(catalog_modules: list) -> dict:
+    counts = {}
+    for m in catalog_modules:
+        g = m.get("grp")
+        if not g or not m.get("name"):
+            continue
+        counts.setdefault(g, Counter())[m["name"]] += 1
+    return {g: cnt.most_common(1)[0][0] for g, cnt in counts.items()}
+
+
+def _pick_slot(free_slots: list, pref_slot_size, min_sz: int):
+    cands = [s for s in free_slots if s["size"] >= min_sz]
+    if not cands:
+        return None
+    if pref_slot_size == "largest":
+        return max(cands, key=lambda s: s["size"])
+    if isinstance(pref_slot_size, int):
+        exact = [s for s in cands if s["size"] == pref_slot_size]
+        if exact:
+            return exact[0]
+        above = sorted([s for s in cands if s["size"] > pref_slot_size], key=lambda s: s["size"])
+        if above:
+            return above[0]
+        below = sorted([s for s in cands if s["size"] < pref_slot_size], key=lambda s: -s["size"])
+        return below[0] if below else None
+    return min(cands, key=lambda s: s["size"])
+
+
+def _pick_module(cands: list, spec: dict, slot_size: int):
+    is_utility = spec["kind"] == "utility"
+    min_c = 0 if is_utility else int(spec.get("min_mod_cls") or 1)
+    max_c = 0 if is_utility else int(spec.get("max_mod_cls") or slot_size)
+    cap = min(int(slot_size), max_c)
+    avail_cls = sorted({int(m["cls"]) for m in cands if min_c <= int(m["cls"]) <= cap})
+    if not avail_cls:
+        return None
+    pref_c = spec.get("pref_mod_cls")
+    if spec.get("filler"):
+        target_cls = max(avail_cls)
+    elif pref_c is not None:
+        le = [c for c in avail_cls if c <= int(pref_c)]
+        target_cls = max(le) if le else avail_cls[0]
+    else:
+        target_cls = max(avail_cls)
+    rows = [m for m in cands if int(m["cls"]) == target_cls]
+    rating_pref = spec.get("rating_pref")
+
+    def _rank(m):
+        r = str(m.get("rating") or "")
+        rd = (0 if rating_pref and r == rating_pref else 1,
+              abs(_RATING_ORDER.get(r, 9) - _RATING_ORDER.get(rating_pref or r, 9)) if rating_pref else 0,
+              0 if m.get("mount") != "T" else 1, int(m.get("cost") or 0))
+        return rd
+    rows.sort(key=_rank)
+    return rows[0]
+
+
+def build_fit(preset_key: str, ship: dict, catalog_modules: list,
+              installed_items: list[str] | None = None,
+              player_ship_id: str | None = None,
+              player_ship_label: str | None = None,
+              include_keys: set[str] | None = None,
+              fill_cargo: bool | None = None) -> dict:
+    """Раскладка шаблона по реальным слотам корабля из БД.
+
+    installed_items — мультимножество Item из Loadout текущего корабля игрока;
+    совпадение сравнивается по LOWER(symbol) и расходуется (Counter), чтобы 2
+    одинаковых Cargo Rack в Loadout засчитывались за 2 позиции, а не за все."""
+    spec_preset = PRESETS.get(preset_key)
+    if spec_preset is None:
+        raise ValueError("неизвестный пресет фита: %s" % preset_key)
+    ship_id = str(ship.get("id") or "")
+    comparison_active = bool(installed_items is not None and player_ship_id
+                             and player_ship_id.lower() == ship_id.lower())
+    if comparison_active:
+        installed_counter = Counter(str(s).lower() for s in installed_items)
+        comp_note = ("Сверено с последним Loadout текущего корабля (%s): позиции, помеченные "
+                     "«Уже стоит», физически присутствуют на корабле (каждый установленный модуль "
+                     "засчитан один раз). Стоимость покупки — только на недостающие." % (player_ship_label or ship_id))
+    else:
+        installed_counter = None
+        if player_ship_id and player_ship_id.lower() != ship_id.lower():
+            comp_note = ("Ваш текущий корабль по журналу — %s (%s), а выбран для фита — %s. "
+                         "Сверка «уже стоит» не применяется, все позиции считаются к покупке."
+                         % (player_ship_label or "без имени", player_ship_id, ship.get("name")))
+        else:
+            comp_note = "Loadout игрока в хвосте журнала не найден — показана стоимость полного комплекта."
+
+    opt_sizes = sorted([int(s) for s in ship.get("optional_slots") or []], reverse=True)
+    hp_sizes = sorted([int(s) for s in ship.get("hardpoints") or []], reverse=True)
+    util_n = int(ship.get("utilities") or 0)
+    internal_slots = [{"kind": "internal", "size": sz, "label": "Opt %d (разм. %d)" % (i + 1, sz), "used": False}
+                      for i, sz in enumerate(opt_sizes)]
+    hp_slots = [{"kind": "hardpoint", "size": sz, "label": "HP %d (разм. %d)" % (i + 1, sz), "used": False}
+                for i, sz in enumerate(hp_sizes)]
+    utility_slots = [{"kind": "utility", "size": 0, "label": "Utility %d" % (i + 1), "used": False}
+                     for i in range(util_n)]
+
+    main_names = _main_name_by_grp(catalog_modules)
+    all_specs = list(spec_preset["items"])
+    positions = []
+
+    def _consume_installed(sym):
+        if installed_counter is None or sym is None:
+            return None
+        k = sym.lower()
+        if installed_counter.get(k, 0) > 0:
+            installed_counter[k] -= 1
+            return True
+        return False
+
+    def _place_spec(sp, is_filler=False, custom_slot=None):
+        kind = sp["kind"]
+        pool = utility_slots if kind == "utility" else (hp_slots if kind == "hardpoint" else internal_slots)
+        free = [s for s in pool if not s["used"]]
+        min_sz = 0 if kind == "utility" else int(sp.get("min_mod_cls") or 1)
+        cands_grp = [m for m in catalog_modules if m.get("grp") == sp["grp"] and m.get("name")]
+        main_nm = main_names.get(sp["grp"])
+        cands_main = [m for m in cands_grp if m["name"] == main_nm] or cands_grp
+        if custom_slot is not None:
+            chosen_slot = custom_slot
+        else:
+            chosen_slot = _pick_slot(free, sp.get("pref_slot_size"), min_sz)
+        chosen_mod = _pick_module(cands_main, {**sp, "filler": is_filler or sp.get("filler", False)},
+                                  chosen_slot["size"]) if chosen_slot is not None else None
+        # В случае если модели main-имени нет нужного класса — берём из полного пула grp
+        if chosen_slot is not None and chosen_mod is None and cands_main is not cands_grp:
+            chosen_mod = _pick_module(cands_grp, {**sp, "filler": is_filler or sp.get("filler", False)},
+                                      chosen_slot["size"])
+        label = sp["label"]
+        if chosen_slot is not None and chosen_mod is not None:
+            chosen_slot["used"] = True
+            sym = chosen_mod["symbol"]
+            inst = _consume_installed(sym) if comparison_active else None
+            positions.append({
+                "key": sp["key"], "label": label, "kind": kind, "grp": sp["grp"],
+                "fitted": True, "reason": "", "slot_label": chosen_slot["label"],
+                "slot_size": chosen_slot["size"], "module": chosen_mod,
+                "symbol": sym, "cls": chosen_mod["cls"], "rating": chosen_mod["rating"],
+                "cost": int(chosen_mod.get("cost") or 0), "mass": float(chosen_mod.get("mass") or 0.0),
+                "cargo_t": chosen_mod.get("cargo_t") or 0, "installed": inst,
+                "cost_is_est": False, "is_filler": is_filler, "why": sp.get("why") or "",
+            })
+        else:
+            # Оценка бюджета невлезшего модуля — по наименьшему классу позиции из каталога
+            cls_vals = sorted({int(m["cls"]) for m in cands_main
+                               if int(m["cls"]) >= max(0, int(sp.get("min_mod_cls") or 0))})
+            est_cost = None
+            est_mass = 0.0
+            if cls_vals:
+                small_cls = cls_vals[0]
+                alt_rows = [m for m in cands_main if int(m["cls"]) == small_cls]
+                alt_rows.sort(key=lambda m: int(m.get("cost") or 0))
+                if alt_rows:
+                    est_cost = int(alt_rows[0].get("cost") or 0)
+                    est_mass = float(alt_rows[0].get("mass") or 0.0)
+            reason = ("В каталоге ed.db не найден подходящий модуль группы %s" % sp["grp"]
+                      if chosen_slot is not None
+                      else "Нет свободного слота %s размера >= %s под позицию"
+                      % ("Utility" if kind == "utility" else ("Hardpoint" if kind == "hardpoint" else "внутр."),
+                         min_sz))
+            positions.append({
+                "key": sp["key"], "label": label, "kind": kind, "grp": sp["grp"],
+                "fitted": False, "reason": reason, "slot_label": "—", "slot_size": None,
+                "module": None, "symbol": None, "cls": None, "rating": None,
+                "cost": est_cost or 0, "mass": est_mass, "cargo_t": 0, "installed": None,
+                "cost_is_est": True, "is_filler": is_filler, "why": sp.get("why") or "",
+            })
+
+    for sp in all_specs:
+        want = ((include_keys is None and sp.get("default_on", True))
+                or (include_keys is not None and sp["key"] in include_keys))
+        if want:
+            _place_spec(sp, is_filler=False)
+
+    fc = spec_preset.get("fill_cargo_default", False) if fill_cargo is None else bool(fill_cargo)
+    if fc:
+        cr_counter = [0]
+        for slot in sorted([s for s in internal_slots if not s["used"]], key=lambda s: s["size"]):
+            cr_counter[0] += 1
+            sp = {"key": "cr_fill_%d" % cr_counter[0],
+                  "label": "Грузовой трюм (заполнение слота)", "kind": "internal", "grp": "cr",
+                  "min_mod_cls": slot["size"], "max_mod_cls": slot["size"],
+                  "pref_mod_cls": slot["size"], "pref_slot_size": slot["size"],
+                  "rating_pref": "E", "filler": True, "why": "Оставшийся слот отдан под грузовой трюм по размеру слота."}
+            _place_spec(sp, is_filler=True, custom_slot=slot)
+
+    fitted_positions = [p for p in positions if p["fitted"]]
+    cost_total = sum(p["cost"] for p in fitted_positions)
+    cost_unplaced_est = sum(p["cost"] for p in positions if not p["fitted"])
+    if comparison_active:
+        cost_to_buy = sum(p["cost"] for p in fitted_positions if not p["installed"]) + cost_unplaced_est
+    else:
+        cost_to_buy = cost_total + cost_unplaced_est
+    mass_total = sum(p["mass"] for p in fitted_positions)
+    cargo_added = sum(p["cargo_t"] for p in fitted_positions)
+    notes = [
+        "Порядок Opt N — по убыванию размера слота, это НЕ номер Slot01.. игры.",
+        "Раскладка учитывает размеры слотов из ed.db и правило «модуль <= слота»; инженерия, "
+        "питание/тепло в бою и особые restricted-слоты отдельных кораблей не моделируются.",
+        "Стоимость — каталожная из modules (без скидок); в стоимость не входят покупные лимпеты (по 101 CR, 1 т трюма каждый).",
+    ]
+    if "Type-11" in str(ship.get("name") or ""):
+        notes.append("Внимание: у Type-11 есть restricted mining hardpoints — проверьте допустимые типы пушек в игре (см. слоты в Outfitting).")
+    if preset_key == "core_mining" and (not hp_sizes or max(hp_sizes) < 2):
+        notes.append("Внимание: у этого корабля нет Hardpoint размера 2 — для ядерной добычи нужен корабль с хотя бы одним средним/крупным слотом (Adder, Cobra Mk III/V, Asp, Python, Krait и др.).")
+
+    return {
+        "preset_key": preset_key, "preset_title": spec_preset["title"],
+        "basis": spec_preset["basis"], "ship_id": ship_id, "ship_name": ship.get("name"),
+        "pad_size": ship.get("pad_size"), "positions": positions,
+        "unplaced_count": sum(1 for p in positions if not p["fitted"]),
+        "cost_total_cr": cost_total, "cost_unplaced_est_cr": cost_unplaced_est,
+        "cost_to_buy_cr": cost_to_buy, "mass_total_t": round(mass_total, 2),
+        "cargo_added_t": cargo_added, "comparison_active": comparison_active,
+        "comparison_note": comp_note, "notes": notes,
+    }

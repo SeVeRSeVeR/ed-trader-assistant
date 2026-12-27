@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from app import cache_db
+from app import cache_db, equipment_engine
 from app.paths import project_root, python_executable, user_data_root
 
 import hashlib
@@ -628,6 +628,124 @@ def fetch_mining_data(anchor: str, radius_ly: float = 60.0,
             except json.JSONDecodeError:
                 pass
     return {"status": status, "data": data, "detail": _tail(out_s + "\n" + err_s)}
+
+
+EQUIP_SCRIPT = "fetch_equipment.py"
+EQUIP_TIMEOUT_S = 900
+
+
+def fetch_equipment_data(anchor: str, radius_ly: float = 20.0,
+                         only_system: bool = False, refresh: bool = False,
+                         timeout_s: float = EQUIP_TIMEOUT_S,
+                         max_pages: int = 25) -> dict:
+    """Наличие кораблей и модулей на станциях -> объектные таблицы local_cache.db
+    (`equip_stations`, `equip_modules`, `equip_ships`, `equip_area_scans`).
+
+    Сеть — только в подпроцессе tools/sync/fetch_equipment.py. При refresh=False
+    сначала проверяется свежий (<24 ч по времени скачивания) охват того же типа
+    (сфера с radius >= запрошенного или система-якорь при only_system=True) —
+    если найден, подпроцесс НЕ запускается, ответ читается из БД (status='cache_hit').
+    Дальше поиск по БД выполняется equipment_engine без сети."""
+    log = _logger("equipment")
+    anchor = str(anchor or "").strip()
+    radius_ly = float(radius_ly)
+    db_path = local_cache_db_path()
+    if not anchor:
+        return {"status": "error", "data": None, "detail": "не указана система-якорь"}
+    if not refresh:
+        scan = cache_db.find_fresh_equipment_scan(
+            db_path, anchor, radius_ly, only_system,
+            ttl_s=equipment_engine.EQUIP_CACHE_TTL_S)
+        if scan is not None:
+            meta = {"anchor": anchor, "anchor_exact": scan["anchor_name"],
+                    "anchor_coords": {"x": scan["x"], "y": scan["y"], "z": scan["z"]},
+                    "radius_ly": radius_ly, "only_system": bool(only_system),
+                    "generated_at": scan["fetched_at"], "from_db_cache": True,
+                    "attribution": "Наличие на станциях: Spansh / локальные файлы игры (local_cache.db)"}
+            log.info("fetch_equipment_data: охват в local_cache.db свежий (%s, r=%g, only_sys=%s) — без сети",
+                     anchor, radius_ly, only_system)
+            return {"status": "cache_hit",
+                    "data": {"meta": meta, "db_stats": cache_db.equip_stats(db_path)},
+                    "detail": "наличие из локальной БД local_cache.db (без сети)"}
+
+    key_hash = hashlib.sha1(
+        ("%s|%g|%s" % (anchor.lower(), radius_ly, bool(only_system))).encode("utf-8")
+    ).hexdigest()[:12]
+    out_path = region_cache_dir().parent / "equip" / ("equip_%s.json" % key_hash)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    script = SYNC_DIR / EQUIP_SCRIPT
+    cmd = [python_executable(), str(script), "--anchor", anchor,
+           "--radius", "%g" % radius_ly, "--pages", str(max(1, int(max_pages))),
+           "--out", str(out_path)]
+    if only_system:
+        cmd.append("--only-system")
+    if refresh:
+        cmd.append("--force")
+    log.info("fetch_equipment_data: запуск %s --anchor '%s' --radius %g (only_sys=%s, refresh=%s)",
+             script.name, anchor, radius_ly, only_system, refresh)
+    try:
+        proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True,
+                              text=True, encoding="utf-8", errors="replace",
+                              timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        return {"status": "error", "data": None,
+                "detail": "таймаут загрузки наличия станций (%g с)" % timeout_s}
+    out_s, err_s = proc.stdout or "", proc.stderr or ""
+    if proc.returncode != 0:
+        return {"status": "error", "data": None,
+                "detail": _tail(out_s + "\n" + err_s)}
+    try:
+        raw = json.loads(out_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return {"status": "error", "data": None,
+                "detail": "JSON наличия станций не прочитан после прогона: %s" % exc}
+    rmeta = raw.get("meta") or {}
+    fetched_at = rmeta.get("generated_at") or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    coords = rmeta.get("anchor_coords") or {}
+    try:
+        counts = cache_db.upsert_equipment_stations(
+            db_path, raw.get("stations") or [], fetched_at=fetched_at, source="spansh")
+        cache_db.upsert_equipment_scan(db_path, anchor, coords, radius_ly, only_system,
+                                       fetched_at=fetched_at)
+    except Exception as exc:  # noqa: BLE001
+        log.exception("local_cache.db: запись наличия станций: %s", exc)
+        return {"status": "error", "data": None,
+                "detail": "ошибка сохранения наличия в local_cache.db: %s" % exc}
+    status = "ok"
+    for line in out_s.splitlines():
+        if line.startswith("RESULT_JSON "):
+            try:
+                status = json.loads(line[len("RESULT_JSON "):]).get("status") or "ok"
+            except json.JSONDecodeError:
+                pass
+    meta = dict(rmeta, from_db_cache=True, generated_at=fetched_at,
+                stations_saved=counts["stations"], modules_saved=counts["modules"],
+                ships_saved=counts["ships"], pages_fetched=rmeta.get("pages_fetched"))
+    db_stats = cache_db.equip_stats(db_path)
+    log.info("fetch_equipment_data: сохранено %d станций (%d модулей, %d кораблей) в local_cache.db",
+             counts["stations"], counts["modules"], counts["ships"])
+    return {"status": status if status in ("ok", "cache_hit") else "ok",
+            "data": {"meta": meta, "db_stats": db_stats},
+            "detail": _tail(out_s + "\n" + err_s)}
+
+
+def import_local_equipment_files(catalog: dict, journal_dir=None) -> dict:
+    """Офлайн-импорт Outfitting.json / Shipyard.json в local_cache.db с реальными
+    ценами BuyPrice/ShipPrice. У каждого файла своё время `timestamp` — оно
+    сохраняется в outfitting_updated_at / shipyard_updated_at, а время записи
+    в нашу БД (source_synced_at) ставится текущим."""
+    built = equipment_engine.build_local_import_stations(
+        journal_dir=journal_dir, catalog=catalog)
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    counts = {"stations": 0, "modules": 0, "ships": 0}
+    if built.get("stations"):
+        counts = cache_db.upsert_equipment_stations(
+            local_cache_db_path(), built["stations"], fetched_at=ts, source="game_files")
+    log = _logger("equipment")
+    log.info("import_local_equipment_files: %s (issues=%d)", built.get("summary"), len(built.get("issues") or []))
+    return {"status": "ok" if built.get("stations") else "partial",
+            "counts": counts, "summary": built.get("summary") or [],
+            "issues": built.get("issues") or []}
 
 
 def _load_fresh_mining_from_db(db_path: Path, cache_key: str,

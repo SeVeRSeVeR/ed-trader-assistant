@@ -476,3 +476,70 @@ class DataLayer:
             return [str(s) for s in data] if isinstance(data, list) else []
         except (OSError, json.JSONDecodeError):
             return []
+
+    def get_equipment_catalog(self) -> dict:
+        """Read-only каталог для «Где купить» и «Оснащение (фит)» из ed.db:
+        ships (слоты/пад/цена), modules (покупные позиции cost>0 с символом,
+        дедуплицированные по LOWER(symbol) — инженерные записи с cost=0 и
+        чужим именем отбрасываются), edid_map (FDev id -> запись модуля для
+        сопоставления Outfitting.json), systems_xyz (координаты из econ_systems).
+        """
+        ship_rows = self._query(
+            "SELECT id, journal_symbol, name, pad_size, retail_cost_cr, "
+            "optional_slots_json, hardpoints_json, utilities, core_slots_json "
+            "FROM ships")
+        ships = []
+        for sid, jsym, name, pad, cost, opt_j, hp_j, util, core_j in ship_rows:
+            def _lst(raw):
+                try:
+                    v = json.loads(raw) if raw else []
+                    return [int(x) for x in v] if isinstance(v, list) else []
+                except (ValueError, TypeError):
+                    return []
+            ships.append({
+                "id": sid, "journal_symbol": jsym, "name": name,
+                "pad_size": pad or "M", "retail_cost_cr": int(cost or 0),
+                "optional_slots": _lst(opt_j), "hardpoints": _lst(hp_j),
+                "utilities": int(util or 0), "core_slots": _lst(core_j),
+            })
+        ships.sort(key=lambda d: (d["name"] or ""))
+
+        mod_rows = self._query(
+            "SELECT category, grp, symbol, name, class, rating, mount, cost, "
+            "mass, power, edid, extra_json FROM modules WHERE symbol IS NOT NULL "
+            "AND name IS NOT NULL AND cost > 0 "
+            "AND category IN ('hardpoint', 'internal')")
+        by_sym = {}
+        for cat, grp, sym, name, cls, rating, mount, cost, mass, power, edid, ex_j in mod_rows:
+            key = str(sym).lower()
+            cargo_t = None
+            if ex_j:
+                try:
+                    cv = json.loads(ex_j).get("cargo")
+                    if isinstance(cv, (int, float)):
+                        cargo_t = int(cv)
+                except (ValueError, TypeError, AttributeError):
+                    cargo_t = None
+            rec = {
+                "category": cat, "grp": grp, "symbol": sym, "name": name,
+                "cls": int(cls or 0), "rating": rating or "", "mount": mount or "",
+                "cost": int(cost or 0), "mass": float(mass or 0.0),
+                "power": float(power or 0.0), "edid": edid, "cargo_t": cargo_t,
+            }
+            prev = by_sym.get(key)
+            if prev is None or (rec["cost"], -len(rec["name"])) > (prev["cost"], -len(prev["name"])):
+                by_sym[key] = rec
+        modules = sorted(by_sym.values(),
+                         key=lambda m: (m["name"], m["cls"], m["rating"], m["mount"]))
+        edid_map = {}
+        for m in sorted(modules, key=lambda x: -x["cost"]):
+            if m["edid"] is not None and int(m["edid"]) not in edid_map:
+                edid_map[int(m["edid"])] = m
+
+        sys_rows = self._query(
+            "SELECT name, x, y, z FROM econ_systems WHERE x IS NOT NULL "
+            "AND y IS NOT NULL AND z IS NOT NULL")
+        systems_xyz = {str(n).lower(): (float(x), float(y), float(z))
+                       for n, x, y, z in sys_rows if n}
+        return {"ships": ships, "modules": modules, "edid_map": edid_map,
+                "systems_xyz": systems_xyz}

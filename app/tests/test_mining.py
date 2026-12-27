@@ -250,12 +250,14 @@ def main() -> int:
         t_v1 = wm.MainWindow._offer_details_text(off_v2, {"buy_body": "Planet X"})
         ok("Планета/тело покупки: Planet X" in t_v1, "v1 детали содержат планету/тело")
 
-        # вкладка Добыча — 5-я в конец, первые 4 вкладки не сдвинуты
-        ok(win.tabs.count() == 6 and win.tabs.tabText(4) == "Добыча"
-           and win.tabs.tabText(5) == "Помощь"
+        # первые 5 вкладок на местах, затем «Где купить» (5), «Оснащение (фит)» (6) и «Помощь» (7)
+        ok(win.tabs.count() == 8 and win.tabs.tabText(4) == "Добыча"
+           and win.tabs.tabText(5) == "Где купить"
+           and win.tabs.tabText(6) == "Оснащение (фит)"
+           and win.tabs.tabText(7) == "Помощь"
            and win.tabs.tabText(0) == "Поиск контрактов"
            and win.tabs.tabText(2) == "Настройки",
-           "вкладки «Добыча» (индекс 4) и «Помощь» (индекс 5) в конце, индексы 0–3 прежние")
+           "первые 5 вкладок прежние, новые «Где купить»/«Оснащение (фит)» перед «Помощью»")
         ok("HIP 97950" not in win.mining_anchor_combo.currentText()
            or isinstance(win.mining_anchor_combo.currentText(), str),
            "комбобокс точки добычи существует и текст строковый")

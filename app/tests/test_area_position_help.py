@@ -240,8 +240,8 @@ def main() -> int:
                "параметры добычи (45 ly, 2 пр., только текущая система) передаются в модель расчёта")
 
             # вкладка «Помощь»: наличие, разделы, фильтр поиска
-            ok(win.tabs.count() == 6 and win.tabs.tabText(5) == "Помощь",
-               "в приложении есть 6-я вкладка «Помощь»")
+            ok(win.tabs.count() == 8 and win.tabs.tabText(7) == "Помощь",
+               "в приложении есть вкладка «Помощь» в конце (всего 8 вкладок)")
             total_topics = win.help_list.count()
             ok(total_topics >= 10, "в помощи %d подробных разделов" % total_topics)
             win.help_filter_edit.setText("трюм с модулями")

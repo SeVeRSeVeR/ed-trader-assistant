@@ -68,6 +68,59 @@ _DDL = (
         reserves_json TEXT NOT NULL DEFAULT '[]',
         fetched_at TEXT NOT NULL
     )""",
+    # Объектная база наличия кораблей и модулей на станциях (вкладка «Где купить»
+    # и план закупки фитов). Одна строка = одна станция/модуль/корабль с датами
+    # подтверждения данных источником (не моментом чтения из кэша).
+    """CREATE TABLE IF NOT EXISTS equip_stations (
+        market_id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        system_name TEXT NOT NULL,
+        system_id64 INTEGER,
+        x REAL, y REAL, z REAL,
+        distance_ls REAL,
+        body_name TEXT,
+        station_type TEXT,
+        is_planetary INTEGER,
+        large_pads INTEGER, medium_pads INTEGER, small_pads INTEGER,
+        has_outfitting INTEGER, has_shipyard INTEGER,
+        economy TEXT,
+        outfitting_updated_at TEXT,
+        shipyard_updated_at TEXT,
+        source TEXT NOT NULL DEFAULT 'spansh',
+        source_synced_at TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS equip_modules (
+        market_id INTEGER NOT NULL,
+        mod_key TEXT NOT NULL,
+        symbol TEXT,
+        name TEXT,
+        cls INTEGER,
+        rating TEXT,
+        price INTEGER,
+        arc_price INTEGER,
+        category TEXT,
+        ship_restriction TEXT,
+        PRIMARY KEY (market_id, mod_key)
+    )""",
+    """CREATE TABLE IF NOT EXISTS equip_ships (
+        market_id INTEGER NOT NULL,
+        ship_key TEXT NOT NULL,
+        ship_name TEXT NOT NULL,
+        ship_symbol TEXT,
+        price INTEGER,
+        PRIMARY KEY (market_id, ship_key)
+    )""",
+    """CREATE TABLE IF NOT EXISTS equip_area_scans (
+        scan_key TEXT PRIMARY KEY,
+        anchor_name TEXT NOT NULL,
+        x REAL, y REAL, z REAL,
+        radius_ly REAL NOT NULL,
+        only_system INTEGER NOT NULL DEFAULT 0,
+        fetched_at TEXT NOT NULL
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_equip_st_sys ON equip_stations(system_name)",
+    "CREATE INDEX IF NOT EXISTS idx_equip_mod_sym ON equip_modules(symbol)",
+    "CREATE INDEX IF NOT EXISTS idx_equip_mod_name ON equip_modules(name)",
 )
 
 
@@ -307,6 +360,9 @@ def _connect(db_path: Path) -> sqlite3.Connection:
 def _ensure_schema(con: sqlite3.Connection) -> None:
     for ddl in _DDL:
         con.execute(ddl)
+    cols = {r[1] for r in con.execute("PRAGMA table_info(equip_modules)")}
+    if "arc_price" not in cols:
+        con.execute("ALTER TABLE equip_modules ADD COLUMN arc_price INTEGER")
 
 
 def _load_json_file(path: Path) -> dict | None:
@@ -531,5 +587,259 @@ def load_mining(db_path: Path, cache_key: str) -> dict | None:
         except ValueError:
             return None
         return data if isinstance(data, dict) else None
+    finally:
+        con.close()
+
+
+# ---------------------------------------------------------- наличие (shipyard/outfitting)
+
+def ship_compact_key(name: str) -> str:
+    """Нормализованный ключ модели корабля: только буквы/цифры в нижнем регистре
+    ('Cobra MkIV' == 'Cobra Mk IV' == 'cobramkiv'; 'Python' != 'Python MkII')."""
+    return "".join(ch for ch in str(name or "").lower() if ch.isalnum())
+
+
+def _mod_row_key(m: dict) -> str | None:
+    sym = str(m.get("symbol") or "").strip()
+    if sym:
+        return sym.lower()
+    name = str(m.get("name") or "").strip().lower()
+    if not name:
+        return None
+    return "%s|%s|%s" % (name, m.get("cls"), m.get("rating") or "")
+
+
+def upsert_equipment_stations(db_path: Path, stations: list,
+                              fetched_at: str | None = None,
+                              source: str = "spansh") -> dict:
+    """Атомарно сохраняет станции с их списками модулей/кораблей в local_cache.db.
+
+    Поля станции, которых может не быть во входной записи (x/y/z, distance_ls,
+    пады, body_name, таймстемпы сервисов), при конфликте обновляются через
+    COALESCE — частичный локальный импорт из Outfitting.json/Shipyard.json не
+    затирает уже известные сведения Spansh. Списки модулей и кораблей заменяются
+    только если во входной станции стоит replace_modules / replace_ships (по
+    умолчанию True)."""
+    ts = fetched_at or _now_iso()
+    st_rows = []
+    repl_mod_ids = []
+    repl_ship_ids = []
+    mod_rows_all = []
+    ship_rows_all = []
+    for s in stations or []:
+        if not isinstance(s, dict):
+            continue
+        try:
+            mid = int(s.get("market_id"))
+        except (TypeError, ValueError):
+            continue
+        name = str(s.get("name") or "").strip()
+        sysname = str(s.get("system_name") or "").strip()
+        if not name or not sysname:
+            continue
+        st_rows.append((
+            mid, name, sysname,
+            s.get("system_id64") if isinstance(s.get("system_id64"), int) else None,
+            _fnum(s.get("x")), _fnum(s.get("y")), _fnum(s.get("z")),
+            _fnum(s.get("distance_ls")), s.get("body_name"),
+            s.get("station_type"),
+            (1 if s.get("is_planetary") else 0)
+            if s.get("is_planetary") is not None else None,
+            s.get("large_pads"), s.get("medium_pads"), s.get("small_pads"),
+            s.get("has_outfitting"), s.get("has_shipyard"),
+            s.get("economy"), s.get("outfitting_updated_at"),
+            s.get("shipyard_updated_at"), s.get("source") or source, ts,
+        ))
+        if s.get("replace_modules", True):
+            repl_mod_ids.append((mid,))
+            by_key = {}
+            for m in s.get("modules") or []:
+                if not isinstance(m, dict):
+                    continue
+                mk = _mod_row_key(m)
+                if mk is None:
+                    continue
+                by_key[mk] = (
+                    mid, mk, m.get("symbol"), m.get("name"), m.get("cls"),
+                    m.get("rating"), m.get("price"), m.get("arc_price"), m.get("category"),
+                    m.get("ship_restriction"))
+            mod_rows_all.extend(by_key.values())
+        if s.get("replace_ships", True):
+            repl_ship_ids.append((mid,))
+            by_skey = {}
+            for sh in s.get("ships") or []:
+                if not isinstance(sh, dict) or not sh.get("name"):
+                    continue
+                sk = ship_compact_key(sh.get("name"))
+                if not sk:
+                    continue
+                by_skey[sk] = (mid, sk, str(sh.get("name")).strip(),
+                               sh.get("symbol"), sh.get("price"))
+            ship_rows_all.extend(by_skey.values())
+    con = _connect(db_path)
+    try:
+        _ensure_schema(con)
+        with con:
+            con.executemany(
+                """INSERT INTO equip_stations (
+                    market_id, name, system_name, system_id64, x, y, z,
+                    distance_ls, body_name, station_type, is_planetary,
+                    large_pads, medium_pads, small_pads, has_outfitting,
+                    has_shipyard, economy, outfitting_updated_at,
+                    shipyard_updated_at, source, source_synced_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(market_id) DO UPDATE SET
+                    name=excluded.name, system_name=excluded.system_name,
+                    system_id64=COALESCE(excluded.system_id64, equip_stations.system_id64),
+                    x=COALESCE(excluded.x, equip_stations.x),
+                    y=COALESCE(excluded.y, equip_stations.y),
+                    z=COALESCE(excluded.z, equip_stations.z),
+                    distance_ls=COALESCE(excluded.distance_ls, equip_stations.distance_ls),
+                    body_name=COALESCE(excluded.body_name, equip_stations.body_name),
+                    station_type=COALESCE(excluded.station_type, equip_stations.station_type),
+                    is_planetary=COALESCE(excluded.is_planetary, equip_stations.is_planetary),
+                    large_pads=COALESCE(excluded.large_pads, equip_stations.large_pads),
+                    medium_pads=COALESCE(excluded.medium_pads, equip_stations.medium_pads),
+                    small_pads=COALESCE(excluded.small_pads, equip_stations.small_pads),
+                    has_outfitting=COALESCE(excluded.has_outfitting, equip_stations.has_outfitting),
+                    has_shipyard=COALESCE(excluded.has_shipyard, equip_stations.has_shipyard),
+                    economy=COALESCE(excluded.economy, equip_stations.economy),
+                    outfitting_updated_at=COALESCE(excluded.outfitting_updated_at, equip_stations.outfitting_updated_at),
+                    shipyard_updated_at=COALESCE(excluded.shipyard_updated_at, equip_stations.shipyard_updated_at),
+                    source=excluded.source,
+                    source_synced_at=excluded.source_synced_at""", st_rows)
+            if repl_mod_ids:
+                con.executemany("DELETE FROM equip_modules WHERE market_id=?", repl_mod_ids)
+            if mod_rows_all:
+                con.executemany(
+                    "INSERT OR REPLACE INTO equip_modules "
+                    "(market_id, mod_key, symbol, name, cls, rating, price, arc_price, category, ship_restriction) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?)", mod_rows_all)
+            if repl_ship_ids:
+                con.executemany("DELETE FROM equip_ships WHERE market_id=?", repl_ship_ids)
+            if ship_rows_all:
+                con.executemany(
+                    "INSERT OR REPLACE INTO equip_ships "
+                    "(market_id, ship_key, ship_name, ship_symbol, price) "
+                    "VALUES (?,?,?,?,?)", ship_rows_all)
+    finally:
+        con.close()
+    return {"stations": len(st_rows), "modules": len(mod_rows_all),
+            "ships": len(ship_rows_all)}
+
+
+def _equip_scan_key(anchor_name, radius_ly, only_system) -> str:
+    payload = {"anchor": str(anchor_name or "").strip().lower(),
+               "radius_ly": 0.0 if only_system else round(float(radius_ly or 0), 3),
+               "only_system": bool(only_system)}
+    return hashlib.sha1(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+
+
+def upsert_equipment_scan(db_path: Path, anchor_name: str, coords: dict | None,
+                          radius_ly: float, only_system: bool,
+                          fetched_at: str | None = None) -> None:
+    c = coords or {}
+    skey = _equip_scan_key(anchor_name, radius_ly, only_system)
+    con = _connect(db_path)
+    try:
+        _ensure_schema(con)
+        with con:
+            con.execute(
+                "INSERT OR REPLACE INTO equip_area_scans "
+                "(scan_key, anchor_name, x, y, z, radius_ly, only_system, fetched_at) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (skey, str(anchor_name or "").strip(), _fnum(c.get("x")),
+                 _fnum(c.get("y")), _fnum(c.get("z")),
+                 0.0 if only_system else float(radius_ly or 0),
+                 1 if only_system else 0, fetched_at or _now_iso()))
+    finally:
+        con.close()
+
+
+def find_fresh_equipment_scan(db_path: Path, anchor_name: str, radius_ly: float,
+                              only_system: bool,
+                              ttl_s: float = 24 * 3600.0) -> dict | None:
+    """Свежий (< ttl_s по времени скачивания в нашу БД) охват станций с того же
+    якоря. Для сферного запроса подходит охват с радиусом >= запрошенного; для
+    only_system=True нужен охват only_system=True с тем же якорем (и наоборот —
+    сферный охват не доказывает, что станции вне радиуса отсутствуют, но их мы
+    всё равно отсекаем клиентом по системе якоря — однако список страниц мог
+    быть ограничен max_pages, поэтому строго совпадаем по флагу only_system)."""
+    skey = _equip_scan_key(anchor_name, radius_ly, only_system)
+    want_anchor = str(anchor_name or "").strip().lower()
+    con = _connect(db_path)
+    try:
+        _ensure_schema(con)
+        rows = con.execute(
+            "SELECT anchor_name, x, y, z, radius_ly, only_system, fetched_at "
+            "FROM equip_area_scans WHERE only_system=?",
+            (1 if only_system else 0,)).fetchall()
+        best = None
+        for r in rows:
+            if str(r[0]).strip().lower() != want_anchor:
+                continue
+            if not only_system and float(r[4] or 0) + 1e-6 < float(radius_ly):
+                continue
+            age = _iso_age_s(r[6])
+            if age is None or age < -60 or age > ttl_s:
+                continue
+            key = (abs(float(r[4] or 0) - float(radius_ly)), str(r[6]))
+            if best is None or key < best[0]:
+                best = (key, {"anchor_name": r[0], "x": r[1], "y": r[2], "z": r[3],
+                              "radius_ly": r[4], "only_system": bool(r[5]),
+                              "fetched_at": r[6], "scan_key": skey})
+        return best[1] if best else None
+    finally:
+        con.close()
+
+
+def equip_fetch_joined(db_path: Path, kind: str) -> list[dict]:
+    """Все записи наличия (модульной или корабельной) с параметрами станции
+    плоскими dict-ами — дальше фильтрация чистым движком без SQL."""
+    con = _connect(db_path)
+    try:
+        _ensure_schema(con)
+        con.row_factory = sqlite3.Row
+        if kind == "module":
+            sql = (
+                "SELECT s.*, m.symbol AS item_symbol, m.name AS item_name, "
+                "m.cls AS item_cls, m.rating AS item_rating, m.price AS item_price, "
+                "m.arc_price AS item_arc_price, "
+                "m.category AS item_category, m.ship_restriction AS ship_restriction "
+                "FROM equip_modules m JOIN equip_stations s ON s.market_id=m.market_id")
+        else:
+            sql = (
+                "SELECT s.*, sh.ship_name AS item_ship_name, "
+                "sh.ship_symbol AS item_ship_symbol, sh.price AS item_price "
+                "FROM equip_ships sh JOIN equip_stations s ON s.market_id=sh.market_id")
+        return [dict(r) for r in con.execute(sql).fetchall()]
+    finally:
+        con.close()
+
+
+def equip_station_coords_for_name(db_path: Path, system_name: str) -> tuple | None:
+    con = _connect(db_path)
+    try:
+        _ensure_schema(con)
+        row = con.execute(
+            "SELECT x, y, z FROM equip_stations WHERE LOWER(system_name)=LOWER(?) "
+            "AND x IS NOT NULL AND y IS NOT NULL AND z IS NOT NULL LIMIT 1",
+            (str(system_name or "").strip(),)).fetchone()
+        if row:
+            return (float(row[0]), float(row[1]), float(row[2]))
+        return None
+    finally:
+        con.close()
+
+
+def equip_stats(db_path: Path) -> dict:
+    con = _connect(db_path)
+    try:
+        _ensure_schema(con)
+        st = con.execute("SELECT COUNT(*), COUNT(DISTINCT LOWER(system_name)) FROM equip_stations").fetchone()
+        mo = con.execute("SELECT COUNT(*) FROM equip_modules").fetchone()[0]
+        sh = con.execute("SELECT COUNT(*) FROM equip_ships").fetchone()[0]
+        return {"stations": int(st[0]), "systems": int(st[1] or 0),
+                "module_rows": int(mo), "ship_rows": int(sh)}
     finally:
         con.close()

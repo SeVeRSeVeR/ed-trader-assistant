@@ -1,7 +1,8 @@
 """app/window.py — главное окно приложения-помощника (PySide6).
 
-Шесть вкладок: «Поиск контрактов», «Синхронизация», «Настройки», «Сложные
-маршруты», «Добыча», «Помощь» (справка по приложению с оглавлением и поиском).
+Восемь вкладок: «Поиск контрактов», «Синхронизация», «Настройки», «Сложные
+маршруты», «Добыча», «Где купить», «Оснащение (фит)», «Помощь» (справка по
+приложению с оглавлением и поиском).
 Тяжёлая работа — ТОЛЬКО в QThreadPool/QRunnable-воркерах (SearchWorker/_SyncWorker
 в main.py), UI-поток не блокируется. Сетевых вызовов нет (offline-first): вся
 сеть — в подпроцессах tools/sync через SyncBridge.
@@ -22,7 +23,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 
 from PySide6.QtCore import QEvent, QObject, QRunnable, Qt, QTimer, Signal, Slot
-from PySide6.QtGui import QColor, QFont, QIntValidator
+from PySide6.QtGui import QColor, QFont, QGuiApplication, QIntValidator
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFormLayout, QFrame, QGridLayout,
     QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
@@ -31,8 +32,8 @@ from PySide6.QtWidgets import (
     QTextEdit, QVBoxLayout, QWidget,
 )
 
-from app import (cache_db, game_session, i18n, journal_tracker, market_import,
-                 sync_service)
+from app import (cache_db, equipment_engine, fit_engine, game_session, i18n,
+                 journal_tracker, market_import, sync_service)
 from app.chain_engine import ChainConfig, build_chains
 from app.data_layer import DataLayerError
 from app.mining_engine import (MiningConfig, evaluate_res_sites, evaluate_sites,
@@ -781,6 +782,31 @@ class MiningWorker(QRunnable, QObject):
         self.finished.emit(res)
 
 
+class EquipWorker(QRunnable, QObject):
+    """Запуск sync_service.fetch_equipment_data в QThreadPool (сеть только в
+    подпроцессе tools/sync/fetch_equipment.py; UI не блокируется)."""
+
+    finished = Signal(object)
+
+    def __init__(self, anchor, radius_ly, only_system=False, refresh=False):
+        super().__init__()
+        QObject.__init__(self)
+        self.anchor = anchor
+        self.radius_ly = radius_ly
+        self.only_system = bool(only_system)
+        self.refresh = bool(refresh)
+
+    def run(self):
+        try:
+            res = sync_service.fetch_equipment_data(
+                self.anchor, radius_ly=self.radius_ly,
+                only_system=self.only_system, refresh=self.refresh)
+        except Exception as exc:  # noqa: BLE001
+            log.exception("EquipWorker: ошибка загрузки наличия станций")
+            res = {"status": "error", "data": None, "detail": str(exc)}
+        self.finished.emit(res)
+
+
 class ChainWorker(QRunnable, QObject):
     """Построение цепочек лег (chain_engine.build_chains) в пуле потоков.
 
@@ -1095,6 +1121,8 @@ class MainWindow(QMainWindow):
         self._build_settings_tab()
         self._build_chains_tab()
         self._build_mining_tab()
+        self._build_equip_tab()
+        self._build_fit_tab()
         self._build_help_tab()
         self._ensure_button_tooltips()
         self._tune_tables_compact()
@@ -4627,6 +4655,1136 @@ class MainWindow(QMainWindow):
         except OSError:
             pass
 
+    # ------------------------------------ «Где купить» и «Оснащение (фит)»
+
+    def _equip_catalog(self) -> dict:
+        empty = {"ships": [], "modules": [], "edid_map": {}, "systems_xyz": {}}
+        cached = getattr(self, "_equip_cat_cache", None)
+        if cached is not None and cached.get("modules") is not None:
+            return cached
+        if self._data is None or not hasattr(self._data, "get_equipment_catalog"):
+            return empty
+        try:
+            cat = self._data.get_equipment_catalog()
+            if isinstance(cat, dict) and cat.get("ships") is not None:
+                self._equip_cat_cache = cat
+                return cat
+        except Exception as exc:  # noqa: BLE001 — FakeDataLayer/старая БД не роняют окно
+            log.warning("Каталог кораблей/модулей недоступен: %s", exc)
+        return empty
+
+    def _equip_cost_maps(self) -> tuple[dict, dict]:
+        cat = self._equip_catalog()
+        cm_mod = {str(m["symbol"]).lower(): int(m["cost"]) for m in cat.get("modules") or []}
+        cm_ship = {cache_db.ship_compact_key(s["name"]): int(s.get("retail_cost_cr") or 0)
+                   for s in cat.get("ships") or [] if s.get("name")}
+        return cm_mod, cm_ship
+
+    def _eq_make_table(self, headers: list[str], widths: list[int]) -> QTableWidget:
+        tbl = QTableWidget()
+        tbl.setColumnCount(len(headers))
+        tbl.setHorizontalHeaderLabels(headers)
+        tbl.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        tbl.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        tbl.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        tbl.setAlternatingRowColors(True)
+        tbl.setSortingEnabled(False)
+        hdr = tbl.horizontalHeader()
+        hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        hdr.setStretchLastSection(False)
+        hdr.setSectionsMovable(False)
+        for c, w in enumerate(widths):
+            tbl.setColumnWidth(c, w)
+        tbl.verticalHeader().setVisible(False)
+        return tbl
+
+    @staticmethod
+    def _fmt_cr(v) -> str:
+        if not isinstance(v, (int, float)) or v is None:
+            return "—"
+        return "{:,}".format(int(round(v))).replace(",", " ") + " CR"
+
+    def _eq_fill_anchor_combo(self, combo: QComboBox):
+        if combo is None:
+            return
+        cur = combo.currentText().strip()
+        names = []
+        if self._data is not None:
+            try:
+                names = [s.name for s in self._data.get_systems()]
+            except Exception:  # noqa: BLE001
+                names = []
+        ps = (self._settings.player_system or "").strip()
+        for extra in (ps, cur):
+            if extra and extra not in names:
+                names.append(extra)
+        default = cur or ps or (names[0] if names else "")
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItems(names)
+        if default:
+            combo.setCurrentText(default)
+        combo.blockSignals(False)
+
+    def _refresh_eq_anchor_items(self):
+        self._eq_fill_anchor_combo(getattr(self, "eq_anchor_combo", None))
+        self._eq_refresh_pad_label()
+
+    def _refresh_ft_anchor_items(self):
+        self._eq_fill_anchor_combo(getattr(self, "ft_anchor_combo", None))
+
+    def _eq_user_pad(self) -> str | None:
+        want = (self._settings.ship_name or "").strip().lower()
+        for s in self._equip_catalog().get("ships") or []:
+            if str(s.get("name") or "").strip().lower() == want:
+                return s.get("pad_size")
+        return None
+
+    def _eq_refresh_pad_label(self):
+        chk = getattr(self, "eq_pad_chk", None)
+        if chk is None:
+            return
+        pad = self._eq_user_pad()
+        chk.setText("Пад под корабль настроек (%s)" % ("нужен пад " + pad if pad else "пад неизвестен"))
+
+    def _eq_anchor_from_journal(self):
+        loc = journal_tracker.read_current_location()
+        sname = str((loc or {}).get("system") or "").strip()
+        if not sname:
+            self.eq_status_label.setText("Журнал игры не найден или не содержит положения — введите систему вручную.")
+            return
+        self.eq_anchor_combo.setCurrentText(sname)
+        self.eq_status_label.setText("Точка отсчёта взята из журнала игры: %s (сеть не использовалась)." % sname)
+
+    def _eq_anchor_from_settings(self):
+        ps = (self._settings.player_system or "").strip() or "Sol"
+        self.eq_anchor_combo.setCurrentText(ps)
+        self.eq_status_label.setText("Точка отсчёта взята из настроек: %s." % ps)
+
+    def _ft_anchor_from_journal(self):
+        loc = journal_tracker.read_current_location()
+        sname = str((loc or {}).get("system") or "").strip()
+        if not sname:
+            self.ft_plan_status_label.setText("Журнал игры не найден — введите систему отсчёта покупок вручную.")
+            return
+        self.ft_anchor_combo.setCurrentText(sname)
+        self.ft_plan_status_label.setText("Точка покупок взята из журнала игры: %s." % sname)
+
+    def _refresh_eq_db_label(self):
+        lbl = getattr(self, "eq_db_label", None)
+        if lbl is None:
+            return
+        try:
+            st = cache_db.equip_stats(sync_service.local_cache_db_path())
+            lbl.setText(
+                "Локальная БД наличия (local_cache.db): станций с услугами — %d в %d системах; "
+                "записей модулей — %d, записей кораблей — %d. Хранится отдельно от ed.db и переживает сборки."
+                % (st["stations"], st["systems"], st["module_rows"], st["ship_rows"]))
+        except Exception as exc:  # noqa: BLE001
+            lbl.setText("Локальная БД наличия (local_cache.db) недоступна: %s" % exc)
+
+    def _on_eq_kind_changed(self, *_args):
+        is_mod = self.eq_kind_combo.currentData() != "ship"
+        for w in (self.eq_module_lbl, self.eq_module_combo, self.eq_any_variant_chk):
+            w.setVisible(is_mod)
+        for w in (self.eq_ship_lbl, self.eq_ship_combo):
+            w.setVisible(not is_mod)
+
+    def _eq_selected_module(self) -> dict | None:
+        cb = self.eq_module_combo
+        txt = cb.currentText()
+        idx = cb.findText(txt, Qt.MatchFlag.MatchExactly)
+        if idx >= 0 and isinstance(cb.itemData(idx), dict):
+            return cb.itemData(idx)
+        if 0 <= cb.currentIndex() < cb.count() and cb.itemText(cb.currentIndex()) == txt \
+                and isinstance(cb.itemData(cb.currentIndex()), dict):
+            return cb.itemData(cb.currentIndex())
+        return None
+
+    def _build_equip_tab(self):
+        self._eq_results = []
+        self._eq_sort_col = 4
+        self._eq_sort_order = Qt.Order.AscendingOrder if hasattr(Qt, "Order") else Qt.AscendingOrder
+        self._eq_running = False
+        self._equip_worker_origin = "equip"
+        self._equip_cat_cache = None
+
+        page = QWidget()
+        root = QVBoxLayout(page)
+        root.setContentsMargins(8, 8, 8, 8)
+        root.setSpacing(6)
+
+        grp = QGroupBox("Наличие кораблей (верфь) и модулей (оснащение) — вкладка «Где купить»")
+        g = QVBoxLayout(grp)
+        g.setSpacing(5)
+
+        r1 = QHBoxLayout()
+        r1.addWidget(QLabel("Искать:"))
+        self.eq_kind_combo = QComboBox()
+        self.eq_kind_combo.addItem("Модуль (Outfitting)", "module")
+        self.eq_kind_combo.addItem("Корабль (Shipyard)", "ship")
+        self.eq_kind_combo.setToolTip("Что ищем: конкретный модуль на рынке оснащения станции или корабль в верфи.")
+        r1.addWidget(self.eq_kind_combo)
+        self.eq_module_lbl = QLabel("Модуль:")
+        r1.addWidget(self.eq_module_lbl)
+        self.eq_module_combo = QComboBox()
+        self.eq_module_combo.setEditable(True)
+        self.eq_module_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.eq_module_combo.setMinimumWidth(300)
+        self.eq_module_combo.setToolTip(
+            "Выберите модуль из списка: формат «EN название [класс рейтинг] — русская категория». "
+            "Поиск идёт по точному системному коду модуля (symbol), поэтому турель не подменится "
+            "фиксированной версией. Ручной текст вне списка не ищется. Поиск подсказки — по части названия.")
+        cat = self._equip_catalog()
+        for m in cat.get("modules") or []:
+            self.eq_module_combo.addItem(equipment_engine.module_label(m), m)
+        if self.eq_module_combo.completer() is not None:
+            self.eq_module_combo.completer().setFilterMode(Qt.MatchFlag.MatchContains)
+        default_ml = self.eq_module_combo.findText(
+            "Mining Laser [1 D] — Добыча: лазер", Qt.MatchFlag.MatchExactly)
+        ml_idx = -1
+        for i in range(self.eq_module_combo.count()):
+            d = self.eq_module_combo.itemData(i)
+            if isinstance(d, dict) and d.get("name") == "Mining Laser" and d.get("cls") == 1 and d.get("mount") == "F":
+                ml_idx = i
+                break
+        if ml_idx >= 0:
+            self.eq_module_combo.setCurrentIndex(ml_idx)
+        self.eq_module_combo.setToolTip(self.eq_module_combo.toolTip())
+        r1.addWidget(self.eq_module_combo, 1)
+        self.eq_any_variant_chk = QCheckBox("Любой класс/рейтинг этого названия")
+        self.eq_any_variant_chk.setToolTip(
+            "По умолчанию выключено: ищется ТОЛЬКО точный выбранный модуль (его класс, рейтинг, крепление). "
+            "Включите — и программа покажет станции, где продаётся такое название модуля любого класса и рейтинга.")
+        r1.addWidget(self.eq_any_variant_chk)
+        self.eq_ship_lbl = QLabel("Корабль:")
+        r1.addWidget(self.eq_ship_lbl)
+        self.eq_ship_combo = QComboBox()
+        self.eq_ship_combo.setMinimumWidth(210)
+        self.eq_ship_combo.setToolTip(
+            "Модель корабля для поиска в верфях (Shipyard). Совпадение строгое: «Python» не найдёт «Python Mk II» "
+            "и наоборот. ARX/пакетные эксклюзивы, если их нет в верфях за CR, просто не найдутся.")
+        for s in cat.get("ships") or []:
+            self.eq_ship_combo.addItem(s["name"], s)
+        r1.addWidget(self.eq_ship_combo, 1)
+        g.addLayout(r1)
+
+        r2 = QHBoxLayout()
+        r2.addWidget(QLabel("Система-точка:"))
+        self.eq_anchor_combo = QComboBox()
+        self.eq_anchor_combo.setEditable(True)
+        self.eq_anchor_combo.setToolTip(
+            "Система, ОТ которой считаются расстояния до станций. Выберите из списка, нажмите «Из игры» "
+            "для фактической системы или «Из настроек». Координаты системы для сферы берутся из локальной БД.")
+        r2.addWidget(self.eq_anchor_combo, 1)
+        self.eq_from_journal_btn = QPushButton("Из игры")
+        self.eq_from_journal_btn.setToolTip("Подставить систему вашего фактического положения из журнала игры (без сети).")
+        self.eq_from_journal_btn.clicked.connect(self._eq_anchor_from_journal)
+        r2.addWidget(self.eq_from_journal_btn)
+        self.eq_from_settings_btn = QPushButton("Из настроек")
+        self.eq_from_settings_btn.setToolTip("Подставить систему игрока из вкладки «Настройки».")
+        self.eq_from_settings_btn.clicked.connect(self._eq_anchor_from_settings)
+        r2.addWidget(self.eq_from_settings_btn)
+        self.eq_only_system_chk = QCheckBox("Только система якоря")
+        self.eq_only_system_chk.setToolTip(
+            "Искать станции СТРОГО внутри системы-точки (поле «Радиус» при этом отключается). "
+            "Полезно для быстрой проверки «что продаётся прямо здесь».")
+        r2.addWidget(self.eq_only_system_chk)
+        r2.addWidget(QLabel("Радиус:"))
+        self.eq_radius_spin = QSpinBox()
+        self.eq_radius_spin.setRange(1, 300)
+        self.eq_radius_spin.setValue(20)
+        self.eq_radius_spin.setSuffix(" ly")
+        self.eq_radius_spin.setToolTip(
+            "Радиус сферы вокруг системы-точки, световых лет. Синхронизация сохраняет ВСЕ станции с услугами "
+            "этого охвата в local_cache.db, поэтому следующий поиск по уже скачанному региону идёт без сети.")
+        self.eq_only_system_chk.toggled.connect(
+            lambda checked: self.eq_radius_spin.setEnabled(not checked))
+        r2.addWidget(self.eq_radius_spin)
+        g.addLayout(r2)
+
+        r3 = QHBoxLayout()
+        r3.addWidget(QLabel("Макс. прыжков:"))
+        self.eq_max_jumps_spin = QSpinBox()
+        self.eq_max_jumps_spin.setRange(0, 30)
+        self.eq_max_jumps_spin.setSpecialValueText("без лимита")
+        self.eq_max_jumps_spin.setSuffix(" пр.")
+        self.eq_max_jumps_spin.setToolTip(
+            "0 = без ограничения. Иначе отсекает станции дальше N прыжков. Число прыжков — [ОЦЕНКА]: "
+            "минимум перелётов между системами охвата при эффективной дальности прыжка из настроек "
+            "(с учётом резерва на трюм). Пермиты систем в этом расчёте не проверяются.")
+        r3.addWidget(self.eq_max_jumps_spin)
+        r3.addWidget(QLabel("Макс. от звезды:"))
+        self.eq_max_ls_spin = QSpinBox()
+        self.eq_max_ls_spin.setRange(0, 500000)
+        self.eq_max_ls_spin.setSingleStep(500)
+        self.eq_max_ls_spin.setSpecialValueText("без лимита LS")
+        self.eq_max_ls_spin.setSuffix(" LS")
+        self.eq_max_ls_spin.setToolTip(
+            "Максимальное удаление станции от точки выхода из гиперпрыжка, световых секунд. 0 = без ограничения. "
+            "Станции, у которых удаление LS неизвестно, при включённом фильтре не показываются (счётчик в статусе).")
+        r3.addWidget(self.eq_max_ls_spin)
+        self.eq_pad_chk = QCheckBox("Пад под корабль настроек")
+        self.eq_pad_chk.setToolTip(
+            "Показывать только станции, где максимальная посадочная площадка НЕ МЕНЬШЕ пада корабля, "
+            "выбранного в настройках. Размер пада берётся из ships.pad_size в ed.db, пады станции — из Spansh.")
+        r3.addWidget(self.eq_pad_chk)
+        r3.addStretch(1)
+        g.addLayout(r3)
+
+        r4 = QHBoxLayout()
+        self.eq_db_btn = QPushButton("Найти в БД (без сети)")
+        self.eq_db_btn.setToolTip(
+            "Мгновенный поиск ТОЛЬКО по уже сохранённым в local_cache.db данным — сеть и подпроцессы не вызываются. "
+            "Если база региона ещё пуста, кнопка честно предложит выполнить синхронизацию.")
+        self.eq_db_btn.clicked.connect(self.run_equip_db_search)
+        r4.addWidget(self.eq_db_btn)
+        self.eq_sync_btn = QPushButton("Синхронизировать регион и найти")
+        self.eq_sync_btn.setToolTip(
+            "Запускает отдельный sync-подпроцесс tools/sync/fetch_equipment.py: скачивает станции Spansh с "
+            "outfitting/shipyard в выбранном охвате, сохраняет в local_cache.db (с датами outfitting_updated_at / "
+            "shipyard_updated_at источника) и сразу выполняет поиск. Если свежий охват (<24 ч) уже в БД — сеть не вызывается.")
+        self.eq_sync_btn.clicked.connect(lambda: self.sync_equipment_and_search(False))
+        r4.addWidget(self.eq_sync_btn)
+        self.eq_force_btn = QPushButton("Принудительно с сети")
+        self.eq_force_btn.setToolTip(
+            "Обходит свежий охват <24 ч и файловый кэш скрипта: заново запрашивает Spansh прямо сейчас. "
+            "Учтите: сами даты обновления магазина зависят от того, когда игроки посещали станцию — свежесть "
+            "даты источника видна в колонке «Возраст данных».")
+        self.eq_force_btn.clicked.connect(lambda: self.sync_equipment_and_search(True))
+        r4.addWidget(self.eq_force_btn)
+        self.eq_import_game_btn = QPushButton("Импорт из файлов игры")
+        self.eq_import_game_btn.setToolTip(
+            "БЕЗ сети читает Outfitting.json и Shipyard.json из папки журнала игры и записывает их в local_cache.db "
+            "с НАСТОЯЩИМИ ценами покупки (BuyPrice/ShipPrice) и точным временем снимка файла. Это самый точный способ "
+            "зафиксировать магазин текущей станции: откройте Outfitting или верфь в игре, затем нажмите эту кнопку. "
+            "Два файла могут быть от разных станций — они записываются независимо, каждый на свою станцию.")
+        self.eq_import_game_btn.clicked.connect(self.import_equipment_from_game)
+        r4.addWidget(self.eq_import_game_btn)
+        r4.addStretch(1)
+        g.addLayout(r4)
+        root.addWidget(grp)
+
+        self.eq_db_label = QLabel("")
+        self.eq_db_label.setWordWrap(True)
+        self.eq_db_label.setStyleSheet("color: #5b6570;")
+        root.addWidget(self.eq_db_label)
+        self.eq_status_label = QLabel("Выберите модуль/корабль и точку отсчёта. Для первого поиска в новом регионе "
+                                      "нажмите «Синхронизировать регион и найти» — дальше поиск идёт из локальной БД.")
+        self.eq_status_label.setWordWrap(True)
+        self.eq_status_label.setStyleSheet("color: #2b4f81;")
+        root.addWidget(self.eq_status_label)
+
+        self.eq_table = self._eq_make_table(
+            ["Модуль / корабль", "Станция", "Система", "Тело / планета", "ly от точки",
+             "Прыжки (оц.)", "LS от звезды", "Цена", "Тип цены", "Пад", "Возраст данных", "Источник"],
+            [260, 165, 125, 120, 85, 85, 90, 115, 95, 55, 125, 95])
+        self.eq_table.setToolTip(
+            "Двойной клик по строке — полные детали цены, дат и источника. Ширина колонок тянется мышью "
+            "и запоминается. Клик по заголовку сортирует таблицу.")
+        self.eq_table.horizontalHeader().sectionClicked.connect(self._on_eq_header_clicked)
+        self.eq_table.cellDoubleClicked.connect(lambda row, _c: self._open_eq_details(row))
+        root.addWidget(self.eq_table, 1)
+
+        rb = QHBoxLayout()
+        self.eq_details_btn = QPushButton("Детали выбранного")
+        self.eq_details_btn.setToolTip("Открыть подробную карточку станции, цены, площадок и дат обновления выбранной строки.")
+        self.eq_details_btn.clicked.connect(lambda: self._open_eq_details(None))
+        rb.addWidget(self.eq_details_btn)
+        self.eq_copy_btn = QPushButton("Копировать систему для карты галактики")
+        self.eq_copy_btn.setToolTip(
+            "Копирует в буфер обмена ТОЛЬКО название системы выбранной строки — удобно вставить (Ctrl+V) "
+            "в строку поиска карты галактики в игре. Название станции смотрите рядом в таблице/деталях.")
+        self.eq_copy_btn.clicked.connect(self._copy_eq_selected)
+        rb.addWidget(self.eq_copy_btn)
+        hint = QLabel("Честная оговорка: наличие и время в базе — отчёты игроков через Spansh/файлы вашей игры; "
+                      "пермиты на вход в системы программа не проверяет.")
+        hint.setStyleSheet("color: #5b6570;")
+        hint.setWordWrap(True)
+        rb.addWidget(hint, 1)
+        root.addLayout(rb)
+
+        self.eq_ship_combo.currentIndexChanged.connect(self._on_eq_ship_picked)
+        self.eq_kind_combo.currentIndexChanged.connect(self._on_eq_kind_changed)
+        self._on_eq_kind_changed()
+        self._refresh_eq_anchor_items()
+        self._refresh_eq_db_label()
+        self.equip_tab = page
+        self.tabs.addTab(page, "Где купить")
+
+    def _on_eq_ship_picked(self, _idx):
+        pass
+
+    def run_equip_db_search(self, *_args):
+        kind = self.eq_kind_combo.currentData() or "module"
+        anchor = self.eq_anchor_combo.currentText().strip()
+        if not anchor:
+            self.eq_status_label.setText("Укажите систему-точку отсчёта.")
+            return []
+        cat = self._equip_catalog()
+        cm_mod, cm_ship = self._equip_cost_maps()
+        only_sys = self.eq_only_system_chk.isChecked()
+        radius = float(self.eq_radius_spin.value())
+        max_j = self.eq_max_jumps_spin.value() or None
+        max_ls = float(self.eq_max_ls_spin.value() or 0) or None
+        pad_note = ""
+        ship_pad = None
+        if self.eq_pad_chk.isChecked():
+            ship_pad = self._eq_user_pad()
+            if ship_pad is None:
+                pad_note = " (фильтр пада НЕ применён: размер пада корабля настроек не найден)"
+        common = dict(anchor_name=anchor, anchor_xyz=cat.get("systems_xyz", {}).get(anchor.lower()),
+                      radius_ly=radius, only_system=only_sys, max_jumps=max_j,
+                      max_ls=max_ls, ship_pad=ship_pad,
+                      jump_range_ly=effective_jump_range_ly(self._settings))
+        db_path = sync_service.local_cache_db_path()
+        if kind == "module":
+            md = self._eq_selected_module()
+            if md is None:
+                self._eq_results = []
+                self.eq_table.setRowCount(0)
+                self.eq_status_label.setText(
+                    "Выберите модуль именно из выпадающего списка — нужен его точный системный код. "
+                    "Начните вводить английское название и кликните по подсказке.")
+                return []
+            any_var = self.eq_any_variant_chk.isChecked()
+            res, meta = equipment_engine.search_availability(
+                db_path, "module", symbol=None if any_var else md.get("symbol"),
+                name=md.get("name"), any_variant=any_var, catalog_cost_by_symbol=cm_mod, **common)
+            what = md.get("name") + (" (любой класс/рейтинг)" if any_var else " (%s %s)" % (md.get("cls"), md.get("rating")))
+        else:
+            sd = self.eq_ship_combo.currentData()
+            if not isinstance(sd, dict):
+                self.eq_status_label.setText("Выберите модель корабля из списка.")
+                return []
+            res, meta = equipment_engine.search_availability(
+                db_path, "ship", name=sd.get("name"), catalog_cost_by_ship=cm_ship, **common)
+            what = sd.get("name")
+
+        if meta.get("error"):
+            self._eq_results = []
+            self.eq_table.setRowCount(0)
+            self.eq_status_label.setText(str(meta["error"]))
+            return []
+        self._eq_results = list(res)
+        self._sort_eq_results()
+        self._populate_eq_table()
+        scope_txt = "только система «%s»" % anchor if only_sys else "радиус %g ly от «%s»" % (radius, anchor)
+        msg = "«%s» — найдено %d позиций на %d станциях (%s)%s." % (
+            what, meta["count"], meta["stations_count"], scope_txt, pad_note)
+        cut_parts = []
+        if meta.get("ls_excluded"):
+            cut_parts.append("дальше лимита LS: %d" % meta["ls_excluded"])
+        if meta.get("unknown_ls_excluded"):
+            cut_parts.append("без данных LS при лимите LS: %d" % meta["unknown_ls_excluded"])
+        if meta.get("pad_excluded"):
+            cut_parts.append("не подходит пад: %d" % meta["pad_excluded"])
+        if meta.get("jumps_excluded"):
+            cut_parts.append("дальше лимита прыжков: %d" % meta["jumps_excluded"])
+        if cut_parts:
+            msg += " Отфильтровано: " + ", ".join(cut_parts) + "."
+        if max_j and not only_sys:
+            msg += " Прыжки — [ОЦЕНКА] при эфф. дальности %.1f ly (по прямым, пермиты не проверяются)." % effective_jump_range_ly(self._settings)
+        if meta["count"] == 0:
+            st = cache_db.equip_stats(db_path)
+            if st["stations"] == 0:
+                msg += " В локальной БД наличия пока НЕТ станций — нажмите «Синхронизировать регион и найти» или «Импорт из файлов игры»."
+            else:
+                msg += (" В локальной БД есть %d станций, но под фильтры ничего не попало — проверьте охват "
+                        "(возможно, регион ещё не синхронизировали), расширьте радиус или ослабьте фильтры LS/прыжков/рейтинга." % st["stations"])
+        self.eq_status_label.setText(msg)
+        self._refresh_eq_db_label()
+        return self._eq_results
+
+    def _sort_eq_results(self):
+        col = self._eq_sort_col
+        num_map = {4: "distance_ly", 5: "jumps", 6: "distance_ls", 7: "price", 10: "age_h"}
+        str_map = {0: "item_label", 1: "station_name", 2: "system_name", 3: "body_name",
+                   8: "price_kind", 9: "max_pad", 11: "data_source"}
+        rev = self._eq_sort_order == Qt.DescendingOrder
+        if col in num_map:
+            k = num_map[col]
+            self._eq_results.sort(key=lambda r: (r.get(k) is None, float(r.get(k) or 0)), reverse=rev)
+        else:
+            k = str_map.get(col, "item_label")
+            self._eq_results.sort(key=lambda r: str(r.get(k) or "").lower(), reverse=rev)
+
+    def _on_eq_header_clicked(self, col: int):
+        if col == self._eq_sort_col:
+            self._eq_sort_order = (Qt.DescendingOrder if self._eq_sort_order == Qt.AscendingOrder
+                                   else Qt.AscendingOrder)
+        else:
+            self._eq_sort_col = col
+            self._eq_sort_order = Qt.AscendingOrder
+        self._sort_eq_results()
+        self._populate_eq_table()
+
+    def _populate_eq_table(self):
+        t = self.eq_table
+        t.setRowCount(len(self._eq_results))
+        for i, r in enumerate(self._eq_results):
+            if r.get("price_kind") == "arx" and r.get("price") is not None:
+                price_txt = "{:,}".format(int(r["price"])).replace(",", " ") + " ARX"
+            else:
+                price_txt = self._fmt_cr(r.get("price")) if r.get("price") is not None else "—"
+            pk_txt = {"station": "станция", "catalog": "каталог*", "unknown": "неизв.", "arx": "за ARX"}.get(r.get("price_kind"), "—")
+            ls_txt = "%.0f" % r["distance_ls"] if r.get("distance_ls") is not None else "—"
+            age_txt = r.get("age_text") or "нет даты"
+            if r.get("stale"):
+                age_txt += " [>30 дн.]"
+            vals = [r.get("item_label") or "—", r.get("station_name") or "—",
+                    r.get("system_name") or "—", r.get("body_name") or "—",
+                    "%g" % r.get("distance_ly", 0),
+                    str(r["jumps"]) if r.get("jumps") is not None else "—",
+                    ls_txt, price_txt, pk_txt, r.get("max_pad") or "?",
+                    age_txt, "Файл игры" if r.get("data_source") == "game_files" else "Spansh"]
+            for c, val in enumerate(vals):
+                it = QTableWidgetItem(str(val))
+                if c == 0:
+                    it.setData(Qt.ItemDataRole.UserRole, i)
+                if c == 0:
+                    it.setToolTip(str(r.get("item_label")) + ("\nСимвол: %s" % r.get("symbol") if r.get("symbol") else ""))
+                elif c == 7:
+                    if r.get("price_kind") == "catalog":
+                        it.setToolTip("Цена на станции в данных отсутствует — показана КАТАЛОЖНАЯ цена из modules.ed.db (*). "
+                                      "Реальная цена покупки в игре может отличаться.")
+                    elif r.get("price_kind") == "arx":
+                        it.setToolTip("В Outfitting.json у позиции BuyPrice=0 и указана цена BuyMercCoinsPrice (ARX): "
+                                      "модуль продаётся за ARX, а НЕ за кредиты! Каталожные кредиты НЕ подставлены; "
+                                      "в расчёт бюджета плана закупки за кредиты позиция не включается.")
+                    elif r.get("price_kind") == "station":
+                        it.setToolTip("Цена покупки игроком на этой станции из отчёта станции (Spansh или BuyPrice/ShipPrice файла игры).")
+                elif c == 10:
+                    it.setToolTip("Основа возраста: %s\nВремя: %s\nСкачано в нашу БД: %s"
+                                  % (r.get("age_basis"), r.get("source_ts"), r.get("synced_at")))
+                elif c in (5, 6):
+                    it.setToolTip("Прыжки — [ОЦЕНКА] BFS по прямым расстояниям между системами охвата; LS — удаление от точки выхода.")
+                if r.get("stale") and c == 10:
+                    it.setBackground(QColor(255, 244, 206))
+                t.setItem(i, c, it)
+
+    def _eq_item_for_row(self, row: int | None):
+        if row is None:
+            row = self.eq_table.currentRow()
+            if row < 0 and self._eq_results:
+                row = 0
+        if row is None or row < 0 or row >= len(self._eq_results):
+            return None
+        it0 = self.eq_table.item(row, 0)
+        idx = it0.data(Qt.ItemDataRole.UserRole) if it0 is not None else row
+        if isinstance(idx, int) and 0 <= idx < len(self._eq_results):
+            return self._eq_results[idx]
+        return self._eq_results[row]
+
+    def _eq_details_text(self, r: dict) -> str:
+        price_l = {"station": "цена станции (подтверждённая отчётом/файлом)",
+                   "catalog": "КАТАЛОЖНАЯ цена (цены станции в данных нет!)",
+                   "unknown": "неизвестна",
+                   "arx": "ЦЕНА В ARX (BuyPrice=0, предмет продаётся за BuyMercCoinsPrice — в кредитный бюджет не входит)"}.get(r.get("price_kind"), str(r.get("price_kind")))
+        lines = [
+            "Позиция: %s" % r.get("item_label"),
+            "Цена в таблице: %s (%s)" % (self._fmt_cr(r.get("price")), price_l),
+            "Цена в данных станции: %s | каталожная из БД: %s" % (self._fmt_cr(r.get("station_price")), self._fmt_cr(r.get("catalog_price"))),
+            "",
+            "Станция: %s" % r.get("station_name"),
+            "Система: %s" % r.get("system_name"),
+            "Тело / планета: %s" % (r.get("body_name") or "не указано в данных"),
+            "Тип станции: %s" % (r.get("station_type") or "не указан"),
+            "Площадки: L=%s, M=%s, S=%s (макс. пад: %s)" % (r.get("large_pads"), r.get("medium_pads"), r.get("small_pads"), r.get("max_pad") or "неизвестно"),
+            "",
+            "Расстояние до системы от точки отсчёта: %.2f ly" % float(r.get("distance_ly") or 0),
+            "Оценка прыжков [ОЦЕНКА]: %s (по прямым между системами охвата, пермиты не учтены)" % (str(r["jumps"]) if r.get("jumps") is not None else "недостижима в пределах сферы/дальности"),
+            "Удаление станции от звезды прибытия: %s LS" % ("%.0f" % r["distance_ls"] if r.get("distance_ls") is not None else "неизвестно"),
+            "",
+            "Возраст показанного срока: %s (%.1f ч)" % (r.get("age_text"), r.get("age_h") or 0.0),
+            "Основа срока: %s" % r.get("age_basis"),
+            "Метка времени источника (сырая): %s" % (r.get("source_ts") or "—"),
+            "Когда скачано в нашу локальную БД: %s" % (r.get("synced_at") or "—"),
+            "Источник записи: %s" % ("локальные файлы игры (Outfitting.json / Shipyard.json)" if r.get("data_source") == "game_files" else "Spansh (отчёты игроков EDDN/EDMC)"),
+        ]
+        if r.get("stale"):
+            lines.append("ПОМЕТКА: данные старше 30 суток (эвристика) — состав и цену стоит перепроверить в игре.")
+        lines += [
+            "",
+            "Важно: наличие на станциях — краудсорс (отчёты игроков, когда они там бывали) или снимок файла игры. "
+            "При визите в игру сверяйте с реальным экраном магазина. Нужен ли пермит для входа в систему — "
+            "программа по этим данным не проверяет (GAPS ED-26).",
+        ]
+        return "\n".join(lines)
+
+    def _open_eq_details(self, row=None):
+        r = self._eq_item_for_row(row)
+        if r is None:
+            self.eq_status_label.setText("Выберите строку таблицы — деталей пока нет.")
+            return
+        _show_text_dialog(self, "Детали наличия — %s" % r.get("station_name"), self._eq_details_text(r))
+
+    def _copy_eq_selected(self):
+        r = self._eq_item_for_row(None)
+        if r is None:
+            self.eq_status_label.setText("Выберите строку таблицы для копирования системы.")
+            return
+        QGuiApplication.clipboard().setText(str(r.get("system_name") or ""))
+        self.eq_status_label.setText("Скопирована система «%s» в буфер обмена (вставьте в карту галактики). Станция покупки: %s."
+                                    % (r.get("system_name"), r.get("station_name")))
+
+    def sync_equipment_and_search(self, refresh: bool = False):
+        if self._eq_running:
+            self.eq_status_label.setText("Синхронизация наличия уже выполняется — дождитесь завершения.")
+            return
+        anchor = self.eq_anchor_combo.currentText().strip()
+        if not anchor:
+            self.eq_status_label.setText("Укажите систему-точку отсчёта для синхронизации.")
+            return
+        radius = float(self.eq_radius_spin.value())
+        only_sys = self.eq_only_system_chk.isChecked()
+        self._eq_running = True
+        self._equip_worker_origin = "equip"
+        for b in (self.eq_sync_btn, self.eq_force_btn, self.eq_db_btn):
+            b.setEnabled(False)
+        self.eq_status_label.setText(
+            "Синхронизация наличия станций от «%s» (%s)%s через sync-подпроцесс… Если в local_cache.db есть "
+            "свежий охват (<24 ч), сеть не вызывается." % (anchor, "только эта система" if only_sys else "радиус %g ly" % radius,
+                                                        " [принудительно]" if refresh else ""))
+        from PySide6.QtCore import QThreadPool
+        w = EquipWorker(anchor, radius, only_system=only_sys, refresh=refresh)
+        w.finished.connect(self._on_equip_sync_finished)
+        self._active_workers.append(w)
+        w.finished.connect(lambda *a: self._active_workers.remove(w))
+        QThreadPool.globalInstance().start(w)
+
+    def _on_equip_sync_finished(self, result):
+        self._eq_running = False
+        for b in (getattr(self, "eq_sync_btn", None), getattr(self, "eq_force_btn", None), getattr(self, "eq_db_btn", None),
+                  getattr(self, "ft_sync_plan_btn", None), getattr(self, "ft_db_plan_btn", None)):
+            if b is not None:
+                b.setEnabled(True)
+        origin = getattr(self, "_equip_worker_origin", "equip")
+        status = (result or {}).get("status", "error")
+        detail = (result or {}).get("detail") or ""
+        if status == "error" or not (result or {}).get("data"):
+            msg = "Ошибка синхронизации наличия станций: %s" % (detail[-500:] or "неизвестная ошибка")
+            if origin == "fit":
+                self.ft_plan_status_label.setText(msg)
+            else:
+                self.eq_status_label.setText(msg)
+            return False
+        meta = (result["data"].get("meta") or {})
+        sync_line = ("охват прочитан из свежей БД (<24 ч, без сети)" if status == "cache_hit"
+                     else "скачано и сохранено в БД станций: %s, записей модулей: %s" % (
+                         meta.get("stations_saved"), meta.get("modules_saved")))
+        self._refresh_eq_db_label()
+        if origin == "fit":
+            plan = self.build_fit_shopping_plan()
+            if plan is not None:
+                self.ft_plan_status_label.setText(
+                    self.ft_plan_status_label.text() + " [Синхронизация: %s, время снимка охвата %s.]"
+                    % (sync_line, meta.get("generated_at") or "—"))
+            return plan is not None
+        self.run_equip_db_search()
+        self.eq_status_label.setText(self.eq_status_label.text() + " [Охват: %s; снимок от %s.]"
+                                     % (sync_line, meta.get("generated_at") or "—"))
+        return True
+
+    def import_equipment_from_game(self, *_args):
+        try:
+            res = sync_service.import_local_equipment_files(self._equip_catalog())
+        except Exception as exc:  # noqa: BLE001
+            self.eq_status_label.setText("Ошибка импорта файлов игры: %s" % exc)
+            return None
+        self._refresh_eq_db_label()
+        lines = ["Импорт из файлов игры (без сети): записано станций %d, обновлено модульных строк %d, кораблей %d."
+                 % (res["counts"]["stations"], res["counts"]["modules"], res["counts"]["ships"])]
+        lines.extend(res.get("summary") or [])
+        lines.extend("Внимание: " + s for s in (res.get("issues") or []))
+        lines.append("Возраст в колонке «Возраст данных» считается от даты снимка самого файла (Outfitting.json / Shipyard.json) — "
+                     "старый файл НЕ выдаётся за свежую проверку. Чтобы увидеть импортированные товары: выберите систему этой станции "
+                     "в «Система-точка», отметьте «Только система якоря» и нажмите «Найти в БД (без сети)».")
+        self.eq_status_label.setText("\n".join(lines))
+        return res
+
+    # ------------------------------------ вкладка «Оснащение (фит)»
+
+    def _ft_selected_ship(self) -> dict | None:
+        want = self.ft_ship_combo.currentData()
+        for s in self._equip_catalog().get("ships") or []:
+            if s["id"] == want:
+                return s
+        return None
+
+    def _on_ft_preset_ui_changed(self, *_args):
+        pk = self.ft_preset_combo.currentData() or "laser_mining"
+        spec = fit_engine.PRESETS.get(pk, fit_engine.PRESETS["laser_mining"])
+        self.ft_fill_cargo_chk.blockSignals(True)
+        self.ft_fill_cargo_chk.setChecked(bool(spec.get("fill_cargo_default", False)))
+        self.ft_fill_cargo_chk.blockSignals(False)
+        self._ft_populate_preset_checks()
+        self.ft_rebuild_fit()
+
+    def _ft_populate_preset_checks(self):
+        lay = self.ft_checks_layout
+        while lay.count():
+            it = lay.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+        self.ft_item_checks = {}
+        pk = self.ft_preset_combo.currentData() or "laser_mining"
+        spec = fit_engine.PRESETS.get(pk, fit_engine.PRESETS["laser_mining"])
+        self.ft_basis_label.setText(spec.get("basis") or "")
+        for i, sp in enumerate(spec.get("items") or []):
+            short_txt = sp["label"].split(" (")[0]
+            cb = QCheckBox(short_txt)
+            cb.setChecked(bool(sp.get("default_on", True)))
+            cb.setToolTip("%s\n%s" % (sp["label"], sp.get("why") or ""))
+            self.ft_item_checks[sp["key"]] = cb
+            lay.addWidget(cb, i // 3, i % 3)
+        self._ft_populate_pad_tooltip()
+
+    def _build_fit_tab(self):
+        self._fit_result = None
+        self._fit_plan = None
+        self._ft_plan_text = ""
+        page = QWidget()
+        root = QVBoxLayout(page)
+        root.setContentsMargins(8, 8, 8, 8)
+        root.setSpacing(6)
+
+        grp = QGroupBox("Подбор оснащения под механику фарма/боя — по реальным слотам корабля из ed.db")
+        g = QVBoxLayout(grp)
+        g.setSpacing(4)
+        r1 = QHBoxLayout()
+        r1.addWidget(QLabel("Механика:"))
+        self.ft_preset_combo = QComboBox()
+        for k, title in fit_engine.preset_choices_meta():
+            self.ft_preset_combo.addItem(title, k)
+        self.ft_preset_combo.setToolTip("Готовый базовый шаблон модулей под задачу. Это стартовая рекомендация, а не единственная «мета».")
+        self.ft_preset_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.ft_preset_combo.setMinimumContentsLength(24)
+        self.ft_preset_combo.setMinimumWidth(240)
+        r1.addWidget(self.ft_preset_combo, 1)
+        r1.addWidget(QLabel("Корабль:"))
+        self.ft_ship_combo = QComboBox()
+        self.ft_ship_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.ft_ship_combo.setMinimumContentsLength(12)
+        self.ft_ship_combo.setMinimumWidth(160)
+        self.ft_ship_combo.setToolTip("Корабль, чьи слоты берутся из ed.db (optional_slots, hardpoints, utility).")
+        cat = self._equip_catalog()
+        for s in cat.get("ships") or []:
+            self.ft_ship_combo.addItem(s["name"], s["id"])
+        def_ship_idx = -1
+        for i in range(self.ft_ship_combo.count()):
+            if self.ft_ship_combo.itemText(i).lower() == (self._settings.ship_name or "").lower():
+                def_ship_idx = i
+                break
+        if def_ship_idx < 0:
+            for i in range(self.ft_ship_combo.count()):
+                if self.ft_ship_combo.itemData(i) == "python":
+                    def_ship_idx = i
+                    break
+        if def_ship_idx >= 0:
+            self.ft_ship_combo.setCurrentIndex(def_ship_idx)
+        r1.addWidget(self.ft_ship_combo)
+        self.ft_fill_cargo_chk = QCheckBox("Дозаполнять слоты трюмами")
+        self.ft_fill_cargo_chk.setChecked(True)
+        self.ft_fill_cargo_chk.setToolTip("Каждый оставшийся свободный внутренний слот отдавать под Cargo Rack его размера (для трюмного объёма и лимпетов).")
+        r1.addWidget(self.ft_fill_cargo_chk)
+        g.addLayout(r1)
+
+        self.ft_basis_label = QLabel("")
+        self.ft_basis_label.setWordWrap(True)
+        self.ft_basis_label.setStyleSheet("color: #4d5560;")
+        g.addWidget(self.ft_basis_label)
+
+        box_items = QGroupBox("Позиции шаблона (можно снять ненужную и нажать «Пересобрать»)")
+        self.ft_checks_layout = QGridLayout(box_items)
+        self.ft_checks_layout.setHorizontalSpacing(12)
+        self.ft_checks_layout.setVerticalSpacing(2)
+        g.addWidget(box_items)
+        root.addWidget(grp)
+
+        self._ft_populate_preset_checks()
+
+        self.ft_summary_label = QLabel("")
+        self.ft_summary_label.setWordWrap(True)
+        root.addWidget(self.ft_summary_label)
+        self.ft_comp_label = QLabel("")
+        self.ft_comp_label.setWordWrap(True)
+        self.ft_comp_label.setStyleSheet("color: #2b4f81;")
+        root.addWidget(self.ft_comp_label)
+
+        sgrp = QGroupBox("Где докупить позиции фита — поиск в local_cache.db и план за минимум остановок")
+        s = QVBoxLayout(sgrp)
+        s.setSpacing(4)
+        sr1 = QHBoxLayout()
+        sr1.addWidget(QLabel("От системы:"))
+        self.ft_anchor_combo = QComboBox()
+        self.ft_anchor_combo.setEditable(True)
+        self.ft_anchor_combo.setToolTip("Система-точка отсчёта для поиска станций, продающих модули фита.")
+        sr1.addWidget(self.ft_anchor_combo, 1)
+        self.ft_anchor_journal_btn = QPushButton("Из игры")
+        self.ft_anchor_journal_btn.setToolTip("Подставить в точку отсчёта фактическую систему игрока из журнала игры.")
+        self.ft_anchor_journal_btn.clicked.connect(self._ft_anchor_from_journal)
+        sr1.addWidget(self.ft_anchor_journal_btn)
+        self.ft_only_system_chk = QCheckBox("Только система якоря")
+        self.ft_only_system_chk.setToolTip("Искать магазины строго внутри системы точки отсчёта (без соседних систем).")
+        sr1.addWidget(self.ft_only_system_chk)
+        sr1.addWidget(QLabel("Радиус:"))
+        self.ft_radius_spin = QSpinBox()
+        self.ft_radius_spin.setRange(1, 300)
+        self.ft_radius_spin.setValue(20)
+        self.ft_radius_spin.setSuffix(" ly")
+        self.ft_radius_spin.setToolTip("Радиус поиска магазинов вокруг системы-точки, световых лет.")
+        self.ft_only_system_chk.toggled.connect(lambda c: self.ft_radius_spin.setEnabled(not c))
+        sr1.addWidget(self.ft_radius_spin)
+        s.addLayout(sr1)
+
+        sr2 = QHBoxLayout()
+        self.ft_skip_installed_chk = QCheckBox("Не искать уже стоящее на корабле")
+        self.ft_skip_installed_chk.setChecked(True)
+        self.ft_skip_installed_chk.setToolTip("Исключить из списка покупок позиции, которые уже установлены на вашем текущем корабле (по Loadout журнала).")
+        sr2.addWidget(self.ft_skip_installed_chk)
+        sr2.addWidget(QLabel("Макс. прыжков:"))
+        self.ft_max_jumps_spin = QSpinBox()
+        self.ft_max_jumps_spin.setRange(0, 30)
+        self.ft_max_jumps_spin.setSpecialValueText("без лимита")
+        self.ft_max_jumps_spin.setToolTip("0 = без ограничения. Иначе только станции не дальше N прыжков [ОЦЕНКА].")
+        sr2.addWidget(self.ft_max_jumps_spin)
+        sr2.addWidget(QLabel("Макс. LS:"))
+        self.ft_max_ls_spin = QSpinBox()
+        self.ft_max_ls_spin.setRange(0, 500000)
+        self.ft_max_ls_spin.setSingleStep(500)
+        self.ft_max_ls_spin.setSpecialValueText("без лимита LS")
+        self.ft_max_ls_spin.setSuffix(" LS")
+        self.ft_max_ls_spin.setToolTip("0 = без ограничения по удалению станции от звезды. Иначе магазины дальше N световых секунд не показываются.")
+        sr2.addWidget(self.ft_max_ls_spin)
+        self.ft_pad_chk = QCheckBox("Пад подходит кораблю фита")
+        self.ft_pad_chk.setToolTip("Учитывать посадочный пад корабля, для которого собран фит.")
+        sr2.addWidget(self.ft_pad_chk)
+        sr2.addStretch(1)
+        s.addLayout(sr2)
+
+        sr3 = QHBoxLayout()
+        self.ft_db_plan_btn = QPushButton("Найти в БД (без сети)")
+        self.ft_db_plan_btn.setToolTip("Построить план закупки только по уже сохранённым в local_cache.db станциям — без сети.")
+        self.ft_db_plan_btn.clicked.connect(self.build_fit_shopping_plan)
+        sr3.addWidget(self.ft_db_plan_btn)
+        self.ft_sync_plan_btn = QPushButton("Синхронизировать и план")
+        self.ft_sync_plan_btn.setToolTip("Синхронизировать регион и построить план: загрузить/обновить станции Spansh в охвате точки покупок через sync-подпроцесс в local_cache.db и построить план закупки.")
+        self.ft_sync_plan_btn.clicked.connect(lambda: self.sync_fit_shopping_and_plan(False))
+        sr3.addWidget(self.ft_sync_plan_btn)
+        self.ft_plan_text_btn = QPushButton("План текстом")
+        self.ft_plan_text_btn.setToolTip("Открыть весь план закупки красиво отформатированным текстом (удобно читать в процессе покупок).")
+        self.ft_plan_text_btn.clicked.connect(self.show_fit_plan_text)
+        sr3.addWidget(self.ft_plan_text_btn)
+        self.ft_copy_plan_btn = QPushButton("Копировать план")
+        self.ft_copy_plan_btn.setToolTip("Скопировать весь текстовый план закупки в буфер обмена.")
+        self.ft_copy_plan_btn.clicked.connect(self.copy_fit_plan)
+        sr3.addWidget(self.ft_copy_plan_btn)
+        sr3.addStretch(1)
+        s.addLayout(sr3)
+        self.ft_subtabs = QTabWidget()
+        p1 = QWidget()
+        v1 = QVBoxLayout(p1)
+        v1.setContentsMargins(2, 2, 2, 2)
+        self.ft_table = self._eq_make_table(
+            ["Позиция шаблона", "Модуль (EN, класс, рейтинг)", "Слот корабля", "Статус",
+             "Стоимость", "Масса, т", "Пояснение / причина"],
+            [230, 260, 115, 150, 115, 75, 320])
+        self.ft_table.setToolTip("Двойной клик — полное пояснение позиции и ограничения раскладки. Ширина колонок тянется мышью.")
+        self.ft_table.cellDoubleClicked.connect(lambda row, _c: self._open_ft_position_details(row))
+        v1.addWidget(self.ft_table)
+        self.ft_subtabs.addTab(p1, "1. Состав фита")
+
+        p2 = QWidget()
+        v2 = QVBoxLayout(p2)
+        v2.setContentsMargins(4, 4, 4, 4)
+        v2.addWidget(sgrp)
+        self.ft_plan_status_label = QLabel("Сначала посмотрите состав фита, затем постройте план закупки — программа "
+                                           "подберёт станции, закрывающие максимум нужных модулей сразу.")
+        self.ft_plan_status_label.setWordWrap(True)
+        self.ft_plan_status_label.setStyleSheet("color: #2b4f81;")
+        v2.addWidget(self.ft_plan_status_label)
+        self.ft_plan_table = self._eq_make_table(
+            ["#", "Станция покупки", "Система", "Что купить здесь (× кол-во)", "Сумма остановки",
+             "ly от точки", "LS", "Данные"],
+            [35, 175, 125, 360, 125, 80, 70, 125])
+        self.ft_plan_table.setToolTip("Двойной клик — полный состав закупки на этой станции с ценами каждой позиции.")
+        self.ft_plan_table.cellDoubleClicked.connect(lambda row, _c: self._open_ft_stop_details(row))
+        v2.addWidget(self.ft_plan_table)
+        self.ft_subtabs.addTab(p2, "2. План закупки")
+        root.addWidget(self.ft_subtabs, 1)
+
+        self.ft_rebuild_btn = QPushButton("Пересобрать")
+        self.ft_rebuild_btn.setToolTip("Пересобрать фит: пересчитать раскладку модулей по слотам выбранного корабля с учётом отмеченных галочками позиций. Сеть не используется.")
+        self.ft_rebuild_btn.clicked.connect(self.ft_rebuild_fit)
+        r1.addWidget(self.ft_rebuild_btn)
+        self.ft_details_btn = QPushButton("Ограничения")
+        self.ft_details_btn.setToolTip("Показать полное обоснование шаблона, оговорки модели слотов, сравнение с Loadout и пояснения позиций.")
+        self.ft_details_btn.clicked.connect(self.show_fit_notes)
+        r1.addWidget(self.ft_details_btn)
+
+        self.ft_preset_combo.currentIndexChanged.connect(self._on_ft_preset_ui_changed)
+        self.ft_ship_combo.currentIndexChanged.connect(lambda *_a: self.ft_rebuild_fit())
+        self.ft_fill_cargo_chk.toggled.connect(lambda *_a: self.ft_rebuild_fit())
+        self._refresh_ft_anchor_items()
+        self.ft_rebuild_fit()
+        self.fit_tab = page
+        self.tabs.addTab(page, "Оснащение (фит)")
+
+    def ft_rebuild_fit(self, *_args):
+        ship = self._ft_selected_ship()
+        if ship is None:
+            self._fit_result = None
+            self.ft_table.setRowCount(0)
+            self.ft_summary_label.setText("Каталог кораблей ed.db недоступен — фит построить нельзя.")
+            return None
+        pk = self.ft_preset_combo.currentData() or "laser_mining"
+        include_keys = {k for k, cb in self.ft_item_checks.items() if cb.isChecked()}
+        ld = None
+        try:
+            ld = equipment_engine.read_player_installed_loadout()
+        except Exception:  # noqa: BLE001
+            ld = None
+        player_ship_label = ld.get("ship_label") if ld else ""
+        if ld and ld.get("ship_id"):
+            for s in self._equip_catalog().get("ships") or []:
+                if s["id"] == ld["ship_id"] and not player_ship_label:
+                    player_ship_label = s["name"]
+                    break
+        res = fit_engine.build_fit(
+            pk, ship, self._equip_catalog().get("modules") or [],
+            installed_items=(ld.get("item_list") if ld else None),
+            player_ship_id=(ld.get("ship_id") if ld else None),
+            player_ship_label=player_ship_label,
+            include_keys=include_keys, fill_cargo=self.ft_fill_cargo_chk.isChecked())
+        self._fit_result = res
+        self._fit_plan = None
+        t = self.ft_table
+        t.setRowCount(len(res["positions"]))
+        for i, p in enumerate(res["positions"]):
+            if p["fitted"]:
+                mod_txt = equipment_engine.module_label(p["module"])
+                if not p["installed"] is True and p["installed"] is False:
+                    status = "Нужно купить"
+                elif p["installed"] is True:
+                    status = "Уже стоит"
+                else:
+                    status = "В комплекте"
+                cost_txt = self._fmt_cr(p["cost"])
+                reason_txt = p.get("why") or ""
+            else:
+                mod_txt = "— (не помещается в слоты)"
+                status = "НЕ ВЛЕЗАЕТ"
+                cost_txt = "~" + self._fmt_cr(p["cost"]) if p.get("cost") else "—"
+                reason_txt = (p.get("reason") or "") + ". " + (p.get("why") or "")
+            vals = [p["label"], mod_txt, p["slot_label"], status, cost_txt, "%g" % p["mass"], reason_txt]
+            for c, val in enumerate(vals):
+                it = QTableWidgetItem(str(val))
+                if c == 0:
+                    it.setData(Qt.ItemDataRole.UserRole, i)
+                if not p["fitted"]:
+                    it.setBackground(QColor(255, 226, 226))
+                elif p["installed"] is True and c == 3:
+                    it.setBackground(QColor(220, 245, 220))
+                if c in (1, 3, 6):
+                    it.setToolTip((str(val) + "\n" if c == 3 else "") + str(p.get("why") or ""))
+                t.setItem(i, c, it)
+        warn_s = (" ВНИМАНИЕ: не поместилось позиций — %d (см. красные строки)." % res["unplaced_count"]
+                  if res["unplaced_count"] else "")
+        self.ft_summary_label.setText(
+            "«%s» → корабль %s: позиций %d. Масса модулей: %g т; новые грузовые трюмы дают: %d т. "
+            "Каталожная цена размещённого комплекта: %s. Ориентир бюджета на покупку (недостающего): %s."
+            % (res["preset_title"], res["ship_name"], len(res["positions"]), res["mass_total_t"],
+               res["cargo_added_t"], self._fmt_cr(res["cost_total_cr"]), self._fmt_cr(res["cost_to_buy_cr"])) + warn_s)
+        self.ft_comp_label.setText(res["comparison_note"])
+        self._ft_populate_pad_tooltip()
+        return res
+
+    def _ft_populate_pad_tooltip(self):
+        if getattr(self, "ft_pad_chk", None) is not None:
+            self.ft_pad_chk.setToolTip(
+                "Учитывать посадочный пад корабля ФИТА (%s) — станция покупки должна принимать корабль такого размера."
+                % ((self._ft_selected_ship() or {}).get("pad_size") or "?"))
+
+    def _ft_short_pos_label(self, p: dict) -> str:
+        m = p.get("module") or {}
+        extra = " (турель)" if m.get("mount") == "T" else (" (гимбал)" if m.get("mount") == "G" else "")
+        return "%s [%s %s]%s" % (m.get("name") or p.get("label"), p.get("cls"), p.get("rating"), extra)
+
+    def _ft_positions_to_buy(self) -> list:
+        fit = self._fit_result or self.ft_rebuild_fit()
+        if not fit:
+            return []
+        out = []
+        for p in fit["positions"]:
+            if not p["fitted"] or not p.get("module") or not p.get("symbol"):
+                continue
+            if self.ft_skip_installed_chk.isChecked() and p["installed"] is True:
+                continue
+            out.append({"pos_key": p["key"], "label": self._ft_short_pos_label(p),
+                        "symbol": p["symbol"], "cost": p["cost"]})
+        return out
+
+    def build_fit_shopping_plan(self, *_args):
+        if self._fit_result is None:
+            self.ft_rebuild_fit()
+        fit = self._fit_result
+        if fit is None:
+            return None
+        anchor = self.ft_anchor_combo.currentText().strip()
+        if not anchor:
+            self.ft_plan_status_label.setText("Укажите систему «От системы» для поиска магазинов фита.")
+            return None
+        pos_list = self._ft_positions_to_buy()
+        cm_mod, _ = self._equip_cost_maps()
+        cat = self._equip_catalog()
+        only_sys = self.ft_only_system_chk.isChecked()
+        radius = float(self.ft_radius_spin.value())
+        ship_pad = fit.get("pad_size") if self.ft_pad_chk.isChecked() else None
+        plan = equipment_engine.plan_shopping(
+            pos_list, sync_service.local_cache_db_path(), anchor_name=anchor,
+            anchor_xyz=cat.get("systems_xyz", {}).get(anchor.lower()),
+            radius_ly=radius, only_system=only_sys,
+            max_jumps=self.ft_max_jumps_spin.value() or None,
+            max_ls=float(self.ft_max_ls_spin.value() or 0) or None,
+            ship_pad=ship_pad, jump_range_ly=effective_jump_range_ly(self._settings),
+            catalog_cost_by_symbol=cm_mod)
+        if plan.get("meta", {}).get("error"):
+            self._fit_plan = None
+            self._ft_plan_text = ""
+            self.ft_plan_table.setRowCount(0)
+            self.ft_plan_status_label.setText(str(plan["meta"]["error"]))
+            return None
+        self._fit_plan = plan
+        self._ft_plan_text = equipment_engine.shopping_plan_text(
+            plan, title="План закупки: «%s» для корабля %s" % (fit["preset_title"], fit["ship_name"]))
+        t = self.ft_plan_table
+        t.setRowCount(len(plan["stops"]))
+        for i, st in enumerate(plan["stops"]):
+            items_short = "; ".join("%s ×%d" % (it["label"], it["qty"]) for it in st.get("items") or [])
+            age_txt = st.get("age_text") or "нет даты"
+            if st.get("stale"):
+                age_txt += " [>30 дн.]"
+            ls_txt = "%.0f" % st["distance_ls"] if st.get("distance_ls") is not None else "—"
+            vals = [str(i + 1), st["station_name"], st["system_name"], items_short,
+                    self._fmt_cr(st["stop_cost"]), "%g" % st["distance_ly"], ls_txt, age_txt]
+            for c, val in enumerate(vals):
+                it = QTableWidgetItem(str(val))
+                if c == 0:
+                    it.setData(Qt.ItemDataRole.UserRole, i)
+                if c == 3:
+                    it.setToolTip("\n".join("%s ×%d — %s CR" % (
+                        x["label"], x["qty"],
+                        self._fmt_cr(x["unit_price"]) + ("/шт. (каталожная)" if x["price_kind"] == "catalog" else "/шт.")
+                        if x.get("unit_price") else "—") for x in st.get("items") or []))
+                if c == 7 and st.get("stale"):
+                    it.setBackground(QColor(255, 244, 206))
+                t.setItem(i, c, it)
+        msg = ("План готов: остановок %d; закрыто позиций %d из %d; сумма по известным ценам %s."
+               % (len(plan["stops"]), plan["positions_covered"], plan["positions_total"], self._fmt_cr(plan["total_cost"])))
+        if plan["uncovered"]:
+            miss_names = [self._ft_short_missing_name(u) for u in plan["uncovered"]]
+            shown = ", ".join(miss_names[:5]) + (" и ещё %d" % (len(miss_names) - 5) if len(miss_names) > 5 else "")
+            msg += " НЕ НАЙДЕНО в этом охвате/фильтрах (%d поз.): %s — расширьте радиус, ослабьте фильтры прыжков/LS/пада или выполните синхронизацию." % (len(miss_names), shown)
+        if not pos_list:
+            msg = "Все отмеченные позиции уже стоят на вашем корабле (или все галочки позиций сняты) — покупать ничего не нужно."
+        elif plan.get("meta", {}).get("stations_in_scope") == 0:
+            msg += " В local_cache.db сейчас НЕТ станций в этом охвате — нажмите «Синхронизировать и план» (или импортируйте станцию из файлов игры на вкладке «Где купить»)."
+        self.ft_plan_status_label.setText(msg)
+        return plan
+
+    def _ft_short_missing_name(self, p: dict) -> str:
+        return str(p.get("label") or p.get("symbol") or "—")
+
+    def _open_ft_position_details(self, row: int):
+        if not self._fit_result or row < 0 or row >= len(self._fit_result["positions"]):
+            return
+        p = self._fit_result["positions"][row]
+        m = p.get("module") or {}
+        lines = ["Позиция шаблона: %s" % p["label"], "Назначение (почему в шаблоне): %s" % p.get("why"), ""]
+        if p["fitted"]:
+            lines += ["Модуль: %s" % equipment_engine.module_label(m),
+                      "Системный символ: %s" % p["symbol"],
+                      "Класс/рейтинг: %s / %s" % (p["cls"], p["rating"]),
+                      "Слот размещения: %s (размер слота %d)" % (p["slot_label"], p["slot_size"]),
+                      "Цена каталожная: %s | масса: %g т" % (self._fmt_cr(p["cost"]), p["mass"]),
+                      "Грузоподъёмность этого модуля (если трюм): %d т" % (p.get("cargo_t") or 0),
+                      "У игрока на корабле: %s" % ("да, подтверждено Loadout" if p["installed"] is True else ("нет / не найдено в Loadout" if p["installed"] is False else "сверка не проводилась"))]
+        else:
+            lines += ["Статус: НЕ ПОМЕСТИЛОСЬ на выбранный корабль", "Причина: %s" % p["reason"],
+                      "Оценка цены такого модуля наименьшего класса: %s" % self._fmt_cr(p["cost"])]
+        lines += ["", "Ограничения модели раскладки:"] + self._fit_result["notes"]
+        _show_text_dialog(self, "Позиция фита — %s" % p["label"], "\n".join(lines))
+
+    def show_fit_notes(self):
+        if not self._fit_result:
+            self.ft_rebuild_fit()
+        if not self._fit_result:
+            return
+        r = self._fit_result
+        lines = ["Шаблон: %s — %s" % (r["preset_title"], r["ship_name"]), "", "Обоснование механики:", r["basis"],
+                 "", "Сверка с текущим кораблём игрока:", r["comparison_note"],
+                 "", "Ограничения и допущения модели:"] + ["- " + n for n in r["notes"]]
+        _show_text_dialog(self, "Обоснование и ограничения фита", "\n".join(lines))
+
+    def _open_ft_stop_details(self, row: int):
+        if not self._fit_plan or row < 0 or row >= len(self._fit_plan["stops"]):
+            return
+        st = self._fit_plan["stops"][row]
+        lines = ["Станция покупки: %s — система %s" % (st["station_name"], st["system_name"]),
+                 "Тело/планета: %s | тип: %s | макс. пад: %s" % (st.get("body_name") or "—", st.get("station_type") or "—", st.get("max_pad") or "?"),
+                 "Расстояние от точки: %g ly; от звезды: %s LS; прыжков [оценка]: %s" % (
+                     st["distance_ly"], "%.0f" % st["distance_ls"] if st.get("distance_ls") is not None else "неизвестно",
+                     st.get("jumps") if st.get("jumps") is not None else "—"),
+                 "Возраст данных outfitting: %s (%s)" % (st.get("age_text"), st.get("age_basis")),
+                 "Источник записи: %s" % st.get("data_source"), "", "Купить на этой станции:"]
+        for it in st.get("items") or []:
+            lines.append("  • %s — %d шт. × %s = %s (цена: %s)" % (
+                it["label"], it["qty"], self._fmt_cr(it["unit_price"]), self._fmt_cr(it["line_cost"]),
+                "станция" if it["price_kind"] == "station" else ("каталожная — уточните в игре" if it["price_kind"] == "catalog" else "неизвестна")))
+        lines.append("Итого на остановке: %s" % self._fmt_cr(st["stop_cost"]))
+        _show_text_dialog(self, "Покупка на станции %s" % st["station_name"], "\n".join(lines))
+
+    def show_fit_plan_text(self):
+        if not self._fit_plan and self._ft_plan_text == "":
+            self.build_fit_shopping_plan()
+        txt = self._ft_plan_text or "План пока не построен — нажмите «Найти в БД (без сети)» или «Синхронизировать и план»."
+        _show_text_dialog(self, "План закупки фита", txt)
+
+    def copy_fit_plan(self):
+        if not self._ft_plan_text:
+            self.build_fit_shopping_plan()
+        if self._ft_plan_text:
+            QGuiApplication.clipboard().setText(self._ft_plan_text)
+            self.ft_plan_status_label.setText("План закупки скопирован в буфер обмена. " + self.ft_plan_status_label.text())
+        else:
+            self.ft_plan_status_label.setText("Сначала постройте план — копировать пока нечего.")
+
+    def sync_fit_shopping_and_plan(self, refresh: bool = False):
+        if self._eq_running:
+            self.ft_plan_status_label.setText("Синхронизация наличия уже выполняется — дождитесь окончания текущей.")
+            return
+        anchor = self.ft_anchor_combo.currentText().strip()
+        if not anchor:
+            self.ft_plan_status_label.setText("Укажите систему «От системы» для синхронизации магазинов.")
+            return
+        radius = float(self.ft_radius_spin.value())
+        only_sys = self.ft_only_system_chk.isChecked()
+        self._eq_running = True
+        self._equip_worker_origin = "fit"
+        for b in (self.ft_db_plan_btn, self.ft_sync_plan_btn):
+            b.setEnabled(False)
+        self.ft_plan_status_label.setText("Загружаю наличие станций вокруг «%s» (%s) через sync-подпроцесс в local_cache.db…"
+                                          % (anchor, "только эта система" if only_sys else "радиус %g ly" % radius))
+        from PySide6.QtCore import QThreadPool
+        w = EquipWorker(anchor, radius, only_system=only_sys, refresh=bool(refresh))
+        w.finished.connect(self._on_equip_sync_finished)
+        self._active_workers.append(w)
+        w.finished.connect(lambda *a: self._active_workers.remove(w))
+        QThreadPool.globalInstance().start(w)
+
     def _build_help_tab(self):
         """6-я вкладка «Помощь»: оглавление слева (с фильтром поиска по тексту),
         справа подробное описание выбранного раздела. Только реальное поведение
@@ -5058,6 +6216,88 @@ class MainWindow(QMainWindow):
                 "восстанавливаются после перезапуска приложения. Файл settings.json теперь пишется "
                 "атомарно (через временный файл и подмену) — исключён сбой настроек при одновременной записи."
             )))
+        self._help_topics.append((
+            "15. Вкладка «Где купить» — где взять корабль или модуль",
+            "ВКЛАДКА «ГДЕ КУПИТЬ» (что продают верфи Shipyard и магазины Outfitting)\n\n"
+            "1) ЧТО ИЩЕМ: переключатель «Модуль (Outfitting)» или «Корабль (Shipyard)». Для модуля выберите "
+            "пункт ИЗ СПИСКА — поиск идёт по точному системному символу модуля (symbol): турель не подменится "
+            "фиксированной или гимбал-версией. Галочка «Любой класс/рейтинг этого названия» (по умолчанию ВЫКЛЮЧЕНА) "
+            "ищет любую модификацию с тем же английским именем. Для корабля сравнение строгое по модели: Python и "
+            "Python Mk II различаются, а написания Cobra MkV и Cobra Mk V считаются одним кораблём.\n\n"
+            "2) ОТКУДА СЧИТАТЬ И ГДЕ СИНХРОНИЗИРОВАТЬ:\n"
+            "   • «Система-точка» — откуда считается расстояние. Кнопки «Из игры» и «Из настроек» берут вашу систему "
+            "без сети. Галочка «Только система якоря» отключает радиус и ищет СТРОГО внутри этой системы.\n"
+            "   • Кнопка «Синхронизировать регион и найти» запускает отдельный sync-подпроцесс tools/sync/fetch_equipment.py "
+            "(сеть ТОЛЬКО там, Spansh, паузы ≥2 с). Он скачивает станции со списками модулей/кораблей и датами "
+            "подтверждения источника (outfitting_updated_at / shipyard_updated_at) и сохраняет в ОБЪЕКТНУЮ БД "
+            "local_cache.db (таблицы equip_stations, equip_modules, equip_ships, equip_area_scans в каталоге "
+            "%LOCALAPPDATA%\\EDTraderAssistant\\data). Каноническая ed.db НЕ перезаписывается — она по правилам "
+            "собирается только build_db.py. Данные local_cache.db переживают перезапуск и пересборку дистрибутива.\n"
+            "   • Кэш охвата живёт 24 часа (по честному времени скачивания снимка): меньший радиус внутри свежего "
+            "большего читается из БД БЕЗ сети и БЕЗ повторного скачивания уже загруженного региона. Кнопка «Принудительно "
+            "с сети» обходит этот кэш.\n"
+            "   • «Найти в БД (без сети)» ищет только по уже скачанному в local_cache.db — мгновенно и офлайн.\n"
+            "   • «Импорт из файлов игры» читает локальные Outfitting.json и Shipyard.json без сети. В них стоят "
+            "НАСТОЯЩИЕ цены покупки (BuyPrice / ShipPrice) и время записи файла. Откройте магазин модулей или верфь в "
+            "игре — файл обновится — и нажмите кнопку. Важно: эти два файла могут быть записаны на РАЗНЫХ станциях "
+            "в разное время, поэтому каждый импортируется независимо на СВОЮ станцию (по MarketID) и не смешивается.\n\n"
+            "3) ФИЛЬТРЫ И КОЛОНКИ: макс. прыжков (0 = без лимита; прыжки — [ОЦЕНКА] минимального числа перелётов по "
+            "прямым расстояниям между системами при эффективной дальности прыжка из настроек, пермиты не проверяются), "
+            "макс. удаление от звезды LS (0 = без лимита; если LS станции неизвестен и фильтр включён, станция не "
+            "показывается — счётчик в статусе), «Пад под корабль настроек» (показываются только станции, чей максимальный "
+            "пад >= паду вашего корабля). Колонка «Прыжки (оц.)» — оценка, «Тело / планета» — тело расположения станции.\n\n"
+            "4) ЦЕНА И ВОЗРАСТ: «Тип цены» = «станция» (реальная цена из отчёта станции или файла игры) или «каталог*» "
+            "(когда цена станции в источнике отсутствует — подставлена справочная цена из modules.ed.db, она помечена * "
+            "и тултипом, это НЕ цена конкретного магазина) или «за ARX» (проверено на живом Outfitting.json 27.12.2026: бывает BuyPrice=0 и указан BuyMercCoinsPrice — например 450 ARX; такой предмет продаётся за ARX, а не кредиты, поэтому каталожная цена в кредитах ему НЕ подставляется, в таблице выводится «N ARX», а в расчёт бюджета кредитного плана закупки он не входит). «Возраст данных» — от даты подтверждения состава магазина"
+            "источником (а если её нет — от времени скачивания в нашу БД, с подписью в тултипе). Старше 30 суток — фоновая "
+            "подсветка и «[>30 дн.]» (эвристика). Помните: Spansh собирает отчёты от игроков, и старая дата означает "
+            "прежде всего «станцию давно никто из загрузчиков не проверял». Двойной клик — все детали; кнопка "
+            "«Копировать систему для карты галактики» копирует название системы для вставки (Ctrl+V) в карту галактики."
+        ))
+        self._help_topics.append((
+            "16. Вкладка «Оснащение (фит)» — подбор модулей под механику и закупка",
+            "ВКЛАДКА «ОСНАЩЕНИЕ (ФИТ)» (список модулей под механику и где их купить меньшим числом поездок)\n\n"
+            "1) ШАБЛОНЫ ПОД МЕХАНИКИ ФАРМА/БОЯ (5 готовых базовых рекомендаций):\n"
+            "   • Лазерная добыча — Mining Laser (×2), Prospector рейтинга A (множитель выхода фрагментов ×3.5 — факт "
+            "по вики Prospector, не зависит от размера контроллера), Collector LC, Refinery (бункеры перерабатывают "
+            "осколки в 1 т товара), DSS для поиска хотспотов, щит и грузовые трюмы.\n"
+            "   • Добыча из ядер (Core) — для Void Opals, Benitoite, Monazite и др., которые НЕ добываются одним лазером: "
+            "Seismic Charge Launcher (существует только класса 2 — нужен Hardpoint размера ≥2!), Abrasion Blaster, "
+            "Pulse Wave Analyser (в слот Utility), лимпеты, Refinery, щит и трюмы.\n"
+            "   • Торговля — малый щит + заполнение свободных внутренних слотов Cargo Rack подходящего размера "
+            "(опциональный топливный ковш по галочке). Показывается итоговый тоннаж от новых трюмов.\n"
+            "   • Бой PvE (охота за головами/отбитие пиратов — НЕ против инопланетян AX) — связка Multi-Cannon + Beam "
+            "Laser, щит, усиление корпуса, Kill Warrant Scanner и Shield Booster в слотах Utility. Базовый учебно-"
+            "практический шаблон, а не «единственная мета» и не расчёт энергопотребления в бою.\n"
+            "   • Исследование — Fuel Scoop для заправки от звёзд, DSS для картографирования планет, AFMU для полевого "
+            "ремонта модулей, компактный щит и трюм под расходники.\n\n"
+            "2) КАК СЧИТАЮТСЯ СЛОТЫ И ЧТО ТАКОЕ «НЕ ВЛЕЗАЕТ»: слоты корабля (optional_slots, hardpoints, utility) "
+            "берутся из таблицы ships в ed.db. Учитывается правило игры: модуль меньшего размера (класса) можно поставить "
+            "в больший слот, больше в меньший — нельзя; каждый слот занимается максимум одним модулем. Если позиции "
+            "шаблона не хватает подходящего слота (например, у Hauler всего один маленький Hardpoint и нет слота под "
+            "сейсмические заряды класса 2), позиция НЕ прячется и НЕ подменяется — она выводится красной строкой "
+            "«НЕ ВЛЕЗАЕТ» с причиной и оценкой стоимости. Вы можете снять галочку с конкретной позиции (например, со "
+            "второго лазера) и нажать «Пересобрать» или включить/выключить «Дозаполнять свободные слоты Cargo Rack». "
+            "Нумерация Opt 1.. — это сортировка слотов по убыванию размера для читаемости, а не игровые номера Slot01. "
+            "Не моделируются инженерия, питание/тепло в бою и restricted-слоты отдельных кораблей (для Type-11 выводится "
+            "отдельное предупреждение). Цена и масса — каталожные из ed.db; лимпеты (по 101 CR и 1 т трюма каждый) в "
+            "стоимость модулей не включены.\n\n"
+            "3) СВЕРКА С ВАШИМ КОРАБЛЕМ: программа читает последнее событие Loadout из хвоста вашего журнала (без сети). "
+            "Если выбранный в фите корабль совпадает с вашим текущим кораблём в Loadout, позиции сравниваются по точному "
+            "символу модуля с учётом КОЛИЧЕСТВА одинаковых модулей (если на корабле стоит 2 трюма одного типа — они "
+            "засчитают 2 позиции, а не все подряд). Такие строки помечены «Уже стоит» (зелёная подсветка статуса), а "
+            "бюджет покупки считается только на недостающее. Если выбран другой корабль — сравнение честно отключается.\n\n"
+            "4) ПЛАН ЗАКУПКИ (подвкладка «2. План закупки»): выберите систему «От системы», радиус (или «Только система "
+            "якоря»), при желании лимит прыжков/LS/пада корабля фита. Кнопка «Найти в БД (без сети)» использует "
+            "станции уже в local_cache.db (можно предварительно синхронизировать их на вкладке «Где купить» или "
+            "импортировать свою станцию из игры); кнопка «Синхронизировать и план» сама загружает "
+            "недостающий охват через sync-подпроцесс. Программа по способу жадного покрытия (сначала станция, продающая "
+            "максимум нужных позиций из фита сразу) подбирает минимум поездок: на первой покупаете всё доступное из "
+            "списка, на следующей — остаток и т.д. Одинаковые модули с количеством ×2 покупаются на одной станции, если "
+            "она их продаёт. Что не нашлось в охвате — честно выносится в «НЕ НАЙДЕНО» (не подменяется другим рейтингом). "
+            "Это эвристика минимума остановок, а не математически доказанно кратчайший маршрут. План можно посмотреть "
+            "текстом и скопировать в буфер одной кнопкой."
+        ))
         self.help_list.currentRowChanged.connect(self._show_help_row)
         self.help_tab = page
         self.tabs.addTab(page, "Помощь")
@@ -5121,7 +6361,8 @@ class MainWindow(QMainWindow):
     # ------------------------------------ layout, автопересчёт, факты игры
 
     _LAYOUT_TABLES = ("results_table", "region_table", "chain_table",
-                      "sync_table", "mining_table")
+                      "sync_table", "mining_table", "eq_table", "ft_table",
+                      "ft_plan_table")
 
     def _collect_layout_to_settings(self):
         s = self._settings
@@ -5536,6 +6777,10 @@ class MainWindow(QMainWindow):
                 self._load_settings_tab()
             elif w is getattr(self, "mining_tab", None):
                 self._refresh_mining_anchor_items()
+            elif w is getattr(self, "equip_tab", None):
+                self._refresh_eq_anchor_items()
+            elif w is getattr(self, "fit_tab", None):
+                self._refresh_ft_anchor_items()
 
     def _load_settings_tab(self):
         s = self._settings

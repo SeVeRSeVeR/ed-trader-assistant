@@ -1,0 +1,682 @@
+"""Движок наличия кораблей/модулей на станциях и план закупки (без Qt и без сети).
+
+Читает объектные таблицы local_cache.db через app/cache_db (sqlite3) и локальные
+файлы игры (Outfitting.json, Shipyard.json, Loadout из хвоста журнала) через
+journal_tracker. Сетевых импортов здесь нет и быть не должно (offline-правило
+проекта): загрузку из интернета выполняет только подпроцесс
+tools/sync/fetch_equipment.py через sync_service.fetch_equipment_data.
+
+Источники и даты проверки — docs/equipment_market_and_fits.md (2026-12-27).
+"""
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+
+from app import cache_db, journal_tracker
+
+EQUIP_CACHE_TTL_S = 24 * 3600.0
+STALE_AGE_DAYS = 30.0  # эвристика текстовой пометки возраста данных станции
+
+GRP_LABELS_RU = {
+    "ml": "Добыча: лазер", "rf": "Очиститель руды (Refinery)",
+    "cc": "Контроллер сборщиков", "pc": "Геологоразведчик (лимпеты)",
+    "ss": "Сканер поверхности DSS", "cr": "Грузовой трюм",
+    "sg": "Генератор щита", "scl": "Сейсм. заряды (ядра)",
+    "abl": "Абразивный бластер", "sdm": "Подповерхностная ракета",
+    "pwa": "Pulse Wave анализатор", "kw": "Сканер взяток (KWS)",
+    "sb": "Усилитель щита", "ws": "Сканер вейков",
+    "ch": "Глушилка (Chaff)", "po": "Противоракетная защита",
+    "hs": "Тепловая граната", "fs": "Топливный ковш",
+    "hr": "Усиление корпуса", "am": "Ремкомплект модулей (AFMU)",
+    "mc": "Оружие: Multi-Cannon", "bl": "Оружие: Beam Laser",
+    "pl": "Оружие: лазер", "pa": "Оружие: плазменный ускоритель",
+}
+
+_PAD_RANK = {"S": 1, "M": 2, "L": 3}
+_RATING_RANK = {"A": 1, "B": 2, "C": 3, "D": 4, "E": 5, "I": 0, "F": 6, "G": 7}
+
+
+def _parse_iso(ts):
+    if not isinstance(ts, str) or not ts.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(ts.strip().replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def age_hours_from_iso(ts, now=None) -> float | None:
+    dt = _parse_iso(ts)
+    if dt is None:
+        return None
+    now_dt = now or datetime.now(timezone.utc)
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=timezone.utc)
+    return max(0.0, (now_dt - dt).total_seconds() / 3600.0)
+
+
+def format_age_ru(hours: float | None) -> str:
+    if hours is None:
+        return "нет даты"
+    if hours < 1:
+        return "<1 ч"
+    if hours < 48:
+        return "%d ч" % int(round(hours))
+    d = hours / 24.0
+    return ("%.1f дн." % d) if d < 10 else ("%d дн." % int(round(d)))
+
+
+def module_label(m: dict) -> str:
+    """Подпись модуля для списков и таблиц: англ. название из БД + класс/рейтинг
+    (+ турель) + русская категория (официальный RU-словарь модулей в БД не
+    выдумываем — см. docs/equipment_market_and_fits.md §6)."""
+    name = str(m.get("name") or m.get("item_name") or m.get("symbol") or "—")
+    cls = m.get("cls") if m.get("cls") is not None else m.get("item_cls")
+    rating = m.get("rating") or m.get("item_rating") or ""
+    mount = m.get("mount") or ""
+    if not cls:
+        spec = "Utility%s" % ((" " + rating) if rating else "")
+    else:
+        spec = "%s %s" % (cls, rating)
+        if mount == "T":
+            spec += ", турель"
+        elif mount == "G":
+            spec += ", гимбал"
+    grp = m.get("grp") or ""
+    cat_ru = GRP_LABELS_RU.get(grp)
+    if not cat_ru:
+        name_l = name.strip().lower()
+        name_cat = {
+            "mining laser": "Добыча: лазер", "refinery": "Очиститель руды (Refinery)",
+            "collector limpet controller": "Контроллер сборщиков",
+            "prospector limpet controller": "Геологоразведчик (лимпеты)",
+            "detailed surface scanner": "Сканер поверхности DSS",
+            "cargo rack": "Грузовой трюм", "shield generator": "Генератор щита",
+            "abrasion blaster": "Абразивный бластер",
+            "seismic charge launcher": "Сейсм. заряды (ядра)",
+        }.get(name_l)
+        cat_ru = name_cat
+    if not cat_ru:
+        cat_ru = "Модуль Utility" if not cls else (
+            "Внутренний модуль" if m.get("category") == "internal" else "Модуль/оружие")
+    return "%s [%s] — %s" % (name, spec.strip(), cat_ru)
+
+
+def station_max_pad(st: dict) -> str | None:
+    lp, mp, sp = st.get("large_pads"), st.get("medium_pads"), st.get("small_pads")
+    if lp is None and mp is None and sp is None:
+        return None
+    if (lp or 0) > 0:
+        return "L"
+    if (mp or 0) > 0:
+        return "M"
+    if (sp or 0) > 0:
+        return "S"
+    return None
+
+
+def can_land_pad(ship_pad: str | None, st_max_pad: str | None) -> bool:
+    """Станция принимает корабль пад-размера ship_pad, если максимальный пад
+    станции НЕ МЕНЬШЕ корабля (например корабль L -> нужен max_pad 'L')."""
+    if not ship_pad or not st_max_pad:
+        return False
+    return _PAD_RANK.get(st_max_pad, 0) >= _PAD_RANK.get(ship_pad, 99)
+
+
+def _euclid(a, b) -> float:
+    return float(((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2) ** 0.5)
+
+
+def estimate_jumps_map(anchor_name: str, anchor_xyz,
+                       system_points: dict, jump_range_ly: float) -> dict:
+    """[ОЦЕНКА] Число прыжков BFS по системам охвата: ребро есть, если расстояние
+    между системами по прямой <= jump_range_ly. Не учитывает пермиты систем и
+    маршрутный поиск игры. Возвращает {lower(system_name): int | None}; для
+    систем вне компоненты связности ключа может не быть (считать None)."""
+    jr = max(0.1, float(jump_range_ly or 15.0))
+    nodes = {}
+    for key, val in (system_points or {}).items():
+        if val is not None and len(val) == 3:
+            nodes[str(key).lower()] = (str(key), (float(val[0]), float(val[1]), float(val[2])))
+    akey = str(anchor_name or "").strip().lower()
+    if anchor_xyz is not None:
+        nodes.setdefault(akey, (str(anchor_name).strip(),
+                                (float(anchor_xyz[0]), float(anchor_xyz[1]), float(anchor_xyz[2]))))
+    if akey not in nodes:
+        return {}
+    keys = list(nodes.keys())
+    adj = {k: [] for k in keys}
+    for i, k1 in enumerate(keys):
+        p1 = nodes[k1][1]
+        for k2 in keys[i + 1:]:
+            d = _euclid(p1, nodes[k2][1])
+            if d <= jr + 1e-6:
+                adj[k1].append(k2)
+                adj[k2].append(k1)
+    dist = {akey: 0}
+    queue = [akey]
+    qi = 0
+    while qi < len(queue):
+        cur = queue[qi]
+        qi += 1
+        for nxt in adj[cur]:
+            if nxt not in dist:
+                dist[nxt] = dist[cur] + 1
+                queue.append(nxt)
+    return dist
+
+
+def filter_availability_rows(rows, *, kind, symbol=None, name=None, cls=None,
+                             rating=None, any_variant=False, anchor_name,
+                             anchor_xyz=None, radius_ly=20.0, only_system=False,
+                             max_jumps=None, max_ls=None, ship_pad=None,
+                             jump_range_ly=15.0, catalog_cost_by_symbol=None,
+                             catalog_cost_by_ship=None, now=None):
+    """Чистая фильтрация плоских строк equip_fetch_joined -> (список позиций, meta).
+
+    meta['error'] заполняется, если невозможно определить координаты якоря и
+    расстояния (при only_system=True координаты не нужны — фильтр строго по
+    совпадению system_name)."""
+    catalog_cost_by_symbol = {str(k).lower(): v for k, v in (catalog_cost_by_symbol or {}).items()}
+    catalog_cost_by_ship = dict(catalog_cost_by_ship or {})
+    a_norm = str(anchor_name or "").strip().lower()
+    if anchor_xyz is None:
+        pts = [(r["x"], r["y"], r["z"]) for r in rows
+               if str(r.get("system_name") or "").strip().lower() == a_norm
+               and r.get("x") is not None and r.get("y") is not None and r.get("z") is not None]
+        if pts:
+            anchor_xyz = (sum(p[0] for p in pts) / len(pts),
+                          sum(p[1] for p in pts) / len(pts),
+                          sum(p[2] for p in pts) / len(pts))
+    if anchor_xyz is None and not only_system:
+        return [], {"error": ("Координаты системы-якоря «%s» неизвестны в локальной базе. "
+                              "Запустите синхронизацию наличия или выберите систему из списка.") % anchor_name,
+                    "count": 0}
+
+    scope_rows = []
+    stats = {"scope_excluded": 0, "bulkhead_skipped": 0, "ls_excluded": 0,
+             "unknown_ls_excluded": 0, "pad_excluded": 0, "jumps_excluded": 0,
+             "no_coords": 0}
+    radius_ly = float(radius_ly or 0)
+    for r in rows:
+        s_low = str(r.get("system_name") or "").strip().lower()
+        if only_system:
+            if s_low != a_norm:
+                stats["scope_excluded"] += 1
+                continue
+            dist_ly = 0.0
+            if r.get("x") is not None and anchor_xyz is not None:
+                dist_ly = _euclid((r["x"], r["y"], r["z"]), anchor_xyz)
+        else:
+            if r.get("x") is None or r.get("y") is None or r.get("z") is None:
+                stats["no_coords"] += 1
+                continue
+            dist_ly = _euclid((r["x"], r["y"], r["z"]), anchor_xyz)
+            if dist_ly > radius_ly + 1e-6:
+                stats["scope_excluded"] += 1
+                continue
+        r2 = dict(r)
+        r2["_dist_ly"] = dist_ly
+        scope_rows.append(r2)
+
+    sys_pts = {}
+    for r in scope_rows:
+        if r.get("x") is not None and r.get("y") is not None and r.get("z") is not None:
+            sys_pts.setdefault(r["system_name"], (r["x"], r["y"], r["z"]))
+    jumps_map = (estimate_jumps_map(anchor_name, anchor_xyz, sys_pts, jump_range_ly)
+                 if not only_system else {})
+
+    want_sym = str(symbol or "").strip().lower()
+    want_name = str(name or "").strip().lower()
+    out = []
+    for r in scope_rows:
+        if kind == "module":
+            if r.get("ship_restriction"):
+                stats["bulkhead_skipped"] += 1
+                continue
+            i_sym = str(r.get("item_symbol") or "").lower()
+            i_name = str(r.get("item_name") or "").strip().lower()
+            if any_variant:
+                if not want_name or i_name != want_name:
+                    continue
+            elif want_sym:
+                if i_sym != want_sym:
+                    continue
+            else:
+                if not want_name or i_name != want_name:
+                    continue
+                if cls is not None and r.get("item_cls") != cls:
+                    continue
+                if rating and str(r.get("item_rating") or "").upper() != str(rating).upper():
+                    continue
+        else:
+            iname = str(r.get("item_ship_name") or "")
+            if not want_name or cache_db.ship_compact_key(iname) != cache_db.ship_compact_key(want_name):
+                continue
+
+        ls_v = r.get("distance_ls")
+        if max_ls and max_ls > 0:
+            if ls_v is None:
+                stats["unknown_ls_excluded"] += 1
+                continue
+            if ls_v > max_ls:
+                stats["ls_excluded"] += 1
+                continue
+        if ship_pad and not can_land_pad(ship_pad, station_max_pad(r)):
+            stats["pad_excluded"] += 1
+            continue
+        j = jumps_map.get(str(r.get("system_name") or "").strip().lower()) if not only_system else 0
+        if max_jumps and max_jumps > 0:
+            if j is None or j > max_jumps:
+                stats["jumps_excluded"] += 1
+                continue
+
+        sp = r.get("item_price")
+        station_price = int(sp) if isinstance(sp, (int, float)) and sp > 0 else None
+        arc_v = r.get("item_arc_price")
+        is_arx_only = bool(station_price is None and isinstance(arc_v, (int, float)) and arc_v > 0)
+        if kind == "module":
+            cat_price = catalog_cost_by_symbol.get(str(r.get("item_symbol") or "").lower())
+            disp_item = {"name": r.get("item_name"), "cls": r.get("item_cls"),
+                         "rating": r.get("item_rating"), "category": r.get("item_category")}
+            label = module_label(disp_item)
+            disp_name = r.get("item_name") or r.get("item_symbol") or "—"
+        else:
+            ckey = cache_db.ship_compact_key(r.get("item_ship_name"))
+            cat_price = catalog_cost_by_ship.get(ckey)
+            label = str(r.get("item_ship_name") or "—")
+            disp_name = label
+        if is_arx_only:
+            price = int(round(arc_v))
+            price_kind = "arx"
+        else:
+            price = station_price if station_price is not None else cat_price
+            price_kind = ("station" if station_price is not None
+                          else ("catalog" if cat_price is not None else "unknown"))
+
+        src_ts = r.get("outfitting_updated_at") if kind == "module" else r.get("shipyard_updated_at")
+        age_basis = "подтверждение состава на станции"
+        if not src_ts:
+            src_ts = r.get("source_synced_at")
+            age_basis = "время скачивания в нашу БД (дата источника отсутствует)"
+        age_h = age_hours_from_iso(src_ts, now=now)
+        out.append({
+            "kind": kind, "market_id": r.get("market_id"),
+            "station_name": r.get("name"), "system_name": r.get("system_name"),
+            "body_name": r.get("body_name"), "station_type": r.get("station_type"),
+            "distance_ly": round(r["_dist_ly"], 2),
+            "distance_ls": ls_v, "jumps": j,
+            "item_label": label, "name": disp_name,
+            "symbol": r.get("item_symbol"), "cls": r.get("item_cls"),
+            "rating": r.get("item_rating"),
+            "price": price, "station_price": station_price,
+            "catalog_price": cat_price, "price_kind": price_kind,
+            "age_h": age_h, "age_text": format_age_ru(age_h), "age_basis": age_basis,
+            "source_ts": src_ts,
+            "stale": bool(age_h is not None and age_h > STALE_AGE_DAYS * 24.0),
+            "large_pads": r.get("large_pads"), "medium_pads": r.get("medium_pads"),
+            "small_pads": r.get("small_pads"), "max_pad": station_max_pad(r),
+            "is_planetary": r.get("is_planetary"), "data_source": r.get("source"),
+            "synced_at": r.get("source_synced_at"),
+        })
+    out.sort(key=lambda d: (d["distance_ly"], d["jumps"] if d["jumps"] is not None else 999999,
+                            d["distance_ls"] if d["distance_ls"] is not None else 1e12,
+                            str(d["station_name"] or "").lower()))
+    meta = {
+        "count": len(out), "stations_count": len({d["market_id"] for d in out}),
+        "anchor_name": anchor_name, "anchor_xyz": anchor_xyz,
+        "radius_ly": radius_ly, "only_system": bool(only_system),
+        "jump_range_ly": jump_range_ly, "error": None,
+        **stats,
+    }
+    return out, meta
+
+
+def search_availability(db_path, kind, **filters):
+    rows = cache_db.equip_fetch_joined(Path(db_path), kind)
+    return filter_availability_rows(rows, kind=kind, **filters)
+
+
+def read_player_installed_loadout(journal_dir=None, tail_bytes: int = 2 * 1024 * 1024) -> dict | None:
+    """Последнее событие Loadout в хвосте журнала: ship_id (Ship.lower()),
+    ship_label (ShipName), timestamp и item_list — список Item модулей с
+    сохранением повторов (мультимножество для точного сравнения фита)."""
+    path = journal_tracker.newest_journal_path(journal_dir)
+    if path is None:
+        return None
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, 2)
+            size = fh.tell()
+            start = max(0, size - int(tail_bytes))
+            fh.seek(start)
+            raw = fh.read().decode("utf-8", errors="replace")
+        lines = raw.splitlines()[1:] if start > 0 else raw.splitlines()
+    except OSError:
+        return None
+    last = None
+    for line in lines:
+        if '"Loadout"' not in line:
+            continue
+        try:
+            ev = json.loads(line)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(ev, dict) or ev.get("event") != "Loadout":
+            continue
+        items = [str(m["Item"]).strip().lower() for m in (ev.get("Modules") or [])
+                 if isinstance(m, dict) and m.get("Item")]
+        last = {
+            "ship_id": (str(ev.get("Ship")).strip().lower()
+                        if isinstance(ev.get("Ship"), str) else None),
+            "ship_label": (str(ev.get("ShipName")).strip()
+                           if isinstance(ev.get("ShipName"), str) else ""),
+            "timestamp": ev.get("timestamp"),
+            "item_list": items,
+        }
+    return last
+
+
+def build_local_import_stations(journal_dir=None, catalog=None) -> dict:
+    """Нормализованные станции из Outfitting.json и Shipyard.json игры.
+
+    Файлы обрабатываются НЕЗАВИСИМО по своему StationName/StarSystem/MarketID —
+    они могут быть записаны на разных станциях в разное время (проверено на
+    реальных файлах игрока 2026-12-27)."""
+    cat = catalog or {}
+    mods_by_sym = {str(m["symbol"]).lower(): m for m in cat.get("modules") or []}
+    edid_map = cat.get("edid_map") or {}
+    ships = cat.get("ships") or []
+    systems_xyz = cat.get("systems_xyz") or {}
+
+    summary, issues = [], []
+    stations = []
+    out_raw = journal_tracker.read_json_file(journal_dir, "Outfitting.json")
+    if isinstance(out_raw, dict) and out_raw.get("StationName") and isinstance(out_raw.get("Items"), list):
+        try:
+            mid = int(out_raw["MarketID"])
+        except (KeyError, TypeError, ValueError):
+            mid = None
+        if mid is None:
+            issues.append("Outfitting.json без MarketID — пропущен (безопасный ключ станции неизвестен).")
+        else:
+            sname = str(out_raw["StationName"])
+            sysname = str(out_raw.get("StarSystem") or "")
+            xyz = systems_xyz.get(sysname.lower())
+            items = []
+            for it in out_raw.get("Items") or []:
+                if not isinstance(it, dict):
+                    continue
+                raw_name = str(it.get("Name") or "").strip()
+                price = it.get("BuyPrice")
+                price_i = int(price) if isinstance(price, (int, float)) and price > 0 else None
+                # Проверено на живом Outfitting.json 2026-12-27: бывает BuyPrice=0
+                # и BuyMercCoinsPrice=450 — предмет продаётся за ARX, а не за кредиты!
+                arc = it.get("BuyMercCoinsPrice")
+                arc_i = None
+                if price_i is None and isinstance(arc, (int, float)) and arc > 0:
+                    arc_i = int(round(arc))
+                hit = None
+                try:
+                    hit = edid_map.get(int(it.get("id")))
+                except (TypeError, ValueError):
+                    hit = None
+                if hit is None and raw_name:
+                    hit = mods_by_sym.get(raw_name.lower())
+                if hit is not None:
+                    items.append({"symbol": hit["symbol"], "name": hit["name"],
+                                  "cls": hit["cls"], "rating": hit["rating"],
+                                  "price": price_i, "arc_price": arc_i,
+                                  "category": hit["category"],
+                                  "ship_restriction": None})
+                elif raw_name:
+                    restr = "корпусная броня" if "_armour_" in raw_name.lower() else None
+                    items.append({"symbol": raw_name, "name": raw_name,
+                                  "cls": None, "rating": None, "price": price_i,
+                                  "arc_price": arc_i,
+                                  "category": None, "ship_restriction": restr})
+            ts = out_raw.get("timestamp")
+            stations.append({
+                "market_id": mid, "name": sname, "system_name": sysname,
+                "x": xyz[0] if xyz else None, "y": xyz[1] if xyz else None,
+                "z": xyz[2] if xyz else None,
+                "outfitting_updated_at": ts if isinstance(ts, str) else None,
+                "has_outfitting": 1, "replace_modules": True, "replace_ships": False,
+                "source": "game_files", "modules": items, "ships": [],
+            })
+            summary.append("Outfitting.json: %s (%s) — %d позиций, файл от %s [источник: файл игры]"
+                           % (sname, sysname, len(items), ts or "без даты"))
+    else:
+        issues.append("Outfitting.json не найден или не содержит Items — откройте магазин модулей (Outfitting) на станции в игре.")
+
+    sy_raw = journal_tracker.read_json_file(journal_dir, "Shipyard.json")
+    if isinstance(sy_raw, dict) and sy_raw.get("StationName") and isinstance(sy_raw.get("PriceList"), list):
+        try:
+            mid = int(sy_raw["MarketID"])
+        except (KeyError, TypeError, ValueError):
+            mid = None
+        if mid is None:
+            issues.append("Shipyard.json без MarketID — пропущен.")
+        else:
+            sname = str(sy_raw["StationName"])
+            sysname = str(sy_raw.get("StarSystem") or "")
+            xyz = systems_xyz.get(sysname.lower())
+            ships_list = []
+            for p in sy_raw.get("PriceList") or []:
+                if not isinstance(p, dict):
+                    continue
+                stype = str(p.get("ShipType") or "").strip()
+                if not stype:
+                    continue
+                st_l = stype.lower()
+                hit = next((s for s in ships
+                            if str(s.get("id") or "").lower() == st_l
+                            or str(s.get("journal_symbol") or "").lower() == st_l), None)
+                price = p.get("ShipPrice")
+                if not isinstance(price, (int, float)):
+                    price = p.get("BuyPrice")
+                price_i = int(price) if isinstance(price, (int, float)) and price > 0 else None
+                ships_list.append({"name": hit["name"] if hit else stype,
+                                   "symbol": stype, "price": price_i})
+            ts = sy_raw.get("timestamp")
+            stations.append({
+                "market_id": mid, "name": sname, "system_name": sysname,
+                "x": xyz[0] if xyz else None, "y": xyz[1] if xyz else None,
+                "z": xyz[2] if xyz else None,
+                "shipyard_updated_at": ts if isinstance(ts, str) else None,
+                "has_shipyard": 1, "replace_modules": False, "replace_ships": True,
+                "source": "game_files", "modules": [], "ships": ships_list,
+            })
+            summary.append("Shipyard.json: %s (%s) — %d кораблей в продаже, файл от %s [источник: файл игры]"
+                           % (sname, sysname, len(ships_list), ts or "без даты"))
+    else:
+        issues.append("Shipyard.json не найден или не содержит PriceList — откройте верфь (Shipyard) на станции с кораблями.")
+    return {"stations": stations, "summary": summary, "issues": issues}
+
+
+def plan_shopping(positions, db_path, *, anchor_name, anchor_xyz=None,
+                  radius_ly=20.0, only_system=False, max_jumps=None, max_ls=None,
+                  ship_pad=None, jump_range_ly=15.0, catalog_cost_by_symbol=None):
+    """Жадный план закупки позиций (минимум остановок по покрытию — эвристика,
+    не точный TSP). positions: [{pos_key, label, symbol, cost}].
+
+    Если у станции нет цены item_price — используется каталожная цена позиции/
+    каталога с пометкой price_kind='catalog' (не выдумывается цена станции)."""
+    positions = [dict(p) for p in positions or [] if p.get("symbol")]
+    catalog_cost_by_symbol = {str(k).lower(): int(v) for k, v in (catalog_cost_by_symbol or {}).items()}
+    if not positions:
+        return {"stops": [], "uncovered": [], "positions_total": 0,
+                "positions_covered": 0, "total_cost": 0,
+                "meta": {"count": 0, "anchor_name": anchor_name}}
+
+    a_norm = str(anchor_name or "").strip().lower()
+    all_rows = cache_db.equip_fetch_joined(Path(db_path), "module")
+    needed_syms = {str(p["symbol"]).lower() for p in positions}
+    st_info = {}
+    sys_pts = {}
+    ax = anchor_xyz
+    if ax is None:
+        ax = cache_db.equip_station_coords_for_name(db_path, anchor_name)
+    if ax is None and not only_system:
+        return {"stops": [], "uncovered": positions, "positions_total": len(positions),
+                "positions_covered": 0, "total_cost": 0,
+                "meta": {"error": "Координаты точки отсчёта неизвестны локально — выполните синхронизацию наличия."}}
+
+    radius_ly = float(radius_ly or 0)
+    scope_ids = set()
+    for r in all_rows:
+        mid = r.get("market_id")
+        if mid in scope_ids:
+            continue
+        sname = str(r.get("system_name") or "")
+        s_low = sname.strip().lower()
+        if only_system:
+            if s_low != a_norm:
+                continue
+            dist = 0.0
+        else:
+            if r.get("x") is None or r.get("y") is None or r.get("z") is None:
+                continue
+            dist = _euclid((r["x"], r["y"], r["z"]), ax)
+            if dist > radius_ly + 1e-6:
+                continue
+        ls_v = r.get("distance_ls")
+        if max_ls and max_ls > 0:
+            if ls_v is None or ls_v > max_ls:
+                continue
+        if ship_pad and not can_land_pad(ship_pad, station_max_pad(r)):
+            continue
+        scope_ids.add(mid)
+        st_info[mid] = {
+            "market_id": mid, "station_name": r.get("name"), "system_name": sname,
+            "body_name": r.get("body_name"), "station_type": r.get("station_type"),
+            "distance_ly": round(dist, 2), "distance_ls": ls_v,
+            "xyz": ((r["x"], r["y"], r["z"]) if r.get("x") is not None else None),
+            "max_pad": station_max_pad(r), "data_source": r.get("source"),
+            "source_ts": r.get("outfitting_updated_at") or r.get("source_synced_at"),
+            "age_basis": ("подтверждение outfitting" if r.get("outfitting_updated_at")
+                          else "время скачивания в нашу БД"),
+        }
+        if r.get("x") is not None and r.get("y") is not None and r.get("z") is not None:
+            sys_pts[sname] = (r["x"], r["y"], r["z"])
+    jumps_map = {} if only_system else estimate_jumps_map(anchor_name, ax, sys_pts, jump_range_ly)
+    for mid in list(st_info.keys()):
+        info = st_info[mid]
+        j = 0 if only_system else jumps_map.get(info["system_name"].strip().lower())
+        info["jumps"] = j
+        if max_jumps and max_jumps > 0 and (j is None or j > max_jumps):
+            del st_info[mid]
+            continue
+        info["age_h"] = age_hours_from_iso(info["source_ts"])
+        info["age_text"] = format_age_ru(info["age_h"])
+        info["stale"] = bool(info["age_h"] is not None and info["age_h"] > STALE_AGE_DAYS * 24.0)
+
+    stock = {}
+    price_known_kind = {}
+    for r in all_rows:
+        mid = r.get("market_id")
+        if mid not in st_info:
+            continue
+        if r.get("ship_restriction"):
+            continue
+        sym_l = str(r.get("item_symbol") or "").strip().lower()
+        if sym_l not in needed_syms:
+            continue
+        sp = r.get("item_price")
+        ap = r.get("item_arc_price")
+        if (not isinstance(sp, (int, float)) or sp <= 0) and isinstance(ap, (int, float)) and ap > 0:
+            continue  # позиция продаётся только за ARX — в план закупки за кредиты не включаем
+        price = int(sp) if isinstance(sp, (int, float)) and sp > 0 else None
+        stock.setdefault(mid, {})[sym_l] = price
+
+    remaining = list(positions)
+    stops = []
+    cur_xyz = ax
+    while remaining:
+        best = None
+        for mid, smap in stock.items():
+            covered = [p for p in remaining if str(p["symbol"]).lower() in smap]
+            if not covered:
+                continue
+            info = st_info[mid]
+            step_d = _euclid(cur_xyz, info["xyz"]) if (cur_xyz is not None and info["xyz"] is not None) else info["distance_ly"]
+            score = (-len(covered), step_d, info["station_name"] or "")
+            if best is None or score < best[0]:
+                best = (score, mid, covered)
+        if best is None:
+            break
+        _, mid, covered = best
+        info = st_info[mid]
+        smap = stock[mid]
+        by_sym = {}
+        for p in covered:
+            sl = str(p["symbol"]).lower()
+            by_sym.setdefault(sl, []).append(p)
+        items = []
+        stop_cost = 0
+        for sl, plist in by_sym.items():
+            qty = len(plist)
+            unit_p = smap.get(sl)
+            pk = "station"
+            if unit_p is None:
+                unit_p = catalog_cost_by_symbol.get(sl) or next(
+                    (int(p.get("cost")) for p in plist if p.get("cost")), None)
+                pk = "catalog" if unit_p else "unknown"
+            line_cost = (unit_p * qty) if unit_p is not None else 0
+            stop_cost += line_cost
+            items.append({"label": plist[0]["label"], "symbol": plist[0]["symbol"],
+                          "qty": qty, "unit_price": unit_p, "price_kind": pk,
+                          "line_cost": line_cost})
+        items.sort(key=lambda d: (-d["line_cost"], d["label"]))
+        stops.append({**info, "items": items, "stop_cost": stop_cost})
+        done_keys = {p["pos_key"] for p in covered}
+        remaining = [p for p in remaining if p["pos_key"] not in done_keys]
+        cur_xyz = info["xyz"] or cur_xyz
+
+    return {
+        "stops": stops, "uncovered": remaining,
+        "positions_total": len(positions),
+        "positions_covered": len(positions) - len(remaining),
+        "total_cost": sum(s["stop_cost"] for s in stops),
+        "meta": {"anchor_name": anchor_name, "radius_ly": radius_ly,
+                 "only_system": only_system, "stations_in_scope": len(st_info),
+                 "method": "жадное покрытие (set-cover): максимум позиций за остановку"},
+    }
+
+
+def shopping_plan_text(plan: dict, title: str = "План закупки фита") -> str:
+    lines = ["%s (точка отсчёта: %s)" % (title, plan.get("meta", {}).get("anchor_name") or "—"),
+             "Метод: жадный выбор станций — сначала станция, закрывающая максимум нужных позиций "
+             "(эвристика минимума остановок, не точный кратчайший маршрут).", ""]
+    if not plan.get("stops") and not plan.get("uncovered"):
+        lines.append("Позиций для покупки нет (всё уже установлено или снято галочками).")
+    for idx, st in enumerate(plan.get("stops") or [], 1):
+        dist_s = "%g ly от точки" % st["distance_ly"]
+        ls_s = ("%.0f LS от звезды" % st["distance_ls"]) if st.get("distance_ls") is not None else "LS неизвестно"
+        lines.append("%d) %s — система %s (%s, %s)" % (idx, st["station_name"], st["system_name"], dist_s, ls_s))
+        if st.get("body_name"):
+            lines.append("   Тело/планета: %s; тип станции: %s; пады до: %s"
+                         % (st["body_name"], st.get("station_type") or "—", st.get("max_pad") or "неизвестно"))
+        lines.append("   Данные: %s (%s)%s" % (st.get("age_text") or "—", st.get("age_basis") or "",
+                    " — старше 30 суток, возможно устарело" if st.get("stale") else ""))
+        for it in st.get("items") or []:
+            ptxt = ("%s CR/шт." % "{:,}".format(it["unit_price"]).replace(",", " ")) if it.get("unit_price") else "цена неизвестна"
+            if it.get("price_kind") == "catalog":
+                ptxt += " (каталожная)"
+            lines.append("   • %s — %d шт. × %s = %s CR" % (
+                it["label"], it["qty"], ptxt, ("%d" % it["line_cost"]) if it["line_cost"] else "—"))
+        lines.append("   Итого по остановке: %s CR" % ("{:,}".format(st["stop_cost"]).replace(",", " ") if st["stop_cost"] else "—"))
+        lines.append("")
+    if plan.get("uncovered"):
+        lines.append("НЕ НАЙДЕНО в выбранном радиусе/фильтрах (не подменено другим классом/рейтингом):")
+        for p in plan["uncovered"]:
+            lines.append("   • %s" % p["label"])
+        lines.append("")
+    lines.append("Всего остановок: %d; позиций закрыто: %d из %d; расчётная сумма известных цен: %s CR"
+                 % (len(plan.get("stops") or []), plan.get("positions_covered", 0),
+                    plan.get("positions_total", 0),
+                    "{:,}".format(plan.get("total_cost", 0)).replace(",", " ")))
+    return "\n".join(lines)
