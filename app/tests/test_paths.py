@@ -47,6 +47,34 @@ def main():
             sys.frozen = saved[0]
         sys.executable = saved[1]
 
+    # --- пользовательские рантайм-пути (%LOCALAPPDATA% + переопределение env) ---
+    import os
+    import tempfile
+    from app import paths as _p
+    from app import settings as _st
+    with tempfile.TemporaryDirectory() as td:
+        prev_env = os.environ.get("ED_TRADER_USER_DATA")
+        os.environ["ED_TRADER_USER_DATA"] = td
+        try:
+            check(_p.user_data_root() == Path(td),
+                  "user_data_root уважает ED_TRADER_USER_DATA")
+            check(_p.region_cache_dir() == Path(td) / "data" / "economy",
+                  "region_cache_dir внутри user_data_root")
+            check(_st._default_settings_path() == Path(td) / "settings.json",
+                  "путь настроек по умолчанию — в пользовательском каталоге")
+            s0 = _st.default_settings()
+            s0.ship_name = "Python"
+            _st.save_settings(s0)
+            s1, _w = _st.load_settings()
+            check(s1.ship_name == "Python"
+                  and (Path(td) / "settings.json").is_file(),
+                  "save/load настроек round-trip в пользовательском каталоге")
+        finally:
+            if prev_env is None:
+                os.environ.pop("ED_TRADER_USER_DATA", None)
+            else:
+                os.environ["ED_TRADER_USER_DATA"] = prev_env
+
     print("OK test_paths: %d checks" % CHECKS)
 
 

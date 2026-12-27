@@ -54,6 +54,7 @@ def _st(sid, name, sym="Silver", buy=10, sell=20):
 
 def main() -> int:
     mod = _load_build_db()
+    mod.sc.log = lambda *a, **k: None  # тесты не пишут в проектный logs/sync.log
     checks = 0
 
     def ok(cond, msg):

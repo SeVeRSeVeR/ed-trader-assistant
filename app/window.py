@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app import sync_service
+from app import journal_tracker, sync_service
 from app.chain_engine import ChainConfig, build_chains
 from app.data_layer import DataLayerError
 from app.settings import AppSettings, save_settings, to_trade_config
@@ -38,7 +38,45 @@ from app.settings import AppSettings, save_settings, to_trade_config
 # рассинхронизировался бы при изменении порогов движка.
 from app.trade_engine import (FRESH_LIMIT_H, STALE_LIMIT_H, TradeConfig,
                               find_interstellar_offers, find_trades,
+                              is_anomalous_margin,
                               rank_interstellar_offers, rank_offers)
+
+
+def _region_clipboard_text(o) -> str:
+    """Текст маршрута контракта для вставки/напоминания (оба имени системы и
+    станции — можно скопировать по частям в карту галактики в игре)."""
+    return "\n".join([
+        "Маршрут: %s (%s) -> %s (%s)" % (o.buy_station_name, o.buy_system_name,
+                                         o.sell_station_name, o.sell_system_name),
+        "Купить: %s" % o.buy_station_name,
+        "В системе: %s" % o.buy_system_name,
+        "Продать на станции: %s" % o.sell_station_name,
+        "В системе: %s" % o.sell_system_name,
+        "Товар: %s | объём: %s т" % (o.commodity_name, getattr(o, "volume_t", "")),
+    ])
+
+
+def _chain_clipboard_text(chain) -> str:
+    """Текст лучшей цепочки для буфера обмена (шаги, системы, станции, товары)."""
+    lines = ["Сложный маршрут (последовательность продаж):"]
+    for leg in chain.legs:
+        if leg.commodity_name and leg.buy_price:
+            lines.append(
+                "%s. %s / %s — купить «%s» %s т (%s CR), продать за %s CR"
+                % (leg.step, leg.system_name, leg.station_name,
+                   leg.commodity_name, ("%g" % leg.volume_t), leg.buy_price,
+                   leg.sell_price))
+        else:
+            lines.append("%s. Вернуться: %s / %s"
+                         % (leg.step, leg.system_name, leg.station_name))
+    return "\n".join(lines)
+
+
+def _commodity_cell(name: str, category: str, margin_pct: float) -> str:
+    """Подпись товара в таблице; ⚠ — аномально высокая маржа (>=100 %):
+    проверить реальный спрос и цены в игре перед закупкой."""
+    mark = "⚠ " if is_anomalous_margin(margin_pct) else ""
+    return "%s%s (%s)" % (mark, name, category)
 
 log = logging.getLogger("app.ui")
 
@@ -555,16 +593,25 @@ class RegionSyncWorker(QRunnable, QObject):
     finished = Signal(object)
 
     def __init__(self, anchor: str, radius_ly: float,
-                 only_anchor: bool = False):
+                 only_anchor: bool = False, refresh: bool = False,
+                 force: bool = False):
         super().__init__()
         QObject.__init__(self)  # PySide6 6.12: база QObject инициализировать явно
         self.anchor = anchor
         self.radius_ly = radius_ly
         self.only_anchor = only_anchor
+        self.refresh = refresh
+        self.force = force
 
     def run(self):
         try:
-            kw = {"only_anchor": True} if self.only_anchor else {}
+            kw = {}
+            if self.only_anchor:
+                kw["only_anchor"] = True
+            if self.refresh:
+                kw["refresh"] = True
+            if self.force:
+                kw["force"] = True
             res = sync_service.fetch_region_data(
                 self.anchor, self.radius_ly, **kw)
         except Exception as exc:  # noqa: BLE001 — любая ошибка -> статус error
@@ -923,6 +970,10 @@ class MainWindow(QMainWindow):
 
         self._load_filters()
         self._load_settings_tab()
+        self._last_journal_key = None
+        self._journal_timer = QTimer(self)
+        self._journal_timer.setInterval(15_000)
+        self._journal_timer.timeout.connect(self._poll_journal_location)
         self.tabs.currentChanged.connect(self._on_main_tab_changed)
         if data is None:
             self._set_error("Данные недоступны: выполните синхронизацию "
@@ -972,6 +1023,14 @@ class MainWindow(QMainWindow):
         # строки старше порога не скрываются, а помечаются «возможно
         # устарело» (пороги — общие константы trade_engine).
         self.age_check = QCheckBox("фильтровать по возрасту")
+        self.strict_demand_chk = QCheckBox("Строгий спрос")
+        self.strict_demand_chk.setChecked(False)
+        self.strict_demand_chk.setToolTip(
+            "По умолчанию выкл. (demand=0 как «не ограничено» — стандартные "
+            "данные ED). Включите, чтобы не считать объём бесконечным при "
+            "явном нуле спроса: такие сделки отсекаются, неизвестный спрос "
+            "(None) по-прежнему не ограничивает объём. Символ ⚠ в колонке "
+            "«Товар» — аномальная маржа ≥100 %, проверьте в игре.")
         self.min_profit_edit = QSpinBox()
         self.min_profit_edit.setRange(0, 2_000_000_000)
         self.min_profit_edit.setSingleStep(10_000)
@@ -1016,6 +1075,7 @@ class MainWindow(QMainWindow):
         btn_row.addWidget(self.search_btn)
         grid.addLayout(btn_row, 4, 3)
         grid.addWidget(self.age_check, 5, 1)
+        grid.addWidget(self.strict_demand_chk, 5, 2, 1, 2)
         root.addWidget(filters)
 
         # v2 «От текущей точки» (interstellar-spec §4 Q1/Q4): радиус-поиск
@@ -1061,7 +1121,14 @@ class MainWindow(QMainWindow):
         reg.addWidget(self.region_anchor_combo, 0, 1)
         reg.addWidget(QLabel("Радиус"), 0, 2)
         reg.addWidget(self.region_radius_spin, 0, 3)
+        self.region_from_journal_btn = QPushButton("Из игры")
+        self.region_from_journal_btn.setToolTip(
+            "Прочитать фактическую систему и станцию из журнала игры "
+            "(Journal.*.log) и поставить вашу текущую систему в систему-якорь")
+        self.region_from_journal_btn.clicked.connect(
+            self._journal_button_on_search)
         reg.addWidget(self.region_use_player_btn, 0, 4)
+        reg.addWidget(self.region_from_journal_btn, 0, 5)
         self.region_only_anchor_chk = QCheckBox("Только система якоря")
         self.region_only_anchor_chk.setToolTip(
             "Синхронизировать и искать строго внутри одной системы-якоря, без "
@@ -1074,7 +1141,11 @@ class MainWindow(QMainWindow):
         reg_info.addWidget(self.region_radius_hint)
         reg_info.addStretch()
         reg_info.addWidget(self.region_search_btn)
-        reg.addLayout(reg_info, 1, 0, 1, 5)
+        reg.addLayout(reg_info, 1, 0, 1, 6)
+        self.game_pos_label = QLabel(self._initial_game_pos_text())
+        self.game_pos_label.setStyleSheet("color: #8fb8d8;")
+        self.game_pos_label.setWordWrap(True)
+        reg.addWidget(self.game_pos_label, 2, 0, 1, 6)
         # Возраст кэша региона per-system (§6.4 п. «г»): «X из N систем свежи»
         self.region_cache_label = QLabel("")
         self.region_cache_label.setWordWrap(True)
@@ -1348,7 +1419,7 @@ class MainWindow(QMainWindow):
         self._last_age_filter = (age_on, age_val)
         age_h = age_val if age_on else None
         try:
-            cfg = to_trade_config(replace(
+            cfg = replace(to_trade_config(replace(
                 self._settings,
                 ship_name=ship.name,
                 capital_cr=int(self.capital_edit.text() or 0),
@@ -1356,7 +1427,7 @@ class MainWindow(QMainWindow):
                 min_profit_cr=self.min_profit_edit.value(),
                 min_margin_pct=self.min_margin_edit.value(),
                 horizon_radius_ly=radius,
-            ), ship)
+            ), ship), strict_demand=self.strict_demand_chk.isChecked())
         except Exception as exc:  # noqa: BLE001
             self._set_error("Настройки поиска некорректны: %s" % exc)
             return
@@ -1619,7 +1690,7 @@ class MainWindow(QMainWindow):
         else:
             self._start_sync("economy")
 
-    def sync_region(self) -> bool:
+    def sync_region(self, force_refresh: bool = False) -> bool:
         """Пункт меню трея «Синхронизировать регион…» (решение ГА
         2026-12-27): якорь — текущая система-якорь из блока «От текущей
         точки» (fallback — settings.player_system, затем Sol), радиус —
@@ -1645,23 +1716,44 @@ class MainWindow(QMainWindow):
         cache_known = (sync_service.load_region_cache(
             anchor, radius, only_anchor=True) is not None) if only_anchor \
             else sync_service.region_cache_fresh(anchor, radius)
-        if not cache_known:
+        if force_refresh or not cache_known:
             scope = ("только системы-якоря «%s»" % anchor) if only_anchor \
                 else ("региона «%s» (r=%g ly)" % (anchor, radius))
             self.region_tray_message.emit(
                 "Синхронизация региона",
-                "Запущена загрузка %s из сети — о завершении придёт "
-                "уведомление." % scope)
+                "Запущена загрузка %s из сети%s — о завершении придёт "
+                "уведомление." % (scope, " (принудительное обновление)"
+                                  if force_refresh else ""))
+        # Принудительное обновление: для одной системы — полная перезагрузка
+        # (--force; она одна, ~7 с); для региона — без общего TTL cache_hit,
+        # но с инкрементальным пропуском свежих систем (--refresh).
+        return self._start_region_sync_worker(
+            anchor, radius, only_anchor=only_anchor,
+            refresh=force_refresh and not only_anchor,
+            force=force_refresh and only_anchor)
+
+    def _start_region_sync_worker(self, anchor: str, radius: float,
+                                  only_anchor: bool = False,
+                                  refresh: bool = False,
+                                  force: bool = False) -> bool:
+        """Общий запуск RegionSyncWorker (единый трекинг busy/кнопок/pending)."""
+        if self._region_sync_running or self._region_running:
+            return False
         self._region_sync_running = True
         if hasattr(self, "sync_region_tab_btn"):
             self.sync_region_tab_btn.setEnabled(False)
-        worker = RegionSyncWorker(anchor, radius, only_anchor=only_anchor)
+        if hasattr(self, "sync_region_refresh_btn"):
+            self.sync_region_refresh_btn.setEnabled(False)
+        worker = RegionSyncWorker(anchor, radius, only_anchor=only_anchor,
+                                  refresh=refresh, force=force)
         worker.finished.connect(self._on_region_sync_finished)
         self._active_workers.append(worker)
         worker.finished.connect(lambda *a: self._active_workers.remove(worker))
         from PySide6.QtCore import QThreadPool
         QThreadPool.globalInstance().start(worker)
-        log.info("Синхронизация региона запущена: «%s» r=%g ly", anchor, radius)
+        log.info("Синхронизация региона запущена: «%s» r=%g ly (only_anchor=%s, "
+                 "refresh=%s, force=%s)", anchor, radius, only_anchor,
+                 refresh, force)
         return True
 
     @Slot(object)
@@ -1672,6 +1764,8 @@ class MainWindow(QMainWindow):
         self._region_sync_running = False
         if hasattr(self, "sync_region_tab_btn"):
             self.sync_region_tab_btn.setEnabled(True)
+        if hasattr(self, "sync_region_refresh_btn"):
+            self.sync_region_refresh_btn.setEnabled(True)
         status = result.get("status", "error")
         log.info("Синхронизация региона завершена: статус %s (%.0f с)",
                  status, float(result.get("duration_s") or 0.0))
@@ -1795,7 +1889,7 @@ class MainWindow(QMainWindow):
         for row, r in enumerate(rows):
             o = r.offer
             values = (o.sell_system_name, o.sell_station_name,
-                      "%s (%s)" % (o.commodity_name, o.category),
+                      _commodity_cell(o.commodity_name, o.category, o.margin_pct),
                       "{:,}".format(r.buy_price).replace(",", " ")
                       if r.buy_price else "—",
                       "{:,}".format(r.sell_price).replace(",", " ")
@@ -1849,10 +1943,15 @@ class MainWindow(QMainWindow):
         row = index.row()
         menu = QMenu(self)
         act_details = menu.addAction("Детали расчёта…")
+        act_copy = menu.addAction("Копировать маршрут (текстом)")
         act_chain = menu.addAction("Построить сложный маршрут…")
         chosen = menu.exec(self.region_table.viewport().mapToGlobal(pos))
         if chosen is act_details:
             self._open_region_details(row)
+        elif chosen is act_copy:
+            from PySide6.QtWidgets import QApplication
+            o = self._region_offers[row].offer
+            QApplication.clipboard().setText(_region_clipboard_text(o))
         elif chosen is act_chain:
             o = self._region_offers[row].offer
             self._open_chain_dialog(o.buy_system_name, o.buy_station_name,
@@ -2037,7 +2136,7 @@ class MainWindow(QMainWindow):
         if self._search_running:
             return
         try:
-            rows = self._data.get_market_rows()
+            rows = self._data.get_market_rows(liquid_only=True)
             stations = self._data.get_stations()
         except DataLayerError as exc:
             self._set_error(str(exc))
@@ -2062,7 +2161,7 @@ class MainWindow(QMainWindow):
             # Текущие настройки (запрещёнки, категории, временная модель) +
             # значения фильтров с формы — replace, чтобы не потерять поля.
             from dataclasses import replace
-            cfg = to_trade_config(replace(
+            cfg = replace(to_trade_config(replace(
                 self._settings,
                 player_system=self.system_combo.currentText(),
                 player_station_id=home_station_id,
@@ -2072,7 +2171,7 @@ class MainWindow(QMainWindow):
                 max_price_age_h=age_h,
                 min_profit_cr=self.min_profit_edit.value(),
                 min_margin_pct=self.min_margin_edit.value(),
-            ), ship)
+            ), ship), strict_demand=self.strict_demand_chk.isChecked())
         except Exception as exc:  # noqa: BLE001
             self._set_error("Настройки поиска некорректны: %s" % exc)
             return
@@ -2151,7 +2250,7 @@ class MainWindow(QMainWindow):
                 route += " → %s (петля)" % o.buy_station_name
             age_txt = age_flag_label(o.data_age_h, o.age_flag)
             values = (route,
-                      "%s (%s)" % (o.commodity_name, o.category),
+                      _commodity_cell(o.commodity_name, o.category, o.margin_pct),
                       "{:,}".format(o.unit_margin_cr).replace(",", " "),
                       "%.1f" % o.margin_pct,
                       str(o.volume_t),
@@ -2230,10 +2329,15 @@ class MainWindow(QMainWindow):
         row = index.row()
         menu = QMenu(self)
         act_details = menu.addAction("Детали расчёта…")
+        act_copy = menu.addAction("Копировать маршрут (текстом)")
         act_chain = menu.addAction("Построить сложный маршрут…")
         chosen = menu.exec(self.results_table.viewport().mapToGlobal(pos))
         if chosen is act_details:
             self._open_details(row)
+        elif chosen is act_copy:
+            from PySide6.QtWidgets import QApplication
+            o = self._offers[row]
+            QApplication.clipboard().setText(_region_clipboard_text(o))
         elif chosen is act_chain:
             o = self._offers[row]
             system_name = self._system_name_by_id64(o.buy_system_id64) \
@@ -2429,6 +2533,13 @@ class MainWindow(QMainWindow):
         self.chain_table.doubleClicked.connect(
             lambda index: self._open_chain_leg_details(index.row()))
         rl.addWidget(self.chain_table, 1)
+        self.chain_copy_btn = QPushButton("Копировать маршрут (текстом)")
+        self.chain_copy_btn.setEnabled(False)
+        self.chain_copy_btn.setToolTip(
+            "Скопировать в буфер обмена шаги лучшей цепочки: системы, станции, "
+            "товары и объёмы")
+        self.chain_copy_btn.clicked.connect(self._copy_best_chain)
+        rl.addWidget(self.chain_copy_btn, 0, Qt.AlignmentFlag.AlignLeft)
         hint = QLabel("Двойной клик по легу — формула расчёта.")
         hint.setStyleSheet("color: #b0b8bf;")
         rl.addWidget(hint)
@@ -2538,6 +2649,7 @@ class MainWindow(QMainWindow):
             forbidden_symbols=frozenset(s.forbidden_commodities),
             continue_with_best=bool(params.get("continue_with_best")),
             min_profit_cr=float(s.min_profit_cr),
+            strict_demand=self.strict_demand_chk.isChecked(),
             jump_range_ly=float(s.jump_range_ly),
             t_jump_min=float(s.t_jump_min),
             t_intra_min=float(s.t_intra_min),
@@ -2560,9 +2672,16 @@ class MainWindow(QMainWindow):
         self.tabs.setCurrentWidget(self.search_tab)
         self.run_region_search()
 
+    def _copy_best_chain(self):
+        if not self._chains:
+            return
+        from PySide6.QtWidgets import QApplication
+        QApplication.clipboard().setText(_chain_clipboard_text(self._chains[0]))
+
     @Slot(object)
     def _on_chain_finished(self, result):
         self._chain_running = False
+        self.chain_copy_btn.setEnabled(False)
         if result["error"]:
             self._chain_error_label.setText("Ошибка построения цепочек:\n%s"
                                             % result["error"])
@@ -2581,6 +2700,7 @@ class MainWindow(QMainWindow):
             self.chain_states.setCurrentWidget(self._chain_empty_page)
             return
         self._chains = chains
+        self.chain_copy_btn.setEnabled(True)
         self._populate_chains()
         self.chain_states.setCurrentWidget(self._chain_results_page)
         log.info("Сложные маршруты от «%s»: %d цепочек", anchor_station,
@@ -2839,9 +2959,15 @@ class MainWindow(QMainWindow):
         btns = QHBoxLayout()
         for module, title in (("ships", "Синхронизировать корабли"),
                               ("modules", "Синхронизировать модули"),
-                              ("economy", "Синхронизировать экономику"),
+                              ("economy", "Синхронизировать экономику (Sol)"),
                               ("all", "Синхронизировать всё")):
             b = QPushButton(title)
+            if module == "economy":
+                b.setToolTip(
+                    "Базовый модуль экономики синхронизирует системы из списка "
+                    "модуля (data/economy/systems.json — сейчас только Sol). "
+                    "После успешного синка ваша «Система игрока» (если она не "
+                    "Sol) дополнительно обновляется режимом «только якорь».")
             b.clicked.connect(lambda _=False, m=module: self._start_sync(m))
             btns.addWidget(b)
         btns.addStretch()
@@ -2874,11 +3000,20 @@ class MainWindow(QMainWindow):
             "и в строке «Регион «от текущей точки»» выше)")
         self.sync_region_tab_btn.clicked.connect(
             self._sync_region_from_sync_tab)
+        self.sync_region_refresh_btn = QPushButton("Обновить принудительно")
+        self.sync_region_refresh_btn.setToolTip(
+            "Для галочки «Только система якоря» — перезагрузить цены этой системы "
+            "прямо сейчас, игнорируя 6-часовой срок жизни кэша. Для обычного "
+            "радиуса — не брать старый файл кэша целиком, а догрузить только "
+            "новые и устаревшие системы (инкрементально, через общий склад рынков).")
+        self.sync_region_refresh_btn.clicked.connect(
+            self._force_sync_region_from_sync_tab)
         row_reg.addWidget(QLabel("Система-якорь"))
         row_reg.addWidget(self.sync_region_anchor_combo, 1)
         row_reg.addWidget(QLabel("Радиус"))
         row_reg.addWidget(self.sync_region_radius_spin)
         row_reg.addWidget(self.sync_region_tab_btn)
+        row_reg.addWidget(self.sync_region_refresh_btn)
         form_reg.addRow(row_reg)
         self.sync_region_only_anchor_chk = QCheckBox("Только система якоря")
         self.sync_region_only_anchor_chk.setToolTip(
@@ -2909,16 +3044,25 @@ class MainWindow(QMainWindow):
         self.sync_tab = page
         self.tabs.addTab(page, "Синхронизация")
 
-    def _sync_region_from_sync_tab(self):
-        """Кнопка на вкладке «Синхронизация»: переносит якорь/радиус в общий
-        блок «От текущей точки» и вызывает общий путь sync_region()."""
+    def _sync_region_fields_from_sync_tab(self):
         anchor = self.sync_region_anchor_combo.currentText().strip()
         self.region_anchor_combo.setCurrentText(anchor)
         self.region_radius_spin.setValue(
             self.sync_region_radius_spin.value())
         self.region_only_anchor_chk.setChecked(
             self.sync_region_only_anchor_chk.isChecked())
+
+    def _sync_region_from_sync_tab(self):
+        """Кнопка на вкладке «Синхронизация»: переносит якорь/радиус в общий
+        блок «От текущей точки» и вызывает общий путь sync_region()."""
+        self._sync_region_fields_from_sync_tab()
         self.sync_region()
+
+    def _force_sync_region_from_sync_tab(self):
+        """«Обновить принудительно»: обход 6-часового TTL (для one-system —
+        принудительная перезагрузка; для радиуса — инкрементный догруз)."""
+        self._sync_region_fields_from_sync_tab()
+        self.sync_region(force_refresh=True)
 
     def _start_sync(self, module: str):
         log.info("Запрошена синхронизация: %s", module)
@@ -2949,6 +3093,21 @@ class MainWindow(QMainWindow):
         else:
             log.info("Синхронизация '%s' завершена: статус %s (%.0f с)",
                      label, result.status, result.duration_s)
+        # После базовой экономики (список модулей = Sol) обновляем и фактическую
+        # «Систему игрока», если она не Sol — чтобы свежие цены её станций тоже
+        # попадали в склад/кэш/ed.db. Только для настоящего DataLayer (в тестах
+        # с фейками авто-добор не запускается) и если регион сейчас свободен.
+        ps = (self._settings.player_system or "").strip()
+        if (getattr(result, "module", "") == "economy"
+                and result.status in ("ok", "partial")
+                and ps and ps.lower() != "sol"
+                and self._data is not None
+                and hasattr(self._data, "release")
+                and not self._region_sync_running and not self._region_running):
+            log.info("Авто-добор экономики системы игрока «%s» (режим только "
+                     "система якоря)", ps)
+            self._start_region_sync_worker(ps, float(
+                self.region_radius_spin.value()), only_anchor=True)
 
     def _refresh_sync_tab(self):
         try:
@@ -3137,6 +3296,27 @@ class MainWindow(QMainWindow):
         form_player.addRow("Система игрока", self.set_system_edit)
         form_player.addRow("Станция игрока", self.set_station_combo)
         form_player.addRow(self.set_station_hint)
+        self.journal_auto_chk = QCheckBox(
+            "Следить за положением из журнала игры (каждые 15 с)")
+        self.journal_auto_chk.setChecked(False)
+        self.journal_auto_chk.setToolTip(
+            "Автоматически читает Journal.*.log из папки Saved Games\\Frontier "
+            "Developments\\Elite Dangerous (только чтение файла, без сети). "
+            "При прыжке/посадке в игре обновляет «Систему игрока» и якорь "
+            "«От текущей точки». По умолчанию выключено.")
+        self.journal_auto_chk.toggled.connect(self._toggle_journal_auto)
+        self.journal_refresh_btn = QPushButton("Определить позицию из игры сейчас")
+        self.journal_refresh_btn.setToolTip(
+            "Прочитать последние события журнала игры и подставить систему и "
+            "станцию, в которых вы находитесь сейчас")
+        self.journal_refresh_btn.clicked.connect(
+            lambda: self._read_and_apply_journal(manual=True, save=True))
+        self.journal_status_label = QLabel("")
+        self.journal_status_label.setWordWrap(True)
+        self.journal_status_label.setStyleSheet("color: #b0b8bf;")
+        form_player.addRow(self.journal_auto_chk)
+        form_player.addRow(self.journal_refresh_btn)
+        form_player.addRow(self.journal_status_label)
         root.addWidget(grp_player)
 
         grp_ship = QGroupBox("Корабль и капитал")
@@ -3262,6 +3442,104 @@ class MainWindow(QMainWindow):
                 "Прежняя станция не найдена в этой системе — выберите из "
                 "списка.")
 
+    def _initial_game_pos_text(self) -> str:
+        """Информационная строка при старте (только чтение журнала — не меняет
+        поля поиска): «В игре (журнал): система — станция» или пояснение."""
+        try:
+            loc = journal_tracker.read_current_location()
+        except Exception:  # noqa: BLE001 — отсутствие журнала не мешает старту
+            loc = None
+        if not loc:
+            return ("Позиция игры (Journal.*.log): журнал не найден — можно "
+                    "заполнить кнопкой «Из игры» после входа в игру.")
+        st = loc.get("station")
+        return "Позиция игры (журнал): %s%s" % (
+            loc.get("system"), (" — " + st) if st else " (вне станции)")
+
+    def _apply_game_location(self, loc: dict) -> None:
+        """Применить прочитанное из журнала положение к настройкам в памяти,
+        дропдаунам игрока и якорю региона (без всплывающего зонда покрытия)."""
+        sys_name = (loc.get("system") or "").strip()
+        st_name = (loc.get("station") or "").strip()
+        if not sys_name:
+            return
+        self._settings.player_system = sys_name
+        self.set_system_edit.blockSignals(True)
+        self.set_system_edit.setText(sys_name)
+        self.set_system_edit.blockSignals(False)
+        self._refresh_station_combo(None)
+        idx = -1
+        if st_name:
+            for i in range(self.set_station_combo.count()):
+                if self.set_station_combo.itemText(i).lower() == st_name.lower():
+                    idx = i
+                    break
+        self.set_station_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self._settings.player_station_id = self.set_station_combo.currentData()
+        was_loading = self._loading_filters
+        self._loading_filters = True
+        try:
+            self.region_anchor_combo.setCurrentText(sys_name)
+            self.sync_region_anchor_combo.setCurrentText(sys_name)
+        finally:
+            self._loading_filters = was_loading
+        self._update_region_cache_label()
+        where = ("причал — %s" % st_name) if st_name else "вне станции (в космосе)"
+        txt = "Из журнала игры: %s (%s); событие %s %s" % (
+            sys_name, where, loc.get("event") or "?",
+            loc.get("timestamp") or "")
+        self.journal_status_label.setText(txt)
+        self.game_pos_label.setText("Позиция игры (журнал): %s%s" % (
+            sys_name, (" — " + st_name) if st_name else " (вне станции)"))
+        log.info("Позиция игрока из журнала: %s / %s (%s)",
+                 sys_name, st_name or "—", loc.get("journal_file", ""))
+
+    def _journal_button_on_search(self):
+        self._read_and_apply_journal(manual=True, save=True)
+
+    def _read_and_apply_journal(self, manual: bool = True,
+                                save: bool = False) -> bool:
+        loc = journal_tracker.read_current_location()
+        if not loc:
+            msg = ("Журнал игры Journal.*.log не найден или в нём нет событий "
+                   "положения. Запустите Elite Dangerous — файл появляется в "
+                   "Saved Games\\Frontier Developments\\Elite Dangerous.")
+            self.journal_status_label.setText(msg)
+            if manual:
+                self.region_tray_message.emit("Позиция из игры", msg)
+            return False
+        self._last_journal_key = (loc.get("system"), loc.get("station"))
+        self._apply_game_location(loc)
+        if save:
+            try:
+                save_settings(self._settings)
+            except OSError as exc:
+                log.warning("Не удалось сохранить настройки с позицией из "
+                            "журнала: %s", exc)
+        return True
+
+    def _poll_journal_location(self):
+        """Тик авто-слежения: применяем позицию только при ИЗМЕНЕНИИ системы
+        или станции (не дёргаем поля и не сохраняем на каждом тике)."""
+        loc = journal_tracker.read_current_location()
+        if not loc:
+            return
+        key = (loc.get("system"), loc.get("station"))
+        if key != self._last_journal_key:
+            self._last_journal_key = key
+            self._apply_game_location(loc)
+            try:
+                save_settings(self._settings)
+            except OSError:
+                pass
+
+    def _toggle_journal_auto(self, checked: bool):
+        if checked:
+            self._poll_journal_location()
+            self._journal_timer.start()
+        else:
+            self._journal_timer.stop()
+
     def _on_main_tab_changed(self, index: int):
         """При открытии вкладки «Настройки» перечитываем поля из settings —
         список кораблей всегда актуален из ship_combo (после пересборок БД)."""
@@ -3322,7 +3600,8 @@ class MainWindow(QMainWindow):
         except OSError as exc:
             self.settings_status.setText("Не удалось сохранить: %s" % exc)
             return
-        self.settings_status.setText("Настройки сохранены (app/settings.json).")
+        self.settings_status.setText(
+            "Настройки сохранены (%LOCALAPPDATA%\\EDTraderAssistant\\settings.json).")
         log.info("Настройки сохранены")
         self._load_filters()
         if self.tabs.currentWidget() is self.search_tab:
@@ -3339,6 +3618,8 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         self._bg_timer.stop()
+        if hasattr(self, "_journal_timer"):
+            self._journal_timer.stop()
         if self._data is not None and hasattr(self._data, "close"):
             try:
                 self._data.close()

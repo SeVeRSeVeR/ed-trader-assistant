@@ -1,4 +1,5 @@
-"""Настройки приложения-помощника: app/settings.json (датакласс + load/save).
+"""Настройки приложения-помощника: %LOCALAPPDATA%\\EDTraderAssistant\\settings.json
+(датакласс + load/save; переопределение ED_TRADER_USER_DATA, миграция старого файла).
 
 БЕЗ Qt. Мост в trade-engine — to_trade_config(s, ship) (контракт отчёта 06a §1.4);
 импорт trade_engine — ЛЕНИВЫЙ (внутри функции), чтобы модуль импортировался и
@@ -10,10 +11,11 @@ sco_multiplier) — [ОЦЕНКА] с default-значениями trade_engine;
 Основания дефолтов — docstrings trade_engine.TradeConfig и app-spec §5.3.
 """
 import json
+import shutil
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
-from app.paths import project_root
+from app.paths import project_root, user_data_root
 
 ROOT = project_root()
 SETTINGS_PATH = ROOT / "app" / "settings.json"
@@ -141,10 +143,29 @@ def _coerce(data: dict, defaults: AppSettings, warnings: list[str]) -> AppSettin
     return s
 
 
+def _default_settings_path() -> Path:
+    """Путь настроек по умолчанию: %LOCALAPPDATA%\\EDTraderAssistant\\settings.json.
+
+    Пользовательские настройки больше не лежат внутри папки дистрибутива и не
+    сбрасываются make_dist.py. При первом обращении старый файл настроек
+    (<ROOT>/app/settings.json — и исходников, и каталога exe) копируется в новое
+    место, если там ещё нет файла.
+    """
+    p = user_data_root() / "settings.json"
+    legacy = Path(SETTINGS_PATH)
+    try:
+        if not p.exists() and legacy.exists() and p != legacy:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(legacy, p)
+    except OSError:
+        pass
+    return p
+
+
 def load_settings(path: Path | None = None) -> tuple[AppSettings, list[str]]:
     """(настройки, список предупреждений). Битый/отсутствующий файл -> defaults +
     warning, НЕ raise. Первый запуск (файла нет) — warning о настройках по умолчанию."""
-    p = Path(path) if path is not None else SETTINGS_PATH
+    p = Path(path) if path is not None else _default_settings_path()
     warnings: list[str] = []
     defaults = default_settings()
     if not p.exists():
@@ -164,7 +185,7 @@ def load_settings(path: Path | None = None) -> tuple[AppSettings, list[str]]:
 
 
 def save_settings(s: AppSettings, path: Path | None = None) -> None:
-    p = Path(path) if path is not None else SETTINGS_PATH
+    p = Path(path) if path is not None else _default_settings_path()
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps(asdict(s), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 

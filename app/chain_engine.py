@@ -92,6 +92,7 @@ class ChainConfig:
     t_intra_min: float = 3.0
     t_dock_min: float = 3.0          # НА КАЖДОЙ леге
     top_n: int = 10                  # сколько лучших цепочек вернуть
+    strict_demand: bool = False      # True: явный demand=0 лег не допускается
 
 
 @dataclass(frozen=True)
@@ -285,6 +286,8 @@ def _build_nodes(region: dict, cfg: ChainConfig, now: datetime):
                     "sell_price": int(c.get("sell_price") or 0),
                     "supply": int(c.get("supply") or 0),
                     "demand": int(c.get("demand") or 0),
+                    "demand_strict_zero": (c.get("demand") is not None
+                                           and int(c.get("demand") or 0) == 0),
                 }
             if not coms:
                 continue
@@ -337,6 +340,8 @@ def _build_edges(graph: _Graph, cfg: ChainConfig) -> None:
                         vmax = min(vmax, bc["supply"])
                     if tc["demand"] > 0:
                         vmax = min(vmax, tc["demand"])
+                    if cfg.strict_demand and tc.get("demand_strict_zero"):
+                        continue  # строгий спрос: явный demand=0 лег не строит
                     if vmax <= 0:
                         continue
                     bucket.append((target.key, symbol, bc["name"],

@@ -518,3 +518,72 @@ fail-fast; time-зависимые данные — снимками `knowledge/
   test_ui_region_chains (199; мок find_interstellar_offers в BD-1 обновлён сигнатурой
   с include_intra). run_all 13/13, CJK-скан чист. make_dist пересобран PyInstaller
   с сохранением settings.json/кэшей, новый exe запущен (PID 29728).
+- 2026-12-27 (пакет улучшений «все рекомендации — сделай сам» по запросу ГА): ГА без
+  сабагентов, 14 файлов тестов run_all зелёные, CJK-скан чист. Состав:
+  1) Точность расчёта: normalize_commodity в fetch_region.py сохраняет
+     demand=None («неизвестно») отдельно от явного 0; TradeConfig и ChainConfig
+     получили strict_demand=False (при True явный demand=0 отсекает объём вместо
+     ∞, None остаётся ∞ — на HIP 97950 сокращает 274->90 интра-сделок); в UI
+     чекбокс «Строгий спрос» на панели фильтров (default False — сохранён
+     документированный контракт CR-7 / золотая Platinum-пара demand=0->∞; ГА
+     проверил, что data_age_h по data_date закреплён тестами CR-7, а data_date в
+     кэше и так = market.updateTime). Пометка аномальных маржей: is_anomalous_margin
+     (порог ANOMALY_MARGIN_PCT=100 %) и префикс «⚠ » в колонке «Товар» v1/v2.
+  2) Единый per-system склад рынков tools/sync/market_store.py (SQLite
+     market_store.db, хранит JSON записи системы + fetched_at; upsert из
+     fetch_region, load_fresh по TTL per-system fetched_at). fetch_region
+     переиспользует свежие системы склада в ЛЮБОМ новом якоре/радиусе без сетевых
+     запросов (stats.systems_from_store; distance_ly пересчитывается от нового
+     якоря). Флаг --refresh (и fetch_region_data(refresh=True)): не возвращает
+     общий TTL cache_hit файла, но СОХРАНЯЕТ per-system инкремент и склад.
+     store_db по умолчанию = market_store.db рядом с файлом кэша региона (в тестах
+     out во временный каталог -> склад тоже во временном каталоге). Наполнен
+     из существующих кэшей — 293 системы.
+  3) Рантайм-данные в %LOCALAPPDATA%\EDTraderAssistant\ (app/paths.py
+     user_data_root/region_cache_dir + такой же расчёт в sync_common; переопред
+     ED_TRADER_USER_DATA): settings.json и data/economy/region_*.json +
+     market_store.db переживают rmtree дистрибутива. Миграция старых файлов
+     автоматическая (копирование недостающих, без перезаписи); build_db.
+     merge_region_caches читает и пользовательский каталог (приоритет по имени
+     файла), и старый проектный. sync_service: region_cache_dir() следует за
+     ROOT в тестах (подмена sync_service.ROOT сохраняет старый контракт).
+     make_dist.py САМ сохраняет legacy settings/sync_state (проверено sha256
+     настроек в LOCALAPPDATA до/после make_dist — совпадает). Тесты изолированы:
+     run_all задаёт подпроцессам ED_TRADER_USER_DATA во временный каталог, мок
+     sc.log в merge-тесте убрал запись тестов в logs/sync.log. Доки обновлены
+     (docs/app-spec.md, docs/db-rules.md). В LOCALAPPDATA settings исправлен
+     player_system на HIP 97950 (по текущей позиции игрока и прошлым настройкам).
+  4) DataLayer.get_market_rows(..., liquid_only=False) — SQL-фильтр
+     (buy_price>0 OR sell_price>0) в run_search v1 (FakeDataLayer обновлён);
+     на текущем дампе 90 993 строки все ликвидны (0 строк с нулями в обеих ценах),
+     фильтр страхует на будущих снимках. Копирование маршрута в буфер: пункт
+     «Копировать маршрут (текстом)» в контекстных меню обеих таблиц контрактов
+     (_region_clipboard_text) и кнопка «Копировать маршрут (текстом)» под
+     таблицей лучшей цепочки (_chain_clipboard_text, блокируется при пустом/ошибке).
+  5) UI принудительного обновления и экономики: на вкладке «Синхронизация» кнопка
+     «Обновить принудительно» (force_refresh=True: для only_anchor -> force=True
+     перезагрузка 1 системы ~7 с, для радиуса -> refresh=True инкремент); общий
+     метод _start_region_sync_worker. Кнопка переименована «Синхронизировать
+     экономику (Sol)» с тултипом; после её успешного завершения (только реальный
+     DataLayer с release(), не фейки тестов) фоново догружает player_system через
+     only_anchor-режим (если != Sol и регион свободен).
+  6) Автоопределение из журнала игры app/journal_tracker.py: чтение ТОЛЬКО хвоста
+     (512 КБ) новейшего Journal.*.log (Saved Games\Frontier Developments\Elite
+     Dangerous или ED_JOURNAL_DIR); последовательный разбор событий
+     Location/FSDJump/CarrierJump/Docked/Undocked/SupercruiseEntry/Exit/Liftoff,
+     устойчив к битым и обрезанной последней строке JSON. Проверено на ЖИВОМ
+     журнале пользователя: вернуло HIP 97950 / Chamberlain's Rest (событие Docked
+     08:15:49Z). UI: кнопка «Из игры» в блоке «От текущей точки» + индикатор
+     «Позиция игры (журнал)» (при старте показывает позицию только информационно,
+     поля не меняет); на вкладке «Настройки» — кнопка «Определить позицию из игры
+     сейчас» и галочка авто-слежения QTimer 15 с (по умолчанию ВЫКЛ, при смене
+     системы/станции применяет без модального зонда покрытия и сохраняет настройки;
+     таймер останавливается в closeEvent). Найдено и исправлено при работе: Python
+     не склеивает return-строку без скобок (поймано py_compile); параллельный
+     запуск run_all с Edit window.py давал ложные падения — проверки запускать
+     строго ПОСЛЕ завершения Edit отдельным Bash-вызовом.
+  7) Финал: py_compile ок, run_all 14/14 файлов зелёные (новый test_journal_tracker
+     7 checks; test_paths 10; test_fetch_region 152; test_ui_region_chains 209);
+     ed.db пересобран из LOCALAPPDATA кэшей (597 станций, 90 993 commodities);
+     make_dist пересобран PyInstaller (настройки LOCALAPPDATA не менялись), новый
+     exe запущен (PID 40888), лог «Поиск: 10549 контрактов».

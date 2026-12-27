@@ -482,12 +482,25 @@ def merge_region_caches(systems, markets, commodities, region_dir=None):
 
     Чистая функция: на вход и выход — списки кортежей длины схемы (17/16/13).
     """
-    region_dir = (Path(region_dir) if region_dir is not None
-                  else Path(SNAPSHOTS).parent)
+    explicit_dir = region_dir is not None
+    if explicit_dir:
+        files = sorted(Path(region_dir).glob("region_*.json")) \
+            if Path(region_dir).is_dir() else []
+    else:
+        # Пользовательские кэши (%LOCALAPPDATA% — приоритет по одноимённым файлам)
+        # плюс старые проектные data/economy/region_*.json (обратная совместимость)
+        legacy_d = Path(SNAPSHOTS).parent
+        user_d = Path(sc.region_cache_dir())
+        by_fname = {}
+        for d in (legacy_d, user_d):
+            if d.is_dir():
+                for f in d.glob("region_*.json"):
+                    by_fname[f.name] = f
+        files = [by_fname[k] for k in sorted(by_fname)]
     systems = list(systems)
     markets = list(markets)
     commodities = list(commodities)
-    if not region_dir.is_dir():
+    if not files and explicit_dir:
         return systems, markets, commodities
 
     id64_by_name = {}
@@ -503,7 +516,7 @@ def merge_region_caches(systems, markets, commodities, region_dir=None):
         st_ids_by_sys.setdefault(m[0], set()).add(m[1])
 
     add_sys, add_mkts, add_coms = [], [], []
-    for f in sorted(Path(region_dir).glob("region_*.json")):
+    for f in files:
         try:
             payload = json.loads(f.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as e:

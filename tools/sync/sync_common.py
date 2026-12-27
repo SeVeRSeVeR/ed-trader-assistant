@@ -1,5 +1,7 @@
 """Общая инфраструктура синхронизации данных: логи, состояние, HTTP (stdlib only)."""
 import json
+import os
+import shutil
 import time
 import urllib.error
 import urllib.request
@@ -12,6 +14,43 @@ LOGS = ROOT / "logs"
 STATE_FILE = DATA / "sync_state.json"
 LOG_FILE = LOGS / "sync.log"
 UA = "EliteDangerous-project-sync/1.0"
+_MIGRATED_REGION_DIRS: set[str] = set()
+
+
+def user_data_root() -> Path:
+    """Корень пользовательских рантайм-данных (%LOCALAPPDATA%\\EDTraderAssistant;
+    переопределение ED_TRADER_USER_DATA — формула совпадает с app/paths.py)."""
+    env = os.environ.get("ED_TRADER_USER_DATA")
+    if env:
+        return Path(env).expanduser()
+    lad = os.environ.get("LOCALAPPDATA")
+    base = Path(lad) if lad else (Path.home() / "AppData" / "Local")
+    return base / "EDTraderAssistant"
+
+
+def region_cache_dir() -> Path:
+    """Каталог region_*.json и market_store.db (вне dist — переживает make_dist).
+
+    При первом обращении к целевому каталогу копирует туда недостающие старые
+    region_*.json и market_store.db из проектного <ROOT>/data/economy (без
+    перезаписи существующих в новом каталоге)."""
+    target = user_data_root() / "data" / "economy"
+    key = str(target.resolve()) if target.exists() else str(target.absolute())
+    target.mkdir(parents=True, exist_ok=True)
+    if key not in _MIGRATED_REGION_DIRS:
+        src = Path(ROOT) / "data" / "economy"
+        if os.path.abspath(str(src)) != os.path.abspath(str(target)):
+            try:
+                for f in list(src.glob("region_*.json")) + [src / "market_store.db"]:
+                    if f.is_file() and not (target / f.name).exists():
+                        try:
+                            shutil.copy2(f, target / f.name)
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+        _MIGRATED_REGION_DIRS.add(key)
+    return target
 
 
 def now_iso():

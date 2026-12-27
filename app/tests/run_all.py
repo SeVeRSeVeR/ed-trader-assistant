@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -30,20 +31,23 @@ def main() -> int:
         print(f"FAIL: тесты не найдены в {HERE}")
         return 1
     failed: list[str] = []
-    env = dict(os.environ, PYTHONIOENCODING="utf-8")
-    for path in files:
-        print(f"=== {path.name} ===")
-        result = subprocess.run(
-            [sys.executable, str(path)], cwd=str(ROOT), env=env,
-            capture_output=True, text=True, encoding="utf-8", errors="replace")
-        if result.stdout:
-            print(result.stdout, end="")
-        if result.returncode != 0:
-            if result.stderr:
-                print(result.stderr, end="")
-            failed.append(path.name)
-        else:
-            print(f"--- {path.name}: PASS")
+    # Изоляция пользовательских данных: тесты не пишут настройки/кэши в реальный
+    # %LOCALAPPDATA% пользователя (настройки/кэши теперь живут там, а не в dist)
+    with tempfile.TemporaryDirectory(prefix="ed_tests_userdata_") as ud:
+        env = dict(os.environ, PYTHONIOENCODING="utf-8", ED_TRADER_USER_DATA=ud)
+        for path in files:
+            print(f"=== {path.name} ===")
+            result = subprocess.run(
+                [sys.executable, str(path)], cwd=str(ROOT), env=env,
+                capture_output=True, text=True, encoding="utf-8", errors="replace")
+            if result.stdout:
+                print(result.stdout, end="")
+            if result.returncode != 0:
+                if result.stderr:
+                    print(result.stderr, end="")
+                failed.append(path.name)
+            else:
+                print(f"--- {path.name}: PASS")
     print()
     if failed:
         print(f"RESULT: FAIL — {len(failed)} из {len(files)}: "

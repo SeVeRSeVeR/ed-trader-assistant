@@ -1519,6 +1519,103 @@ def test_db_rebuild_after_region_sync(bridge):
         win.close()
 
 
+def test_force_refresh_button(bridge):
+    """Кнопка «Обновить принудительно»: в режиме «Только система якоря» шлёт
+    force=True (полная перезагрузка одной системы), для радиуса — refresh=True
+    (инкремент без общего TTL cache_hit)."""
+    from app.settings import default_settings
+    from app.window import MainWindow
+    import app.window as window_module
+    from test_ui_smoke import FakeDataLayer
+
+    sync_service = _ss_region_mod
+    orig_save = window_module.save_settings
+    orig_fetch = sync_service.fetch_region_data
+    window_module.save_settings = lambda s_, path=None: None
+    calls = []
+
+    def fake_fetch(anchor, radius_ly, timeout_s=sync_service.REGION_TIMEOUT_S,
+                   **kw):
+        calls.append((anchor, kw))
+        return {"status": "ok", "cache": synth_cache(), "detail": "",
+                "duration_s": 0.05}
+
+    sync_service.fetch_region_data = fake_fetch
+    win = MainWindow(FakeDataLayer(), default_settings(), bridge)
+    try:
+        win.sync_region_anchor_combo.setCurrentText("HIP 97950")
+        win.sync_region_only_anchor_chk.setChecked(True)
+        win.sync_region_refresh_btn.click()
+        check(wait_until(lambda: not win._region_sync_running and calls),
+              "принудительный синк only_anchor завершён")
+        check(calls[-1] == ("HIP 97950", {"only_anchor": True, "force": True}),
+              "only_anchor + принудительно -> force=True: %s" % (calls[-1],))
+
+        win.sync_region_anchor_combo.setCurrentText("Sol")
+        win.sync_region_only_anchor_chk.setChecked(False)
+        win.sync_region_radius_spin.setValue(12)
+        win.sync_region_refresh_btn.click()
+        check(wait_until(lambda: not win._region_sync_running
+                         and len(calls) >= 2),
+              "принудительный синк радиуса завершён")
+        check(calls[-1][0] == "Sol" and calls[-1][1].get("refresh") is True
+              and "force" not in calls[-1][1],
+              "регион + принудительно -> refresh=True (инкремент): %s"
+              % (calls[-1],))
+    finally:
+        sync_service.fetch_region_data = orig_fetch
+        window_module.save_settings = orig_save
+        win.close()
+
+
+def test_journal_position_apply(bridge):
+    """Кнопка «Из игры» и авто-слежение: позиция из журнала ставит систему игрока,
+    якорь и станцию (по имени в списке станций); модальный зонд не всплывает."""
+    from app import journal_tracker as jt
+    from app.settings import default_settings
+    from app.window import MainWindow
+    import app.window as window_module
+    from test_ui_smoke import FakeDataLayer
+
+    s = default_settings()
+    orig_save = window_module.save_settings
+    orig_read = jt.read_current_location
+    window_module.save_settings = lambda s_, path=None: None
+    loc = {"system": "Sol", "station": None, "docked": False,
+           "event": "FSDJump", "timestamp": "2026-12-27T08:30:00Z",
+           "journal_file": "test.log"}
+    jt.read_current_location = lambda journal_dir=None: dict(loc)
+
+    win = MainWindow(FakeDataLayer(), s, bridge)
+    try:
+        win.region_from_journal_btn.click()
+        check(win._settings.player_system == "Sol"
+              and win.region_anchor_combo.currentText() == "Sol",
+              "кнопка «Из игры» поставила систему из журнала в якорь")
+        check("Sol" in win.game_pos_label.text(),
+              "индикатор позиции игры обновлён: %s" % win.game_pos_label.text())
+
+        # смена позиции в журнале -> авто-таймер (_poll_journal_location)
+        loc.update({"system": "HIP 97950", "station": None, "docked": False})
+        win.journal_auto_chk.setChecked(True)
+        check(win._journal_timer.isActive(),
+              "галочка авто-слежения запускает таймер")
+        check(win.region_anchor_combo.currentText() == "HIP 97950",
+              "авто-слежение обновило якорь при смене системы в игре")
+        loc.update({"station": "Station That Is Not In Db"})
+        win._poll_journal_location()
+        # станции нет в кэше/БД — дропдаун пуст, но система корректна и ошибка честная
+        check(win._settings.player_system == "HIP 97950",
+              "система остаётся из журнала даже если станция не синхронизирована")
+        win.journal_auto_chk.setChecked(False)
+        check(not win._journal_timer.isActive(),
+              "снятие галочки останавливает таймер журнала")
+    finally:
+        jt.read_current_location = orig_read
+        window_module.save_settings = orig_save
+        win.close()
+
+
 # ------------------------------------------------------------------ запуск
 
 
@@ -1552,6 +1649,8 @@ def main():
     test_sync_tab_region_sync_button(bridge)
     test_only_anchor_sync_mode(bridge)
     test_db_rebuild_after_region_sync(bridge)
+    test_force_refresh_button(bridge)
+    test_journal_position_apply(bridge)
 
     # offline-first: в UI/мост-файлах нет сетевых импортов (сеть — только
     # в подпроцессах tools/sync)

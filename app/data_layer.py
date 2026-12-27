@@ -316,11 +316,18 @@ class DataLayer:
             for r in rows
         ]
 
-    def get_market_rows(self, system_id64: int | None = None) -> list[MarketRow]:
+    def get_market_rows(self, system_id64: int | None = None,
+                        liquid_only: bool = False) -> list[MarketRow]:
         """JOIN econ_commodities × econ_markets (имя станции);
-        system_id64=None → все синхронизированные системы."""
-        where = "" if system_id64 is None else \
-            f"WHERE c.system_id64 = {int(system_id64)}"
+        system_id64=None → все синхронизированные системы. liquid_only=True —
+        только строки, где buy_price>0 ИЛИ sell_price>0 (строки без цен
+        отсекаются в SQL, экономя чтение/память в объединённой БД)."""
+        conds: list[str] = []
+        if system_id64 is not None:
+            conds.append(f"c.system_id64 = {int(system_id64)}")
+        if liquid_only:
+            conds.append("(c.buy_price > 0 OR c.sell_price > 0)")
+        where = ("WHERE " + " AND ".join(conds)) if conds else ""
         return [
             MarketRow(
                 system_id64=r[0], station_id=r[1], station_name=r[2] or "",

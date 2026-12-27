@@ -22,9 +22,10 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from app.paths import project_root, python_executable
+from app.paths import project_root, python_executable, user_data_root
 
 ROOT = project_root()
+_ORIG_ROOT = ROOT
 STATE_FILE = ROOT / "data" / "sync_state.json"
 APP_LOG = ROOT / "logs" / "app.log"
 SYNC_DIR = ROOT / "tools" / "sync"
@@ -428,15 +429,43 @@ def _region_slug(name: str) -> str:
     return "".join(c if c.isalnum() else "_" for c in name).strip("_").lower()
 
 
+_MIGRATED_USER_CACHE_DIR = set()
+
+
+def region_cache_dir() -> Path:
+    """Каталог region_*.json и market_store.db: %LOCALAPPDATA%\\EDTraderAssistant
+    (переживает пересборку дистрибутива). Тесты, подменяющие sync_service.ROOT,
+    получают <подменный ROOT>/data/economy — прежний тестовый контракт."""
+    if ROOT != _ORIG_ROOT:
+        return Path(ROOT) / "data" / "economy"
+    d = user_data_root() / "data" / "economy"
+    key = str(d)
+    if key not in _MIGRATED_USER_CACHE_DIR:
+        import shutil as _shutil
+        legacy = Path(ROOT) / "data" / "economy"
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+            if d.resolve() != legacy.resolve():
+                for f in list(legacy.glob("region_*.json")) + [legacy / "market_store.db"]:
+                    if f.is_file() and not (d / f.name).exists():
+                        try:
+                            _shutil.copy2(f, d / f.name)
+                        except OSError:
+                            pass
+        except OSError:
+            pass
+        _MIGRATED_USER_CACHE_DIR.add(key)
+    return d
+
+
 def region_cache_path(anchor: str, radius_ly: float,
                       only_anchor: bool = False) -> Path:
-    """data/economy/region_<slug>_<%g radius>.json — как в fetch_region.cache_path;
+    """<каталог кэшей>/region_<slug>_<%g radius>.json — как fetch_region.cache_path;
     only_anchor=True — отдельный region_<slug>_anchor.json (ровно 1 система)."""
+    cdir = region_cache_dir()
     if only_anchor:
-        return ROOT / "data" / "economy" / (
-            "region_%s_anchor.json" % _region_slug(anchor))
-    return ROOT / "data" / "economy" / (
-        "region_%s_%s.json" % (_region_slug(anchor), "%g" % float(radius_ly)))
+        return cdir / ("region_%s_anchor.json" % _region_slug(anchor))
+    return cdir / ("region_%s_%s.json" % (_region_slug(anchor), "%g" % float(radius_ly)))
 
 
 _REGION_STATIONS_CACHE: dict = {}
@@ -455,14 +484,25 @@ def stations_from_region_caches(system_name: str,
     name = (system_name or "").strip().lower()
     if not name:
         return []
-    directory = economy_dir or (ROOT / "data" / "economy")
     try:
-        files = sorted(directory.glob("region_*.json"))
+        if economy_dir is not None:
+            dirs = [Path(economy_dir)]
+            files = sorted(dirs[0].glob("region_*.json"))
+        else:
+            # пользовательский каталог + старый проектный (дедуп файлов по имени,
+            # приоритет пользовательского каталога)
+            dirs = []
+            by_name = {}
+            for d in (Path(ROOT) / "data" / "economy", region_cache_dir()):
+                if d.is_dir():
+                    for f in d.glob("region_*.json"):
+                        by_name[f.name] = f
+            files = [by_name[k] for k in sorted(by_name)]
         sig = tuple((f.name, f.stat().st_mtime_ns, f.stat().st_size)
                     for f in files)
     except OSError:
         return []
-    key = (str(directory), sig)
+    key = (tuple(str(p) for p in dirs), sig)
     if _REGION_STATIONS_CACHE.get("sig") != key:
         by_sys: dict[str, dict[str, dict]] = {}
         for f in files:
@@ -744,7 +784,7 @@ def prune_region_caches(keep: int = REGION_CACHE_KEEP,
     часов, когда его mtime не попал в топ-keep). Вызывается из
     fetch_region_data после успешного прогона (кэш уже записан на диск).
     Возвращает число удалённых файлов."""
-    eco_dir = ROOT / "data" / "economy"
+    eco_dir = region_cache_dir()
     log = _logger("region")
     try:
         files = list(eco_dir.glob("region_*.json"))
@@ -777,7 +817,9 @@ def prune_region_caches(keep: int = REGION_CACHE_KEEP,
 
 def fetch_region_data(anchor: str, radius_ly: float,
                       timeout_s: float = REGION_TIMEOUT_S,
-                      only_anchor: bool = False) -> dict:
+                      only_anchor: bool = False,
+                      refresh: bool = False,
+                      force: bool = False) -> dict:
     """Гарантирует актуальный кэш региона «от текущей точки» и возвращает его.
 
     {"status": "ok"|"cache_hit"|"partial"|"error", "cache": dict|None,
@@ -793,17 +835,22 @@ def fetch_region_data(anchor: str, radius_ly: float,
     if not anchor:
         return {"status": "error", "cache": None, "duration_s": 0.0,
                 "detail": "якорная система не задана"}
-    cached = load_region_cache(anchor, radius_ly, only_anchor=only_anchor)
-    if cached is not None:
-        log.info("fetch_region_data: кэш региона '%s' r=%g свежий — без сети",
-                 anchor, radius_ly)
-        return {"status": "cache_hit", "cache": cached, "duration_s": 0.0,
-                "detail": "кэш региона свежий (TTL 6 ч)"}
+    if not refresh and not force:
+        cached = load_region_cache(anchor, radius_ly, only_anchor=only_anchor)
+        if cached is not None:
+            log.info("fetch_region_data: кэш региона '%s' r=%g свежий — без сети",
+                     anchor, radius_ly)
+            return {"status": "cache_hit", "cache": cached, "duration_s": 0.0,
+                    "detail": "кэш региона свежий (TTL 6 ч)"}
     script = SYNC_DIR / REGION_SCRIPT
     cmd = [python_executable(), str(script), "--anchor", anchor,
            "--radius-ly", "%g" % float(radius_ly)]
     if only_anchor:
         cmd.append("--only-anchor")
+    if force:
+        cmd.append("--force")
+    elif refresh:
+        cmd.append("--refresh")
     log.info("fetch_region_data: запуск %s --anchor '%s' --radius-ly %g "
              "(timeout=%g с)", script.name, anchor, radius_ly, timeout_s)
     try:

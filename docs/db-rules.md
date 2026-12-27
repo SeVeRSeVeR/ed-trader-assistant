@@ -43,7 +43,13 @@
 
 Таблицы экономики `econ_systems`/`econ_markets`/`econ_commodities` собираются из
 дампов Spansh (`data/economy/snapshots`) **плюс ADD-ONLY объединение с JSON-кэшами
-региона** (`data/economy/region_*.json`, `merge_region_caches` в `build_db.py`).
+региона** (JSON-кэши `region_*.json` в пользовательском каталоге
+`%LOCALAPPDATA%\EDTraderAssistant\data\economy` — переживают пересборку дистрибутива —
+и, для совместимости, в проектном `data/economy`; `merge_region_caches` в
+`build_db.py` читает оба, пользовательский каталог приоритетен по одноимённым файлам).
+Перекрёстное переиспользование систем между разными кэшами и радиусами (по полю
+per-system `fetched_at` в пределах TTL 6 ч) обеспечивает единый SQLite-склад
+`market_store.db` в том же каталоге (`tools/sync/market_store.py`).
 Дампы Spansh имеют приоритет и не перезаписываются кэшем; кэши добавляют новые
 системы (дедуп по имени без регистра; при отсутствии/коллизии `id64` — стабильный
 отрицательный синтетический `id64`) и новые станции (дедуп по имени и `station_id`

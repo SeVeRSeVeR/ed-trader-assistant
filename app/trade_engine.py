@@ -80,6 +80,19 @@ class TradeConfig:
     mode: str = "loops"               # 'from_station' | 'loops' (v1; 'enroute' отложен)
     home_station_id: int | None = None
     horizon_radius_ly: float | None = None  # v1: distance_ly=None, фильтр no-op
+    strict_demand: bool = False       # True: явный demand=0 не считается ∞
+                                      # (None — неизвестный спрос — остаётся ∞);
+                                      # False — прежний контракт (0 = ∞)
+
+
+ANOMALY_MARGIN_PCT = 100.0
+
+
+def is_anomalous_margin(margin_pct: float) -> bool:
+    """Аномально высокая маржа (>= ANOMALY_MARGIN_PCT % — товар удвоил цену).
+    Пометка в UI «проверить в игре»: такие спреды часто сопровождаются нулевым
+    фактическим сбытом или выбросами сторонних баз."""
+    return float(margin_pct) >= ANOMALY_MARGIN_PCT
 
 
 @dataclass(frozen=True)
@@ -288,6 +301,8 @@ def find_trades(rows: list[MarketRow], cfg: TradeConfig,
                     volume = min(volume, br.supply)
                 if sr.demand > 0:
                     volume = min(volume, sr.demand)
+                if cfg.strict_demand and sr.demand == 0:
+                    continue  # явный нулевой спрос — товар на этой станции не сбыт
                 if volume <= 0:
                     continue
                 # 4) маржа и фильтры
@@ -613,7 +628,10 @@ def find_interstellar_offers(region_cache: dict, cfg: TradeConfig,
                     if cfg.categories is not None and category not in cfg.categories:
                         continue
                     supply = int(bc.get("supply") or 0)
-                    demand = int(sc_row.get("demand") or 0)
+                    raw_dem = sc_row.get("demand")
+                    demand = int(raw_dem or 0)
+                    if cfg.strict_demand and raw_dem is not None and demand == 0:
+                        continue  # явный demand=0: спроса нет (None — неизвестен, ∞)
                     volume = cfg.cargo_max_t
                     volume = min(volume, cfg.capital_cr // buy_price)
                     if supply > 0:

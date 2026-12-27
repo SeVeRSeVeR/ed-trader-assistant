@@ -1,5 +1,6 @@
 """Синхронизация региона от якоря: EDSM (+Spansh-дампы рынков) ->
-data/economy/region_<anchor>_<radius>.json.
+%LOCALAPPDATA%\\EDTraderAssistant\\data\\economy\\region_<anchor>_<radius>.json
+(пользовательский каталог sync_common.region_cache_dir — вне dist).
 
 Основание: спека v2 «Лучшие контракты от текущей точки» (docs/interstellar-spec.md
 §2 слой 2, §3.1, §4 решения Q1/Q4) + дизайн-ревью night-11 (D2, риски R1–R8).
@@ -104,6 +105,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import sync_common as sc
+import market_store as mstore
 from fetch_economy import slug
 
 SOURCE = "edsm_region"          # НОВЫЙ ключ sync_state; существующие НЕ трогаем
@@ -209,9 +211,10 @@ def cache_path(anchor, radius_ly, out=None, only_anchor=False):
     out — явный путь (CLI --out / тесты)."""
     if out is not None:
         return Path(out)
+    cdir = sc.region_cache_dir()
     if only_anchor:
-        return CACHE_DIR / ("region_%s_anchor.json" % slug(anchor))
-    return CACHE_DIR / ("region_%s_%s.json" % (slug(anchor), ("%g" % radius_ly)))
+        return cdir / ("region_%s_anchor.json" % slug(anchor))
+    return cdir / ("region_%s_%s.json" % (slug(anchor), ("%g" % radius_ly)))
 
 
 def _parse_ts_iso(value):
@@ -359,11 +362,15 @@ def normalize_commodity(raw):
     supply = raw.get("supply")
     if supply is None:
         supply = raw.get("stock")
+    raw_dem = raw.get("demand")
+    # demand=None («неизвестно») сохраняем отдельно от явного demand=0 —
+    # при strict_demand движок отличает неизвестный спрос от нулевого
+    demand = None if raw_dem is None else _int(raw_dem)
     return {"symbol": symbol, "name": name,
             "category": str(raw.get("category") or ""),
             "buy_price": _int(raw.get("buyPrice") or raw.get("buy_price")),
             "sell_price": _int(raw.get("sellPrice") or raw.get("sell_price")),
-            "supply": _int(supply), "demand": _int(raw.get("demand"))}
+            "supply": _int(supply), "demand": demand}
 
 
 def normalize_pads(raw):
@@ -558,7 +565,7 @@ def _euclid(a, b):
 def fetch_region(anchor, radius_ly, *, http=None, sleep=time.sleep,
                  monotonic=time.monotonic, log=None, mark=None, out=None,
                  force=False, timeout_s=REGION_TIMEOUT_S, now=None,
-                 only_anchor=False):
+                 only_anchor=False, refresh=False, store_path=None):
     """Загрузка региона. Возвращает dict:
     {"status": ok|cache_hit|partial|timeout|error, "cache": dict|None,
      "path": Path|None, "stats": dict}. Сетевые ошибки отдельной системы не
@@ -575,16 +582,21 @@ def fetch_region(anchor, radius_ly, *, http=None, sleep=time.sleep,
         now = datetime.now(timezone.utc)
     radius_ly = validate_radius(radius_ly)
     path = cache_path(anchor, radius_ly, out, only_anchor=only_anchor)
+    store_db = (Path(store_path) if store_path is not None
+                else (Path(path).parent / "market_store.db"))
     t0 = monotonic()
     stats = {"requests": 0}
 
     old_cache = None
     if not force:
-        cached = load_fresh_cache(path, anchor, radius_ly, now, log,
-                                  only_anchor=only_anchor)
-        if cached is not None:
-            return {"status": "cache_hit", "cache": cached, "path": path,
-                    "stats": dict((cached.get("meta") or {}).get("stats") or {})}
+        # refresh=True: не брать общий TTL-кэш целиком, но СОХРАНИТЬ per-system
+        # инкрементальный пропуск свежих систем (old_cache ниже) и склад store_db
+        if not refresh:
+            cached = load_fresh_cache(path, anchor, radius_ly, now, log,
+                                      only_anchor=only_anchor)
+            if cached is not None:
+                return {"status": "cache_hit", "cache": cached, "path": path,
+                        "stats": dict((cached.get("meta") or {}).get("stats") or {})}
         # Инкрементальный прогон (спека interstellar §6.2): кэш того же
         # якоря/радиуса устарел — системы со свежим per-system fetched_at
         # переносятся в новый кэш БЕЗ запросов; --force этот путь выключает.
@@ -668,6 +680,24 @@ def fetch_region(anchor, radius_ly, *, http=None, sleep=time.sleep,
     if anchor_coords is None:
         log("координаты якоря недоступны — дистанции систем не вычислить",
             "ERROR")
+    # Общий per-system склад рынков (market_store.db): системы, уже свежие по
+    # fetched_at в складу (из ЛЮБОГО прошлого синка — другого радиуса или
+    # режима «только якорь»), переиспользуются БЕЗ сетевых запросов.
+    store_reused_n = 0
+    if not force:
+        fresh_store = mstore.load_fresh(
+            store_db, [s["name"] for s in systems if s["name"] not in skip],
+            now, REGION_TTL_S)
+        for s in systems:
+            nm = s["name"]
+            if nm not in skip and nm.lower() in fresh_store:
+                old_by_name[nm] = fresh_store[nm.lower()]
+                skip.add(nm)
+                store_reused_n += 1
+        if store_reused_n:
+            log("общий склад рынков: переиспользовано свежих систем без "
+                "запросов — %d" % store_reused_n)
+
     if skip:
         log("инкрементально: skipped: %d fresh, догружаем %d"
             % (len(skip), len(systems) - len(skip)))
@@ -706,6 +736,8 @@ def fetch_region(anchor, radius_ly, *, http=None, sleep=time.sleep,
                 rec_out["distance_ly"] = 0.0
                 if anchor_coords:
                     rec_out["coords"] = anchor_coords
+            elif anchor_coords and isinstance(rec_out.get("coords"), dict):
+                rec_out["distance_ly"] = _euclid(anchor_coords, rec_out["coords"])
             stations_old = [s for s in (rec_out.get("stations") or [])
                             if isinstance(s, dict)]
             n_com = sum(len(s.get("commodities") or []) for s in stations_old)
@@ -853,6 +885,7 @@ def fetch_region(anchor, radius_ly, *, http=None, sleep=time.sleep,
                       "systems_empty": empty_n,
                       "systems_fetched": fetched_n,
                       "systems_fresh_skipped": fresh_skipped,
+                      "systems_from_store": store_reused_n,
                       "systems_spansh": spansh_n,
                       "systems_edsm_fallback": edsm_fb_n,
                       "carriers_skipped": carrier_n,
@@ -868,6 +901,10 @@ def fetch_region(anchor, radius_ly, *, http=None, sleep=time.sleep,
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(cache, ensure_ascii=False,
                                separators=(",", ":")), encoding="utf-8")
+    try:
+        mstore.upsert_systems(store_db, out_systems)
+    except Exception as e:  # noqa: BLE001 — сбой склада не отменяет кэш региона
+        log("склад рынков %s не обновлён (%s)" % (store_db, e), "WARN")
     mark(status, anchor=anchor, radius_ly=radius_ly, systems_ok=ok_n,
          systems_empty=empty_n, systems_fetched=fetched_n,
          systems_fresh_skipped=fresh_skipped, systems_spansh=spansh_n,
@@ -920,6 +957,13 @@ def build_arg_parser():
     p.add_argument("--only-anchor", action="store_true",
                    help="только система-якорь без соседних систем сферы (сфера "
                         "не запрашивается; кэш region_<anchor>_anchor.json)")
+    p.add_argument("--refresh", action="store_true",
+                   help="не возвращать общий TTL-кэш файл (без cache_hit на "
+                        "уровне файла), но сохранить инкрементальный пропуск "
+                        "свежих per-system записей и общего склада рынков")
+    p.add_argument("--store", default=None,
+                   help="путь общего склада рынков SQLite (дефолт market_store.db "
+                        "рядом с файлом кэша региона)")
     p.add_argument("--sphere-only", action="store_true",
                    help="зонд покрытия (спека §6.3): только список систем "
                         "радиуса (JSON в stdout), без догрузки экономик и "
@@ -940,7 +984,8 @@ def main(argv=None):
     try:
         result = fetch_region(args.anchor, args.radius_ly, force=args.force,
                               timeout_s=args.timeout, out=args.out,
-                              only_anchor=args.only_anchor)
+                              only_anchor=args.only_anchor,
+                              refresh=args.refresh, store_path=args.store)
     except RegionFetchError as e:
         sc.log(SOURCE, "error: %s" % e, "ERROR")
         sc.mark(SOURCE, "error", error=str(e))

@@ -8,6 +8,7 @@ data/, tools/, guide/) кладутся РЯДОМ с exe — корень бе�
 """
 from __future__ import annotations
 
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -21,6 +22,26 @@ def project_root() -> Path:
     if is_frozen():
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parents[1]
+
+
+def user_data_root() -> Path:
+    """Пользовательские рантайм-данные (настройки, кэши регионов, склад рынков).
+
+    По умолчанию %LOCALAPPDATA%\\EDTraderAssistant — переживают полную пересборку
+    дистрибутива (rmtree папки dist). Для тестов/переопределения — переменная
+    окружения ED_TRADER_USER_DATA (тот же расчёт в tools/sync/sync_common.py).
+    """
+    env = os.environ.get("ED_TRADER_USER_DATA")
+    if env:
+        return Path(env).expanduser()
+    lad = os.environ.get("LOCALAPPDATA")
+    base = Path(lad) if lad else (Path.home() / "AppData" / "Local")
+    return base / "EDTraderAssistant"
+
+
+def region_cache_dir() -> Path:
+    """Каталог JSON-кэшей region_*.json и market_store.db пользователя."""
+    return user_data_root() / "data" / "economy"
 
 
 def python_executable() -> str:

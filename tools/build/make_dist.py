@@ -25,7 +25,22 @@ DATA_DIRS = ("knowledge", "data", "tools", "guide")
 
 
 def main() -> int:
+    import json
+
     bundle = DIST / NAME
+    # Защитный бэкап в памяти (сами настройки и кэши живут в %LOCALAPPDATA%, но
+    # если рядом со старым exe остались legacy-файлы — перенесём их обратно).
+    saved_settings: bytes | None = None
+    saved_sync: dict = {}
+    sp = bundle / "app" / "settings.json"
+    if sp.exists():
+        saved_settings = sp.read_bytes()
+    jp = bundle / "data" / "sync_state.json"
+    if jp.exists():
+        try:
+            saved_sync = json.loads(jp.read_text(encoding="utf-8"))
+        except Exception:
+            saved_sync = {}
     if bundle.exists():
         shutil.rmtree(bundle)
     cmd = [
@@ -66,6 +81,21 @@ def main() -> int:
         if db.exists():
             shutil.copy2(db, dst / "ed.db")
         print("ok: скопирован %s/" % rel)
+    if saved_settings is not None:
+        dst_s = bundle / "app" / "settings.json"
+        dst_s.parent.mkdir(parents=True, exist_ok=True)
+        dst_s.write_bytes(saved_settings)
+    if saved_sync:
+        dst_j = bundle / "data" / "sync_state.json"
+        try:
+            cur = json.loads(dst_j.read_text(encoding="utf-8")) if dst_j.exists() else {}
+        except Exception:
+            cur = {}
+        for k, v in saved_sync.items():
+            if k == "edsm_region" or k not in cur:
+                cur[k] = v
+        dst_j.write_text(json.dumps(cur, ensure_ascii=False, indent=2),
+                         encoding="utf-8")
     (bundle / "logs").mkdir(exist_ok=True)
     print("=== дистрибутив готов ===")
     print(exe)

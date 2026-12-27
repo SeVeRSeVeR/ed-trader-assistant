@@ -27,7 +27,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from app.trade_engine import (TradeConfig, find_interstellar_offers,  # noqa: E402
-                              find_trades, rank_interstellar_offers, rank_offers)
+                              find_trades, is_anomalous_margin,
+                              rank_interstellar_offers, rank_offers)
 
 NOW = datetime(2026, 12, 27, 12, 0, 0, tzinfo=timezone.utc)
 FRESH = (NOW - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -295,6 +296,37 @@ def main() -> int:
     ok(not any(o.buy_system_name == o.sell_system_name
                and o.buy_station_name == o.sell_station_name for o in intra),
        "intra: сделок «купил и продал на той же станции» нет")
+
+    # ================= strict_demand + возраст по market_update_time =================
+    r_sd = _region()
+    # цель в Beta продаёт Silver (продаётся игроком? здесь sell_price>0 — точка
+    # сбыта): задам продажу станции явный demand=0, а у третьей станции demand=None
+    r_sd["systems"][1]["stations"][0]["commodities"] = [
+        _com("Gold", 0, 150, demand=0),
+        dict(_com("Copper", 0, 250, demand=None), symbol="Copper", name="Copper"),
+    ]
+    r_sd["systems"][0]["stations"][0]["commodities"].append(
+        _com("Copper", 50, 0))
+    r_sd["systems"][0]["stations"][1]["commodities"] = []
+    non_strict = find_interstellar_offers(r_sd, _cfg(), now=NOW)
+    strict = find_interstellar_offers(r_sd, _cfg(strict_demand=True), now=NOW)
+    ok(any(o.symbol == "Gold" for o in non_strict),
+       "strict_demand=False (контракт): demand=0 как ∞ участвует")
+    ok(not any(o.symbol == "Gold" for o in strict)
+       and any(o.symbol == "Copper" for o in strict),
+       "strict_demand=True: явный demand=0 отсечён, None (неизвестен) допущен")
+
+    # data_date — каноническое поле возраста CR-7 (источники кладут туда время рынка)
+    r_age = _region()
+    r_age["systems"][1]["stations"][0]["data_date"] = (
+        NOW - timedelta(hours=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    aged_off = find_interstellar_offers(
+        r_age, _cfg(max_price_age_h=6.0), now=NOW)
+    ok(not any(o.sell_system_name == "Beta" and o.symbol == "Gold" for o in aged_off),
+       "фильтр возраста CR-7 по data_date: рынок 30 ч не проходит лимит 6 ч")
+
+    ok(not is_anomalous_margin(99.9) and is_anomalous_margin(100.0),
+       "порог аномальной маржи: >=100 % -> True")
 
     # ================= регресс v1 (минимум; полное — test_trade_engine.py) ====
     ok(callable(find_trades) and callable(rank_offers),

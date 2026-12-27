@@ -154,7 +154,7 @@ class FakeDataLayer:
         a, b, _ = self._rows_factory()
         return [a, b]
 
-    def get_market_rows(self, system_id64=None):
+    def get_market_rows(self, system_id64=None, liquid_only=False):
         if self._fail_on_search:
             from app.data_layer import DataLayerError
             raise DataLayerError("имитация отказа ed.db — выполните sync")

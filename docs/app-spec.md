@@ -55,7 +55,8 @@ app/
                      экономики (QTimer, интервал из economy_update_cadence); статусы
                      из data/sync_state.json; лог в logs/app.log
   settings.py      — настройки: система/станция игрока, корабль, стартовый капитал,
-                     фильтр активности; хранение app/settings.json
+                     фильтр активности; хранение настроек — в профиле пользователя
+                     (%LOCALAPPDATA%/EDTraderAssistant/settings.json, миграция старого app/settings.json)
   cli.py           — fallback CLI/TUI (тот же trade_engine + sync_service)
 ```
 

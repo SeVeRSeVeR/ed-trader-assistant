@@ -509,6 +509,9 @@ def main() -> int:
                             encoding="utf-8")
         http_old = MockHttp(sphere=sphere3, stations=stations3,
                             markets=markets3)
+        # изолируем общий склад прошлого субтеста: здесь проверяется fallback
+        # именно legacy-файла кэша без per-system fetched_at
+        Path(tmp, "market_store.db").unlink(missing_ok=True)
         result2, _, _, _ = _run(tmp, http=http_old)
         st2 = result2["cache"]["meta"]["stats"]
         ok(st2["systems_fresh_skipped"] == 0 and st2["systems_fetched"] == 3,
@@ -878,6 +881,55 @@ def main() -> int:
            "пробелов: %s" % {k: ch[k] for k in ("market_update_time", "data_date")})
         ok(res_gap["cache"]["meta"]["stats"].get("edsm_gap_stations") == 1,
            "gap-fill: stats.edsm_gap_stations == 1")
+
+    # ============ общий склад рынков: межрадиусное и межрежимное переиспользование ============
+    with tempfile.TemporaryDirectory() as tmp:
+        # 1) прогон «только якорь» для Beta в tmp/only.json — заполняет склад рынков
+        http_s1 = MockHttp(
+            anchor_sys={"name": "Beta", "coords": {"x": 15.0, "y": 0.0, "z": 0.0}},
+            stations={"Beta": [{"id": 21, "name": "B1", "marketId": 2}]},
+            markets={("Beta", "B1"): _market_payload(_com("Gold", 1, 3))})
+        r1, _, _, _ = _run(tmp, anchor="Beta", radius=5.0, http=http_s1)
+        ok(r1["status"] == "ok", "склад: первичный only-anchor прогон ok")
+
+        # 2) ДРУГОЙ файл кэша (якорь Alpha, радиус 25, out=region_alpha_25.json):
+        # Beta (15 ly от Alpha) уже в складу свежая -> запросов /stations для Beta НЕТ,
+        # а distance_ly пересчитан от Alpha (15.0), Alpha догружена с сети
+        http_s2 = MockHttp(
+            sphere=[_sphere_entry("Alpha", 0, 0, 0, 0.0),
+                    _sphere_entry("Beta", 15, 0, 0, 15.0)],
+            stations={"Alpha": [{"id": 101, "name": "A1", "marketId": 1}]},
+            markets={("Alpha", "A1"): _market_payload(_com("Gold", 1, 2))})
+        out2 = str(Path(tmp) / "region_alpha_25.json")
+        r2 = fr.fetch_region(
+            "Alpha", 25.0, http=http_s2, sleep=lambda s: None,
+            monotonic=lambda: 0.0, log=lambda m, level="INFO": None,
+            mark=lambda s, **kw: None, out=out2, now=NOW + timedelta(minutes=5))
+        ok(r2["status"] == "ok" and r2["cache"]["meta"]["stats"]["systems_from_store"] == 1,
+           "склад: Beta переиспользована из общего склада (%s)" % r2["cache"]["meta"]["stats"])
+        ok(http_s2.count("systemName=Beta") == 0
+           and http_s2.count("systemName=Alpha") >= 1,
+           "склад: для Beta не было запросов рынков/станций, Alpha загружена")
+        beta_out = next(s for s in r2["cache"]["systems"] if s["name"] == "Beta")
+        ok(beta_out["distance_ly"] == 15.0 and len(beta_out["stations"]) == 1,
+           "склад: distance_ly пересчитана от нового якоря (15 ly), станции на месте")
+
+        # 3) refresh=True: общий файл out2 свежий (<TTL), но early cache_hit не берётся;
+        # per-system свежие системы Beta/Alpha при этом переносятся по инкременту
+        http_s3 = MockHttp(sphere=[
+            _sphere_entry("Alpha", 0, 0, 0, 0.0),
+            _sphere_entry("Beta", 15, 0, 0, 15.0)])
+        r3 = fr.fetch_region(
+            "Alpha", 25.0, http=http_s3, sleep=lambda s: None,
+            monotonic=lambda: 0.0, log=lambda m, level="INFO": None,
+            mark=lambda s, **kw: None, out=out2, now=NOW + timedelta(minutes=10),
+            refresh=True)
+        ok(r3["status"] == "ok"
+           and http_s3.count("sphere-systems") == 1
+           and http_s3.count("/api-system-v1/stations?") == 0
+           and http_s3.count("stations/market") == 0
+           and r3["cache"]["meta"]["stats"]["systems_fresh_skipped"] == 2,
+           "refresh=True: только сфера, рынки/станции не запрашиваются (инкремент)")
 
     print(f"OK test_fetch_region: {checks} checks")
     return 0
