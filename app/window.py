@@ -13576,6 +13576,14 @@ class MainWindow(QMainWindow):
             ), ship), strict_demand=self.strict_demand_chk.isChecked(),
                 strict_stock=self.strict_stock_chk.isChecked(),
                 cargo_max_t=int(self.search_cargo_spin.value()))
+            # Контракт точки закупки (вердикт 03 §8.2 Г): побочный эффект
+            # to_trade_config (home_station_id=player_station_id) СНЯТ единым
+            # сбросом для ВСЕХ call-site'ов этой функции при режиме "any"
+            # (offline/hybrid/region/пересчёт). При "my_station" cfg сохраняет
+            # идентитет станции игрока — воркеры применяют свой replace после
+            # резолва самодостаточно, сужение не ломается.
+            if self._buy_point_mode_value() != "my_station":
+                cfg = replace(cfg, home_station_id=None)
             return cfg
         except Exception as exc:  # noqa: BLE001
             log.warning("Пересчёт cfg региона не удался: %s", exc)

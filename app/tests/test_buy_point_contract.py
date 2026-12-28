@@ -21,6 +21,18 @@ _buy_point_mode) покрыт test_settings_stage04.py — здесь НЕ ду�
       пишет в search_notes_label и лог (мок); тексты region_note_label
       не изменены (F-TR-2).
 
+K-1 регресс (QA-этап 04 круг 1, исправление EXEC-04-E): единый сброс
+побочного эффекта to_trade_config в _v2_cfg_from_form при "any" —
+  11) прямая проверка _v2_cfg_from_form: "any" -> home_station_id=None;
+      "my_station" -> идентитет станции игрока НЕ сбрасывается;
+  12) offline-путь (_proceed_offline_search -> _offline_read_ctx["cfg"])
+      и hybrid фаза 0 (_proceed_hybrid_search -> _hybrid_read_ctx["cfg"]):
+      при "any" home_station_id=None; при "my_station" идентитет сохранён;
+  13) _recalc_region_view: cfg уходит в _compute_region_offers с
+      home_station_id=None при "any" (мок-перехват);
+  14) уровень движка: find_interstellar_offers при home_station_id=None
+      НЕ сужает закупку до станции игрока (демо сужения при != None).
+
 Запуск из корня проекта:
     python app/tests/test_buy_point_contract.py
 """
@@ -343,6 +355,162 @@ def test_any_mode_no_narrowing_window():
         win.close()
 
 
+# ------------------------------------------------- K-1 регресс (пп. 11-14)
+
+
+def _mk_window(app, mode="any"):
+    from app.settings import default_settings
+    from app.window import MainWindow
+    from test_ui_smoke import FakeDataLayer
+    s = default_settings()
+    s.player_system = "HIP 97950"
+    s.player_station_id = 84792   # станция игрока — id-пространство кэша
+    s.buy_point_mode = mode
+    s.close_to_tray = False
+    win = MainWindow(FakeDataLayer(), s, None)
+    win.show()
+    _wait_idle(win, app)
+    win.region_anchor_combo.setCurrentText("HIP 97950")
+    win.region_radius_spin.setValue(20)
+    return win, s
+
+
+def test_v2_cfg_reset_direct():
+    """Пункт 11 (K-1): _v2_cfg_from_form — единый сброс побочного эффекта
+    to_trade_config при "any"; "my_station" НЕ затронут (идентитет станции
+    игрока сохраняется)."""
+    from PySide6.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication([])
+    win, s = _mk_window(app, "any")
+    try:
+        cfg = win._v2_cfg_from_form(20.0)
+        check(cfg is not None, "cfg построен из формы")
+        check(cfg.home_station_id is None,
+              "'any': home_station_id=None — побочный эффект "
+              "to_trade_config снят в _v2_cfg_from_form (вердикт §8.2 Г), "
+              "факт: %r" % (cfg.home_station_id if cfg else None,))
+        s.buy_point_mode = "my_station"
+        cfg2 = win._v2_cfg_from_form(20.0)
+        check(cfg2 is not None and cfg2.home_station_id == 84792,
+              "'my_station': home_station_id — идентитет станции игрока "
+              "(НЕ None): %r" % (cfg2.home_station_id if cfg2 else None,))
+    finally:
+        win.close()
+
+
+def test_any_mode_offline_hybrid_paths():
+    """Пункт 12 (K-1): offline-путь (_proceed_offline_search) и hybrid
+    фаза 0 (_proceed_hybrid_search) — cfg в _offline_read_ctx /
+    _hybrid_read_ctx при "any" получает home_station_id=None; при
+    "my_station" идентитет станции игрока сохраняется (воркеры применяют
+    свой replace после резолва самодостаточно)."""
+    from PySide6.QtCore import QRunnable, QObject, Signal
+    from PySide6.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication([])
+    win, s = _mk_window(app, "any")
+    try:
+        import app.window as wm
+
+        class _FakeRead(QRunnable, QObject):
+            finished = Signal(object)
+
+            def __init__(self, *a, **kw):
+                super().__init__()
+                QObject.__init__(self)
+
+            def run(self):
+                pass  # finished НЕ эммитим — обработчики чтения не зовутся
+
+        orig = wm.RegionCacheReadWorker
+        wm.RegionCacheReadWorker = _FakeRead
+        try:
+            win._proceed_offline_search()
+            cfg_off = win._offline_read_ctx["cfg"]
+            check(cfg_off.home_station_id is None,
+                  "offline-путь ('any'): _offline_read_ctx['cfg']"
+                  ".home_station_id=None (K-1), факт: %r"
+                  % (cfg_off.home_station_id,))
+            win._region_running = False
+            win.region_search_btn.setEnabled(True)
+            win._proceed_hybrid_search()
+            cfg_hyb = win._hybrid_read_ctx["cfg"]
+            check(cfg_hyb.home_station_id is None,
+                  "hybrid фаза 0 ('any'): _hybrid_read_ctx['cfg']"
+                  ".home_station_id=None (K-1), факт: %r"
+                  % (cfg_hyb.home_station_id,))
+            # регресс "my_station": идентитет станции игрока НЕ сбрасывается
+            s.buy_point_mode = "my_station"
+            win._region_running = False
+            win.region_search_btn.setEnabled(True)
+            win._proceed_offline_search()
+            check(win._offline_read_ctx["cfg"].home_station_id == 84792,
+                  "offline-путь ('my_station'): home_station_id — "
+                  "идентитет станции игрока: %r"
+                  % (win._offline_read_ctx["cfg"].home_station_id,))
+        finally:
+            wm.RegionCacheReadWorker = orig
+        win._region_running = False
+        win.region_search_btn.setEnabled(True)
+    finally:
+        win.close()
+
+
+def test_recalc_region_view_and_engine_demo():
+    """Пункты 13-14 (K-1): _recalc_region_view при "any" отдаёт cfg с
+    home_station_id=None в _compute_region_offers (мок-перехват); уровень
+    движка — find_interstellar_offers при home_station_id=None НЕ сужает
+    закупку до станции игрока (демо сужения при != None — QA-образец)."""
+    from dataclasses import replace as dc_replace
+    from unittest import mock
+    from PySide6.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication([])
+    win, _s = _mk_window(app, "any")
+    try:
+        win.area_mode_combo.setCurrentIndex(
+            win.area_mode_combo.findData("anchor"))
+        win._last_region = {"anchor": "HIP 97950", "cache": _synth_cache()}
+        import app.window as wm
+        captured: dict = {}
+
+        def _fake_compute(cache_, cfg, **kw):
+            captured["cfg"] = cfg
+            return [], 0
+
+        with mock.patch.object(wm, "_compute_region_offers", _fake_compute):
+            ok = win._recalc_region_view("anchor")
+        check(ok is True, "пересчёт выполнен")
+        check(captured.get("cfg") is not None
+              and captured["cfg"].home_station_id is None,
+              "_recalc_region_view ('any'): cfg.home_station_id=None "
+              "(K-1), факт: %r"
+              % (captured.get("cfg").home_station_id
+                 if captured.get("cfg") else None,))
+        # уровень движка: сужение только при home_station_id != None
+        from app.trade_engine import find_interstellar_offers
+        cache = _synth_cache()
+        cfg_any = win._v2_cfg_from_form(20.0)
+        check(cfg_any is not None and cfg_any.home_station_id is None,
+              "cfg формы при 'any' — home_station_id=None (предусловие демо)")
+        offers_none = find_interstellar_offers(
+            cache, dc_replace(cfg_any, home_station_id=None),
+            include_intra=True)
+        offers_narrow = find_interstellar_offers(
+            cache, dc_replace(cfg_any, home_station_id=84792),
+            include_intra=True)
+        check(bool(offers_none),
+              "синтетика даёт offers при home_station_id=None")
+        check(len(offers_narrow) < len(offers_none),
+              "движок сужает закупку при home_station_id != None "
+              "(демо побочного эффекта): %d vs %d"
+              % (len(offers_narrow), len(offers_none)))
+        buys_none = {o.buy_station_name for o in offers_none}
+        check(len(buys_none) > 1,
+              "при home_station_id=None закупка НЕ сужена до станции "
+              "игрока: %s" % sorted(buys_none))
+    finally:
+        win.close()
+
+
 # ------------------------------------------------------------------ п. 10
 
 
@@ -434,6 +602,9 @@ def main() -> int:
     test_resolve_no_docked()
     test_resolve_id_spaces_not_mixed()
     test_any_mode_no_narrowing_window()
+    test_v2_cfg_reset_direct()
+    test_any_mode_offline_hybrid_paths()
+    test_recalc_region_view_and_engine_demo()
     test_grouped_warnings_and_fast_local()
     app.processEvents()
     print("OK test_buy_point_contract: %d checks" % CHECKS)
