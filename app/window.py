@@ -6178,6 +6178,11 @@ class MainWindow(QMainWindow):
             elif key == "ed_db" and entry.get("rows"):
                 detail_parts.append(plural(len(entry["rows"]), "таблица",
                                            "таблицы", "таблиц"))
+            # Причина ошибки — в «Детали» (инцидент 28.12.2026: статус
+            # «ошибка» без объяснения — причина была только в логах).
+            # Полный текст — в logs/sync.log.
+            if status == "error" and entry.get("error"):
+                detail_parts.insert(0, str(entry["error"])[:300])
             rows.append((key, label, status,
                          fmt_hours(age_h) if last else "никогда",
                          "; ".join(detail_parts)))

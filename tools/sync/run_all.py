@@ -31,7 +31,7 @@ def main():
         try:
             build_db.build(skip_fetch=True)
         except Exception as e:
-            sc.mark("ed_db", "error", error=str(e).splitlines()[0][:500])
+            sc.mark("ed_db", "error", error=build_db.flat_error(e))
             sc.log("run_all", "ed_db FAILED: %s" % e, "ERROR")
             rc = 1
     return rc

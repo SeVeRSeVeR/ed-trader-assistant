@@ -624,6 +624,14 @@ def insert_all(conn, data):
         sc.log(SOURCE_TAG, "%s: %d строк" % (table, len(rows)))
 
 
+def flat_error(exc, limit: int = 500) -> str:
+    """Текст исключения В ОДНУ строку (свёртка всех переносов и пробелов).
+    Acceptance-исключения несут список причин на последующих строках —
+    старая обрезка до первой строки теряла их (инцидент 28.12.2026: в
+    статусе ed_db оставалось только «acceptance провален:» без причин)."""
+    return " ".join(str(exc).split())[:limit]
+
+
 def acceptance(conn):
     """Acceptance-набор (правило 6 db-rules): fail-fast, расхождение = стоп."""
     fails = []
@@ -664,7 +672,12 @@ def acceptance(conn):
     check(count("econ_systems") >= 1, "econ_systems: пусто")
     n_sol_com = scalar("SELECT COUNT(*) FROM econ_commodities c "
                        "JOIN econ_systems s ON s.id64 = c.system_id64 WHERE s.name='Sol'") or 0
-    check(n_sol_com >= 900, "экономика Sol: %d строк commodities, порог >= 900" % n_sol_com)
+    # Порог — смоук-тест «данные economy есть», а не точный инвариант: набор
+    # товаров Sol живёт (наблюдение 26–28.12.2026: 682–934 строки; станция-хаб
+    # Galileo плавает между ~102 (salvage-состояние) и ~355 (полный торговый) —
+    # дамп Spansh от 28.12.2026 с Galileo=102 давал итог 682 при полностью
+    # исправных данных и ронял прежний порог 900).
+    check(n_sol_com >= 500, "экономика Sol: %d строк commodities, порог >= 500" % n_sol_com)
     check(conn.execute("SELECT 1 FROM econ_commodities c "
                        "JOIN econ_systems s ON s.id64 = c.system_id64 "
                        "WHERE s.name='Sol' AND c.symbol='Gold' "
@@ -739,7 +752,7 @@ def main(argv=None):
         build(skip_fetch=args.skip_fetch)
         return 0
     except Exception as e:
-        sc.mark(SOURCE_TAG, "error", error=str(e).splitlines()[0][:500])
+        sc.mark(SOURCE_TAG, "error", error=flat_error(e))
         sc.log(SOURCE_TAG, "FAILED: %s" % e, "ERROR")
         if DB_TMP.exists():
             DB_TMP.unlink()
