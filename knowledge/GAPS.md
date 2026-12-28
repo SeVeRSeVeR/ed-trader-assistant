@@ -30,6 +30,24 @@
   условия использования уточнить у автора; (б) coriolis-data — данные собственность
   Frontier (лицензия NOASSERTION) — права на перераспределение уточнить; (в) Almanac-Core
   (лицензия NOASSERTION) — читать ATTRIBUTIONS.md.
+  ОБНОВЛЕНИЕ 2026-12-29 (ночная сессия night29, этап 01, вердикт
+  `instructions/2026-12-29/reports/01-hull-db-consensus.md` §14.2 п.6/§14.3, решение ГЧ
+  OI-8 вариант A) — итоги лицензий: coriolis-data LICENSE.md (raw
+  github.com/EDCD/coriolis-data/master/LICENSE.md, дата обращения 2026-12-29): "All Data
+  and associated JSON files are intellectual property and copyright of Frontier
+  Developments plc ('Frontier', 'Frontier Developments') and are subject to their terms
+  and conditions"; код (Javascript/CSS/HTML/SVG only) — MIT, Copyright (c) 2015
+  Coriolis.io, Colin McLeod; ДАННЫЕ (включая ships/*.json) — НЕ под MIT. EDCommons:
+  LICENSE отсутствует (лично, GitHub API 2026-12-29: license=null, 0 упоминаний
+  лицензии/условий/Frontier в README.md/CONTRIBUTING.md); отсутствие лицензии НЕ делает
+  данные «свободными» — это те же игровые статданные, заявленные IP Frontier.
+  russian_ru.json (RU-локализация) — GPL-3.0, Cybertveu/ed-localization-fix (подробнее —
+  ED-27; покрытие 252/252 armor-символов подтверждено H4 r2/H5 М4). Расхождения
+  EDCommons↔coriolis — 0 на 49 кораблях (масса/броня; main-verification §6). Детали
+  дублированы в `docs/sources.md` №4/№6 (дополнения 2026-12-29). КРАСНАЯ ЛИНИЯ:
+  ПУБЛИЧНАЯ выкладка installer/репозитория с `data/coriolis` + ed.db — запрещена до
+  закрытия ED-6 (писменное разрешение/лицензия Frontier); личная сборка на ПК
+  пользователя — допустимый риск статус-кво (те же данные уже в dist как сырые JSON).
 - ED-7 (открыт → CLIENT, night-02b 2026-12-27) Базовые (статические) цены товаров: источник
   не найден — проверены вики (Commodities — цены динамические), FDevIDs, Almanac-Core,
   GitHub-поиск dat-парсеров. Путь только извлечение dat-файлов игры на машине пользователя
@@ -246,6 +264,31 @@
   №45, «Помощь» §18 в UI («не официальный перевод Frontier»). Для закрытия — лицензия/
   разрешение на строки локализации от Frontier либо подтверждение допустимости
   извлечённых строк сообществом.
+- ED-28 (открыт, night29-01/02 2026-12-29 — вердикт
+  `instructions/2026-12-29/reports/01-hull-db-consensus.md` §14.2 п.1, решение ГЧ OI-9)
+  Аномалия diamondback_explorer: **Mirrored Surface Composite mass=26 т при
+  Military/Reactive=47 т** (hullboost 2.5 у всех трёх). Аномалия присутствует в upstream
+  EDCD/coriolis-data master (raw fetch 2026-12-29; у остальных 48 кораблей Mirrored ==
+  Military == Reactive по массе — замер H5 М1: аномалия одиночна); импортирована в
+  `ship_bulkheads` КАК ЕСТЬ (БД — зеркало источника; provenance честно указывает
+  `data/coriolis/ships/diamondback_explorer.json`); «чинить» 26→47 ЗАПРЕЩЕНО (выдуманное
+  число; источник говорит 26); значение 26 случайно совпадает с массой Reinforced у Python
+  — наблюдение, НЕ основание для правки. Игровая сверка — CLIENT_CHECKS C-11 (этап 02/12);
+  acceptance spot-check `mass==26` — легитимное исправление апстрима должно быть видно
+  как изменение, а не «пропало молча». Замеры: H1/H2 r2 OI-9, main-verification §10.
+- ED-29 (открыт, night29-01 2026-12-29 — вердикт §14.2 п.2) Mk II Ablative
+  (anaconda2/explorer_nx, по 6 записей у каждого; eddbID key-absent) — семантика
+  mass/hullboost не сверена с игрой [не проверено]; граница ГЧ (main-verification
+  «Итог шага B»). Игровая сверка — CLIENT_CHECKS C-12 (этап 02/12).
+- ED-30 (открыт, night29-01 2026-12-29 — вердикт §14.2 п.4) T&C frontierstore.net —
+  юридическая сила не проверена [не проверено — страница не отдала текст, SPA/защита,
+  2026-12-29] (h3-r2 OI-8 п.5). Путь проверки — браузер/игрок. Смежное: ED-6 (корпусные
+  данные), ED-23/CLIENT C-9 (T&C Spansh).
+- ED-31 (открыт, night29-01 2026-12-29 — вердикт §14.2 п.7) Расхождение 252
+  `*_Armour_*` символов `data/fdevids/outfitting.csv` ↔ 247 записей bulkheads coriolis
+  (5 записей) — природа [не проверена, не установлена]; влияет на колонку `symbol` /
+  RU-join (тест покрытия писать data-driven, не хардкодить 247/252). Замеры: H4 r2,
+  H5 М4. Зона: исполнитель этапа 02.
 - Заметка: ricardosgaming.com «Trading Guide 2026» проверен и **отклонён** как источник
   (расхождения трюмов с БД, маршруты отсутствуют) — 2026-12-27, отчёт
   `_expert_reports/econ-4-ricardosgaming-2026.md`.
