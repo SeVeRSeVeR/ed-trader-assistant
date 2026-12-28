@@ -182,8 +182,12 @@ Mel Brandon Shield Cell Bank — G4 (детальная таблица S1) vs G5
 - Прямой рычаг времени внутри системы — **SCO (Supercruise Override)**: суперкруиз до 100×c;
   короткие перелёты ≤1/10 времени; грав-колодец 1–3 мин → ~3 с (стр. SCO wiki, 2026-12-24).
   SCO не инженерный, но критичен для частоты ходок петли.
-- Ёмкость: pre-engineered трюмы (Expanded Capacity G5 / Extended MercCoin — 550 т; в ed.db),
-  MkII racks 96/192/384 т.
+- Ёмкость: pre-engineered трюмы — Extended Cargo Rack Cl.5/6: трюм 32/64 т, цена 550
+  Merc Coins (валюта Operations; НЕ тоннаж — [исправлено 2026-12-28 по QA-раунду
+  этапа 09: прежнее «Expanded Capacity G5 / Extended MercCoin — 550 т; в ed.db» было
+  неверным прочтением поля extra_json.mercCoin; проверено SQL по ed.db: max cargo
+  среди всех модулей = 384 т, MkII Cargo Rack Cl.8 D); Expanded Capacity Cargo Rack
+  G5: 32/64 т; MkII racks 96/192/384 т.
 - [ОЦЕНКА] Потолок доходности петли (данные Sol 2026-12-26, формула econ-2: маржа×трюм×
   ходки/ч, 6 ходок/ч): Platinum Daedalus→Abraham Lincoln +17 861 CR/т (+48.7%, demand
   134 тыс. т): Type-9 (790 т) ≈ 14.1 млн CR/ходку → **~84.7 млн CR/ч потолок**;

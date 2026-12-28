@@ -252,7 +252,7 @@ footer.page{border-top:1px solid var(--line);margin-top:3rem;padding:1.2rem;colo
 
 <h3>Суперкруиз и SCO (Supercruise Overcharge)</h3>
 <ul>
-<li><strong>SCO — модуль FSD с ускорением суперкруиза</strong> ценой тепла (до ~100c). Ключевой рычаг для частоты ходок: короткие перелёты внутри системы занимают ≤1/10 обычного времени; выход из гравитационного колодца планеты — 1–3 минуты, а с SCO — около 3 секунд <span class="src">(knowledge/engineers.md §5.1; вики-страница SCO, правка 2026-12-24)</span>. Существование модуля — <span class="badge b-ok">[консенсус]</span> <span class="src">(game_mechanics.md §2.2)</span>; цены модулей SCO в ed.db — от 623 816 CR (класс 5E) до 19 415 437 CR (класс 6A). Отдельно есть корпуса с признаком <strong>native SCO optimised</strong> (штатно оптимизированный SCO): в ed.db у 49 кораблей 4.5.x это Cobra Mk V, Kestrel Mk II, Mandalay, Type-8 Transporter, Python Mk II, Type-11 Prospector, Lynx Highliner, Corsair, Caspian Explorer, Panther Clipper Mk II, Anaconda Mk II — у таких кораблей SCO-режим работает эффективнее «штатно», без полностью инженерного FSD (признак из ships.native_sco_optimised; конкретные внутриигровые проценты — не выдумываются, сверяйте в игре).</li>
+<li><strong>SCO — модуль FSD с ускорением суперкруиза</strong> ценой тепла (до ~100c). Ключевой рычаг для частоты ходок: короткие перелёты внутри системы занимают ≤1/10 обычного времени; выход из гравитационного колодца планеты — 1–3 минуты, а с SCO — около 3 секунд <span class="src">(knowledge/engineers.md §5.1; вики-страница SCO, правка 2026-12-24)</span>. Существование модуля — <span class="badge b-ok">[консенсус]</span> <span class="src">(game_mechanics.md §2.2)</span>; цены модулей SCO в ed.db — от 21 363 CR (Frame Shift Drive SCO класса 2E) до 19 415 437 CR (класс 6A); релевантные классам этапов корабли — 5E–6A, Mk II-вариант доходит до 82 042 060 CR (Cl.8A). Отдельно есть корпуса с признаком <strong>native SCO optimised</strong> (штатно оптимизированный SCO): в ed.db у 49 кораблей 4.5.x это Cobra Mk V, Kestrel Mk II, Mandalay, Type-8 Transporter, Python Mk II, Type-11 Prospector, Lynx Highliner, Corsair, Caspian Explorer, Panther Clipper Mk II, Anaconda Mk II — у таких кораблей SCO-режим работает эффективнее «штатно», без полностью инженерного FSD (признак из ships.native_sco_optimised; конкретные внутриигровые проценты — не выдумываются, сверяйте в игре).</li>
 <li><strong>Supercruise Assist</strong> — автополёт к цели в суперкруизе; существование подтверждено вики <span class="badge b-ok">[консенсус]</span> <span class="src">(game_mechanics.md §2.2)</span>. <span class="badge b-rec">[рекомендация]</span> Удобна для рутинных перелётов «станция — станция».</li>
 <li><strong>Нейтронные звёзды и конусы струй</strong> (neutron route / jet cone boost) — прыжки через нейтронные звёзды дают увеличенный радиус, буст в струе — ускорение FSD <span class="badge b-unv">[не проверено]</span> <span class="src">(game_mechanics.md §2.2)</span>. <span class="badge b-rec">[рекомендация]</span> Для дальних экспедиций планируйте маршрут через нейтронные звёзды (сторонние планировщики: Spansh/Inara/EDMC — <span class="badge b-ok">[консенсус]</span>).</li>
 </ul>
@@ -300,7 +300,7 @@ footer.page{border-top:1px solid var(--line);margin-top:3rem;padding:1.2rem;colo
 
 <h3>Классы модулей и слоты</h3>
 <ul>
-<li><strong>Твёрдые точки (hardpoints)</strong> идут по классам: Tiny → Small → Medium → Large → Huge. У Python, по данным ship_slots ed.db: 3×Large + 2×Medium + 4×Tiny… сверяйте с in-game окном outfitting — реестры отстают от live (GAPS ED-10).</li>
+<li><strong>Твёрдые точки (hardpoints)</strong> идут по классам: Tiny → Small → Medium → Large → Huge. У Python, по данным ship_slots ed.db: 3×Large + 2×Medium + 4×Tiny… сверяйте с in-game окном outfitting — реестры отстают от live (GAPS ED-10). Примечание расхождения (QA-раунд r1): две линии ed.db описывают hardpoints по-разному — ship_slots (coriolis-линия, class-0 «Tiny») против ships.hardpoints_json/slots_summary (EDCommons in_game_verified; артефакт: у Anaconda 8 «Tiny»); за истину берите игровое окно outfitting.</li>
 <li><strong>Грузовые трюмы (Cargo Rack)</strong> — класс трюма = ёмкость. Цены по ed.db (modules, рейтинг E): класс 1 — 1 000 CR; класс 2 — 3 250; класс 3 — 10 563; класс 4 — 34 328; класс 5 — 111 566; класс 6 — 362 591; класс 7 — 1 178 420; класс 8 — 3 829 866 CR. Трюм корабля ограничен его слотами.</li>
 <li><strong>FSD</strong>: класс 5E — 63 012 CR; класс 6E — 199 747; класс 6A — 16 179 531; SCO-вариант класса 5E — 623 816 CR (ed.db, modules).</li>
 <li><strong>Майнинг-модули</strong>: Mining Laser («Добыча: лазер») класса 1 — 6 800 CR (damage 2.0), класса 2 — 22 576 (damage 4.0); Abrasion Blaster («Абразивный бластер») класса 1 — 9 700 CR (damage 4.0); Seismic Charge Launcher класса 2 — урон 15.0 (ed.db). Инженерию майнинг-модулей вики НЕ подтверждает (knowledge/engineers.md §5.2; GAPS ED-14) <span class="badge b-unv">[не проверено]</span>.</li>
@@ -328,7 +328,7 @@ footer.page{border-top:1px solid var(--line);margin-top:3rem;padding:1.2rem;colo
 <p><strong>FSD</strong> (Frame Shift Drive) — варп-двигатель для межзвёздных прыжков; дальность зависит от массы и класса FSD; у крупных тел действует mass lock. <strong>Суперкруиз</strong> — крейсерский полёт внутри системы. <strong>SCO</strong> (Supercruise Overcharge) — модуль FSD: быстрее суперкруиз ценой тепла <span class="badge b-ok">[консенсус]</span>; корпуса с признаком native SCO optimised перечислены в разделе 5. <strong>Neutron route / jet cone boost</strong>, <strong>Fuel Scoop</strong>, <strong>Supercruise Assist</strong>, маршрутизация через Spansh/Inara/EDMC и нашу программу, глубокий космос (Colonia, Orion Spur, центр галактики) — см. раздел 5 <span class="badge b-ok">[консенсус]</span>/<span class="badge b-unv">[не проверено]</span> по пунктам.</p>
 
 <h3>7.3. Космический бой</h3>
-<p><strong>Core-combat</strong>: у корабля — щиты, броня, корпус; есть heat, распределение энергии (PIPs), контрмеры (chaff). Оружие: лазеры, канноны, мультиканноны, рельсотроны (rail guns), плазма, фрагмент-канноны, ракетные установки, минные метатели <span class="badge b-ok">[консенсус]</span> ядро. <strong>Bounty hunting</strong> — охота на разыскиваемых NPC, сдача ваучеров; с обновлением Law & Disorder (09.12.2026) выкуп штрафов/bounties — через Administrative Contacts / Syndicate Administrators <span class="badge b-unv">[детали, не проверено]</span>. <strong>Conflict Zones (CZ)</strong> — бой двух минорных фракций за influence (тиры Low/Medium/High); сбитые в CZ не дропают материалы <span class="badge b-ok">[консенсус]</span>. <strong>Assassination-миссии</strong>, <strong>CQC</strong> (арена, свой ранг; живость в 2026 не подтверждена <span class="badge b-unv">[не проверено]</span>, P-12), <strong>Hazardous RES</strong> (зоны добычи под угрозой пиратов <span class="badge b-unv">[не проверено]</span>), <strong>MercGear</strong> (готовые модули за Merc Coins <span class="badge b-ok">[консенсус]</span>), <strong>Combat Bonds</strong> (награды за бой в CZ/миссиях, детали не извлечены <span class="badge b-unv">[не проверено]</span>). Точные выплаты ваучеров в данных проекта не зафиксированы — CR/ч боя не рассчитан (см. таблицы этапов).</p>
+<p><strong>Core-combat</strong>: у корабля — щиты, броня, корпус; есть heat, распределение энергии (PIPs), контрмеры (chaff). Оружие: лазеры, канноны, мультиканноны, рельсотроны (rail guns), плазма, фрагмент-канноны, ракетные установки, минные метатели <span class="badge b-ok">[консенсус]</span> ядро. <strong>Bounty hunting</strong> — охота на разыскиваемых NPC, сдача ваучеров; с обновлением Law & Disorder (09.12.2026) выкуп штрафов/bounties — через Administrative Contacts <span class="badge b-unv">[детали, не проверено]</span> <span class="src">(game_mechanics.md §2.9; термин «Syndicate Administrators» в знаниях проекта не найден — убран)</span>. <strong>Conflict Zones (CZ)</strong> — бой двух минорных фракций за influence (тиры Low/Medium/High); сбитые в CZ не дропают материалы <span class="badge b-ok">[консенсус]</span>. <strong>Assassination-миссии</strong>, <strong>CQC</strong> (арена, свой ранг; живость в 2026 не подтверждена <span class="badge b-unv">[не проверено]</span>, P-12), <strong>Hazardous RES</strong> (зоны добычи под угрозой пиратов <span class="badge b-unv">[не проверено]</span>), <strong>MercGear</strong> (готовые модули за Merc Coins <span class="badge b-ok">[консенсус]</span>), <strong>Combat Bonds</strong> (награды за бой в CZ/миссиях, детали не извлечены <span class="badge b-unv">[не проверено]</span>). Точные выплаты ваучеров в данных проекта не зафиксированы — CR/ч боя не рассчитан (см. таблицы этапов).</p>
 
 <h3>7.4. Пешком на планетах (Odyssey)</h3>
 <p><strong>On-foot</strong> — управление аватаром от первого лица (с Odyssey от 19.05.2021); Atmospheric Landing — посадка в атмосферах tenuous/thin планет <span class="badge b-ok">[консенсус]</span>. <strong>Скафандры — 4 модели</strong>: Flight Suit (Remlok, базовый, бесплатно), Artemis (Supratech, исследование, Genetic Sampler, 150 000 CR), Dominator (Manticore, бой, 150 000 CR), Maverick (Remlok, scavenging, Arc Cutter, 150 000 CR) <span class="badge b-ok">[консенсус]</span> <span class="src">(вики Suits, ред. 2026-10-18; game_mechanics.md §2.4)</span>. <strong>Handheld-оружие</strong>: 3 производителя — Kinematic Armaments (кинетика, эффективна против брони), Manticore (плазма), Takada (лазеры, эффективны против щитов); магазин Pioneer Supplies с недельным обновлением <span class="badge b-ok">[консенсус]</span>. <strong>On-foot инженерия</strong>: 13 инженеров pilot equipment; моды скафандров/оружия — единственного качества, до 4 слотов, снять нельзя <span class="badge b-ok">[консенсус]</span> <span class="src">(knowledge/engineers.md §4)</span>. <strong>Settlement activities</strong> — heist, rescue, data retrieval, supply runs <span class="badge b-unv">[не проверено]</span>. <strong>Synthesis</strong> — крафт/восполнение боеприпасов и расходников из материалов (рецепты Basic/Standard/Premium, 30 рецептов) — НЕ обмен материалов (обмен — у Material Traders) <span class="badge b-ok">[консенсус]</span>.</p>
@@ -358,7 +358,7 @@ footer.page{border-top:1px solid var(--line);margin-top:3rem;padding:1.2rem;colo
 <p>Подробно — раздел 16. Кратко: 38 инженеров (25 ship + 13 on-foot) в секретных Workshops на планетах; нужен Planetary Approach Suite; Grades 1–5; материалы Raw/Manufactured/Encoded; обмен у Material Traders; Technology Broker для спецпредметов (Guardian и пр.) <span class="badge b-ok">[консенсус]</span>.</p>
 
 <h3>7.13. Колонизация, строительство, carriers</h3>
-<p><strong>System Colonisation</strong> — захват (claim) uninhabited-систем (~15 св. лет от обжитых) у Colonisation Contact; Colonisation Beacon (25 млн CR, 24 ч); primary port строится 4 недели <span class="badge b-ok">[консенсус]</span> (параметры — fandom 2026-11-23). <strong>System Architect</strong> — размещение орбитальных/наземных объектов и доставка commodities/materials; еженедельные выплаты <span class="badge b-ok">[консенсус]</span> ядро; суммы не извлечены. <strong>Dodec</strong> — колонизационный starport (11.11.2025). <strong>Деконструкция</strong> — сносы с возвратом construction points. <strong>Fleet Carrier (Drake-Class)</strong> — личный мега-корабль-база: shipyard, outfitting, bar-миссии, рынки; jump 500 св.; покупка за 5 млрд CR; запрещён прыжок в permit-системы <span class="badge b-ok">[консенсус]</span> (вики Drake-Class 2020 — старые метрики помечены wiki-lag). <strong>Squadron Carrier (Javelin-Class)</strong> — carrier сквада из Squadron Bank; цена (25 млрд, fandom) НЕ подтверждена офицером (GAPS GAP-M5). <strong>Megaships</strong> — нелетающие корабли-локации миссий/Operations <span class="badge b-unv">[не проверено]</span>.</p>
+<p><strong>System Colonisation</strong> — захват (claim) uninhabited-систем (~15 св. лет от обжитых) у Colonisation Contact; Colonisation Beacon (25 млн CR, постройка ~24 ч по вики — таймер <span class="badge b-unv">[не проверено]</span>, ED-19/G-N6); primary port строится 4 недели <span class="badge b-ok">[консенсус]</span> (параметры — fandom 2026-11-23). <strong>System Architect</strong> — размещение орбитальных/наземных объектов и доставка commodities/materials; еженедельные выплаты <span class="badge b-ok">[консенсус]</span> ядро; суммы не извлечены. <strong>Dodec</strong> — колонизационный starport (11.11.2025). <strong>Деконструкция</strong> — сносы с возвратом construction points. <strong>Fleet Carrier (Drake-Class)</strong> — личный мега-корабль-база: shipyard, outfitting, bar-миссии, рынки; jump 500 св.; покупка за 5 млрд CR; запрещён прыжок в permit-системы <span class="badge b-ok">[консенсус]</span> (вики Drake-Class, ред. 2026-08-15 по записи проекта ED-12(г); старые метрики помечены wiki-lag). <strong>Squadron Carrier (Javelin-Class)</strong> — carrier сквада из Squadron Bank; цена (25 млрд, fandom) НЕ подтверждена офицером (GAPS GAP-M5). <strong>Megaships</strong> — нелетающие корабли-локации миссий/Operations <span class="badge b-unv">[не проверено]</span>.</p>
 
 <h3>7.14. BGS (Background Simulation)</h3>
 <p>Серверная симуляция политико-экономических состояний систем: реагирует на действия всех игроков во всех режимах. Трёхуровневая политика: Superpowers (Federation/Empire/Alliance) → Powers → Minor factions. Состояния систем: War/Civil War, Boom, Outbreak, Expansion, Retreat, Civil Unrest, Lockdown, Election и др.; влияние игроков — через торговлю/добычу/bounty/миссии/exploration/колонизацию <span class="badge b-ok">[консенсус]</span> ядро. С L&D: Anarchy Government → Criminal Government <span class="badge b-ok">[консенсус]</span> (офиц. заметки 4.5.0.0). Для торговца важно практически: смена BGS-состояний двигает цены раз в ~24 ч (Famine → еда дорожает, Outbreak → медикаменты) — knowledge/economy_update_cadence.md §1.</p>
@@ -370,7 +370,7 @@ footer.page{border-top:1px solid var(--line);margin-top:3rem;padding:1.2rem;colo
 <p>Инстанс-сценарии для сквада 1–4 (можно соло): матчмейкинг, мгновенный реджлой, изолированные инстансы; транспорт — Operation Runner. 6 типов (Terminal Prosecution, Tactical Takedown, Firestorm Rescue, Rapid Response, Reclamation Point, Biohazard Takedown) + Found Adrift (20.10.2026). Сложность Easy/Hard. Режимы Mercenary / Powerplay. Награды — Credits, Materials, Merc Coins (в PP-режиме — Merits), масштаб от сложности <span class="badge b-ok">[консенсус]</span>; точные суммы наград не извлечены — в таблицах этапов честная пометка «не посчитано».</p>
 
 <h3>7.17. Мультичлен, сквады, социальное</h3>
-<p><strong>Multicrew</strong> — drop-in телепрезенс: роли Gunner, Fighter Con <span class="badge b-ok">[консенсус]</span>. <strong>Wings</strong> — группы до ~4 для совместного боя/миссий; Trade Dividend. <strong>Squadrons</strong> — гильдии: иерархия, совместные цели, Squadron Bank; полный rework — Vanguards 19.08.2025 <span class="badge b-ok">[консенсус]</span>. <strong>GalNet</strong> — внутриигровые новости. <strong>Сервисы</strong>: Concourse, Pioneer Supplies, Apex Interstellar Transport, Record Cleaner, Technology Broker, Material Trader, Universal Cartographics, Vista Genomics, Omnipol, SAR Agent <span class="badge b-unv">[не проверено]</span> по полному списку.</p>
+<p><strong>Multicrew</strong> — drop-in телепрезенс: роли Gunner, Fighter Con <span class="badge b-unv">[не проверено]</span> <span class="src">(game_modes.md — вывод агента проекта; ED-13(а) открыт)</span>. <strong>Wings</strong> — группы до ~4 для совместного боя/миссий; Trade Dividend <span class="badge b-unv">[не проверено]</span> <span class="src">(там же)</span>. <strong>Squadrons</strong> — гильдии: иерархия, совместные цели, Squadron Bank; полный rework — Vanguards 19.08.2025 <span class="badge b-ok">[консенсус]</span>. <strong>GalNet</strong> — внутриигровые новости. <strong>Сервисы</strong>: Concourse, Pioneer Supplies, Apex Interstellar Transport, Record Cleaner, Technology Broker, Material Trader, Universal Cartographics, Vista Genomics, Omnipol, SAR Agent <span class="badge b-unv">[не проверено]</span> по полному списку.</p>
 
 <h3>7.18. Корабли и модули 4.5.x</h3>
 <p>49 кораблей в БД проекта (ed.db, ships, снимок 26.12.2026) — от Sidewinder (32 000 CR) до Anaconda Mk II (384 958 850 CR). Новые машины эпохи 4.5.x, которых не было в старых гайдах, и их место в прогрессии: <strong>Cobra Mk V</strong> (1 989 461 CR, SCO-оптимизированный S-пад) — заметный шаг Этапа 1–2; <strong>Kestrel Mk II</strong> (14 273 820, SCO) — лёгкий бой/разведка; <strong>Mandalay</strong> (17 639 220, SCO, M-пад) — быстрая экспедиция/мультироль Этапа 2; <strong>Type-8 Transporter</strong> (38 453 970, SCO, 406 т паспорт / 402 т FIT-трюм) — рабочая торговая лодка Этапа 3 (предпочтительный способ, раздел 14); <strong>Type-11 Prospector</strong> (67 861 850) — специализированный майнинг; <strong>Python Mk II</strong> (67 527 359, SCO; цена сверена в проекте, ED-12(а)) — мультироль; <strong>Lynx Highliner</strong> (69 289 468) — до 225 пассажиров; <strong>Corsair</strong> (79 304 750, SCO) и <strong>Caspian Explorer</strong> (194 861 290, SCO) — экспедиции и мультироль продвинутого уровня; <strong>Panther Clipper Mk II</strong> (301 348 586) и <strong>Anaconda Mk II</strong> (384 958 850) — эндшпиль. Модули Mk II: подтверждены Ablative Armour, Mining Volley Repeater, Cargo Racks, Biological Scanner (night-01b). Косметика — ship kits, paint jobs, decals (ARX/кредиты). Полный корабельный обзор с ценами/падами/замками — раздел 9.</p>
@@ -492,11 +492,12 @@ footer.page{border-top:1px solid var(--line);margin-top:3rem;padding:1.2rem;colo
 <h3>9.2. Оборудование под каждый вид заработка (базовые наборы)</h3>
 <ul>
 <li><strong>Торговля</strong>: все свободные опциональные слоты — грузовые трюмы (Cargo Rack, «Грузовой трюм»); малый щит (Shield Generator, «Генератор щита») в маленький слот; для дальних рейсов — топливный ковш (Fuel Scoop) вместо одного трюма. Примеры FIT-трюмов: Cobra Mk III — 60 т, Type-6 — 174 т, Type-7 — 498 т, Type-8 — 402 т, Python — 290 т, Type-9 — 786 т (fit_engine, расчёт 28.12.2026).</li>
-<li><strong>Лазерная добыча</strong>: Mining Laser («Добыча: лазер») 1–2 класса (6 800–22 576 CR), Refinery («Очиститель руды», много бункеров), Collector Limpet Controller («Контроллер сборщиков», класс 3+), Prospector («Геологоразведчик» 1A — множитель фрагментов ×3.5), DSS («Сканер поверхности»), щит; покупные лимпеты — 101 CR и 1 т трюма каждый. Готовый шаблон — вкладка «Оснащение (фит)», пресет «Лазерная добыча» (раздел 17).</li>
+<li><strong>Лазерная добыча</strong>: Mining Laser («Добыча: лазер») 1–2 класса (6 800–22 576 CR), Refinery («Очиститель руды», много бункеров), Collector Limpet Controller («Контроллер сборщиков», в шаблоне класс 3+ — существует и класс 1, 600–9 600 CR, но он исключён: максимум 1 активный лимпет), Prospector («Геологоразведчик» 1A — множитель фрагментов ×3.5 — константа fit_engine, decision-log 2026-12-27), DSS («Сканер поверхности»), щит; покупные лимпеты — 101 CR и 1 т трюма каждый. Готовый шаблон — вкладка «Оснащение (фит)», пресет «Лазерная добыча» (раздел 17).</li>
 <li><strong>Ядерная добыча (core)</strong>: Seismic Charge Launcher («Сейсм. заряды», ТОЛЬКО класс 2 — требует Hardpoint ≥2 размера!), Abrasion Blaster («Абразивный бластер»), Pulse Wave Analyser («Pulse Wave анализатор»), Refinery, Collector, Prospector, щит. У Hauler/Sidewinder таких слотов нет — «не подходит по слотам».</li>
 <li><strong>Бой/байнти</strong>: мультиканноны + beam-лазеры (разный урон по щитам/корпусу), щит, усилители корпуса; инженеры Selene Jean (Armour/HRP G5), The Dweller (Power Distributor G5), Lei Cheung (Shields G5).</li>
 <li><strong>Экспедиции</strong>: DSS + Sensors, Fuel Scoop, усиленный FSD; инженеры FSD G5 (Felicity Farseer / Elvira Martuuk).</li>
 </ul>
+<p class="src">RU-названия модулей для игрока РУ-клиента (словарь из файлов локализации клиента, data/fdevids/module_ru.json): Shield Generator — «Щитогенератор», Cargo Rack — «Груз. стеллаж», Refinery — «Очиститель»; в программе RU-имена подставляются автоматически, в гайде даны EN-имена + проектный перевод.</p>
 </section><section id="sec-10">
 <h2>10. Тир-лист заработков и корабельные лестницы</h2>
 <p>Условный тир-лист по затратам времени и выгоде + корабельные лестницы апгрейда по методам. Столбцы CR/ч — <span class="badge b-est">[ОЦЕНКА]</span> с формулой и основаниями; «не посчитано» = в зафиксированных данных проекта нет чисел (указан пробел). Общая формула оценки: <span class="formula">CR/ч = маржа_за_тону × FIT_трюм_тонн × циклов_в_час</span>, где цикл внутрисистемной петли A→B→A = 12 мин по модели приложения <span class="src">trade_engine.estimate_time_min</span> (дефолты [ОЦЕНКА]: 3 мин/плечо + 3 мин/станция) → 5 циклов/ч; цены — снимок Sol/HIP 97950 от 26–27.12.2026 (ed.db); расчёт — скрипт <span class="src">tools/knowledge/calc_guide_economy.py</span>. Оговорки: теоретический потолок при полной загрузке; волатильность цен не измерена; SCO может сжать плечо — не измерено (knowledge/engineers.md §5.1).</p>
@@ -587,7 +588,7 @@ footer.page{border-top:1px solid var(--line);margin-top:3rem;padding:1.2rem;colo
 <td><strong>Колонизация / carrier-бизнес</strong></td>
 <td>после вехи ~25 млн (beacon) или ~5 млрд (carrier)</td>
 <td>еженедельные выплаты System Architect — суммы не извлечены [консенсус] ядро, цифры — GAPS</td>
-<td>Colonisation Beacon 25 млн CR (24 ч); Fleet Carrier 5 млрд CR (вики Drake-Class, wiki-lag)</td>
+<td>Colonisation Beacon 25 млн CR (таймер ~24 ч по вики, [не проверено]); Fleet Carrier 5 млрд CR (вики Drake-Class, wiki-lag)</td>
 <td>средние (это марафон, не спринт)</td>
 <td>высокая</td>
 <td>любой грузовой под доставку construction-ресурсов; carrier — отдельная экономика</td>
@@ -633,7 +634,7 @@ footer.page{border-top:1px solid var(--line);margin-top:3rem;padding:1.2rem;colo
 <tr><td><a href="#stage-0">Этап 0 — старт в District</a></td><td>~0,05–1 млн CR; трюм 12–26 т</td><td>Внутризональная петля HIP 97950 на арендном Sidewinder + миссии/байнти</td><td>~0,15 млн (расчёт) + миссии (не посчитано)</td><td>капитал ~1 млн + выход из зоны с рангом PF</td></tr>
 <tr><td><a href="#stage-1">Этап 1 — первая рабочая лодка</a></td><td>~1–8 млн CR; трюм 60–174 т</td><td>Торговая петля серебра в Sol на Cobra Mk III (апгрейд — Type-6)</td><td>~1,9 млн (Cobra) / ~5,4 млн (Type-6)</td><td>свободный капитал ~8 млн после покупки фита и rebuy-запаса</td></tr>
 <tr><td><a href="#stage-2">Этап 2 — специализация</a></td><td>~8–40 млн CR; трюм до ~500 т</td><td>Торговая петля на Type-7 Transporter (запасной — лазерная добыча Asp Explorer)</td><td>~15,5 млн (Type-7)</td><td>капитал ~40 млн с запасом; интерес к специализации (добыча/бой/экспедиции)</td></tr>
-<tr><td><a href="#stage-3">Этап 3 — крупный груз</a></td><td>~40–120 млн CR; трюм ~290–500 т</td><td>Торговая петля на Type-8 Transporter (SCO, M-пад); альтернативы — Python, Type-11 (майнинг)</td><td>~12,5 млн (Type-8) / ~9 млн (Python)</td><td>капитал ~120 млн+; выход на галактические маршруты</td></tr>
+<tr><td><a href="#stage-3">Этап 3 — крупный груз</a></td><td>~40–120 млн CR; трюм ~290–500 т (целевые корабли; Type-9 с 786 т FIT — верхняя граница, переход к Этапу 4)</td><td>Торговая петля на Type-8 Transporter (SCO, M-пад); альтернативы — Python, Type-11 (майнинг)</td><td>~12,5 млн (Type-8) / ~9 млн (Python)</td><td>капитал ~120 млн+; выход на галактические маршруты</td></tr>
 <tr><td><a href="#stage-4">Этап 4 — крупный капитал</a></td><td>~120+ млн CR; трюм до 786 т</td><td>Торговые петли на Type-9 Heavy; эндшпиль — Panther Mk II / Anaconda Mk II; колонизация/carrier</td><td>~24,4 млн (Type-9)</td><td>финал: оптимизация, carrier, Triple Elite</td></tr>
 </table></div>
 
@@ -708,6 +709,15 @@ footer.page{border-top:1px solid var(--line);margin-top:3rem;padding:1.2rem;colo
 <td>низкий</td>
 </tr>
 <tr>
+<td><strong>Экзобиология</strong> (исследование, Odyssey)</td>
+<td>Deluxe включает Odyssey с самого старта: посадка на планету с tenuous/thin атмосферой, скафандр Artemis (150 тыс. CR) + Genetic Sampler, продажа образцов в Vista Genomics, ранг Exobiologist</td>
+<td>формально доступна с Этапа 0; спокойный темп; ранг и записи Codex</td>
+<td>на этапе не выгодна: скафандр 150 тыс. CR + время на планетах против петли, которая копит капитал быстрее</td>
+<td>не посчитано — порядки выплат не подтверждены проверенными источниками (честная пометка; §19)</td>
+<td>2–3 — посадка, семплер, планирование маршрута</td>
+<td>низкий</td>
+</tr>
+<tr>
 <td><strong>Контрабанда</strong> (рискованная)</td>
 <td>В District — практически бессмысленна: permit-зона, патрули, изгнание за агрессию; механика разобрана в разделе 8</td>
 <td>—</td>
@@ -733,9 +743,9 @@ footer.page{border-top:1px solid var(--line);margin-top:3rem;padding:1.2rem;colo
 <h4>а) Корабль и ближайший апгрейд</h4>
 <p>Старт — <strong>арендный Sidewinder MkI</strong> (выдаётся в Dromi/LHS 3447/Asellus Primus; покупать не нужно; каталожная цена 32 000 CR, ed.db 26.12.2026). Ближайший апгрейд внутри этапа — <strong>Adder</strong> (87 808 CR, S-пад, FIT-трюм 26 т): покупается на первые заработки, даёт вдвое больший трюм и боевую защиту.</p>
 <h4>б) Модули и трюм</h4>
-<p>На арендном Sidewinder модули не закупаются — летаете на том, что выдали. FIT-расчёт торгового комплекта Sidewinder (если станция его примет): Генератор щита (Shield Generator) 2 класса — 1 978 CR; Грузовой трюм (Cargo Rack) 1 класса ×3 — по 1 000 CR; Грузовой трюм 2 класса — 3 250 CR; итоговый FIT-трюм — <strong>12 т</strong> (fit_engine, 28.12.2026). Для Adder аналогично: щит + Cargo Rack 1/2/3 классов — FIT-трюм 26 т. Первая закупка груза на петле Этапа 0: 12 т × 9 885 CR/т ≈ <strong>118 620 CR</strong> — посильно даже в начале этапа.</p>
+<p>На арендном Sidewinder модули не закупаются — летаете на том, что выдали. FIT-расчёт торгового комплекта Sidewinder (если станция его примет): Генератор щита (Shield Generator) 2 класса — 1 978 CR; Грузовой трюм (Cargo Rack) 1 класса ×4 — по 1 000 CR (по 2 т); Грузовой трюм 2 класса ×1 — 3 250 CR (4 т); итоговый FIT-трюм — <strong>12 т</strong> (4×2+4; fit_engine, 28.12.2026). Для Adder аналогично: щит + Cargo Rack 1 класса ×3 (1 000 CR), 2 класса ×1 (3 250 CR), 3 класса ×2 (10 563 CR) — FIT-трюм 26 т (3×2+4+2×8). Первая закупка груза на петле Этапа 0: 12 т × 9 885 CR/т ≈ <strong>118 620 CR</strong> — посильно даже в начале этапа.</p>
 <h4>в) Откуда стартовать и как выбрать станции</h4>
-<p>Старт — любая система District с обучающей станцией; рабочий пример маршрута — система <strong>HIP 97950</strong> (входит в расширенный District, есть в ценовом снимке проекта): покупка — <strong>Sellings Holdings</strong> (Thorium, 9 885 CR/т, supply 824 т), продажа — <strong>Ross Silo</strong> (12 321 CR/т, demand 144 т). Полёт внутри одной системы в суперкруизе — единицы минут; конкретные LS-дистанции в ed.db не зафиксированы (внутрисистемный полёт), поэтому время цикла берётся по модели приложения. Общее правило выбора станции: на BUY-станции смотрите supply и цену покупки, на SELL-станции — demand и цену продажи; обе станции должны принимать ваш пад (в District в основном outposts — S/M пады, L-корабли не нужны на этапе).</p>
+<p>Старт — любая система District с обучающей станцией; рабочий пример маршрута — система <strong>HIP 97950</strong> (входит в расширенный District, есть в ценовом снимке проекта): покупка — <strong>Sellings Holdings</strong> (Thorium, 9 885 CR/т, supply 824 т), продажа — <strong>Ross Silo</strong> (12 321 CR/т, demand 144 т). Полёт внутри одной системы в суперкруизе — единицы минут; конкретные LS-дистанции в ed.db не зафиксированы (внутрисистемный полёт), поэтому время цикла берётся по модели приложения. Общее правило выбора станции: на BUY-станции смотрите supply и цену покупки, на SELL-станции — demand и цену продажи; обе станции должны принимать ваш пад (в District в основном outposts — S/M пады [не проверено]: данные падов станций District в ed.db пустые (NULL); S-корпуса этапа подходят в любом случае; L-корабли не нужны на этапе).</p>
 <h4>г) Полный расчёт одного цикла и CR/ч</h4>
 <div class="formula">
 Груз: min(FIT-трюм 12 т, supply 824 т, demand 144 т) = 12 т.<br>
@@ -743,7 +753,7 @@ footer.page{border-top:1px solid var(--line);margin-top:3rem;padding:1.2rem;colo
 Валовая прибыль цикла: 2 436 × 12 = 29 232 CR. Расходы внутри системы: топливо ничтожно, лимпеты не нужны.<br>
 Время цикла: 2 плеча × 3 мин + 2 станции × 3 мин = 12 мин [ОЦЕНКА, trade_engine.estimate_time_min] → 5 циклов/ч.<br>
 Итог: 29 232 × 5 ≈ <strong>146 160 CR/ч</strong> (потолок).<br>
-Чувствительность: маржа вдвое ниже → ≈ 73 080 CR/ч;каждый цикл дольше на 10 мин → ≈ 79 724 CR/ч.<br>
+Чувствительность: маржа вдвое ниже → ≈ 73 080 CR/ч; каждый цикл дольше на 10 мин → ≈ 79 724 CR/ч.<br>
 Ограничитель: demand 144 т у Ross Silo — после ~12 циклов цена сбыта поплывёт (микро-тики спроса ~10 мин — [не проверено на 4.5.0.2]); меняйте станцию сбыта или комодити.
 </div>
 <p class="src">Основания: ed.db econ_commodities/econ_markets HIP 97950 (снимок 26–27.12.2026); скрипт tools/knowledge/calc_guide_economy.py; отчёт instructions/2026-12-28/reports/09-guide-income-calc.md. Цены «на дату снимка» — рынок плавает с BGS-тиком ~24 ч.</p>
@@ -822,6 +832,15 @@ footer.page{border-top:1px solid var(--line);margin-top:3rem;padding:1.2rem;colo
 <td>низкий-средний</td>
 </tr>
 <tr>
+<td><strong>Межсистемная торговля</strong> (торговля)</td>
+<td>Маршруты через несколько систем («по прыжкам» из программы); нужны дальность FSD и свежий регион в БД</td>
+<td>Формально доступна уже на этапе (Cobra/Type-6 с прыжковым FSD)</td>
+<td>На этапе не выгодна: межсистемных цен в данных проекта нет (GAPS ED-11) — CR/ч не посчитать; цикл длинный, топливо дорожает</td>
+<td>не посчитано (ED-11) — честно</td>
+<td>3–4 — планирование цепочки, топливо</td>
+<td>низкий-средний</td>
+</tr>
+<tr>
 <td><strong>Бой / bounty hunting</strong> (бой)</td>
 <td>Cobra Mk III — боевозможна; Vulture ещё дороже (Этап 2). Ваучеры сдаются на станции</td>
 <td>Ранг Combat; работает в любой системе с RES/CZ</td>
@@ -847,6 +866,15 @@ footer.page{border-top:1px solid var(--line);margin-top:3rem;padding:1.2rem;colo
 <td>не посчитано — коэффициенты не выдумываются</td>
 <td>2–3 — навигация, запас топлива</td>
 <td>низкий (дальний космос — долго без помощи)</td>
+</tr>
+<tr>
+<td><strong>Экзобиология</strong> (исследование, Odyssey)</td>
+<td>Odyssey + скафандр Artemis (150 тыс. CR) с Genetic Sampler; образцы — в Vista Genomics; ранг Exobiologist</td>
+<td>формально доступна весь этап; спокойная диверсификация к петле</td>
+<td>на этапе не выгодна как основа: порядок выплат образцов не подтверждён, время на планетах не заменяет капитал петли</td>
+<td>не посчитано — выплаты не зафиксированы проверенными источниками (честная пометка; §19)</td>
+<td>2–3 — посадка, семплер, маршруты</td>
+<td>низкий</td>
 </tr>
 <tr>
 <td><strong>Пассажирские перевозки</strong> (пассажиры)</td>
@@ -884,7 +912,7 @@ footer.page{border-top:1px solid var(--line);margin-top:3rem;padding:1.2rem;colo
 <h4>а) Корабль и ближайший апгрейд</h4>
 <p><strong>Cobra Mk III</strong> — 349 718 CR (ed.db, 26.12.2026), S-пад (встанет на любую станцию маршрута), FIT-трюм 60 т. Ближайший апгрейд внутри этапа — <strong>Type-6 Transporter</strong> (1 045 945 CR, M-пад, FIT-трюм 174 т): втрое больше тонн за цикл, но следите за M-падами станций сбыта.</p>
 <h4>б) Модули, трюм, первая закупка</h4>
-<p>Список модулей торгового фита Cobra Mk III ( русские названия — из проектного RU-словаря этапа 03, английские — в скобках; цены ed.db): Генератор щита (Shield Generator) класса 2 — 1 978 CR (занимает маленький слот, большие слоты остаются под трюмы); Грузовой трюм (Cargo Rack) класса 1 — 1 000 CR ×1; класса 2 — 3 250 CR ×2; класса 4 — 34 328 CR ×3. Сумма модулей ≈ 113 462 CR; итоговый FIT-трюм — <strong>60 т</strong> (fit_engine, 28.12.2026). База (FSD, щитовой генератор базовый, двигатели) у корпуса уже есть. Первая закупка: 60 т × 34 476 CR/т = <strong>2 068 560 CR</strong>. Для Type-6 набор тот же по смыслу, но трюмы крупных классов: Cargo Rack 5 класса — 111 566 CR ×2, класса 6 — 362 591 CR ×1; FIT-трюм 174 т; модули ≈ 671 170 CR.</p>
+<p>Список модулей торгового фита Cobra Mk III ( русские названия — из проектного RU-словаря этапа 03, английские — в скобках; цены ed.db): Генератор щита (Shield Generator) класса 2 — 1 978 CR (занимает маленький слот, большие слоты остаются под трюмы); Грузовой трюм (Cargo Rack) класса 1 — 1 000 CR ×2; класса 2 — 3 250 CR ×2; класса 4 — 34 328 CR ×3. Сумма модулей ≈ 113 462 CR; итоговый FIT-трюм — <strong>60 т</strong> (2×2+2×4+3×16; fit_engine, 28.12.2026). База (FSD, щитовой генератор базовый, двигатели) у корпуса уже есть. Первая закупка: 60 т × 34 476 CR/т = <strong>2 068 560 CR</strong>. Для Type-6 набор тот же по смыслу, но полный набор грузовых трюмов: Cargo Rack класса 1 — 1 000 CR ×1; класса 2 — 3 250 CR ×1; класса 3 — 10 563 CR ×1; класса 4 — 34 328 CR ×2; класса 5 — 111 566 CR ×2; класса 6 — 362 591 CR ×1; FIT-трюм 174 т; модули ≈ 671 170 CR.</p>
 <h4>в) Откуда стартовать и как выбрать станции</h4>
 <p>Из District в Sol ~58 св. лет — перелёт прыжками с посадками (маршрут через нейтронные звёзды — если встретите по пути; раздел 5). Рабочая петля на снимке 27.12.2026: покупка <strong>Silver (серебро) на Galileo</strong> (Ocellus Starport; 34 476 CR/т, supply 104 611 т; пады станции: 6 Large / 13 Medium — S- и M-корабли встанут) → продажа на <strong>Abraham Lincoln</strong> (Orbis Starport; 40 686 CR/т, demand 1 866 050 т; пады: 5 Large / 9 Medium / 8 Small). Выбор станций в игре: на покупке — сортировка рынка по цене покупки и остаток supply; на продаже — demand и цена. Дистанции между станциями Sol в ed.db не зафиксированы (внутрисистемный полёт) — время цикла по модели приложения (п. «г»).</p>
 <h4>г) Полный расчёт одного цикла и CR/ч</h4>
@@ -905,7 +933,7 @@ Type-6 на той же петле: 6 210 × 174 = 1 080 540 CR/цикл → ≈
 <li>Проверка возраста цен: программа помечает записи старше ~6 ч как ненадёжные (раздел 18.3); режим экономики — «Настройки» → «Режим экономики» (три варианта — раздел 17.3).</li>
 <li>Кнопка «Определить позицию из игры сейчас» подтянет вашу систему/станцию/корабль/трюм/капитал из файлов игры (раздел 18.1).</li>
 </ul>
-<h4>е) Risks и как их избежать</h4>
+<h4>е) Риски и как их избежать</h4>
 <ul>
 <li><strong>Интердикции</strong>: Sol — High-sec, перехватчики редки, но в low-sec системах маршрута возможны; правила ухода — раздел 3 (ускорение FSD/масс-лок; в Solo не актуальны).</li>
 <li><strong>Режим</strong>: Solo/Private Group — весь торговый доход идентичен, PvP-риск исключён (game_modes.md).</li>
@@ -934,7 +962,7 @@ Type-6 на той же петле: 6 210 × 174 = 1 080 540 CR/цикл → ≈
 <li><strong>Игнор падов</strong>: Type-6 (M-пад) не встанет на S-аутпост — маршрут ломается на середине петли.</li>
 <li><strong>Смешение видов добычи</strong>: если начали майнить — лазер в кольцах это одно, sub-surface/core — другие модули и слоты (раздел 7.8); «просто поменять лазер» на ядерную добычу нельзя.</li>
 </ul>
-<p><strong>Что берём с собой на следующий этап:</strong> капитал ~8 млн, навыкreading рынков через программу, ранги Trade и первые материалы — Этап 2 открывает специализацию (крупный груз, добыча, бой, экспедиции).</p>
+<p><strong>Что берём с собой на следующий этап:</strong> капитал ~8 млн, навык чтения рынков через программу, ранги Trade и первые материалы — Этап 2 открывает специализацию (крупный груз, добыча, бой, экспедиции).</p>
 </section>
 
 <section id="sec-13">
@@ -1017,10 +1045,28 @@ Type-6 на той же петле: 6 210 × 174 = 1 080 540 CR/цикл → ≈
 <td>низкий-средний (глубокий космос)</td>
 </tr>
 <tr>
+<td><strong>Экзобиология</strong> (исследование, Odyssey)</td>
+<td>Odyssey + Artemis (150 тыс. CR) + Genetic Sampler; продажа образцов в Vista Genomics</td>
+<td>Формально доступна весь этап; спокойная диверсификация</td>
+<td>На этапе не выгодна как основа: выплаты образцов не подтверждены источниками, а петля Type-7/Keelback окупается проверяемо</td>
+<td>не посчитано — честная пометка (§19)</td>
+<td>2–3</td>
+<td>низкий</td>
+</tr>
+<tr>
+<td><strong>Наградные контракты/миссии</strong> (перевозки)</td>
+<td>Доска портов: доставка груза, оплачиваемого фракцией (не маржа вашего капитала — различие §7.6)</td>
+<td>Репутация и материалы; не связывает капитал в грузе</td>
+<td>Суммы наград не извлечены в данных проекта — CR/ч не спланировать</td>
+<td>не посчитано (GAPS GAP-M3/P-2) — формально доступна, основным доходом этапа не является</td>
+<td>2 — чтение условий, таймеры</td>
+<td>низкий</td>
+</tr>
+<tr>
 <td><strong>Пассажирские перевозки</strong> (пассажиры)</td>
 <td>Каютные лайнеры этапа нет: Orca — 48,5 млн (следующий этап). На этом этапе — «формально доступно, но не выгодна»: каюты только у Dolphin (Этап 1) и выше</td>
 <td>—</td>
-<td>Не окупается на этапе — Why: трюм/каюты малые, корпуса дорогие</td>
+<td>Не окупается на этапе — причина: трюм/каюты малые, корпуса дорогие</td>
 <td>не посчитано (P-6)</td>
 <td>2</td>
 <td>низкий</td>
@@ -1051,7 +1097,7 @@ Type-6 на той же петле: 6 210 × 174 = 1 080 540 CR/цикл → ≈
 <h4>а) Корабль и ступени внутри этапа</h4>
 <p>Вход этапа (~8 млн): <strong>Keelback</strong> (3 126 154 CR, M-пад, FIT-трюм 94 т, комплект ≈ 3,4 млн + груз 3,24 млн ≈ 6,6 млн портфеля). Цель верхней части (~38 млн): <strong>Type-7 Transporter</strong> (17 472 252 CR, L-пад, FIT-трюм 498 т, комплект 20 459 838 CR + груз 17 169 048 CR ≈ 37,6 млн). Промежуточная «боевая» развилка — Vulture (4,93 млн) если надоест торговать.</p>
 <h4>б) Модули, трюм, первая закупка</h4>
-<p>Type-7, торговый фит (RU-названия — проектный словарь, EN в скобках; цены ed.db): Генератор щита (Shield Generator) Cl.2 — 1 978 CR; Грузовой трюм (Cargo Rack): Cl.1 — 1 000 ×1; Cl.3 — 10 563 ×2; Cl.5 — 111 566 ×2; Cl.6 — 362 591 ×4; Cl.7 — 1 178 420 ×1. Сумма модулей ≈ 2 987 586 CR; FIT-трюм — <strong>498 т</strong> (fit_engine, 28.12.2026). Keelback-фит: щит Cl.2 + Cargo Rack 1/2/3 классов ≈ 274 251 CR модулей, FIT-трюм 94 т. Первая закупка Type-7: 498 × 34 476 = <strong>17 169 048 CR</strong>; Keelback: 94 × 34 476 = 3 240 744 CR.</p>
+<p>Type-7, торговый фит (RU-названия — проектный словарь, EN в скобках; цены ed.db): Генератор щита (Shield Generator) Cl.2 — 1 978 CR; Грузовой трюм (Cargo Rack): Cl.1 — 1 000 ×1; Cl.3 — 10 563 ×2; Cl.5 — 111 566 ×3; Cl.6 — 362 591 ×4; Cl.7 — 1 178 420 ×1. Сумма модулей ≈ 2 987 586 CR; FIT-трюм — <strong>498 т</strong> (2+2×8+3×32+4×64+128; fit_engine, 28.12.2026). Keelback-фит: щит Cl.2 + Cargo Rack Cl.1 ×1 (1 000 CR), Cl.2 ×1 (3 250), Cl.3 ×1 (10 563), Cl.4 ×1 (34 328), Cl.5 ×2 (111 566 каждый) ≈ 274 251 CR модулей, FIT-трюм 94 т (2+4+8+16+2×32). Первая закупка Type-7: 498 × 34 476 = <strong>17 169 048 CR</strong>; Keelback: 94 × 34 476 = 3 240 744 CR.</p>
 <h4>в) Откуда стартовать и как выбрать станции</h4>
 <p>Базовая система — та же петля Sol (серебро): покупка Galileo (Ocellus: 6L/13M/9S падов — Type-7 встанет), продажа Abraham Lincoln (Orbis: 5L/9M/8S). Правило выбора для L-корабля: на станции сбыта ОБЯЗАТЕЛЬНО наличие Large-падов (проверяется в галактической карте/программе: вкладка «Где купить» показывает станции и наличие). Альтернатива «без L-падов» — петля на Keelback (M-пад): станций выбор шире.</p>
 <h4>г) Полный расчёт одного цикла и CR/ч</h4>
@@ -1082,7 +1128,7 @@ Keelback (вход этапа): 6 210 × 94 = 583 740 CR/цикл → ≈ 2 918 
 </ul>
 <h4>ж) Чек-лист «готов к вылету?»</h4>
 <ul>
-<li>☐ Тип-7 (или Keelback) куплен; FIT-трюм виден во вкладке «Оснащение (фит)».</li>
+<li>☐ Type-7 (или Keelback) куплен; FIT-трюм виден во вкладке «Оснащение (фит)».</li>
 <li>☐ На станциях сбыта подтверждены подходящие пады (L для Type-7 / M для Keelback).</li>
 <li>☐ Резерв на rebuy и топливо отложены; груз — не весь капитал.</li>
 <li>☐ Цены и demand сверены сегодня; возраст данных ≤ 6 ч.</li>
@@ -1106,7 +1152,7 @@ Keelback (вход этапа): 6 210 × 94 = 583 740 CR/цикл → ≈ 2 918 
 <div class="passport" id="stage-3">
 <h3>Паспорт этапа</h3>
 <ul>
-<li><strong>Капитал-ориентир</strong>: ~40–120 млн CR; трюм-ориентир: ~290–500 т.</li>
+<li><strong>Капитал-ориентир</strong>: ~40–120 млн CR; трюм-ориентир: ~290–500 т (целевые корабли этапа; Type-9 Heavy с FIT-трюмом 786 т — переходная верхняя граница к Этапу 4).</li>
 <li><strong>Корпуса этапа</strong> (ed.db, 26.12.2026): Type-8 Transporter 38 453 970 (M-пад, SCO-оптимизированный, FIT-трюм 402 т); Krait Mk II 45 814 205 (M); Orca 48 539 887 (L, пассажирский); Fer-de-Lance 51 567 040 (M, бой); Mamba 55 867 040 (M); Python 56 978 179 (M, FIT-трюм 290 т); Python Mk II 67 527 359 (M, SCO); Type-11 Prospector 67 861 850 (M, специализированный майнинг, 8 hardpoints + Vessel Hangar); Lynx Highliner 69 289 468 (M, до 225 пассажиров); Type-9 Heavy 76 555 842 (L, FIT-трюм 786 т — верхняя граница этапа); Corsair 79 304 750 (M, SCO); Beluga Liner 84 532 764 (L).</li>
 <li><strong>Чем этап отличается от Этапа 2</strong>: (а) торговый потолок петли перестаёт упираться в 500 т — Type-8/Type-9 дают 402/786 т FIT-трюма; (б) открывается специализированный майнинг (Type-11 Prospector + поверхностный майнинг через Rhino SRV); (в) доступны пассажирские лайнеры и топ-бой (Fer-de-Lance); (г) SCO-оптимизированные корпуса режут время внутри системы.</li>
 <li><strong>Критерий перехода на Этап 4</strong>: свободный капитал ~120 млн+ CR после покупки фита и rebuy-запаса (целевая конфигурация: Type-9 комплект 86 млн + груз ~27 млн ≈ 113 млн — на верхней границе этапа); либо капитал под эндшпиль (Anaconda/Cutter/Panther).</li>
@@ -1129,7 +1175,7 @@ Keelback (вход этапа): 6 210 × 94 = 583 740 CR/цикл → ≈ 2 918 
 <td><strong>Галактическая торговля</strong> (торговля)</td>
 <td>Межсистемные маршруты через несколько систем; нужны дальность FSD (инженерия +60%+, раздел 16) и свежесть цен</td>
 <td>Выход за пределы одной «богатой» системы; лестница Python → Anaconda/Cutter/Panther (§10)</td>
-<td>В данных проекта нет межсистемных цен (GAPS ED-11) — CR/ч не посчитать;длинный цикл</td>
+<td>В данных проекта нет межсистемных цен (GAPS ED-11) — CR/ч не посчитать; длинный цикл</td>
 <td>не посчитано (ED-11) — честная пометка</td>
 <td>4 — планирование цепочки, топливо, инженерия</td>
 <td>средний (дальний космос, глубокие потери при гибели)</td>
@@ -1156,15 +1202,33 @@ Keelback (вход этапа): 6 210 × 94 = 583 740 CR/цикл → ≈ 2 918 
 <td><strong>Поверхностный майнинг (Rhino SRV)</strong> (добыча, Odyssey)</td>
 <td>Rhino 60 387 CR: Mining Rig 12 rig'ов/6 одновременно, хранилище 12 chunks; пополнение rig'а — Synthesis (3 Iron + 2 Nickel + 1 Mechanical Equipment); носители — Type-11 и корабли с ангаром</td>
 <td>Не зависит от колец; материалы+руда</td>
-<td>Медленно; экономика не посчитана (ED-14); нужен Nascent-hostname доступ к hotspots</td>
+<td>Медленно; экономика не посчитана (ED-14); нужен доступ к наземным hotspot-ам планет (Odyssey)</td>
 <td>не посчитано (ED-14)</td>
 <td>4 — SRV-пилотирование + разворачивание</td>
 <td>низкий-средний</td>
 </tr>
 <tr>
+<td><strong>Экзобиология</strong> (исследование, Odyssey)</td>
+<td>Odyssey + Artemis (150 тыс. CR) + Genetic Sampler; образцы — в Vista Genomics</td>
+<td>Формально доступна весь этап</td>
+<td>На этапе — только как диверсификация: выплаты образцов не подтверждены источниками, основной капитал работает в петлях и майнинге</td>
+<td>не посчитано — честная пометка (§19)</td>
+<td>2–3</td>
+<td>низкий</td>
+</tr>
+<tr>
+<td><strong>Наградные контракты/миссии</strong> (перевозки)</td>
+<td>Доска портов: доставка оплачиваемого фракции груза; часть материалов/инженерных unlock'ов — только как награда миссий</td>
+<td>Материалы для инженерии (раздел 16); репутация</td>
+<td>Суммы наград не извлечены — CR/ч не спланировать</td>
+<td>не посчитано (GAPS GAP-M3/P-2) — формально доступна, фоном к петли/майнингу</td>
+<td>2</td>
+<td>низкий</td>
+</tr>
+<tr>
 <td><strong>Топ-бой / байнти / CZ</strong> (бой)</td>
 <td>Fer-de-Lance 51,6 млн / Mamba 55,9 млн; инженеры Selene Jean/Dweller/Lei Cheung (раздел 16)</td>
-<td>Ранг Elite-cesta Combat; Combat bonds</td>
+<td>Цель ранга Combat Elite; Combat bonds</td>
 <td>Выплаты не зафиксированы; rebuy 50+ млн; в Open — PFB</td>
 <td>не посчитано</td>
 <td>4–5 — высокий навык пилотирования</td>
@@ -1181,7 +1245,7 @@ Keelback (вход этапа): 6 210 × 94 = 583 740 CR/цикл → ≈ 2 918 
 </tr>
 <tr>
 <td><strong>Колонизация-доставки</strong> (перевозки)</td>
-<td>Доставка construction-ресурсов к Colonisation Beacon (25 млн CR, 24 ч) и строящимся портам; еженедельные выплаты System Architect</td>
+<td>Доставка construction-ресурсов к Colonisation Beacon (25 млн CR, таймер ~24 ч по вики [не проверено]) и строящимся портам; еженедельные выплаты System Architect</td>
 <td>Репутация + выплаты (суммы не извлечены — GAPS)</td>
 <td>Марафон; крупный трюм нужен; данные о выплатах не зафиксированы</td>
 <td>не посчитано — суммы выплат не извлечены</td>
@@ -1233,7 +1297,7 @@ Python для сравнения: 6 210 × 290 = 1 800 900 CR/цикл → ≈ 9
 <li>Вкладка <strong>«Поиск контрактов»</strong>: выберите Type-8 в блоке «Ваш корабль и общие фильтры», критерий «CR/час», режим «петли A→B→A».</li>
 <li>Вкладка <strong>«Оснащение (фит)»</strong> → подвкладка «3. Корабли под метод»: сравните Type-8/Python/Type-9 по FIT-трюму и цене комплекта под пресет «Торговля» — цифры из ed.db, не из головы.</li>
 <li>Вкладка <strong>«Синхронизация»</strong>: держите регион свежим (возраст ≤ 6 ч — раздел 18.3).</li>
-<li>SCO-нонсы: конкретные проценты ускорения в данных проекта не зафиксированы — не закладывайте «SCO ×2» в расчёты без личной сверки.</li>
+<li>Про SCO: конкретные проценты ускорения в данных проекта не зафиксированы — не закладывайте «SCO ×2» в расчёты без личной сверки.</li>
 </ul>
 <h4>е) Риски и как их избежать</h4>
 <ul>
@@ -1272,7 +1336,7 @@ Python для сравнения: 6 210 × 290 = 1 800 900 CR/цикл → ≈ 9
 <h3>Паспорт этапа</h3>
 <ul>
 <li><strong>Капитал-ориентир</strong>: ~120 млн CR и выше; трюм-ориентир: до 786 т FIT (Type-9) и эндшпиль-корпуса 300–385 млн.</li>
-<li><strong>Корпуса этапа</strong> (ed.db, 26.12.2026): Type-10 Defender 124 755 342 (L); Anaconda 146 969 451 (L, FIT-трюм в торговом шаблоне см. расчёт); Federal Corvette 187 969 450 (L, <strong>ранг Rear Admiral</strong>); Caspian Explorer 194 861 290 (L, SCO); Imperial Cutter 208 969 451 (L, <strong>ранг Duke</strong>); Panther Clipper Mk II 301 348 586 (L, FIT-трюм 658 т); Anaconda Mk II 384 958 850 (L, FIT-трюм 650 т). Fleet Carrier — 5 млрд CR (вики Drake-Class, wiki-lag помечен) — отдельная экономика, не «корабль этапа».</li>
+<li><strong>Корпуса этапа</strong> (ed.db, 26.12.2026): Type-10 Defender 124 755 342 (L); Anaconda 146 969 451 (L, FIT-трюм торгового шаблона 466 т — fit_engine, 28.12.2026); Federal Corvette 187 969 450 (L, <strong>ранг Rear Admiral</strong>); Caspian Explorer 194 861 290 (L, SCO); Imperial Cutter 208 969 451 (L, <strong>ранг Duke</strong>); Panther Clipper Mk II 301 348 586 (L, FIT-трюм 658 т); Anaconda Mk II 384 958 850 (L, FIT-трюм 650 т). Fleet Carrier — 5 млрд CR (вики Drake-Class, wiki-lag помечен) — отдельная экономика, не «корабль этапа».</li>
 <li><strong>Чем этап отличается от Этапа 3</strong>: (а) потолок петлей упирается в FIT-трюм 650–786 т; (б) открываются эндшпиль-корпуса с ценой ошибки в сотни миллионов; (в) появляется пассивный слой — колонизационные выплаты и carrier; (г) ранговые замки Duke/Rear Admiral становятся достижимой, но всё ещё серьёзной планкой.</li>
 <li><strong>Критерий «финала»</strong>: в зафиксированных данных проекта нет верхней границы — этап = оптимизация и комфорт: carrier-хаб, колонизация, Triple Elite, личные рекорды CR/ч.</li>
 </ul>
@@ -1336,6 +1400,24 @@ Python для сравнения: 6 210 × 290 = 1 800 900 CR/цикл → ≈ 9
 <td>низкий-средний</td>
 </tr>
 <tr>
+<td><strong>Экзобиология</strong> (исследование, Odyssey)</td>
+<td>Odyssey + Artemis + Genetic Sampler; образцы — Vista Genomics; эндшпиль-хобби на фоне крупных петель</td>
+<td>Формально доступна весь этап</td>
+<td>Выплаты не подтверждены источниками — как заработок этапа не рассматривается</td>
+<td>не посчитано — честная пометка (§19)</td>
+<td>2–3</td>
+<td>низкий</td>
+</tr>
+<tr>
+<td><strong>Наградные контракты/миссии</strong> (перевозки)</td>
+<td>Доска портов: наградные доставки/бой/разведка; награды от фракции</td>
+<td>Материалы/Merc Coins-сопутствующие награды; репутация</td>
+<td>Суммы наград не извлечены в данных проекта</td>
+<td>не посчитано (GAPS GAP-M3/P-2) — формально доступна, фоном</td>
+<td>2</td>
+<td>низкий</td>
+</tr>
+<tr>
 <td><strong>Operations Hard</strong> (бой/события)</td>
 <td>Сложные инстанс-сценарии; награды масштабированы от сложности</td>
 <td>Материалы/Merc Coins/CR</td>
@@ -1348,7 +1430,7 @@ Python для сравнения: 6 210 × 290 = 1 800 900 CR/цикл → ≈ 9
 <td><strong>Контрабанда</strong> (рискованная)</td>
 <td>Как и на Этапе 3 — ниша с непроверяемой экономикой (раздел 8, ED-25)</td>
 <td>—</td>
-<td>Чисел «после рисков» нет; при капитале этапа любая потеряболезненна</td>
+<td>Чисел «после рисков» нет; при капитале этапа любая потеря болезненна</td>
 <td>не рекомендуется как план заработка</td>
 <td>4–5</td>
 <td>высокий</td>
@@ -1428,7 +1510,7 @@ Panther Clipper Mk II: 6 210 × 658 = 4 086 180 CR/цикл → ≈ 20 430 900 C
 <li><strong>5 инженеров в permit-системах</strong>: Marco Qwent (Sirius), Bris Dekker (Sol), Bill Turner (Alioth), Lori Jameson (Shinrarta Dezhra), Tiana Fortune (Achenar).</li>
 <li><strong>Grades 1–5, один мод на модуль</strong>: новый мод перезаписывает старый безвозвратно. Rolls (прогресс модификации) — таблица access(1–5)×grade(1–5) от 20% до 100% (ребаланс патча 4.0.18.08 от 06.08.2024) <span class="badge b-ok">[консенсус]</span> — полная таблица в knowledge/engineers.md §3.2.</li>
 <li><strong>Материалы</strong>: Raw (элементы — добыча/SRV-проспектинг), Manufactured (искусственные компоненты — salvage/утилизация), Encoded (данные/сканы). Источники: уничтоженные корабли, награды миссий, сканы, signal sources, майнинг, поверхностные ресурсы. Обмен — у Material Traders; спецпредметы (Guardian) — Technology Broker. <strong>Synthesis</strong> — крафт/восполнение боеприпасов и расходников из материалов (30 рецептов) <span class="badge b-ok">[консенсус]</span>.</li>
-<li><strong>Стоимость</strong>: входные unlock'ы — The Dweller 500 тыс. CR; Bris Dekker — combat bonds на 1 млн CR; McQuinn/Hicks/Brandon — ваучеры на 100 тыс. CR. On-foot моды — 500 тыс./750 тыс./1 млн CR. CR-цены ship-модов по grade в источниках НЕ найдены — GAPS ED-17, CLIENT C-7 <span class="badge b-unv">[не проверено]</span>.</li>
+<li><strong>Стоимость</strong>: входные unlock'ы — The Dweller 500 тыс. CR; Bris Dekker — combat bonds на 1 млн CR (по S5: или 10 млн; engineers.md §3.6); McQuinn/Hicks/Brandon — ваучеры на 100 тыс. CR. On-foot моды — 500 тыс./750 тыс./1 млн CR. CR-цены ship-модов по grade в источниках НЕ найдены — GAPS ED-17, CLIENT C-7 <span class="badge b-unv">[не проверено]</span>.</li>
 </ul>
 
 <h3>16.3. Ключевые инженеры для заработков</h3>
@@ -1450,7 +1532,7 @@ Panther Clipper Mk II: 6 210 × 658 = 4 086 180 CR/цикл → ≈ 20 430 900 C
 <ul>
 <li><strong>FSD-инженерия: +60%+ дальности прыжка</strong> (вики FSD, правка 2026-02-25; Increased Range G5: Optimal Mass +45–55%). [ОЦЕНКА] при фиксированном времени прыжка: число прыжков ÷1.6 ⇒ время экспедиции ÷1.6.</li>
 <li><strong>SCO (не инженерный, но критичный)</strong>: суперкруиз до ~100c; короткие перелёты ≤1/10 времени; грав-колодец 1–3 мин → ~3 с — бьёт прямо в «время ÷ цикл» формулы CR/ч (вики SCO, 2026-12-24).</li>
-<li><strong>Ёмкость</strong>: pre-engineered трюмы (Expanded Capacity G5 / Extended MercCoin — 550 т; в ed.db), MkII racks 96/192/384 т.</li>
+<li><strong>Ёмкость</strong>: pre-engineered трюмы — Extended Cargo Rack Cl.5/6: трюм 32/64 т, цена <strong>550 Merc Coins</strong> (валюта Operations — это цена, а не тоннаж); Expanded Capacity Cargo Rack G5: 32/64 т; MkII Cargo Rack 96/192/384 т (Cl.6/7/8 D — максимум трюма среди всех модулей ed.db = 384 т, проверено SQL 28.12.2026).</li>
 <li><strong>Бой, Grade 5</strong>: Overcharged Weapon — до +70% урона; High Capacity — +50–100% боезапаса; Reinforced Shield — +30%; Heavy Duty Armour — +30%; Dirty Thrusters — +40% скорости. [ОЦЕНКА] если убийство ограничено DPS: +70% урона ⇒ TTK ÷1.7 ⇒ до ×1.7 ваучеров/час (реально меньше: спавн целей, время полёта, сдача ваучеров).</li>
 <li><strong>Майнинг</strong>: инженерия mining-модулей вики НЕ подтверждает (Pulse Wave Analyser engineering=No) — <span class="badge b-unv">[не проверено]</span>, GAPS ED-14. Рычаг эффективности — класс/число модулей (ed.db: Mining Laser C1→C2 damage 2.0→4.0).</li>
 <li>Прямых численных «CR/ч с инженерией vs без» в источниках нет — все ориентиры выше только [ОЦЕНКА] (knowledge/engineers.md §5.6).</li>
@@ -1459,7 +1541,7 @@ Panther Clipper Mk II: 6 210 × 658 = 4 086 180 CR/цикл → ≈ 20 430 900 C
 
 <section id="sec-17">
 <h2>17. Программа-помощник: вкладки и кнопки</h2>
-<p>Рядом с игрой работает приложение проекта <strong>EDTraderAssistant</strong> (этот репозитарий). Гайд ссылается ТОЛЬКО на реальные вкладки и кнопки текущего интерфейса (сверено с app/window.py на 28.12.2026 после UX-этапа 08). Все кнопки имеют всплывающие подсказки (~1 с наведением).</p>
+<p>Рядом с игрой работает приложение проекта <strong>EDTraderAssistant</strong> (этот репозитарий). Гайд ссылается ТОЛЬКО на реальные вкладки и кнопки текущего интерфейса (сверено с app/window.py на 28.12.2026 после UX-этапа 08). Все кнопки имеют всплывающие подсказки (задержка показа в данных проекта не проверялась).</p>
 
 <h3>17.1. Вкладки главного окна</h3>
 <div class="tablewrap"><table>
