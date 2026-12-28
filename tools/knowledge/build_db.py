@@ -831,6 +831,12 @@ def acceptance(conn):
     check(conn.execute("SELECT 1 FROM modules WHERE symbol='Hpt_BeamLaser_Fixed_Small' "
                        "AND cost > 0").fetchone() is not None,
           "spot-check: модуль 'Hpt_BeamLaser_Fixed_Small' с cost > 0 не найден")
+    # P2 (вердикт 01 §12): acceptance-счётчик — явный 0.0 массы rf/fs применён
+    # (UPDATE в build() выполняется до acceptance); пороги P1 не меняются.
+    n_rf_fs_null = scalar("SELECT COUNT(*) FROM modules "
+                          "WHERE mass IS NULL AND grp IN ('rf','fs')")
+    check(n_rf_fs_null == 0,
+          "modules: NULL mass в rf/fs = %s, ожидается 0 (P2)" % n_rf_fs_null)
 
     n_slots = count("ship_slots")
     check(n_slots >= 1000, "ship_slots: %d строк, порог >= 1000" % n_slots)
@@ -898,6 +904,16 @@ def build(skip_fetch=False):
                           fdev_outfitting, fdev_shipyard, fdev_commodity, fdev_economy,
                           econ_systems, econ_factions, econ_markets, econ_commodities])
         conn.commit()
+        # P2 (вердикт 01 §12, решение ГЧ OI-10): явный 0.0 массы вместо NULL у
+        # grp rf/fs (замеры 2026-12-29: fs 40/40 + rf 20/20 = 60 строк; NULL-масса
+        # ОСТАЛЬНЫХ grp не тронута — всего NULL-масс 110: rf/fs 60 + прочие 50).
+        # Численно нейтрально: массу читают как float(mass or 0.0) (data_layer.py:705,
+        # fit_engine: масса позиции и расчёт) — NULL и 0.0 неразличимы (аудит 04 §5
+        # P2, арбитраж №3). WHERE строго ограничен grp IN ('rf','fs').
+        n_p2 = conn.execute("UPDATE modules SET mass=0.0 "
+                            "WHERE mass IS NULL AND grp IN ('rf','fs')").rowcount
+        conn.commit()  # иначе VACUUM падает: UPDATE держит неявную транзакцию
+        sc.log(SOURCE_TAG, "P2: modules mass NULL->0.0 (grp rf/fs): %d строк" % n_p2)
         acceptance(conn)
         conn.execute("VACUUM")
         conn.commit()

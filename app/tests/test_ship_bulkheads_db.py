@@ -30,7 +30,15 @@ test_build_db_acceptance_robust.py:29-34. Жёстко, а не setdefault: по
       искусственное расхождение (python base_armour 260->261 в копии) —
       RuntimeError с отчётом (корабль + поле). Механика: sc.DATA подменён
      =temp-копией data/ed_commons/ships.json + data/coriolis/ships/*.json;
-      проектные data/ не меняются (sha сверяется).
+      проектные data/ не меняются (sha сверяется);
+  P2 (вердикт §12, решение ГЧ OI-10 — ОТДЕЛЬНЫЙ коммит): явный 0.0 массы для
+      grp rf/fs вместо NULL — объём РОВНО 60 строк (fs 40/40 + rf 20/20),
+      прочие NULL-масс (50, другие grp) НЕ тронуты; acceptance-счётчик
+      «NULL mass в rf/fs == 0»; идемпотентность UPDATE (дампы двух сборок);
+      регресс-ассерт H5 нейтральности: mass_total_t фита core_mining (Python)
+      с rf/fs-модулями НЕ меняется между mass=NULL (до-P2) и mass=0.0 (после)
+      — цепочка float(mass or 0.0): data_layer.py:705, fit_engine (позиция и
+      mass_core/mass_fit); данные — реальный каталог DataLayer (ed.db mode=ro).
 
 Механика (вердикт §10.2): build_db.py загружается через importlib (образец
 test_build_db_region_merge.py:17-23); mod.KNOWLEDGE/mod.DB/mod.DB_TMP — temp-
@@ -68,6 +76,8 @@ _JDIR.mkdir(parents=True, exist_ok=True)
 os.environ["ED_JOURNAL_DIR"] = str(_JDIR)
 
 ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 PROJ_DB = ROOT / "knowledge" / "ed.db"
 PROJ_STATE = ROOT / "data" / "sync_state.json"
 
@@ -304,6 +314,76 @@ def main() -> int:
                   "отчёт содержит корабль и поле: %s" % (err,))
             check(_sha(ROOT / "data" / "ed_commons" / "ships.json") == proj_edc_sha,
                   "проектный data/ed_commons/ships.json не изменён")
+
+            # === P2 (вердикт 01 §12, решение ГЧ OI-10): явный 0.0 массы grp rf/fs ===
+            n_rf_fs = _scalar(db1, "SELECT COUNT(*) FROM modules WHERE grp IN ('rf','fs')")
+            check(n_rf_fs == 60,
+                  "P2: строк rf/fs == 60 (fs 40 + rf 20), замер %d" % n_rf_fs)
+            n_rf_fs_null = _scalar(db1, "SELECT COUNT(*) FROM modules"
+                                        " WHERE mass IS NULL AND grp IN ('rf','fs')")
+            check(n_rf_fs_null == 0,
+                  "P2: NULL mass в rf/fs == 0 (acceptance-счётчик), замер %d" % n_rf_fs_null)
+            n_rf_fs_zero = _scalar(db1, "SELECT COUNT(*) FROM modules"
+                                        " WHERE grp IN ('rf','fs') AND mass = 0.0")
+            check(n_rf_fs_zero == 60,
+                  "P2: все 60 строк rf/fs имеют mass=0.0, замер %d" % n_rf_fs_zero)
+            n_other_null = _scalar(db1, "SELECT COUNT(*) FROM modules"
+                                        " WHERE mass IS NULL AND grp NOT IN ('rf','fs')")
+            check(n_other_null == 50,
+                  "P2: NULL-массы прочих grp НЕ тронуты == 50, замер %d" % n_other_null)
+            check(_dump(db1, "SELECT id, grp, mass FROM modules"
+                             " WHERE grp IN ('rf','fs') ORDER BY id") ==
+                  _dump(db2, "SELECT id, grp, mass FROM modules"
+                             " WHERE grp IN ('rf','fs') ORDER BY id"),
+                  "P2: UPDATE идемпотентен — дамп rf/fs двух сборок равен")
+
+            # Регресс-ассерт H5 (вердикт §12): mass_total_t фита с rf/fs-модулями
+            # (пресет core_mining, Python) НЕ меняется между «масса=NULL» (до-P2)
+            # и «масса=0.0» (после-P2). Основание нейтральности: аудит 04 §5 P2 +
+            # арбитраж №3 — массу читают как float(mass or 0.0) (data_layer.py:705;
+            # fit_engine._place_spec и mass_core/mass_fit) — NULL и 0.0
+            # неразличимы. Данные — реальный каталог DataLayer (проектная ed.db
+            # mode=ro); подмена трогает ТОЛЬКО mass записей grp rf/fs.
+            from app import fit_engine as fe
+            from app.data_layer import DataLayer
+            dl = DataLayer()
+            try:
+                cat = dl.get_equipment_catalog()
+                mods = cat["modules"]
+                core_mods = cat.get("core_modules") or []
+                core_by_sym = cat.get("core_by_symbol") or {}
+                ships_cat = {s["id"]: s for s in cat["ships"]}
+
+                def _mine_fit(null_rf_fs):
+                    def _swap(m):
+                        if m.get("grp") in ("rf", "fs"):
+                            m2 = dict(m)
+                            m2["mass"] = None if null_rf_fs else 0.0
+                            return m2
+                        return m
+                    return fe.build_fit(
+                        "core_mining", ships_cat["python"], [_swap(m) for m in mods],
+                        core_modules=[_swap(m) for m in core_mods],
+                        core_by_symbol={k: _swap(v) for k, v in core_by_sym.items()})
+
+                f_null = _mine_fit(True)
+                f_zero = _mine_fit(False)
+                rf_fs_fitted = [p for p in f_null["positions"]
+                                if p.get("fitted") and p.get("grp") in ("rf", "fs")]
+                check(rf_fs_fitted,
+                      "P2-ассерт: фит core_mining (python) содержит rf/fs-модули "
+                      "(иначе ассерт пустой)")
+                ps_null = f_null.get("power_stats") or {}
+                ps_zero = f_zero.get("power_stats") or {}
+                check(bool(ps_null) and bool(ps_zero),
+                      "P2-ассерт: power_stats вычислены (core_modules переданы)")
+                check(ps_null.get("mass_total_t") == ps_zero.get("mass_total_t"),
+                      "P2-ассерт H5: mass_total_t не меняется: NULL=%s vs 0.0=%s"
+                      % (ps_null.get("mass_total_t"), ps_zero.get("mass_total_t")))
+                check(f_null["mass_fit_modules_t"] == f_zero["mass_fit_modules_t"],
+                      "P2-ассерт H5: mass_fit_modules_t не меняется")
+            finally:
+                dl.close()
     finally:
         shutil.rmtree(_ISO_TMP, ignore_errors=True)
 
