@@ -628,6 +628,84 @@ class BackgroundEconomySync:
         return run_sync("economy", data_layer=self._data_layer)
 
 
+class RegionAutoSyncPlanner:
+    """Qt-независимый планировщик авто-синхронизации региона (вердикт 03 §3.3).
+
+    Контракт тот же, что у BackgroundEconomySync: clock-инъекция, без потоков,
+    без Qt. Решение «пора ли» использует SyncBridge.check_background (main.py):
+    запуск делает окно через существующий механизм воркеров/подпроцессов
+    (launch_fn) — этот класс подпроцессы не создаёт.
+
+    Отсчёт N часов — от meta.generated_at кэша ТЕКУЩЕГО якоря
+    (region_cache_age_hours): перезапуск приложения отсчёт не сбрасывает
+    (значение на диске в локальном кэше); неудачный синк generated_at не
+    обновляет — повтор через тот же интервал; кэша нет (age None) — первый
+    запуск уместен (аналог last_sync is None -> True у экономики).
+    Эффективный интервал = max(interval_h, REGION_CACHE_TTL_H): при N < TTL
+    вызов вернул бы cache_hit без сети — бессмысленный тик.
+    interval_h <= 0 (дефолт) — ВЫКЛЮЧЕНО; economy_mode == "offline" — due()
+    всегда False (режим обещает 0 сети).
+    """
+
+    def __init__(self, clock=None) -> None:
+        """clock: () -> datetime (UTC, tz-aware) — инъекция для тестов
+        (контракт BackgroundEconomySync)."""
+        self.interval_h = 0
+        self.anchor = ""
+        self.radius_ly = 0.0
+        self.only_anchor = False
+        self.economy_mode = "hybrid"
+        self._clock = clock or _utcnow
+
+    def configure(self, interval_h, anchor, radius_ly,
+                  only_anchor, economy_mode) -> None:
+        """Контекст pushing'ом из окна (вердикт 03 §3.3). Некорректные
+        interval_h/radius_ly приводятся к выключенному состоянию (валидация
+        значений настроек — слой settings, не этот класс)."""
+        try:
+            iv = int(interval_h)
+        except (TypeError, ValueError):
+            iv = 0
+        self.interval_h = max(0, iv)
+        self.anchor = str(anchor or "").strip()
+        try:
+            self.radius_ly = float(radius_ly)
+        except (TypeError, ValueError):
+            self.radius_ly = 0.0
+        self.only_anchor = bool(only_anchor)
+        self.economy_mode = str(economy_mode or "hybrid")
+
+    @property
+    def effective_h(self) -> float:
+        """Эффективный интервал: max(N, REGION_CACHE_TTL_H) (вердикт 03 §3.3)."""
+        return max(float(self.interval_h), REGION_CACHE_TTL_H)
+
+    def due(self) -> bool:
+        """True, если интервал истёк: возраст кэша текущего якоря >=
+        effective_h. False при interval_h <= 0 (выкл) и при economy_mode
+        "offline" (0 сети при любом возрасте кэша)."""
+        if self.interval_h <= 0:
+            return False
+        if self.economy_mode == "offline":
+            return False
+        age = region_cache_age_hours(self.anchor, self.radius_ly,
+                                     only_anchor=self.only_anchor)
+        if age is None:
+            return True  # кэша нет — первый запуск уместен
+        return age >= self.effective_h
+
+    def next_eta_h(self) -> float | None:
+        """Часов до следующего возможного запуска: max(0, effective_h - age);
+        None — нет кэша («после первого ручного синка») или интервал выкл."""
+        if self.interval_h <= 0:
+            return None
+        age = region_cache_age_hours(self.anchor, self.radius_ly,
+                                     only_anchor=self.only_anchor)
+        if age is None:
+            return None
+        return max(0.0, self.effective_h - age)
+
+
 # ---------------------------------------------------------------------- регион
 # v2 «Лучшие контракты от текущей точки» (interstellar-spec §4 Q1/Q4).
 # Сеть — ТОЛЬКО в подпроцессе tools/sync/fetch_region.py (тот же принцип,

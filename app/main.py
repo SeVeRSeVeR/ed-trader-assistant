@@ -9,6 +9,11 @@ UI-поток НЕ блокируется), MainWindow + TrayController.
 QTimer(60_000) -> SyncBridge.check_background() -> BackgroundEconomySync.due()
 -> запуск sync('economy') через SyncBridge (подпроцесс, не блокируя UI).
 
+Авто-синхронизация региона (вердикт 03 §3.3): тот же тик check_background —
+RegionAutoSyncPlanner.due() (интервал N ч от meta.generated_at кэша якоря,
+дефолт ВЫКЛ) -> launch_fn окна _auto_sync_region через существующий механизм
+воркеров/подпроцессов (прямой запуск подпроцесса из UI-потока запрещён).
+
 Трей недоступен (QSystemTrayIcon.isSystemTrayAvailable() == False, 06a риск-5)
 — window-only режим + запись в logs/app.log.
 
@@ -28,7 +33,8 @@ from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 from app import sync_service
 from app.data_layer import DataLayer, DataLayerError, ROOT
 from app.settings import load_settings
-from app.sync_service import BackgroundEconomySync, SyncResult
+from app.sync_service import (BackgroundEconomySync, RegionAutoSyncPlanner,
+                              SyncResult)
 
 log = logging.getLogger("app.main")
 
@@ -81,13 +87,34 @@ class SyncBridge(QObject):
         self._data_layer = None
         self.last_sync_background = False   # CR-9: путь последнего синка
         self._workers: list = []  # ссылки держат воркеры живыми до завершения
+        # Авто-синк региона (вердикт 03 §3.3): планировщик + колбэки окна.
+        self._region_planner: RegionAutoSyncPlanner | None = None
+        self._region_busy_fn = None
+        self._region_launch_fn = None
 
     @property
     def is_busy(self) -> bool:
         return self._busy
 
+    @property
+    def region_planner(self) -> RegionAutoSyncPlanner | None:
+        """Планировщик авто-синка региона — окно пушит его контекст
+        (configure: якорь/радиус/only_anchor/economy_mode) из UI-событий."""
+        return self._region_planner
+
     def attach_background(self, scheduler: BackgroundEconomySync) -> None:
         self._bg = scheduler
+
+    def attach_region_planner(self, planner: RegionAutoSyncPlanner,
+                              busy_fn=None, launch_fn=None) -> None:
+        """Планировщик авто-синка региона и колбэки окна (вердикт 03 §3.3):
+        busy_fn — занятость окна (_region_running/_region_sync_running;
+        занятость bridge проверяется в check_background отдельно),
+        launch_fn — запуск через механизм окна (_auto_sync_region: воркеры/
+        подпроцессы сервиса). Вызывается из main.py после создания окна."""
+        self._region_planner = planner
+        self._region_busy_fn = busy_fn
+        self._region_launch_fn = launch_fn
 
     def attach_data_layer(self, data_layer) -> None:
         """CR-1: мост пробрасывает DataLayer в run_sync — соединение ed.db
@@ -131,12 +158,66 @@ class SyncBridge(QObject):
         return {"due": self.background_due(), "running": self._busy}
 
     def check_background(self) -> bool:
-        """QTimer(60_000): due() -> запуск 'economy' через SyncBridge.
-        Учёт момента запуска — note_launch() планировщика (мин. интервал 6 ч
-        защищает от дублей при неудачном синке)."""
-        if self._bg is None or not self._bg.due() or self._busy:
+        """QTimer(60_000): due() экономики -> запуск 'economy' через SyncBridge
+        (учёт момента запуска — note_launch(), мин. интервал 6 ч защищает от
+        дублей при неудачном синке). Затем — авто-синк региона (вердикт
+        03 §3.3): планировщик.due() и не занято (bridge + busy_fn окна) ->
+        launch_fn(). Дочерний процесс из UI-потока НЕ запускается — launch_fn
+        это механизм воркеров/подпроцессов окна. При любом занятом условии —
+        ПРОПУСК без очереди: следующий тик (через 60 с) проверит снова."""
+        if self._bg is not None and self._bg.due() and not self._busy:
+            if self.sync("economy", background=True):
+                return True
+        planner = self._region_planner
+        if planner is None or not planner.due() or self._busy:
             return False
-        return self.sync("economy", background=True)
+        if self._region_busy_fn is not None and self._region_busy_fn():
+            return False
+        if self._region_launch_fn is None:
+            return False
+        return bool(self._region_launch_fn())
+
+
+def _build_info_log_line(info: dict) -> str:
+    """Одна PURE ASCII строка лога BUILD_INFO: при старте (вердикт 03 §8.6 Д).
+
+    Контракт info — read_build_info (app/version_info.py, вердикт 03 §8.6 Г):
+    {"present": True, "git_head": str, "built_at_utc": str,
+    "sources_sha256": str, ...} либо {"present": False, "reason": <enum>}."""
+    if isinstance(info, dict) and info.get("present"):
+        return ("BUILD_INFO: present=1 git_head=%s built_at_utc=%s "
+                "sources_sha256=%s"
+                % (info.get("git_head"), info.get("built_at_utc"),
+                   info.get("sources_sha256")))
+    reason = info.get("reason") if isinstance(info, dict) else None
+    if not isinstance(reason, str) or not reason:
+        reason = "file_missing"
+    return "BUILD_INFO: present=0 reason=%s" % reason
+
+
+def _log_build_info() -> None:
+    """Ровно ОДНА строка лога с префиксом BUILD_INFO: (вердикт 03 §8.6 Д).
+
+    read_build_info принадлежит волне сборки (app/version_info.py) — импорт
+    ОБОРОНЧИВЫЙ ленивый: если функция недоступна, честный fallback «без файла
+    метки сборки» + log.warning (строка BUILD_INFO: при этом пишется с
+    reason=file_missing — предупреждение несёт точную причину)."""
+    info = None
+    try:
+        from app.version_info import read_build_info
+        info = read_build_info()
+    except ImportError:
+        log.warning("app/version_info.py: read_build_info недоступна — "
+                    "без файла метки сборки")
+    except Exception as exc:  # noqa: BLE001
+        log.warning("read_build_info: сбой чтения — %s (без файла метки "
+                    "сборки)", exc)
+    if not isinstance(info, dict):
+        info = {"present": False, "reason": "file_missing"}
+    try:
+        log.info(_build_info_log_line(info))
+    except Exception:  # noqa: BLE001
+        log.warning("BUILD_INFO: строка лога не сформирована")
 
 
 def acquire_singleton() -> QLockFile | None:
@@ -168,6 +249,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     log.info("Приложение запускается")
+    # Вердикт 03 §8.6 Д: ровно одна строка BUILD_INFO: — до load_settings().
+    _log_build_info()
 
     settings, warnings = load_settings()
     for warning in warnings:
@@ -189,6 +272,41 @@ def main(argv: list[str] | None = None) -> int:
 
     from app.window import MainWindow
     window = MainWindow(data, settings, bridge)
+
+    # Авто-синк региона (вердикт 03 §3.3): дефолт ВЫКЛ — поле настроек
+    # region_auto_sync_interval_h (владелец — волна настроек; чтение
+    # ОБОРОНЧИВОЕ через getattr). Начальный контекст — из настроек; окно
+    # обновляет его вживую через bridge.region_planner.configure(...)
+    # (якорь/радиус/only_anchor/economy_mode). Тик — SyncBridge.
+    # check_background (QTimer 60 с): запуск через window._auto_sync_region
+    # — существующий механизм воркеров/подпроцессов, НЕ напрямую из UI-потока.
+    region_planner = RegionAutoSyncPlanner()
+    _auto_radius = settings.region_radius_ly
+    if _auto_radius is None:
+        _auto_radius = int(round(2 * float(settings.jump_range_ly)))
+    region_planner.configure(
+        interval_h=getattr(settings, "region_auto_sync_interval_h", 0),
+        anchor=(settings.player_system or "").strip() or "Sol",
+        radius_ly=max(1, min(int(sync_service.REGION_MAX_RADIUS_LY),
+                             int(_auto_radius))),
+        only_anchor=False,
+        economy_mode=getattr(settings, "economy_mode", "hybrid"))
+
+    def _region_auto_busy() -> bool:
+        return bool(getattr(window, "_region_running", False)
+                    or getattr(window, "_region_sync_running", False)
+                    or bridge.is_busy)
+
+    def _region_auto_launch() -> bool:
+        fn = getattr(window, "_auto_sync_region", None)
+        if fn is None:
+            log.warning("Авто-синк региона: window._auto_sync_region "
+                        "недоступен — пропуск")
+            return False
+        return bool(fn())
+
+    bridge.attach_region_planner(region_planner, _region_auto_busy,
+                                 _region_auto_launch)
 
     tray = None
     if QSystemTrayIcon.isSystemTrayAvailable():

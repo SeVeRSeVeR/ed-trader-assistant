@@ -43,6 +43,18 @@ class AppSettings:
     table_widths: dict = field(default_factory=dict)
     layout_version: int = 0   # 2 — выверенные ширины после UX-аудита (разовая миграция)
     search_ui_mode: str = "region"   # вариант A: 'region' («От текущей точки») | 'system' (в текущей системе)
+    # Точка закупки v2-поиска (вердикт 03 §8.2 А): "any" — любая станция
+    # охвата (дефолт, молчаливого сужения нет) | "my_station" — моя текущая
+    # станция по журналу. Валидация — _validate_values (_BUY_POINT_MODES).
+    buy_point_mode: str = "any"
+    # Планировщик авто-синка региона (вердикт 03 §3.2): 0 = ВЫКЛЮЧЕНО (дефолт —
+    # старые settings.json без поля получают 0), иначе 1..72 ч. Валидация —
+    # _validate_values (вне допустимого -> дефолт 0 + warning, не raise).
+    region_auto_sync_interval_h: int = 0
+    # Активный маршрут трекера (вердикт 03 §4.8): dict | None. Структура
+    # проверяется в _validate_values; битый dict -> None + warning (авто-очистка
+    # молча не допускается). None — зарегистрирован в _NULLABLE_FIELDS.
+    active_route: dict | None = None
     window_width: int | None = None
     window_height: int | None = None
     sco_multiplier: float = 0.5
@@ -125,6 +137,10 @@ _NULLABLE_FIELDS = {
     # без неё _type_ok при default is None отвергает ЛЮБОЕ значение, включая
     # любой int (_NULLABLE_FIELDS.get(key, ()) -> пустой кортеж).
     "player_market_id": (int,),
+    # Вердикт 03 §4.8 (ОБЯЗАТЕЛЬНАЯ регистрация): активный маршрут трекера —
+    # dict или None; без записи здесь _type_ok отвергает ЛЮБОЕ значение поля
+    # с default None (см. граблю выше и ветку dict в _type_ok).
+    "active_route": (dict,),
 }
 
 
@@ -153,6 +169,11 @@ def _type_ok(key: str, value, default) -> bool:
         return (isinstance(default, list)
                 and all(isinstance(v, str) for v in value))
     if isinstance(value, dict):
+        # Поле с default None (напр. active_route): допустимый нет-тип берём
+        # из _NULLABLE_FIELDS — иначе _NULLABLE_FIELDS не спасает от отказа
+        # (_type_ok ниже сравнивал бы с None вместо кортежа допустимых типов).
+        if default is None:
+            return isinstance(value, _NULLABLE_FIELDS.get(key, ()))
         return isinstance(default, dict)
     return False
 
@@ -201,8 +222,19 @@ def _coerce(data: dict, defaults: AppSettings, warnings: list[str]) -> AppSettin
 # settings.py её НЕ было — _type_ok/_normalize_value проверяют только ТИП.
 # Поведение: значение вне набора/диапазона -> дефолт + warning (не raise).
 _ECONOMY_MODES = ("hybrid", "offline", "sync_first")
+# Кортеж режимов точки закупки v2 (вердикт 03 §8.2 А — новый, рядом с
+# _ECONOMY_MODES; ветка в _validate_values по образцу economy_mode).
+_BUY_POINT_MODES = ("any", "my_station")
 _QUICK_CHECK_COUNT_RANGE = (3, 10)
 _QUICK_CHECK_TTL_MIN_VALUES = (15, 30, 60)
+# region_auto_sync_interval_h (вердикт 03 §3.2): 0 (выкл) или 1..72 ч;
+# граница 72 ч — «редкий синк минимизирует риск rate-limit» (ED-8).
+_REGION_AUTO_SYNC_RANGE_H = (1, 72)
+# Структура active_route (вердикт 03 §4.8).
+_ACTIVE_ROUTE_STATUSES = ("active", "done", "unmatched")
+_ACTIVE_ROUTE_STR_KEYS = ("started_ts", "symbol", "buy_station", "buy_system",
+                          "sell_station", "sell_system")
+_ACTIVE_ROUTE_PROGRESS_KEYS = ("bought_t", "spent_cr", "sold_t", "revenue_cr")
 
 
 def _validate_values(s: AppSettings, warnings: list) -> None:
@@ -226,6 +258,67 @@ def _validate_values(s: AppSettings, warnings: list) -> None:
             "settings.json: quick_check_ttl_min=%r вне набора 15/30/60 — "
             "взят default 30" % (s.quick_check_ttl_min,))
         s.quick_check_ttl_min = 30
+    # Точка закупки v2 (вердикт 03 §8.2 А; дословный warning — вердикт).
+    if s.buy_point_mode not in _BUY_POINT_MODES:
+        warnings.append(
+            "settings.json: buy_point_mode=%r вне набора any/my_station — "
+            "взят default 'any'" % (s.buy_point_mode,))
+        s.buy_point_mode = "any"
+    # Планировщик авто-синка региона (вердикт 03 §3.2): 0 (выкл) или 1..72 ч,
+    # иначе дефолт 0 + warning (по образцу quick_check_count; не raise).
+    lo, hi = _REGION_AUTO_SYNC_RANGE_H
+    v = s.region_auto_sync_interval_h
+    if not isinstance(v, int) or isinstance(v, bool) \
+            or not (v == 0 or lo <= v <= hi):
+        warnings.append(
+            "settings.json: region_auto_sync_interval_h=%r вне допустимого "
+            "(0 или %d–%d) — взят default 0" % (v, lo, hi))
+        s.region_auto_sync_interval_h = 0
+    # Активный маршрут (вердикт 03 §4.8): битая структура -> None + warning.
+    s.active_route = _validate_active_route(s.active_route, warnings)
+
+
+def _validate_active_route(route, warnings: list):
+    """Валидация структуры active_route (вердикт 03 §4.8).
+
+    Обязательные ключи: version:int>=1, started_ts:str, symbol:str,
+    buy_station:str, buy_system:str, sell_station:str, sell_system:str,
+    planned_t:number>0, step:int in (1,2), status:str in
+    ("active","done","unmatched"); прогресс bought_t/spent_cr/sold_t/
+    revenue_cr — defaults 0. Битый dict -> None + warning (авто-очистка молча
+    НЕ допускается). None проходит как есть (поле nullable)."""
+    if route is None:
+        return None
+
+    def _bad():
+        warnings.append(
+            "settings.json: active_route — битая структура — сброшен в None")
+        return None
+
+    if not isinstance(route, dict):
+        return _bad()
+    version = route.get("version")
+    if not isinstance(version, int) or isinstance(version, bool) or version < 1:
+        return _bad()
+    for key in _ACTIVE_ROUTE_STR_KEYS:
+        if not isinstance(route.get(key), str):
+            return _bad()
+    planned_t = route.get("planned_t")
+    if isinstance(planned_t, bool) or not isinstance(planned_t, (int, float)) \
+            or planned_t <= 0:
+        return _bad()
+    step = route.get("step")
+    if not isinstance(step, int) or isinstance(step, bool) or step not in (1, 2):
+        return _bad()
+    if route.get("status") not in _ACTIVE_ROUTE_STATUSES:
+        return _bad()
+    out = dict(route)
+    for key in _ACTIVE_ROUTE_PROGRESS_KEYS:
+        value = out.get(key, 0)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return _bad()
+        out[key] = value
+    return out
 
 
 def _default_settings_path() -> Path:

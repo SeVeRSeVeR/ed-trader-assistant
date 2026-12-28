@@ -15,10 +15,25 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+log = logging.getLogger("cache_db")
+
+# Версия схемы кэша local_cache.db (вердикт 03 §6.2, правка S2-r2 OI-12a):
+# значение PRAGMA user_version. Правило _ensure_schema (ниже): если
+# user_version < CACHE_SCHEMA_VERSION — выставить (только ПОВЫШЕНИЕ, никогда
+# не понижение); если user_version больше версии программы — один log.warning
+# и продолжить. Старые БД (user_version=0) получают 1 при первом открытии.
+CACHE_SCHEMA_VERSION: int = 1
+
+# Пути БД, для которых уже выведено предупреждение «кэш из более новой
+# версии» — warning НЕ спамим на каждое соединение (вердикт 03 §6.2:
+# «один log.warning»).
+_WARNED_NEWER_SCHEMA: set[str] = set()
 
 _DDL = (
     """CREATE TABLE IF NOT EXISTS region_cache (
@@ -473,6 +488,27 @@ def _ensure_schema(con: sqlite3.Connection) -> None:
     cols = {r[1] for r in con.execute("PRAGMA table_info(equip_modules)")}
     if "arc_price" not in cols:
         con.execute("ALTER TABLE equip_modules ADD COLUMN arc_price INTEGER")
+    # Версия схемы кэша (вердикт 03 §6.2, CACHE_SCHEMA_VERSION): только
+    # повышение user_version; БД «из будущего» — один warning и продолжить.
+    try:
+        user_version = int(con.execute("PRAGMA user_version").fetchone()[0])
+    except Exception:  # noqa: BLE001 — нестандартное хранилище без user_version
+        user_version = 0
+    if user_version > CACHE_SCHEMA_VERSION:
+        db_file = ""
+        try:
+            row = con.execute("PRAGMA database_list").fetchone()
+            db_file = row[2] if row else ""
+        except Exception:  # noqa: BLE001
+            pass
+        if db_file not in _WARNED_NEWER_SCHEMA:
+            _WARNED_NEWER_SCHEMA.add(db_file)
+            log.warning(
+                "кэш БД из более новой версии программы (user_version=%d > "
+                "%d) — часть данных может не отображаться",
+                user_version, CACHE_SCHEMA_VERSION)
+    elif user_version < CACHE_SCHEMA_VERSION:
+        con.execute("PRAGMA user_version = %d" % CACHE_SCHEMA_VERSION)
 
 
 def _load_json_file(path: Path) -> dict | None:
