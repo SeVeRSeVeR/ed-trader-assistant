@@ -24,6 +24,26 @@ NAME = "EDTraderAssistant"
 DATA_DIRS = ("knowledge", "data", "tools", "guide")
 
 
+def merge_sync_state(saved: dict, cur: dict) -> dict:
+    """Слияние старого dist-состояния (saved) с проектным (cur): по каждому
+    ключу побеждает запись с БОЛЕЕ СВЕЖИМ last_sync (ISO-метки лексикографически
+    сравнимы). Инцидент 28.12.2026: проектное старое состояние (экономика от
+    27.12) затирало более свежую dist-запись — только что собранная сборка
+    показывала «Экономика: устарело 32.5 ч», хотя пользователь синкался
+    минутами раньше в предыдущей сборке.
+    edsm_region безусловно берётся из saved (прежний контракт); ключи, отсутствующие
+    в cur, тоже берутся из saved."""
+    merged = dict(cur or {})
+    for k, v in (saved or {}).items():
+        if not isinstance(v, dict):
+            continue
+        cur_v = merged.get(k)
+        if k == "edsm_region" or not isinstance(cur_v, dict) \
+                or str(v.get("last_sync") or "") > str(cur_v.get("last_sync") or ""):
+            merged[k] = v
+    return merged
+
+
 def main() -> int:
     import json
 
@@ -91,9 +111,7 @@ def main() -> int:
             cur = json.loads(dst_j.read_text(encoding="utf-8")) if dst_j.exists() else {}
         except Exception:
             cur = {}
-        for k, v in saved_sync.items():
-            if k == "edsm_region" or k not in cur:
-                cur[k] = v
+        cur = merge_sync_state(saved_sync, cur)
         dst_j.write_text(json.dumps(cur, ensure_ascii=False, indent=2),
                          encoding="utf-8")
     # Рантайм-остатки тестовых запусков не должны попадать в дистрибутив:
