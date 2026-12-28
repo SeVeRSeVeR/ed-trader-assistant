@@ -17,6 +17,10 @@
      только при последующей ПОРЧЕ основного (задокументированное поведение).
   + интеграционный кейс: warns ПУСТ при здоровом основном файле (прямая
     защита test_settings.py:42/110, test_app_extras.py:196).
+  + K-1 (QA-план 05-r1): НЕ-UTF8 основной — save НЕ падает (UnicodeDecodeError
+    — подкласс ValueError, перехват в `_backup_valid_old` расширен), .bak
+    байтово цел, load-восстановление до save; не-UTF8 БЕЗ .bak — save не
+    падает, .bak не создаётся.
 
 Запуск из корня проекта: python app/tests/test_settings_backup.py
 (или pytest). Реальный settings.json игрока НЕ трогается: все кейсы — на
@@ -310,6 +314,52 @@ def test_case9_missing_main_does_not_restore_from_bak():
               "кейс9в: строка восстановления §7.3 п.2: %s" % warns[0])
 
 
+# ------------------------------------------------- K-1 (QA-план 05-r1, волна S)
+
+
+def test_k1_non_utf8_main_with_good_bak():
+    """Не-UTF8 основной + ХОРОШИЙ .bak: save НЕ падает (UnicodeDecodeError —
+    подкласс ValueError, перехват расширен по QA-плану 05-r1 K-1), .bak
+    байтово цел, основной перезаписан валидным. Порядок под-сценариев — по
+    оговорке подписи B: сначала load-восстановление (основной ещё битый),
+    затем save."""
+    with tempfile.TemporaryDirectory(dir=str(_BASE)) as td:
+        p = Path(td) / "settings.json"
+        sA = _mk(player_system="Alpha Centauri")
+        sB = _mk(player_system="Beta Hydri", capital_cr=222_000)
+        save_settings(sA, p)
+        save_settings(sB, p)          # bak = A, основной = B
+        bak_before = _bak(p).read_bytes()
+        p.write_bytes(b"\xff\xfe\x00broken utf8\x00")   # НЕ-UTF8 основной
+        # (а) load до save: путь восстановления из .bak (основной не читается
+        # как UTF-8 -> ValueError -> ветка восстановления)
+        loaded, warns = load_settings(p)
+        check(loaded.player_system == "Alpha Centauri",
+              "K-1а: восстановление из .bak при НЕ-UTF8 основном")
+        check(warns[0].startswith("settings.json повреждён (")
+              and RECOVERY_TAIL in warns[0],
+              "K-1а: дословная строка восстановления: %s" % warns[0])
+        # (б) save при НЕ-UTF8 основном: НЕ падает, .bak цел байтово
+        sC = _mk(player_system="Gamma", capital_cr=333_000)
+        save_settings(sC, p)          # падение здесь = провал K-1
+        check(_bak(p).read_bytes() == bak_before,
+              "K-1б: .bak байтово цел (битый НЕ-UTF8 не затирает хороший .bak)")
+        check(_json_of(p) == asdict(sC),
+              "K-1б: основной перезаписан валидным C (save дошёл до конца)")
+
+
+def test_k1_non_utf8_main_without_bak():
+    """Не-UTF8 основной БЕЗ .bak: save НЕ падает (бэкап не нужен), создаёт
+    валидный основной, .bak не появляется."""
+    with tempfile.TemporaryDirectory(dir=str(_BASE)) as td:
+        p = Path(td) / "settings.json"
+        p.write_bytes(b"\xff\xfe\x00broken utf8\x00")
+        sD = _mk(player_system="Delta")
+        save_settings(sD, p)          # не должно бросить
+        check(_json_of(p) == asdict(sD), "K-1в: основной создан валидным")
+        check(not _bak(p).exists(), "K-1в: .bak не создан")
+
+
 # ------------------------------------------------- интеграционный кейс + якорь
 
 
@@ -345,6 +395,8 @@ def main():
     test_case7_bak_goes_through_same_coerce()
     test_case8_bak_write_failure_best_effort()
     test_case9_missing_main_does_not_restore_from_bak()
+    test_k1_non_utf8_main_with_good_bak()
+    test_k1_non_utf8_main_without_bak()
     test_warns_empty_when_healthy()
     test_backup_path_single_source()
     print("OK test_settings_backup: %d checks" % CHECKS)

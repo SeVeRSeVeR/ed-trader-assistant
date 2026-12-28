@@ -33,7 +33,7 @@ def main():
         sc.log(SOURCE, "ok: %d кораблей -> %s" % (len(ships), DEST.relative_to(sc.ROOT)))
         return 0
     except Exception as e:
-        sc.mark(SOURCE, "error", error=str(e))
+        sc.mark(SOURCE, "error", error=sc.flat(str(e)))
         sc.log(SOURCE, "error: %s" % e, "ERROR")
         return 1
 

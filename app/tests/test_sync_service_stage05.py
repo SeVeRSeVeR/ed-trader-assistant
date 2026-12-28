@@ -15,7 +15,9 @@ sync-домен) — контракт RESULT_JSON и статусы синка.
   §2.4 — запись status/error/failed_at в sync_state при сбоях сервиса
          (таймаут/quit/OSError/К1; только 1:1-модули; 'all' НЕ пишется;
          last_sync НЕ трогается; атомарная запись);
-  §2.5 — sc.mark при status!=error убирает остаточный error.
+  §2.5 — sc.mark при status!=error убирает остаточный error;
+  K-2 — поле error ВСЕГДА однострочное ≤300: sc.flat применён во всех
+        точках mark(error=...) tools/sync (QA-план 05-r1, 5 правок).
 
 Изоляция: ВСЕ подпроцессы — моки (ss._run_subprocess/ss._run_build/
 ss.subprocess.run), состояние — tmp (подмена ss.STATE_FILE / sc.STATE_FILE);
@@ -599,6 +601,55 @@ def test_sc_mark_pops_error_on_success():
             sc.STATE_FILE = orig
 
 
+def test_k2_error_flat_at_call_sites():
+    """K-2 (QA-план 05-r1): поле error в sync_state.json ВСЕГДА однострочное
+    ≤300 (вердикт §2.1 binding). sc.mark сам НЕ сворачивает — свёртка на
+    стороне вызова, поэтому проверяются три уровня: (1) юнит sc.flat на
+    многострочном длинном входе; (2) поведенческий — mark с вызывной
+    свёрткой пишет в tmp-STATE однострочное error; (3) статические якоря —
+    все 5 точек mark(error=...) в tools/sync завёрнуты в sc.flat,
+    неразвёрнутых вариантов (error=str(e), error=str(e)[:300]) нет."""
+    tools = str(ROOT / "tools" / "sync")
+    if tools not in sys.path:
+        sys.path.insert(0, tools)
+    import sync_common as sc
+    # 1) юнит: многострочный длинный текст -> одна строка ≤300
+    long_multi = ('Traceback (most recent call last):\n'
+                  '  File "x.py", line 1\n' + "y" * 500)
+    flat = sc.flat(long_multi)
+    check("\n" not in flat, "sc.flat: в результате нет \\n")
+    check(len(flat) <= 300, "sc.flat: длина ≤300 (получено %d)" % len(flat))
+    check(flat == " ".join(long_multi.split())[:300],
+          "sc.flat: семантика свёртки + лимита")
+    # 2) поведенческий: mark(error=sc.flat(...)) в tmp-STATE -> однострочно
+    with tempfile.TemporaryDirectory() as td:
+        state_p = Path(td) / "sync_state.json"
+        orig = sc.STATE_FILE
+        sc.STATE_FILE = state_p
+        try:
+            sc.mark("ed_commons_ships", "error", error=sc.flat(long_multi))
+            entry = json.loads(
+                state_p.read_text(encoding="utf-8"))["ed_commons_ships"]
+            check(entry["status"] == "error", "status=error записан")
+            err = entry["error"]
+            check(err.count("\n") == 0, "поле error: одна строка")
+            check(len(err) <= 300, "поле error: ≤300 (получено %d)" % len(err))
+        finally:
+            sc.STATE_FILE = orig
+    # 3) статические якоря: 5 точек завёрнуты, неразвёрнутых вариантов нет
+    expected = {"fetch_ships.py": 1, "fetch_modules.py": 2,
+                "fetch_equipment.py": 1, "fetch_mining.py": 1}
+    for name, n in expected.items():
+        src = (ROOT / "tools" / "sync" / name).read_text(encoding="utf-8")
+        check(src.count("error=sc.flat(str(e))") == n,
+              "%s: точек error=sc.flat(str(e)) == %d (получено %d)"
+              % (name, n, src.count("error=sc.flat(str(e))")))
+        check("error=str(e)" not in src,
+              "%s: нет неразвёрнутого error=str(e)" % name)
+        check("error=str(e)[:300]" not in src,
+              "%s: нет error=str(e)[:300] (усечение без свёртки)" % name)
+
+
 def test_fast_route_unknown_status():
     """§2.3 (симметрично К5): result["status"] ПРИСУТСТВУЕТ, но вне
     {ok, partial, error} при rc∈{0,2} -> error с причиной «неизвестный
@@ -667,7 +718,8 @@ def main():
              test_service_writes_error_state_on_timeout,
              test_detail_cause_first,
              test_fast_route_unknown_status,
-             test_sc_mark_pops_error_on_success]
+             test_sc_mark_pops_error_on_success,
+             test_k2_error_flat_at_call_sites]
     td = _setup_logging()
     try:
         for fn in tests:

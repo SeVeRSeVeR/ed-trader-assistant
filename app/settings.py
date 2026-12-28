@@ -374,8 +374,9 @@ def _backup_valid_old(p: Path) -> None:
     bak = _settings_backup_path(p)
     try:
         raw = p.read_text(encoding="utf-8")
-    except OSError:
-        return  # нет старого файла (первый запуск) или чтение невозможно — бэкап не нужен
+    except (OSError, ValueError):
+        return  # нет старого файла/чтение невозможно/битый НЕ-UTF8 — бэкап не
+        # нужен; UnicodeDecodeError — подкласс ValueError (QA-план 05-r1 K-1)
     try:
         data = json.loads(raw)
     except ValueError:

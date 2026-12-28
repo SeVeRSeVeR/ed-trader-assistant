@@ -74,13 +74,13 @@ def main():
     try:
         sync_coriolis()
     except Exception as e:
-        sc.mark(SOURCE, "error", error=str(e))
+        sc.mark(SOURCE, "error", error=sc.flat(str(e)))
         sc.log(SOURCE, "error: %s" % e, "ERROR")
         rc = 1
     try:
         sync_fdevids()
     except Exception as e:
-        sc.mark(FDEVIDS_SOURCE, "error", error=str(e))
+        sc.mark(FDEVIDS_SOURCE, "error", error=sc.flat(str(e)))
         sc.log(FDEVIDS_SOURCE, "error: %s" % e, "ERROR")
         rc = 1
     return rc

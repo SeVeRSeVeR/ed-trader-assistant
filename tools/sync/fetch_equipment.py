@@ -364,7 +364,7 @@ def main(argv=None):
         return 0 if r["status"] in ("ok", "cache_hit") else 1
     except EquipmentFetchError as e:
         sc.log(SOURCE, str(e), "ERROR")
-        sc.mark(SOURCE, "error", error=str(e)[:300])
+        sc.mark(SOURCE, "error", error=sc.flat(str(e)))
         print("error: %s" % e, file=sys.stderr)
         return 1
 
