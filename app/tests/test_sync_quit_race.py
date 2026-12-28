@@ -25,8 +25,21 @@ rebuild_db при атрибутированной ошибке (rc=-1 + QUIT/PY
 sync_state.json НЕ доверяет (устаревшее состояние не даёт 'ok').
 
 Все подпроцессы — фейки/моки: реальные процессы и сеть не запускаются.
+
+Изоляция sync_state (поручение ГЧ после коммита a656aa7): тесты, триггерящие
+запись сбоя §2.4 вердикта 05 (quit/OSError-ветки run_sync и rebuild_db —
+_write_state_failure/_write_module_state_failure), подменяют ss.STATE_FILE на
+tmp-файл (_isolated_state) — боевой data/sync_state.json НЕ трогается; запись
+error всё равно проверяется (ушла в tmp). Регрессионный guard в main():
+хэш боевого state до/после прогона идентичен. Конвенция — как
+test_sync_progress._isolated_sync / test_refresh_route_prices (подмена
+модульной константы STATE_FILE).
+
 Запуск из корня проекта: python app/tests/test_sync_quit_race.py
 """
+import contextlib
+import hashlib
+import json
 import shutil
 import sys
 import tempfile
@@ -41,12 +54,40 @@ from app import paths as app_paths  # noqa: E402
 from app import sync_service as ss  # noqa: E402
 
 CHECKS = 0
+# Путь боевого data/sync_state.json — фиксируется при импорте ДО любых подмен
+# (_isolated_state) и используется регрессионным guard'ом в main().
+_PROD_STATE_FILE = ss.STATE_FILE
 
 
 def check(cond, msg):
     global CHECKS
     assert cond, "FAIL: %s" % msg
     CHECKS += 1
+
+
+@contextlib.contextmanager
+def _isolated_state():
+    """Подмена ss.STATE_FILE на tmp-файл (восстановление при выходе).
+
+    Записи сбоя сервиса (вердикт 05 §2.4: _write_state_failure /
+    _write_module_state_failure в quit/OSError-ветках run_sync и rebuild_db)
+    читают STATE_FILE-глобал в момент вызова — подмена модульной константы
+    перенаправляет их в tmp; боевой data/sync_state.json не открывается
+    на запись. Yield — путь tmp-файла (для проверок «запись произошла»)."""
+    td = tempfile.mkdtemp(prefix="ed_sync_quit_state_")
+    state_p = Path(td) / "sync_state.json"
+    orig = ss.STATE_FILE
+    ss.STATE_FILE = state_p
+    try:
+        yield state_p
+    finally:
+        ss.STATE_FILE = orig
+        shutil.rmtree(td, ignore_errors=True)
+
+
+def _state_entry(state_p: Path, key: str) -> dict:
+    """Запись ключа из tmp-файла state (для проверок isolate-записей)."""
+    return json.loads(state_p.read_text(encoding="utf-8")).get(key) or {}
 
 
 def _reset_registry():
@@ -166,17 +207,25 @@ def test_terminate_active_not_affected_by_flag():
 
 def test_run_sync_quit_returns_error_result():
     """run_sync после mark_app_quitting: rc=-1, status='error',
-    detail = QUIT_INTERRUPTED_DETAIL (устаревшему sync_state.json не доверяем)."""
+    detail = QUIT_INTERRUPTED_DETAIL (устаревшему sync_state.json не доверяем).
+    Запись сбоя §2.4 (quit-путь) происходит — в ИЗОЛИРОВАННЫЙ tmp-файл
+    (боевой data/sync_state.json не тронут)."""
     _reset_registry()
     _clear_quitting()
     try:
-        ss.mark_app_quitting()
-        res = ss.run_sync("ships")
-        check(res.rc == -1 and res.status == "error",
-              "run_sync при закрывающемся приложении: rc=-1 status=error (получено rc=%s status=%s)"
-              % (res.rc, res.status))
-        check(res.detail == ss.QUIT_INTERRUPTED_DETAIL,
-              "detail = QUIT_INTERRUPTED_DETAIL: %r" % res.detail[:80])
+        with _isolated_state() as state_p:
+            ss.mark_app_quitting()
+            res = ss.run_sync("ships")
+            check(res.rc == -1 and res.status == "error",
+                  "run_sync при закрывающемся приложении: rc=-1 status=error (получено rc=%s status=%s)"
+                  % (res.rc, res.status))
+            check(res.detail == ss.QUIT_INTERRUPTED_DETAIL,
+                  "detail = QUIT_INTERRUPTED_DETAIL: %r" % res.detail[:80])
+            entry = _state_entry(state_p, "ed_commons_ships")
+            check(entry.get("status") == "error"
+                  and entry.get("error") == ss.QUIT_INTERRUPTED_DETAIL
+                  and entry.get("failed_at"),
+                  "quit: запись error ушла в tmp-файл: %r" % entry.get("error"))
     finally:
         _clear_quitting()
 
@@ -230,17 +279,25 @@ def test_run_tracked_missing_interpreter_raises():
 def test_run_sync_python_not_found_detail():
     """run_sync: python_executable() -> None (frozen без PATH) и
     FileNotFoundError от Popen — оба случая атрибутированы в detail
-    «Python не найден в PATH — ...», rc=-1, status='error'."""
+    «Python не найден в PATH — ...», rc=-1, status='error'. Запись сбоя §2.4
+    (OSError-ветка) — в ИЗОЛИРОВАННЫЙ tmp-файл."""
     _reset_registry()
     _clear_quitting()
     orig_exe = ss.python_executable
     try:
         ss.python_executable = lambda: None
-        res = ss.run_sync("ships")
-        check(res.rc == -1 and res.status == "error"
-              and res.detail == ss.PYTHON_NOT_FOUND_DETAIL,
-              "run_sync + None-интерпретатор: detail = PYTHON_NOT_FOUND_DETAIL (получено rc=%s detail=%r)"
-              % (res.rc, res.detail[:80]))
+        with _isolated_state() as state_p:
+            res = ss.run_sync("ships")
+            check(res.rc == -1 and res.status == "error"
+                  and res.detail == ss.PYTHON_NOT_FOUND_DETAIL,
+                  "run_sync + None-интерпретатор: detail = PYTHON_NOT_FOUND_DETAIL (получено rc=%s detail=%r)"
+                  % (res.rc, res.detail[:80]))
+            entry = _state_entry(state_p, "ed_commons_ships")
+            check(entry.get("status") == "error"
+                  and entry.get("error") == ss.PYTHON_NOT_FOUND_DETAIL
+                  and entry.get("failed_at"),
+                  "None-интерпретатор: запись error ушла в tmp-файл: %r"
+                  % entry.get("error"))
     finally:
         ss.python_executable = orig_exe
         _clear_quitting()
@@ -253,10 +310,16 @@ def test_run_sync_python_not_found_detail():
     orig = ss.subprocess
     ss.subprocess = _fake_popen_module(popen_fne)
     try:
-        res = ss.run_sync("ships")
-        check(res.rc == -1 and res.status == "error"
-              and res.detail == ss.PYTHON_NOT_FOUND_DETAIL,
-              "run_sync + FileNotFoundError Popen: та же атрибуция detail")
+        with _isolated_state() as state_p:
+            res = ss.run_sync("ships")
+            check(res.rc == -1 and res.status == "error"
+                  and res.detail == ss.PYTHON_NOT_FOUND_DETAIL,
+                  "run_sync + FileNotFoundError Popen: та же атрибуция detail")
+            entry = _state_entry(state_p, "ed_commons_ships")
+            check(entry.get("status") == "error"
+                  and entry.get("error") == ss.PYTHON_NOT_FOUND_DETAIL,
+                  "FileNotFoundError Popen: запись error ушла в tmp-файл: %r"
+                  % entry.get("error"))
     finally:
         ss.subprocess = orig
         _reset_registry()
@@ -318,7 +381,10 @@ def test_followup_workers_python_not_found_attributed():
     SyncInterpreterMissing: результат-ошибка с «Python не найден» в detail
     (статус 'error'), исключение НЕ пробрасывается; общий OSError
     (не про интерпретатор) атрибутируется форматом воркера («ошибка
-    запуска ...»). Штатный путь не затронут (исключительная ветка)."""
+    запуска ...»). Штатный путь не затронут (исключительная ветка).
+    Запись сбоя §2.4 rebuild_db (ключ ed_db) — в ИЗОЛИРОВАННЫЙ tmp-файл
+    (боевой data/sync_state.json не тронут); fetch_mining/equipment/region
+    state НЕ пишут (§2.4 п.3 — их ключи вне вкладки)."""
     tmp = Path(tempfile.mkdtemp(prefix="ed_sync_followup_"))
     orig_tracked = ss._run_tracked
     orig_dir = ss.region_cache_dir
@@ -331,38 +397,51 @@ def test_followup_workers_python_not_found_attributed():
         def raise_missing(*a, **kw):
             raise ss.SyncInterpreterMissing(ss.PYTHON_NOT_FOUND_DETAIL)
 
-        ss._run_tracked = raise_missing
-        for name, call in workers:
-            try:
-                res = call()
-            except Exception as exc:  # noqa: BLE001
-                check(False, "%s: SyncInterpreterMissing пробросился наружу: %r"
-                      % (name, exc))
-                continue
-            status, detail = _result_status_detail(res)
-            check(status == "error",
-                  "%s: статус 'error' (получено %r)" % (name, status))
-            check("Python не найден" in (detail or ""),
-                  "%s: detail содержит «Python не найден» (получено %r)"
-                  % (name, (detail or "")[:100]))
+        with _isolated_state() as state_p:
+            ss._run_tracked = raise_missing
+            for name, call in workers:
+                try:
+                    res = call()
+                except Exception as exc:  # noqa: BLE001
+                    check(False, "%s: SyncInterpreterMissing пробросился наружу: %r"
+                          % (name, exc))
+                    continue
+                status, detail = _result_status_detail(res)
+                check(status == "error",
+                      "%s: статус 'error' (получено %r)" % (name, status))
+                check("Python не найден" in (detail or ""),
+                      "%s: detail содержит «Python не найден» (получено %r)"
+                      % (name, (detail or "")[:100]))
+            # rebuild_db (первый воркер): запись ed_db ушла в tmp-файл
+            entry = _state_entry(state_p, "ed_db")
+            check(entry.get("status") == "error"
+                  and "Python не найден" in (entry.get("error") or "")
+                  and entry.get("failed_at"),
+                  "rebuild_db: запись ed_db ушла в tmp-файл: %r"
+                  % entry.get("error"))
+            keys = sorted(json.loads(
+                state_p.read_text(encoding="utf-8")).keys())
+            check(keys == ["ed_db"],
+                  "fetch_mining/equipment/region state НЕ пишут (§2.4 п.3): "
+                  "ключи tmp-state: %r" % keys)
 
-        def raise_oserror(*a, **kw):
-            raise PermissionError("доступ запрещён (мок)")
+            def raise_oserror(*a, **kw):
+                raise PermissionError("доступ запрещён (мок)")
 
-        ss._run_tracked = raise_oserror
-        for name, call in workers:
-            try:
-                res = call()
-            except Exception as exc:  # noqa: BLE001
-                check(False, "%s: OSError пробросился наружу: %r" % (name, exc))
-                continue
-            status, detail = _result_status_detail(res)
-            check(status == "error",
-                  "%s (общий OSError): статус 'error' (получено %r)"
-                  % (name, status))
-            check("ошибка запуска" in (detail or ""),
-                  "%s (общий OSError): detail атрибутирует сбой запуска "
-                  "(получено %r)" % (name, (detail or "")[:100]))
+            ss._run_tracked = raise_oserror
+            for name, call in workers:
+                try:
+                    res = call()
+                except Exception as exc:  # noqa: BLE001
+                    check(False, "%s: OSError пробросился наружу: %r" % (name, exc))
+                    continue
+                status, detail = _result_status_detail(res)
+                check(status == "error",
+                      "%s (общий OSError): статус 'error' (получено %r)"
+                      % (name, status))
+                check("ошибка запуска" in (detail or ""),
+                      "%s (общий OSError): detail атрибутирует сбой запуска "
+                      "(получено %r)" % (name, (detail or "")[:100]))
     finally:
         ss._run_tracked = orig_tracked
         ss.region_cache_dir = orig_dir
@@ -432,6 +511,14 @@ def test_quit_flag_does_not_break_normal_spawn_path():
 # ------------------------------------------------------------------ запуск
 
 
+def _prod_state_digest():
+    """SHA-256 содержимого боевого data/sync_state.json (None — файла нет);
+    только ЧТЕНИЕ для регрессионного guard'а."""
+    if not _PROD_STATE_FILE.exists():
+        return None
+    return hashlib.sha256(_PROD_STATE_FILE.read_bytes()).hexdigest()
+
+
 def main() -> int:
     tests = [test_mark_app_quitting_contract,
              test_run_tracked_no_spawn_after_quit,
@@ -444,6 +531,7 @@ def main() -> int:
              test_followup_workers_python_not_found_attributed,
              test_rebuild_db_quit_guard_no_stale_state,
              test_quit_flag_does_not_break_normal_spawn_path]
+    prod_before = _prod_state_digest()
     try:
         for fn in tests:
             fn()
@@ -451,6 +539,18 @@ def main() -> int:
     finally:
         _clear_quitting()
         _reset_registry()
+    # РЕГРЕССИОННЫЙ GUARD (поручение ГЧ после коммита a656aa7): тесты НЕ
+    # должны трогать боевой data/sync_state.json — (1) подмена STATE_FILE
+    # восстановлена; (2) даджест боевого файла до/после прогона идентичен.
+    # Записи сбоя §2.4 проверяются в самих тестах (_isolated_state) — они
+    # уходят в tmp-файл и видны там.
+    check(ss.STATE_FILE == _PROD_STATE_FILE,
+          "GUARD: ss.STATE_FILE не восстановлен после изолированных тестов")
+    prod_after = _prod_state_digest()
+    check(prod_after == prod_before,
+          "GUARD: боевой data/sync_state.json ИЗМЕНИЛСЯ тестами "
+          "(%s -> %s) — изоляция STATE_FILE сломана"
+          % (prod_before, prod_after))
     print("test_sync_quit_race: %d checks OK" % CHECKS)
     return 0
 
