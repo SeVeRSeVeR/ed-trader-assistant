@@ -286,4 +286,4 @@
 - 2026-12-27: ED-2 (реестр источников) — `docs/sources.md`, 14 записей (агенты 0–3 + личная сверка).
 - 2026-12-27: ED-6 частично — найдены и лично проверены источники статики кораблей/модулей
   (EDCommons ships.json 49 кораблей; FDevIDs outfitting.csv; coriolis-data) и экономики
-  (Spansh API; EDDN gateway/схема; EDSM economy-поля). См. открытые хвосты ED-6/ED-7/ED-8.
+  (Spansh API; EDDN gateway/схема; EDSM economy-поля). См. открытые хвосты ED-6/ED-7/ED-8.- 2026-12-28: QA-раунд 09 (ночная сессия) — в ed.db зафиксировано расхождение источников hardpoints: ship_slots/coriolis-совместимые данные vs ships.hardpoints_json (EDCommons-импорт, class-0 у части кораблей, в т.ч. Python/Anaconda). На расчёты фита не влияет (fit_engine использует слоты), в гайде добавлено примечание (§6). Источник: _expert_reports/night28-09-guide-GE1-r1.md (N-2).
