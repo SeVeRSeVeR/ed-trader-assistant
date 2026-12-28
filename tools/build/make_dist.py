@@ -96,6 +96,15 @@ def main() -> int:
                 cur[k] = v
         dst_j.write_text(json.dumps(cur, ensure_ascii=False, indent=2),
                          encoding="utf-8")
+    # Рантайм-остатки тестовых запусков не должны попадать в дистрибутив:
+    # .app.lock с чужого хоста молча завершает packaged-приложение с кодом 1
+    # на ПК пользователя (инцидент 28.12.2026); логи — личный журнал запуска.
+    stale_lock = bundle / ".app.lock"
+    if stale_lock.exists():
+        stale_lock.unlink()
+        print("ok: удалён рантайм-лок .app.lock")
+    for lg in (bundle / "logs").glob("*.log"):
+        lg.unlink()
     (bundle / "logs").mkdir(exist_ok=True)
     print("=== дистрибутив готов ===")
     print(exe)

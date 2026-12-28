@@ -21,6 +21,27 @@ ISS = ROOT / "tools" / "build" / "installer" / "EDTraderAssistant.iss"
 DIST_SRC = ROOT / "dist" / "EDTraderAssistant" / "EDTraderAssistant.exe"
 
 
+def clean_dist_runtime(bundle: Path) -> list[str]:
+    """Удалить рантайм-остатки из переносной папки перед упаковкой.
+
+    .app.lock (singleton QLockFile) с ЧУЖОГО хоста молча завершает
+    packaged-приложение с кодом 1 на чужом ПК (инцидент 28.12.2026),
+    а logs/*.log — личный журнал тестового запуска. Возвращает список
+    удалённых путей (для отчёта/теста).
+    """
+    removed = []
+    lock = bundle / ".app.lock"
+    if lock.exists():
+        lock.unlink()
+        removed.append(str(lock))
+    logs_dir = bundle / "logs"
+    if logs_dir.exists():
+        for lg in sorted(logs_dir.glob("*.log")):
+            lg.unlink()
+            removed.append(str(lg))
+    return removed
+
+
 def find_iscc() -> str:
     exe = shutil.which("iscc") or shutil.which("ISCC")
     if exe:
@@ -53,6 +74,9 @@ def main() -> int:
         )
         return 1
     iscc = find_iscc()
+    removed = clean_dist_runtime(ROOT / "dist" / "EDTraderAssistant")
+    for r in removed:
+        print(f"очистка рантайм-остатка: {r}")
     print(f"ISCC: {iscc}")
     rc = subprocess.call([iscc, str(ISS)])
     if rc != 0:

@@ -157,11 +157,16 @@ def main(argv: list[str] | None = None) -> int:
     app.setApplicationName("ed-trade-helper")
     app.setOrganizationName("EliteDangerous-helper")
 
+    # Логирование — ДО проверки singleton'а: отказ из-за захваченного лока
+    # не должен завершать приложение молча (инцидент packaged-сборки: чужой
+    # .app.lock завершал exe с кодом 1 без единой строки в logs/app.log).
+    sync_service.configure_logging()
+
     lock = acquire_singleton()
     if lock is None:
+        log.error("Другой экземпляр уже запущен (лок %s) — выход", LOCK_PATH)
         return 1
 
-    sync_service.configure_logging()
     log.info("Приложение запускается")
 
     settings, warnings = load_settings()
