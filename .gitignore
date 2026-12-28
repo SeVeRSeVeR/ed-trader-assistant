@@ -19,3 +19,4 @@ logs/
 /build/
 # рантайм-кэш региона (пересоздаётся sync-ом, TTL 6 ч; решение ГА 2026-12-27)
 data/economy/region_*.json
+_scratch/
