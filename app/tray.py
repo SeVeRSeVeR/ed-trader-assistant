@@ -6,7 +6,10 @@
 «Синхронизировать регион…» (решение ГА 2026-12-27: якорь/радиус — из полей
 окна, логика в MainWindow.sync_region), «Поиск контрактов» (показать окно),
 «Открыть гайд» (guide/beginner-guide.html через QDesktopServices; если файла
-нет — пункт disabled), «Выход».
+нет — пункт disabled), «Показать оверлей»/«Скрыть оверлей» (checkable —
+вердикт 06-overlay-consensus §12.4/§15.4: состояние актуально при каждом
+открытии меню, действие зовёт те же show_overlay()/hide_overlay() через
+окно), «Выход».
 
 Balloon-уведомления (S4, FEATURE_SPEC): по завершении sync (sync_finished)
 и при нахождении контракта выше порога notify_threshold_cr_per_h.
@@ -161,6 +164,18 @@ class TrayController:
         else:
             guide_action.setEnabled(False)
             guide_action.setText("Открыть гайд (файл не найден)")
+
+        # Оверлей (вердикт 06 §12.4/§15.4): checkable-пункт «Показать
+        # оверлей»/«Скрыть оверлей» — состояние всегда актуально (меню
+        # перестраивается по aboutToShow); действие зовёт те же
+        # show_overlay()/hide_overlay() через окно (_toggle_overlay).
+        overlay_visible = self._overlay_visible()
+        overlay_action = self.menu.addAction(
+            "Скрыть оверлей" if overlay_visible else "Показать оверлей")
+        overlay_action.setCheckable(True)
+        overlay_action.setChecked(overlay_visible)
+        overlay_action.triggered.connect(self._toggle_overlay)
+
         self.menu.addSeparator()
 
         quit_action = self.menu.addAction("Выход")
@@ -224,6 +239,60 @@ class TrayController:
         self._window.show()
         self._window.raise_()
         self._window.activateWindow()
+
+    # ------------------------------------------------------------- overlay
+
+    def _overlay_visible(self) -> bool:
+        """Текущая видимость оверлея. Единый источник истины — окно оверлея
+        (вердикт 06 §6: видимость принадлежит OverlayWindow, а не settings);
+        оверлей ещё не создан — значит, скрыт."""
+        overlay = getattr(self._window, "_overlay", None)
+        if overlay is None:
+            return False
+        try:
+            return bool(overlay.isVisible())
+        except (RuntimeError, AttributeError):
+            return False
+
+    def _toggle_overlay(self):
+        """Пункт «Показать/Скрыть оверлей»: тот же путь видимости через окно
+        (вердикт 06 §6/§15.4 — три точки: чекбокс «Настройки», трей и кнопка
+        «Скрыть» зовут один и тот же код; emit visibility_changed гасит
+        чекбокс окна через blockSignals — петли нет по построению).
+        Контракт для MainWindow (OX-3): публичные обёртки show_overlay()/
+        hide_overlay() (+ ленивый _ensure_overlay()); если обёртки ещё не
+        реализованы — прямой вызов методов объекта оверлея."""
+        visible = not self._overlay_visible()
+        win = self._window
+        method = "show_overlay" if visible else "hide_overlay"
+        fn = getattr(win, method, None)
+        if callable(fn):
+            try:
+                fn()
+                return
+            except (RuntimeError, AttributeError) as exc:
+                log.warning("Трей: не удалось %s оверлея через окно: %s",
+                            method, exc)
+        overlay = getattr(win, "_overlay", None)
+        if overlay is None and visible:
+            ensure = getattr(win, "_ensure_overlay", None)
+            if callable(ensure):
+                try:
+                    overlay = ensure()
+                except (RuntimeError, AttributeError) as exc:
+                    log.warning("Трей: не удалось создать оверлей: %s", exc)
+        if overlay is None:
+            log.warning("Трей: оверлей у окна недоступен (обёртки %s/"
+                        "hide_overlay и _ensure_overlay не реализованы) — "
+                        "пункт игнорируется", method)
+            return
+        try:
+            if visible:
+                overlay.show_overlay()
+            else:
+                overlay.hide_overlay()
+        except (RuntimeError, AttributeError) as exc:
+            log.warning("Трей: не удалось %s оверлея: %s", method, exc)
 
     def _quit(self):
         log.info("Выход из трея")

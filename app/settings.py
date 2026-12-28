@@ -95,6 +95,24 @@ class AppSettings:
     # крестик сворачивает помощника в системный трей вместо выхода
     # (действует, если трей доступен; иначе обычное закрытие).
     close_to_tray: bool = True
+    # Оверлей поверх игры (вердикт 06-overlay-consensus §5 — 10 полей).
+    # overlay_enabled: рантайм-сброс в False при старте («чистый старт»,
+    # §5.1 — apply_overlay_clean_start; settings.json НЕ перезаписывается).
+    # overlay_x/overlay_y: ОБЯЗАТЕЛЬНО зарегистрированы в _NULLABLE_FIELDS.
+    # Диапазоны overlay_font_scale_pct (80–150) и overlay_transparency_pct
+    # (0–25, жёсткий — вердикт §9) — _validate_values (вне → default +
+    # warning, не raise). Старые settings.json без полей получают дефолты
+    # через _coerce (миграция не нужна).
+    overlay_enabled: bool = False
+    overlay_click_through: bool = False
+    overlay_show_route: bool = True
+    overlay_show_status: bool = True
+    overlay_show_cargo: bool = False
+    overlay_show_age: bool = False
+    overlay_x: int | None = None
+    overlay_y: int | None = None
+    overlay_font_scale_pct: int = 100
+    overlay_transparency_pct: int = 0
     # Автозапуск вместе с Windows (HKCU\...\CurrentVersion\Run,
     # app/autostart.py). False по умолчанию — включение только чекбоксом
     # на вкладке «Настройки».
@@ -148,6 +166,13 @@ _NULLABLE_FIELDS = {
     # dict или None; без записи здесь _type_ok отвергает ЛЮБОЕ значение поля
     # с default None (см. граблю выше и ветку dict в _type_ok).
     "active_route": (dict,),
+    # Вердикт 06 §5 (ОБЯЗАТЕЛЬНАЯ регистрация): позиция оверлея — int или
+    # None (None = позиция по умолчанию, §11); без записи здесь _type_ok
+    # при default None отвергает ЛЮБОЕ значение, включая любой int (грабля
+    # выше). Range-валидации нет: clamp «интегрируется» оверлей-окном при
+    # сохранении/показе (вердикт 06 §11.3).
+    "overlay_x": (int,),
+    "overlay_y": (int,),
 }
 
 
@@ -237,6 +262,10 @@ _QUICK_CHECK_TTL_MIN_VALUES = (15, 30, 60)
 # region_auto_sync_interval_h (вердикт 03 §3.2): 0 (выкл) или 1..72 ч;
 # граница 72 ч — «редкий синк минимизирует риск rate-limit» (ED-8).
 _REGION_AUTO_SYNC_RANGE_H = (1, 72)
+# Оверлей (вердикт 06-overlay-consensus §5): масштаб шрифта 80–150 % (§10)
+# и прозрачность 0–25 % (жёсткий диапазон, §9).
+_OVERLAY_FONT_SCALE_RANGE = (80, 150)
+_OVERLAY_TRANSPARENCY_RANGE = (0, 25)
 # Структура active_route (вердикт 03 §4.8).
 _ACTIVE_ROUTE_STATUSES = ("active", "done", "unmatched")
 _ACTIVE_ROUTE_STR_KEYS = ("started_ts", "symbol", "buy_station", "buy_system",
@@ -283,6 +312,23 @@ def _validate_values(s: AppSettings, warnings: list) -> None:
         s.region_auto_sync_interval_h = 0
     # Активный маршрут (вердикт 03 §4.8): битая структура -> None + warning.
     s.active_route = _validate_active_route(s.active_route, warnings)
+    # Оверлей (вердикт 06 §5): вне диапазона -> default + warning (по образцу
+    # quick_check_count; не raise). Диапазон позиции overlay_x/overlay_y здесь
+    # НЕ проверяется — clamp делает окно оверлея при показе/сохранении (§11).
+    lo, hi = _OVERLAY_FONT_SCALE_RANGE
+    v = s.overlay_font_scale_pct
+    if not isinstance(v, int) or isinstance(v, bool) or not (lo <= v <= hi):
+        warnings.append(
+            "settings.json: overlay_font_scale_pct=%r вне диапазона %d–%d — "
+            "взят default 100" % (v, lo, hi))
+        s.overlay_font_scale_pct = 100
+    lo, hi = _OVERLAY_TRANSPARENCY_RANGE
+    v = s.overlay_transparency_pct
+    if not isinstance(v, int) or isinstance(v, bool) or not (lo <= v <= hi):
+        warnings.append(
+            "settings.json: overlay_transparency_pct=%r вне диапазона %d–%d — "
+            "взят default 0" % (v, lo, hi))
+        s.overlay_transparency_pct = 0
 
 
 def _validate_active_route(route, warnings: list):
@@ -432,6 +478,26 @@ def load_settings(path: Path | None = None) -> tuple[AppSettings, list[str]]:
         warnings.append("settings.json повреждён (%s) — применены настройки по умолчанию" % e)
         return defaults, warnings
     return _settings_from_dict(data, defaults, warnings), warnings
+
+
+def apply_overlay_clean_start(s: AppSettings) -> bool:
+    """«Чистый старт» оверлея — рантайм-сброс overlay_enabled в False (binding,
+    вердикт 06-overlay-consensus §5.1).
+
+    При запуске приложения оверлей скрыт и включается только явным действием
+    пользователя в текущем запуске: persisted-значение может быть true в
+    settings.json, но вызывающая сторона (main.py после load_settings() либо
+    конструктор MainWindow — по вердикту §5.1/§15.1) ДО первого показа
+    обязана вызвать этот хук. settings.json при старте НЕ перезаписывается —
+    сброс действует только на рантайм-копию (образец конвенции «старые файлы
+    получают дефолт», settings.py:57-60). Факт сброса пишется в лог
+    (propagate -> logs/app.log). Возвращает True, если сброс выполнялся."""
+    if s.overlay_enabled:
+        log.info("Чистый старт: overlay_enabled сброшен в False на рантайме "
+                 "(settings.json не перезаписан — вердикт 06 §5.1)")
+        s.overlay_enabled = False
+        return True
+    return False
 
 
 def save_settings(s: AppSettings, path: Path | None = None) -> None:
