@@ -58,15 +58,28 @@ def region_cache_dir() -> Path:
                         try:
                             shutil.copy2(f, target / f.name)
                         except OSError:
-                            pass
-            except OSError:
-                pass
+                            pass  # best-effort: файлов много, сбой одного не фатален
+            except OSError as exc:
+                # Вердикт 05 §6.1 место 15: внешний сбой миграции виден
+                # (одно сообщение на прогон — _MIGRATED_REGION_DIRS
+                # гарантирует одиночный проход за процесс)
+                log("region_cache",
+                    "WARNING: миграция region-кэша не удалась: %s" % exc,
+                    "WARNING")
         _MIGRATED_REGION_DIRS.add(key)
     return target
 
 
 def now_iso():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def flat(text, limit: int = 300) -> str:
+    """Текст В ОДНУ строку (свёртка всех переносов и пробелов) с обрезкой —
+    поле `error` в sync_state.json всегда однострочное (вердикт 05 §2.1;
+    образец build_db.flat_error; в app/ этот хелпер НЕ импортируется —
+    у sync_service свой _one_line_cause)."""
+    return " ".join(str(text or "").split())[:limit]
 
 
 def log(source, msg, level="INFO"):
@@ -95,6 +108,10 @@ def mark(source, status, **details):
     """Фиксация последней синхронизации источника в data/sync_state.json."""
     state = read_state()
     entry = state.get(source, {})
+    if status != "error":
+        # Вердикт 05 §2.5: остаточный `error` успешного статуса убирается
+        # (иначе текст старой ошибки остаётся в state вечно)
+        entry.pop("error", None)
     entry.update({"last_sync": now_iso(), "status": status, **details})
     state[source] = entry
     save_state(state)

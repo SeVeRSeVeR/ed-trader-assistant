@@ -61,6 +61,15 @@ from app.trade_engine import (CONTRABAND_PROHIBITED, CONTRABAND_UNKNOWN,
                               is_anomalous_margin,
                               rank_interstellar_offers, rank_offers)
 
+# Вердикт 05 §8.1: СТАТИЧЕСКИЙ импорт модуля диагностики (PyInstaller должен
+# включить его в сборку). Если модуль ещё не создан в текущем дереве — окно
+# не падает: воркер делает ленивый повторный импорт, а при недоступности
+# показывает честную ошибку в статусе (§5 п.7).
+try:
+    from app import diagnostics as _diagnostics_module  # noqa: F401
+except ImportError:
+    _diagnostics_module = None
+
 
 # Волна 2 (вердикт 2026-12-29 §7.2-7.3): обязательные метки брони/теплоёмкости.
 # Источник формулы — EDCD/coriolis Calculations.js (fetch 2026-12-29); игровая
@@ -378,6 +387,8 @@ AGE_TIP_MARKET = age_scale.age_tooltip(age_scale.SOURCE_MARKET_PRICE)
 AGE_TIP_DOWNLOAD = age_scale.age_tooltip(age_scale.SOURCE_DOWNLOAD)
 AGE_TIP_REGION = age_scale.age_tooltip(age_scale.SOURCE_REGION_SYNC)
 AGE_TIP_FAST = age_scale.age_tooltip(age_scale.SOURCE_FAST_TTL)
+# Вердикт 05 §3.2 п.2: строки из локальной базы (ed.db) — время снимка Spansh.
+AGE_TIP_DUMP = age_scale.age_tooltip(age_scale.SOURCE_DUMP_DATE)
 AGE_THRESHOLD_NOTE = ("Пороги: свежий <6 ч, возможно устарело 6–24 ч, "
                       "устарело >24 ч.")
 # Вердикт 03 §8.3 Б (дословно, простым русским — без внутренних кодов):
@@ -387,6 +398,70 @@ AGE_UNKNOWN_TIP = (
     "подтвердил, когда рынок этой станции обновлялся в последний раз (метка "
     "времени рынка у станции старая или недостоверная). Сама цена может быть "
     "актуальной — проверьте её в игре.")
+
+# ---------------------------------------------------------------------------
+# Тексты вердикта 05 (§4 «Быстро обновить цены», §5 «Собрать диагностику…»,
+# §4.3 offline-политика) — дословно; явные переносы <br> по стандарту тултипов
+# (≤~90 симв./строка), без внутренних кодов.
+# ---------------------------------------------------------------------------
+# Единый offline-тултип явных сетевых кнопок (вердикт 05 §4.3 п.3).
+OFFLINE_NETWORK_TIP = (
+    "Режим «Только сохранённые данные (без сети)»: действие недоступно.<br>"
+    "Переключите режим экономики в «Настройки» → «Поиск маршрутов "
+    "(режим экономики)».")
+# Гейт sync_region() в offline (вердикт 05 §4.3 п.1) — тихий честный статус
+# + баллун трея, без модалок.
+OFFLINE_SYNC_REGION_TEXT = (
+    "Режим «Только сохранённые данные (без сети)»: синхронизация региона "
+    "недоступна — переключите режим экономики в «Настройки» → «Поиск "
+    "маршрутов (режим экономики)».")
+# Взаимная блокировка сетевых задач (вердикт 05 §4.2).
+NETWORK_BUSY_TEXT = (
+    "Дождитесь завершения текущей синхронизации или поиска — одновременно "
+    "выполняется только одна сетевая задача.")
+FAST_BUSY_TEXT = "Дождитесь завершения быстрого обновления цен…"
+# Тултип кнопки «Быстро обновить цены (у якоря)» (вердикт 05 §4.2 дословно;
+# явные переносы <br> — строки ≤~90 симв. по стандарту тултипов GOAL.md §4а).
+FAST_MANUAL_TIP = (
+    "Обновить цены лучших станций вокруг системы-якоря прямо сейчас<br>"
+    "(онлайн-запрос к сервисам Spansh, обычно ~30–60 секунд).<br>"
+    "Данные подгружаются также автоматически при поиске в режиме<br>"
+    "«Быстрый: поиск + онлайн-обновление лучших предложений»; повторная "
+    "проверка —<br>"
+    "не чаще заданного интервала.<br>"
+    "В режиме «Только сохранённые данные (без сети)» кнопка недоступна.")
+# Тултип кнопки «Собрать диагностику…» (вердикт 05 §5 п.4 дословно;
+# явные переносы <br> — строки ≤~90 симв./строка).
+DIAGNOSTICS_TIP = (
+    "Собрать диагностический архив для разбора сбоев: последние строки "
+    "логов,<br>"
+    "файл статусов синхронизации, текущие настройки и короткая сводка о "
+    "версии и состоянии базы.<br>"
+    "Архив сохраняется только в выбранную папку — сам он никуда не "
+    "отправляется;<br>"
+    "при обращении в поддержку перешлите этот файл.<br>"
+    "Подробнее — вкладка «Помощь».")
+# Пояснение в «Детали» строки fast_economy при «нет данных» (вердикт 05
+# §4.1 дословно): чекбокса выбора у строки нет — объясняем, чем её заполнить.
+FAST_ECONOMY_DETAIL_HINT = (
+    "Заполняется автоматически: найдите маршруты в режиме «Быстрый: поиск + "
+    "онлайн-обновление лучших предложений» — цены лучших станций у якоря "
+    "обновятся онлайн. Между проверками действует интервал «Повторная "
+    "онлайн-проверка не раньше» (Настройки → Поиск маршрутов). Обновить "
+    "можно и кнопкой «Быстро обновить цены (у якоря)» выше.")
+# Полное имя быстрого режима экономики (вердикт 05 §4.1: сокращение
+# «режим «Быстрый»» в пользовательских строках заменено на дословное имя).
+FAST_MODE_FULL_NAME = "Быстрый: поиск + онлайн-обновление лучших предложений"
+
+
+def _diag_default_zip_name() -> str:
+    """Имя диагностического zip по умолчанию (вердикт 05 §5 п.3):
+    'ed-diagnostics-<YYYYMMDD-HHMM>-v<APP_VERSION>.zip' (ЛОКАЛЬНОЕ время);
+    символы только [A-Za-z0-9._-]. Локальный хелпер — на случай, когда
+    модуль диагностики ещё не собран в дерево (тогда имя берётся из
+    diagnostics.default_zip_name())."""
+    return "ed-diagnostics-%s-v%s.zip" % (
+        datetime.now().strftime("%Y%m%d-%H%M"), APP_VERSION)
 
 # Трекер активного маршрута (вердикт 03 §4.4, тултип пункта контекстного
 # меню дословно S4-r1 §3.4): без внутренних кодов.
@@ -417,8 +492,9 @@ HEADER_HINTS = {
     3: "Маржа в процентах: спред к цене покупки",
     7: "v1: только петли внутри одной системы (0 переходов)",
     8: "Дистанция между системами в световых годах; «—» — маршрут внутри одной системы",
-    # N4-1a (06B): колонка «Возраст данных» — единый язык возраста
-    9: "%s %s" % (AGE_TIP_MARKET, AGE_THRESHOLD_NOTE),
+    # N4-1a (06B): колонка «Возраст данных» — единый язык возраста;
+    # вердикт 05 §3.2 п.3: v1-таблица читает ed.db — время снимка Spansh
+    9: "%s %s" % (AGE_TIP_DUMP, AGE_THRESHOLD_NOTE),
 }
 
 # Ключи сортировки по колонкам таблицы (None — спец-кейс колонки «Ly»).
@@ -474,9 +550,9 @@ MINING_HEADER_HINTS = {
     8: "Доходность цикла добычи и продажи, CR/час — модель [ОЦЕНКА]",
     # N4-10 (06B волна 3): две подстроки — скан кольца и цена рынка сбыта,
     # единый язык возраста (age_scale): у источника СКАН — время скачивания,
-    # у ЦЕНЫ — время рынка станции
+    # у ЦЕНЫ — время снимка данных Spansh (вердикт 05 §3.2 п.5: цена из ed.db)
     9: ("Скан кольца: %s Цена рынка сбыта: %s"
-        % (AGE_TIP_DOWNLOAD, AGE_TIP_MARKET)),
+        % (AGE_TIP_DOWNLOAD, AGE_TIP_DUMP)),
     # N1-4 (06B волна 3): assumed-имя минерала в режиме «Любой минерал»
     10: ("Минерал, под который посчитан сбыт. В режиме «Любой минерал» — "
          "имя выбрано автоматически: лучший CR/ч из сигналов этого кольца."),
@@ -690,6 +766,31 @@ def age_flag_label(age_h: float, flag: str) -> str:
     if flag == "unknown":
         return label
     return "%s, %.1f ч" % (label, age_h)
+
+
+def _chain_flag_from_legs(legs) -> str | None:
+    """Вердикт 05 §3.2 п.8: флаг ярлыка «Возраст цепочки» берётся ИЗ ФЛАГОВ
+    ЛЕГ (леги несут полный _age_flag движка), а не пересчитывается
+    inline-порогами; при ties по age — худший флаг по порядку тяжести
+    stale > unknown > aged > fresh (unknown тяжелее aged: свежесть нельзя
+    подтвердить). Пустой список лег -> None (вызывающий код считает флаг
+    по порогам возраста цепочки)."""
+    legs = list(legs or [])
+    if not legs:
+        return None
+    severity = {"fresh": 0, "aged": 1, "unknown": 2, "stale": 3}
+    ages = [float(getattr(l, "data_age_h", 0.0) or 0.0) for l in legs]
+    max_age = max(ages)
+    flag = "fresh"
+    for leg, leg_age in zip(legs, ages):
+        if leg_age < max_age - 1e-6:
+            continue
+        leg_flag = str(getattr(leg, "age_flag", "") or "")
+        if leg_flag not in severity:
+            leg_flag = "unknown"
+        if severity[leg_flag] > severity[flag]:
+            flag = leg_flag
+    return flag
 
 
 def economy_age_level(age_h: float | None) -> str | None:
@@ -1558,6 +1659,80 @@ class QuickCheckWorker(QRunnable, QObject):
         self.finished.emit(summary)
 
 
+class FastManualCheckWorker(QRunnable, QObject):
+    """Вердикт 05 §4.2: ручное «Быстро обновить цены (у якоря)» — тот же
+    существующий путь quick_check.run_quick_check (сеть — ТОЛЬКО подпроцесс
+    fetch_economy_fast; таймаут подпроцесса живёт в сервисе). ЛЮБОЕ
+    исключение ловится здесь и эмитится как summary status="error" —
+    голых traceback в UI нет (инвариант 6)."""
+
+    finished = Signal(object)
+
+    def __init__(self, settings, within_ly: float,
+                 anchor_system: str | None):
+        super().__init__()
+        QObject.__init__(self)  # PySide6 6.12: база QObject инициализировать явно
+        self._settings = settings
+        self._within_ly = float(within_ly)
+        self._anchor = anchor_system
+
+    def run(self):
+        try:
+            summary = quick_check.run_quick_check(
+                self._settings, self._within_ly,
+                requires_large_pad=False,
+                anchor_system=self._anchor)
+            if not isinstance(summary, dict):
+                raise ValueError("run_quick_check вернул не dict")
+        except Exception as exc:  # noqa: BLE001 — инвариант 6: без traceback в UI
+            log.exception("FastManualCheckWorker: быстрое обновление цен упало")
+            summary = {"status": "error", "detail": str(exc),
+                       "loops_items": [], "loops_n": 0, "stations_ok": 0,
+                       "stations_attempted": 0, "verify_requested": 0,
+                       "verify_note": None, "errors": [], "persisted": None,
+                       "prohibited_map": {}, "duration_s": 0.0}
+        self.finished.emit(summary)
+
+
+class DiagnosticsWorker(QRunnable, QObject):
+    """Вердикт 05 §5/§8: сбор диагностического архива — чистая функция
+    app.diagnostics.collect_diagnostics (без Qt и без сети; модуль пишет
+    параллельный исполнитель по зафиксированной сигнатуре §8.1 вердикта).
+    ЛЮБОЕ исключение (включая ImportError модуля) эмитится как результат —
+    обработчик finished ВСЕГДА разблокирует кнопку (инвариант 6)."""
+
+    finished = Signal(object)  # {"ok": bool, "path": str, "reason": str}
+
+    def __init__(self, out_zip: Path):
+        super().__init__()
+        QObject.__init__(self)  # PySide6 6.12: база QObject инициализировать явно
+        self._out_zip = Path(out_zip)
+
+    def run(self):
+        result = {"ok": False, "path": str(self._out_zip), "reason": ""}
+        try:
+            # Ленивый импорт: модуль может быть ещё не собран в текущем
+            # дереве — UI не падает, честная ошибка в статусе (§5 п.7).
+            from app import diagnostics
+            root = sync_service.ROOT
+            result_detail = diagnostics.collect_diagnostics(
+                out_zip=self._out_zip,
+                settings_path=user_data_root() / "settings.json",
+                sync_state_path=sync_service.STATE_FILE,
+                app_log_path=sync_service.APP_LOG,
+                sync_log_path=root / "logs" / "sync.log",
+                ed_db_path=root / "knowledge" / "ed.db",
+                lock_path=root / ".app.lock",
+                build_info_path=None)
+            if not isinstance(result_detail, dict):
+                raise ValueError("collect_diagnostics вернул не dict")
+            result["ok"] = True
+        except Exception as exc:  # noqa: BLE001 — инвариант 6
+            log.exception("Сбор диагностического архива не удался")
+            result["reason"] = str(exc)
+        self.finished.emit(result)
+
+
 class SphereCoverageWorker(QRunnable, QObject):
     """Зонд покрытия радиуса (спека interstellar §6.3, night-18): ОДИН
     sphere-запрос EDSM (подпроцесс fetch_region.py --sphere-only; ответ
@@ -2112,6 +2287,17 @@ class MainWindow(QMainWindow):
         # Быстрые режимы экономики (этап 02, вердикт §1.5/§1.7)
         self._quick_last: dict | None = None   # {"loops_items","prohibited_map","anchor_coords"}
         self._quick_running = False
+        # Вердикт 05 §4.2: ручной прогон «Быстро обновить цены (у якоря)»
+        # (взаимная блокировка с другими сетевыми задачами).
+        self._fast_manual_running = False
+        self._fast_mode_snapshot = None   # режим на момент запуска (check-and-discard)
+        self._fast_manual_anchor = ""     # якорь для текста финала
+        # Вердикт 05 §5: сбор диагностического архива (единственная
+        # OWN-блокировка — повторный клик).
+        self._diag_running = False
+        # Вердикт 05 §4.3 п.3: явные сетевые кнопки для offline-политики
+        # (пары «кнопка, обычный тултип»).
+        self._network_btns: list = []
         self._quick_seq = 0            # sequence-guard: устаревший seq -> отброс (R2)
         # Токен-фикс гонки уведомления о долгом поиске (вердикт 03 §5.2):
         # каждый запуск поиска фиксирует токен; финал СТАРОГО поиска (token
@@ -3679,10 +3865,12 @@ class MainWindow(QMainWindow):
                 age_min = max(0.0, (datetime.now(timezone.utc)
                                     - fdt).total_seconds() / 60.0)
                 due_txt = "%d мин" % max(0, int(round(ttl_min - age_min)))
+            # Вердикт 05 §4.1: сырое имя поля убрано из пользовательского
+            # текста — «интервал повторной онлайн-проверки».
             self._quick_age_note += (
                 "\nБез сети: онлайн-проверка выполнялась в пределах %d мин "
-                "(quick_check_ttl_min) — следующая доступна примерно через "
-                "%s." % (ttl_min, due_txt))
+                "(интервал повторной онлайн-проверки) — следующая доступна "
+                "примерно через %s." % (ttl_min, due_txt))
         if cache is not None:
             self._last_region = {"anchor": anchor, "radius": radius,
                                  "cache": cache}
@@ -4068,6 +4256,9 @@ class MainWindow(QMainWindow):
                 self.set_economy_combo.blockSignals(False)
                 self._update_economy_combo_tooltip()
         self._update_economy_mode_label()
+        # Вердикт 05 §4.3 п.3: точка смены economy_mode — обновить
+        # доступность явных сетевых кнопок.
+        self._update_network_buttons_enabled()
         self._hide_quick_plate()
         self.region_note_label.setText(
             "Режим переключён на «Только сохранённые данные (без сети)».")
@@ -4520,6 +4711,27 @@ class MainWindow(QMainWindow):
         логика Q4b, что у радиус-поиска (_confirm_region_reload);
         fetch_region_data — QThreadPool-воркер (UI не блокируется, сеть только
         в подпроцессе). Возвращает False, если запуск не состоялся."""
+        # Вердикт 05 §4.3 п.1: режим «Только сохранённые данные (без сети)»
+        # = 0 сетевых вызовов ВСЕГДА — гейт в начале метода (покрывает
+        # вкладку, трей, _quick_full_sync_clicked, _empty_sync_clicked и
+        # путь _confirm_region_reload); тихий честный статус + баллун.
+        if self._economy_mode() == "offline":
+            log.info("sync_region: пропуск — режим «Только сохранённые "
+                     "данные» (без сети)")
+            self.sync_status_label.setText(OFFLINE_SYNC_REGION_TEXT)
+            self.sync_status_label.setVisible(True)
+            self.region_tray_message.emit("Синхронизация региона",
+                                          OFFLINE_SYNC_REGION_TEXT)
+            return False
+        # Вердикт 05 §4.2: взаимная блокировка — одновременно одна сетевая
+        # задача (ручное быстрое обновление цен).
+        if getattr(self, "_fast_manual_running", False):
+            log.info("sync_region: пропуск — идёт быстрое обновление цен")
+            self.sync_status_label.setText(FAST_BUSY_TEXT)
+            self.sync_status_label.setVisible(True)
+            self.region_tray_message.emit("Синхронизация региона",
+                                          FAST_BUSY_TEXT)
+            return False
         if self._region_sync_running or self._region_running:
             log.info("sync_region: пропуск — синхронизация региона или "
                      "региональный поиск уже идёт")
@@ -5304,8 +5516,11 @@ class MainWindow(QMainWindow):
                 try:
                     for st in self._data.get_stations(sys_id):
                         items.append((st.station_name, st.station_id))
-                except DataLayerError:
-                    pass
+                except DataLayerError as exc:
+                    # Вердикт 05 §6.1 место 1: тихий фолбэк заменён логом.
+                    log.warning("Станции системы %r не прочитаны "
+                                "(DataLayerError) — фолбэк на кэш региона: %s",
+                                sys_name, exc)
             if not items and sys_name:
                 for rec in sync_service.stations_from_region_caches(sys_name):
                     items.append((rec["name"], rec.get("id")))
@@ -6069,7 +6284,10 @@ class MainWindow(QMainWindow):
                         # §8.3 Б: age_flag="unknown" — пояснение дословно.
                         item.setToolTip("%s\n%s" % (text, AGE_UNKNOWN_TIP))
                     else:
-                        item.setToolTip(text)
+                        # Вердикт 05 §3.2 п.4: источник строки — локальная база
+                        # (ed.db), «Показано время» — снимок Spansh (симметрично
+                        # региональной ячейке).
+                        item.setToolTip("%s\n%s" % (text, AGE_TIP_DUMP))
                 self.results_table.setItem(row, col, item)
         if offers:
             self._refresh_sort_headers()
@@ -6172,6 +6390,17 @@ class MainWindow(QMainWindow):
         """U7: Enter на выбранной строке — то же, что двойной клик.
         getattr-оборона: фильтр навешивается в ходе построения вкладок —
         событие может прийти ДО создания второй таблицы."""
+        # Вердикт 05 §7.4: строка восстановления настроек снимается при
+        # первом взаимодействии пользователя с окном.
+        if getattr(self, "_settings_warnings_filter", False):
+            et = event.type()
+            if et in (QEvent.Type.MouseButtonPress, QEvent.Type.KeyPress):
+                lbl = getattr(self, "_settings_warnings_label", None)
+                if lbl is not None:
+                    lbl.setText("")
+                    lbl.setVisible(False)
+                self._settings_warnings_filter = False
+                self.removeEventFilter(self)
         if event.type() != QEvent.Type.KeyPress or event.key() not in (
                 Qt.Key.Key_Return, Qt.Key.Key_Enter):
             return super().eventFilter(obj, event)
@@ -6864,14 +7093,20 @@ class MainWindow(QMainWindow):
                 % "; ".join("лега %d («%s», %.0f %%)" % (l.step,
                            l.system_name, m) for l, m in anomalous_legs))
         self.chain_summary.setText("\n".join(lines))
-        # «Возраст цепочки» = худший (макс.) возраст лег, AGE_COLORS (M2)
+        # «Возраст цепочки» = худший (макс.) возраст лег, AGE_COLORS (M2).
+        # Вердикт 05 §3.2 п.8: флаг ярлыка берётся ИЗ ФЛАГОВ ЛЕГ (леги несут
+        # полный _age_flag движка), а не пересчитывается inline-порогами;
+        # при ties по age — худший флаг по порядку тяжести
+        # stale > unknown > aged > fresh; unknown — без числа.
         age = best.chain_age_h
-        if age < FRESH_LIMIT_H:
-            flag = "fresh"
-        elif age <= STALE_LIMIT_H:
-            flag = "aged"
-        else:
-            flag = "stale"
+        flag = _chain_flag_from_legs(getattr(best, "legs", None) or [])
+        if flag is None:
+            if age < FRESH_LIMIT_H:
+                flag = "fresh"
+            elif age <= STALE_LIMIT_H:
+                flag = "aged"
+            else:
+                flag = "stale"
         self.chain_age_label.setText("Возраст цепочки: %s"
                                      % age_flag_label(age, flag))
         # Этап 08 (U2-10): fallback unknown-роли вместо #607080 (dark 3.02)
@@ -7208,7 +7443,21 @@ class MainWindow(QMainWindow):
                     "Sol) дополнительно обновляется режимом «только якорь».")
             b.clicked.connect(lambda _=False, m=module: self._start_sync(m))
             btns.addWidget(b)
+            # Вердикт 05 §4.3 п.3: явная сетевая кнопка — под offline-гейт
+            self._network_btns.append((b, b.toolTip()))
         btns.addStretch()
+        # Вердикт 05 §4.2/§5: правый ряд — порядок
+        # «Быстро обновить цены (у якоря)» → «Собрать диагностику…»
+        # → «Обновить статусы».
+        self.fast_manual_btn = QPushButton("Быстро обновить цены (у якоря)")
+        self.fast_manual_btn.setToolTip(FAST_MANUAL_TIP)
+        self.fast_manual_btn.clicked.connect(self._fast_manual_clicked)
+        btns.addWidget(self.fast_manual_btn)
+        self._network_btns.append((self.fast_manual_btn, FAST_MANUAL_TIP))
+        self.diag_btn = QPushButton("Собрать диагностику…")
+        self.diag_btn.setToolTip(DIAGNOSTICS_TIP)
+        self.diag_btn.clicked.connect(self._diagnostics_clicked)
+        btns.addWidget(self.diag_btn)
         refresh = QPushButton("Обновить статусы")
         refresh.setToolTip(
             "Перечитать файл статусов синхронизаций и время последних загрузок "
@@ -7314,6 +7563,13 @@ class MainWindow(QMainWindow):
         self.econ_from_pos_btn.clicked.connect(
             self.sync_region_from_current_position)
         form_reg.addRow(self.econ_from_pos_btn)
+        # Вердикт 05 §4.3 п.3: региональные кнопки — под offline-гейт
+        self._network_btns.append((self.sync_region_tab_btn,
+                                   self.sync_region_tab_btn.toolTip()))
+        self._network_btns.append((self.sync_region_refresh_btn,
+                                   self.sync_region_refresh_btn.toolTip()))
+        self._network_btns.append((self.econ_from_pos_btn,
+                                   self.econ_from_pos_btn.toolTip()))
         root.addWidget(grp_region)
 
         self.economy_age_label = QLabel("")
@@ -7345,6 +7601,9 @@ class MainWindow(QMainWindow):
         root.addWidget(self.bg_status_label)
         root.addStretch(1)
         self._refresh_sync_tab()
+        # Вердикт 05 §4.3 п.3: начальное состояние явных сетевых кнопок
+        # (offline — disabled с честным тултипом).
+        self._update_network_buttons_enabled()
         self.sync_tab = page
         self.tabs.addTab(page, "Синхронизация")
 
@@ -7439,6 +7698,192 @@ class MainWindow(QMainWindow):
         self._sync_region_fields_from_sync_tab()
         self.sync_region(force_refresh=True)
 
+    # ------------------- вердикт 05 §4.2/§4.3: быстрое обновление цен
+
+    @Slot()
+    def _fast_manual_clicked(self):
+        """Вердикт 05 §4.2: «Быстро обновить цены (у якоря)» — запуск через
+        существующий quick_check.run_quick_check (QThreadPool-воркер, сеть
+        только в подпроцессе; таймаут подпроцесса — в сервисе). Якорь/радиус
+        — из полей региона этой вкладки (зеркала вкладок синхронны)."""
+        if getattr(self, "_fast_manual_running", False):
+            return
+        if self._economy_mode() == "offline":
+            # Кнопка в offline disabled; гейт — defense in depth (§4.3 п.5).
+            # Строка статуса — PlainText, переносы <br> не нужны.
+            self.sync_status_label.setText(
+                OFFLINE_NETWORK_TIP.replace("<br>", " "))
+            self.sync_status_label.setVisible(True)
+            return
+        bridge = getattr(self, "_bridge", None)
+        if (self._quick_running or self._region_sync_running
+                or self._region_running or self._route_refresh_running
+                or getattr(bridge, "is_busy", False)):
+            log.info("Быстрое обновление цен: пропуск — занята другая "
+                     "сетевая задача")
+            self.sync_status_label.setText(NETWORK_BUSY_TEXT)
+            self.sync_status_label.setVisible(True)
+            return
+        anchor = (self.sync_region_anchor_combo.currentText() or "").strip()
+        if not anchor:
+            anchor = (self._settings.player_system or "").strip() or "Sol"
+        within_ly = float(self.sync_region_radius_spin.value())
+        self._fast_manual_running = True
+        self._fast_mode_snapshot = self._economy_mode()
+        self._fast_manual_anchor = anchor
+        self.fast_manual_btn.setEnabled(False)
+        # Региональные кнопки на время прогона гасятся (образец
+        # _start_region_sync_worker); финал разблокирует ВСЕГДА.
+        for attr in ("sync_region_tab_btn", "sync_region_refresh_btn",
+                     "econ_from_pos_btn"):
+            b = getattr(self, attr, None)
+            if b is not None:
+                b.setEnabled(False)
+        self._sync_progress_start(
+            "Быстрое обновление цен «%s»…" % anchor)
+        worker = FastManualCheckWorker(self._settings, within_ly, anchor)
+        worker.finished.connect(self._on_fast_manual_finished)
+        self._active_workers.append(worker)
+        worker.finished.connect(lambda *a: self._active_workers.remove(worker))
+        from PySide6.QtCore import QThreadPool
+        QThreadPool.globalInstance().start(worker)
+        log.info("Быстрое обновление цен: запуск «%s» r=%g ly", anchor,
+                 within_ly)
+
+    def _on_fast_manual_finished(self, summary):
+        """Вердикт 05 §4.2: финал ВСЕГДА в одном обработчике —
+        _fast_manual_running=False, разблокировка кнопки И региональных
+        кнопок без условий (инвариант 6), строка итога, _refresh_sync_tab
+        и баллун трея. Формулировка «завершено/проверка», НЕ «обновлено»
+        (правило P1 вердикта 05 §3.1)."""
+        summary = summary if isinstance(summary, dict) else {}
+        self._fast_manual_running = False
+        self.fast_manual_btn.setEnabled(True)   # инвариант 6: ВСЕГДА
+        self._update_network_buttons_enabled()  # offline/регион — обратно
+        anchor = self._fast_manual_anchor or "—"
+        # Смена режима во время прогона: результат не применяется (образец
+        # sequence-guard'а гибридного поиска).
+        if self._economy_mode() != getattr(self, "_fast_mode_snapshot", None):
+            self._sync_progress_finish(
+                "Режим сменился — результат быстрого обновления не применён")
+            return
+        status = str(summary.get("status") or "error")
+        if status in ("error", "offline"):
+            detail = str(summary.get("detail") or "").strip()
+            # Одна строка без traceback (образец _quick_fail_reason);
+            # полный текст — в лог.
+            reason = (detail.splitlines()[0][:200] if detail
+                      else _quick_fail_reason(""))
+            text = "Быстрое обновление цен не выполнено: %s" % reason
+            log.warning("Быстрое обновление цен: %s (detail: %s)",
+                        reason, detail[:300])
+        else:
+            stations_n = int(summary.get("stations_ok") or 0)
+            text = ("Быстрое обновление цен завершено: %s от «%s»"
+                    % (plural(stations_n, "станция", "станции", "станций"),
+                       anchor))
+            log.info("%s (статус %s)", text, status)
+        self._sync_progress_finish(text)
+        self._refresh_sync_tab()
+        self.region_tray_message.emit("Быстрое обновление цен", text)
+
+    # ------------------- вердикт 05 §5: «Собрать диагностику…»
+
+    @Slot()
+    def _diagnostics_clicked(self):
+        """Вердикт 05 §5: выбор файла через QFileDialog.getSaveFileName
+        (ОТМЕНА — no-op, состояние НЕ меняется), сбор — в QThreadPool-
+        воркере (UI-поток логи не копирует). Offline-гейт НЕ нужен: сбор
+        локальный, сетевых вызовов в модуле диагностики нет."""
+        if getattr(self, "_diag_running", False):
+            return
+        default_name = _diag_default_zip_name()
+        mod = _diagnostics_module
+        if mod is None:
+            try:
+                from app import diagnostics as mod  # ленивый повтор (§8.1)
+            except ImportError:
+                mod = None
+        if mod is not None and hasattr(mod, "default_zip_name"):
+            try:
+                default_name = str(mod.default_zip_name()) or default_name
+            except Exception:  # noqa: BLE001 — имя не критично к сборке
+                pass
+        path, _flt = QFileDialog.getSaveFileName(
+            self, "Сохранить диагностический архив…",
+            str(Path.home() / default_name),
+            "Архив (*.zip)")
+        if not path:
+            return  # отмена — no-op (прецедент экспорта профиля)
+        self._diag_running = True
+        self.diag_btn.setEnabled(False)
+        self.sync_status_label.setText("Собираю диагностический архив…")
+        self.sync_status_label.setVisible(True)
+        self._activity_start("diagnostics", "Сбор диагностического архива…")
+        from PySide6.QtCore import QThreadPool
+        w = DiagnosticsWorker(Path(path))
+        w.finished.connect(self._on_diagnostics_finished)
+        self._active_workers.append(w)
+        w.finished.connect(lambda *a: self._active_workers.remove(w))
+        QThreadPool.globalInstance().start(w)
+
+    def _on_diagnostics_finished(self, result):
+        """Финал УСПЕХА и ЛЮБОЙ ошибки (единый обработчик — «вечной
+        блокировки» нет): разблокировка ВСЕГДА, путь показывается ТЕКСТОМ,
+        баллун трея; БЕЗ модалок и QDesktopServices (§5 пп.6-7)."""
+        result = result if isinstance(result, dict) else {}
+        self._diag_running = False
+        self.diag_btn.setEnabled(True)   # инвариант 6: ВСЕГДА
+        self._activity_finish("diagnostics")
+        if result.get("ok"):
+            path = str(result.get("path") or "")
+            text = ("Архив сохранён: %s — перешлите этот файл при обращении"
+                    % path)
+            log.info("Диагностический архив сохранён: %s", path)
+        else:
+            reason = str(result.get("reason") or "").strip()
+            text = "Не удалось собрать диагностический архив: %s" % (
+                reason.splitlines()[0][:200] if reason
+                else "неизвестная ошибка")
+            log.warning("Сбор диагностического архива не удался: %s", reason)
+        self.sync_status_label.setText(text)
+        self.sync_status_label.setVisible(True)
+        self.region_tray_message.emit("Диагностический архив", text)
+
+    # ------------------- вердикт 05 §4.3 п.3: offline-политика кнопок
+
+    def _update_network_buttons_enabled(self):
+        """Централизованный метод состояния явных сетевых кнопок
+        (вердикт 05 §4.3 п.3): в offline — disabled + единый честный
+        тултип; не-offline — обычные тултипы и доступность (региональные
+        кнопки и быстрая обновляются только на время своих прогонов)."""
+        offline = self._economy_mode() == "offline"
+        fast_busy = bool(getattr(self, "_fast_manual_running", False))
+        region_busy = bool(getattr(self, "_region_sync_running", False)
+                           or getattr(self, "_region_running", False))
+        region_ids = {id(getattr(self, a, None)) for a in
+                      ("sync_region_tab_btn", "sync_region_refresh_btn",
+                       "econ_from_pos_btn")}
+        for btn, tip in getattr(self, "_network_btns", []):
+            if btn is None:
+                continue
+            if offline:
+                btn.setEnabled(False)
+                btn.setToolTip(OFFLINE_NETWORK_TIP)
+                continue
+            if tip:
+                # Пустой сохранённый тултип НЕ затираем: у кнопок без
+                # явного тултипа его позднее проставляет
+                # _ensure_button_tooltips (контроль UX «ни одна кнопка без
+                # подсказки»).
+                btn.setToolTip(tip)
+            if btn is getattr(self, "fast_manual_btn", None):
+                btn.setEnabled(not fast_busy)
+            elif id(btn) in region_ids:
+                btn.setEnabled(not (region_busy or fast_busy))
+            else:
+                btn.setEnabled(True)
+
     def sync_region_from_current_position(self) -> bool:
         """Кнопка «Экономика от текущей точки»: якорь — фактическая последняя
         система игрока из журнала (fallback — поле якоря/настроек), радиус и
@@ -7462,6 +7907,23 @@ class MainWindow(QMainWindow):
 
     def _start_sync(self, module: str):
         log.info("Запрошена синхронизация: %s", module)
+        # Вердикт 05 §4.3 п.2: offline = 0 сети ВСЕГДА — явные кнопки
+        # «Синхронизировать корабли/модули/всё», кнопка баннера и кнопки
+        # ошибок проходят через этот метод (defense in depth к disabled).
+        if self._economy_mode() == "offline":
+            text = ("Режим «Только сохранённые данные (без сети)»: "
+                    "синхронизация «%s» недоступна — переключите режим "
+                    "экономики в «Настройки» → «Поиск маршрутов (режим "
+                    "экономики)»." % _sync_module_label(module))
+            self.sync_status_label.setText(text)
+            self.sync_status_label.setVisible(True)
+            self.region_tray_message.emit("Синхронизация", text)
+            return
+        # Вердикт 05 §4.2: единый текст занятости при быстром обновлении.
+        if getattr(self, "_fast_manual_running", False):
+            self.sync_status_label.setText(FAST_BUSY_TEXT)
+            self.sync_status_label.setVisible(True)
+            return
         if self._bridge is not None and hasattr(self._bridge, "sync"):
             self._bridge.sync(module)
         else:
@@ -7580,6 +8042,39 @@ class MainWindow(QMainWindow):
         more = "" if len(act) == 1 else " +%d" % (len(act) - 1)
         lbl.setText("%s (%d с)%s" % (a["text"], secs, more))
         lbl.setVisible(True)
+
+    def show_settings_warnings(self, warnings):
+        """Вердикт 05 §7.4: UX-трек восстановления настроек из
+        settings.json.bak — НЕ-модальная строка в statusBar (QMessageBox на
+        старте ЗАПРЕЩЁН). Одна сводная строка снимается при первом
+        взаимодействии с окном; warns дублируются в лог (строки логирования
+        в main.py остаются как есть)."""
+        warns = [str(w) for w in (warnings or []) if str(w).strip()]
+        if not warns:
+            return
+        for w in warns:
+            log.warning("settings: %s", w)
+        # Сводная строка — только для случая восстановления из .bak: при
+        # прочих warns (например «файл не найден») текст вводил бы в
+        # заблуждение.
+        if not any("резерв" in w for w in warns):
+            return
+        if not hasattr(self, "_settings_warnings_label"):
+            lbl = QLabel("", self)
+            lbl.setObjectName("settings_warnings_label")
+            lbl.setTextFormat(Qt.TextFormat.PlainText)
+            lbl.setStyleSheet(_muted_style())
+            self.statusBar().addWidget(lbl)
+            self._settings_warnings_label = lbl
+        self._settings_warnings_label.setText(
+            "Настройки восстановлены из резервной копии — всё работает как "
+            "обычно")
+        self._settings_warnings_label.setVisible(True)
+        if not getattr(self, "_settings_warnings_filter", False):
+            # Фильтр снимает строку при первом взаимодействии — логика в
+            # СУЩЕСТВУЮЩИМ MainWindow.eventFilter (Enter/детали таблиц).
+            self.installEventFilter(self)
+            self._settings_warnings_filter = True
 
     def _sync_progress_start(self, text: str):
         """Показать полосу прогресса и строку статуса вкладки «Синхронизация»
@@ -7733,6 +8228,10 @@ class MainWindow(QMainWindow):
                 if entry.get("stations_ok") is not None:
                     detail_parts.append(plural(int(entry["stations_ok"]),
                                                "станция", "станции", "станций"))
+                if not detail_parts:
+                    # Вердикт 05 §4.1: при «нет данных/никогда» «Детали» не
+                    # пустые — человеческое пояснение, чем строка заполняется.
+                    detail_parts.append(FAST_ECONOMY_DETAIL_HINT)
             elif key == "ed_db" and entry.get("rows"):
                 detail_parts.append(plural(len(entry["rows"]), "таблица",
                                            "таблицы", "таблиц"))
@@ -7802,10 +8301,11 @@ class MainWindow(QMainWindow):
                     % (plural(stations_n, "станция", "станции", "станций"),
                        fe.get("anchor") or "—", age_txt))
             else:
+                # Вердикт 05 §4.1: дословное имя режима вместо сокращения.
                 self.fast_economy_label.setText(
                     "Недавно обновлённые рынки (быстрый режим): ещё не "
                     "использовались — строка появится после первого поиска в "
-                    "режиме «Быстрый».")
+                    "режиме «%s»." % FAST_MODE_FULL_NAME)
         # Нижняя серая строка — отдельно канон-снимок Spansh Sol (для отчёта/общего фона)
         try:
             age_h = sync_service.economy_age_hours(state)
@@ -7860,8 +8360,17 @@ class MainWindow(QMainWindow):
             self._econ_warn_bar.setVisible(False)
             return
         word = "возможно устарело" if level == "marker" else "устарело"
+        # Вердикт 05 §3.1 П2: явный источник — время снимка цен Spansh
+        # (fmt_data_date), уровень и пороги economy_age_level НЕ меняются.
+        try:
+            _state = sync_service.get_status()
+        except Exception:  # noqa: BLE001 — баннер не должен падать
+            _state = {}
+        _data_date = (_state.get("spansh_economy") or {}).get("data_date")
         self._age_banner.setText(
-            "Экономика: %s — обновлялась %s" % (word, fmt_hours(age_h)))
+            "Экономика: %s — снимок цен от %s (%s)"
+            % (word, fmt_data_date(_data_date) if _data_date else "—",
+               fmt_hours(age_h)))
         bold = "; font-weight: bold" if level == "warning" else ""
         # Уровни economy_age_level — fresh/marker/warning, а ключи палитры
         # AGE_COLORS — fresh/aged/stale/unknown: прежде обращение AGE_COLORS[level]
@@ -8303,6 +8812,8 @@ class MainWindow(QMainWindow):
         self._update_economy_mode_label()
         # A4 (волна 3): offline блокирует обновление цен маршрута
         self._update_chain_refresh_btn()
+        # Вердикт 05 §4.3 п.3: явные сетевые кнопки — под offline-гейт
+        self._update_network_buttons_enabled()
         self.settings_status.setText(
             "Режим экономики сохранён: %s." % self._economy_mode_title())
         log.info("Режим экономики: %s", s.economy_mode)
@@ -8568,8 +9079,11 @@ class MainWindow(QMainWindow):
             try:
                 self._settings.player_market_id = int(loc_mid)
                 self._update_player_market_label()
-            except (TypeError, ValueError):
-                pass
+            except (TypeError, ValueError) as exc:
+                # Вердикт 05 §6.1 место 2: безопасный парсинг — log.debug,
+                # поведение не меняется.
+                log.debug("Журнал: MarketID станции не разобран (%r): %s",
+                          loc_mid, exc)
         was_loading = self._loading_filters
         self._loading_filters = True
         try:
@@ -8757,8 +9271,10 @@ class MainWindow(QMainWindow):
                 timer.stop()
         try:
             save_settings(self._settings)
-        except OSError:
-            pass
+        except OSError as exc:
+            # Вердикт 05 §6.1 место 3: МАСКИРОВКА сбоя настройки убрана —
+            # сбой виден в логе (поведение не меняется).
+            log.warning("Настройки не сохранены (авто-слежение): %s", exc)
 
     # ------------------------------------ трекер активного маршрута (вердикт 03 §4)
 
@@ -9200,6 +9716,9 @@ class MainWindow(QMainWindow):
         self._last_region = None
         self._update_region_cache_label()
         self._update_economy_mode_label()
+        # Вердикт 05 §4.3 п.3: импорт профиля мог сменить economy_mode —
+        # состояние явных сетевых кнопок пересчитать.
+        self._update_network_buttons_enabled()
         self._refresh_sync_tab()
         self._update_bg_status()
         self._push_region_planner_context()
@@ -12572,7 +13091,15 @@ class MainWindow(QMainWindow):
                 "где вы реально находитесь в игре, без скачивания Sol.\n"
                 "   • При смене системы-якоря программа оценивает покрытие радиуса (какие системы есть в БД и кэше и "
                 "какого они возраста) и предлагает догрузить только недостающее — не качает заново свежие системы.\n"
-                "   • Кнопка «Обновить статусы» просто перечитывает файл статусов с диска, без сети.\n\n"
+                "   • Кнопка «Обновить статусы» просто перечитывает файл статусов с диска, без сети.\n"
+                "   • Кнопка «Быстро обновить цены (у якоря)» прямо сейчас обновляет цены лучших станций вокруг "
+                "системы-якоря (онлайн-запрос к сервисам Spansh, обычно ~30–60 секунд); данные подгружаются также "
+                "автоматически при поиске в режиме «Быстрый: поиск + онлайн-обновление лучших предложений». В "
+                "режиме «Только сохранённые данные (без сети)» кнопка недоступна.\n"
+                "   • Кнопка «Собрать диагностику…» собирает архив для разбора сбоев: последние строки логов, "
+                "файл статусов синхронизации, текущие настройки и короткая сводка о версии и состоянии базы. "
+                "Архив только сохраняется в выбранную папку — сам он никуда не отправляется; при обращении в "
+                "поддержку перешлите этот файл.\n\n"
                 "Авто-синхронизация региона («Настройки» → «Поиск маршрутов» → «Авто-синхронизация региона»): "
                 "программа сама обновляет данные региона вокруг системы-якоря и с радиусом из блока «От текущей "
                 "точки» каждые N часов. По умолчанию ВЫКЛЮЧЕНО («Выключено»). Отсчёт N часов идёт от даты сборки "
@@ -13010,8 +13537,10 @@ class MainWindow(QMainWindow):
             "Метки возраста по всему приложению показывают РАЗНЫЕ времена — "
             "тултип у каждой метки говорит, какое именно время показано "
             "(единый язык возраста, модуль app/age_scale.py): (1) возраст "
-            "контрактов и цепочек («Возраст данных» колонок, «Возраст "
-            "цепочки») — время рынка станции (price_ts / market_update_time); "
+            "контрактов, цепочек и колонок «Возраст данных» в таблицах "
+            "поиска: для строк из локальной базы — время снимка данных "
+            "Spansh (когда Spansh выгрузил цены), для региональных строк — "
+            "время обновления рынка станции; "
             "(2) вкладка «Синхронизация» и метки загрузки — время скачивания "
             "данных; (3) блок «От текущей точки» и строка региона — время "
             "синхронизации региона (кэш region-данных); (4) «Недавно "
@@ -13023,7 +13552,9 @@ class MainWindow(QMainWindow):
             "взята из свежего снимка данных, но источник не подтвердил, когда "
             "рынок этой станции обновлялся в последний раз (метка времени рынка "
             "у станции старая или недостоверная). Сама цена может быть "
-            "актуальной — проверьте её в игре."
+            "актуальной — проверьте её в игре. Для вкладки сбыта из трюма "
+            "возраст — время снимка данных рынка; если дата отсутствует — "
+            "«возраст неизвестен»."
         ))
         self._help_topics.append((
             "22. Дальности прыжка: пустой корабль и полный трюм",
@@ -13430,8 +13961,10 @@ class MainWindow(QMainWindow):
             if timer is not None:
                 try:
                     timer.stop()
-                except RuntimeError:
-                    pass
+                except RuntimeError as exc:
+                    # Вердикт 05 §6.1 место 4: безопасное закрытие — log.debug.
+                    log.debug("Таймер %s не остановлен при закрытии: %s",
+                              timer_name, exc)
 
     def _schedule_recalc_if_ready(self, *_args):
         if getattr(self, "_loading_filters", False) or getattr(self, "_loading_cargo", False):
@@ -13678,8 +14211,12 @@ class MainWindow(QMainWindow):
                     if s.id64 == did64:
                         sys_name = s.name
                         break
-            except DataLayerError:
-                pass
+            except DataLayerError as exc:
+                # Вердикт 05 §6.1 место 5: ошибка чтения данных — лог с
+                # контекстом (фолбэк на кэш НЕ меняем).
+                log.warning("Цель навигатора (id64=%s, «%s»): имя системы не "
+                            "прочитано из ed.db — фолбэк на кэш: %s",
+                            did64, dname, exc)
         if not sys_name:
             sys_name = cache_db.find_system_name_by_id64(
                 sync_service.local_cache_db_path(), did64)
@@ -13736,8 +14273,12 @@ class MainWindow(QMainWindow):
                     if s.x is not None and s.y is not None and s.z is not None:
                         origin_coords = (float(s.x), float(s.y), float(s.z))
                     break
-        except DataLayerError:
-            pass
+        except DataLayerError as exc:
+            # Вердикт 05 §6.1 место 6: ошибка чтения данных — лог с контекстом
+            # (расчёт продолжается без coords, поведение НЕ меняем).
+            log.warning("Сбыт: система отсчёта «%s» не прочитана из ed.db "
+                        "(DataLayerError: %s) — расчёт без координат",
+                        origin_sys_name, exc)
         cfg = self._v2_cfg_from_form(float(self.region_radius_spin.value()))
         if cfg is None:
             QMessageBox.information(self, "Сбыт товара",
@@ -14169,6 +14710,9 @@ class MainWindow(QMainWindow):
             s.quick_check_count = int(self.set_quick_count_spin.value())
             s.quick_check_ttl_min = int(self.set_quick_ttl_combo.currentData()
                                         or 30)
+            # Вердикт 05 §4.3 п.3: точка смены economy_mode (могла пройти
+            # под blockSignals/флазом загрузки) — обновить кнопки.
+            self._update_network_buttons_enabled()
         self._collect_layout_to_settings()
         notify_txt = self.set_notify.text().strip()
         if notify_txt:

@@ -483,8 +483,13 @@ def _fd_category_map() -> dict:
                 sym = (r.get("symbol") or "").replace(" ", "").lower()
                 if sym and r.get("category"):
                     out.setdefault(sym, r["category"])
-    except OSError:
-        pass
+    except OSError as exc:
+        # Вердикт 05 §6.1 место 14: сбой чтения CSV виден (канал sc.log —
+        # конвенция файла; RESULT_JSON в fetch_region не печатается,
+        # stdout главного потока свободен по контракту). Формат CSV и
+        # выдача НЕ меняются.
+        sc.log(SOURCE, "WARNING: commodity.csv категорий не прочитан (%s): %s"
+               % (exc, p), "WARNING")
     _FDEV_CAT_MAP = out
     return out
 
@@ -685,7 +690,8 @@ def fetch_region(anchor, radius_ly, *, http=None, sleep=time.sleep,
                 _get_with_backoff(counted, sphere_url, "sphere-systems", pacer, log))
         except RegionFetchError as e:
             log("sphere-systems: %s" % e, "ERROR")
-            mark("error", anchor=anchor, radius_ly=radius_ly, error=str(e))
+            mark("error", anchor=anchor, radius_ly=radius_ly,
+                 error=sc.flat(str(e)))
             return {"status": "error", "cache": None, "path": path, "stats": stats}
         log("sphere: %d систем в радиусе %.4g ly от '%s'"
             % (len(systems), radius_ly, anchor))
@@ -909,8 +915,8 @@ def fetch_region(anchor, radius_ly, *, http=None, sleep=time.sleep,
 
     if ok_n == 0:
         mark("error", anchor=anchor, radius_ly=radius_ly,
-             error="ни одна система не загружена (errors=%d, skipped=%d)"
-                   % (len(errors), fresh_skipped),
+             error=sc.flat("ни одна система не загружена (errors=%d, skipped=%d)"
+                           % (len(errors), fresh_skipped)),
              systems_total=len(systems), systems_fresh_skipped=fresh_skipped,
              systems_fetched=fetched_n)
         log("error: не загружена ни одна система из %d (skipped=%d)"
@@ -1047,7 +1053,8 @@ def main(argv=None):
                               refresh=args.refresh, store_path=args.store)
     except RegionFetchError as e:
         sc.log(SOURCE, "error: %s" % e, "ERROR")
-        sc.mark(SOURCE, "error", error=str(e))
+        # Вердикт 05 §2.1: поле error в sync_state — однострочная свёртка ≤300
+        sc.mark(SOURCE, "error", error=sc.flat(str(e)))
         return 1
     return {"ok": 0, "cache_hit": 0, "partial": 2, "timeout": 2}.get(
         result["status"], 1)

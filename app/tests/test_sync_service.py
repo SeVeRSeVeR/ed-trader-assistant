@@ -149,7 +149,12 @@ def test_naive_timestamps():
 
 def test_module_all_status_and_rebuild():
     """CR-2: 'all' не пересобирает БД второй раз; статус 'all' — агрегат
-    статусов модулей (худший), а не rc подпроцесса."""
+    статусов модулей (худший), а не rc подпроцесса.
+
+    Вердикт 05 §1.4 (К1): статус = ХУДШЕЕ из (state, rc_floor) — state-статус
+    НЕ может поднять итог выше rc_floor; для ok-статуса модуля нужен rc=0
+    (фикстура economy-ветки обновлена осознанно: rc=1 при state-ok больше
+    не даёт ok — см. test_sync_service_stage05.py::test_rc_guard_caps_status)."""
     orig = (sync_service._run_subprocess, sync_service._run_build,
             sync_service.get_status)
     try:
@@ -165,7 +170,9 @@ def test_module_all_status_and_rebuild():
         check(res.status == "error",
               "CR-2: 'all' = худший статус модулей (error при ok+error), не rc")
         check(not build_calls, "CR-2: 'all' НЕ вызывает rebuild_db повторно")
-        # 'economy' при ok — пересборка ровно один раз
+        # 'economy' при ok — пересборка ровно один раз. К1 (вердикт 05):
+        # rc!=0 НИКОГДА не даёт ok, поэтому для ok-статуса модуля rc=0.
+        sync_service._run_subprocess = lambda script, timeout_s: (0, "", "")
         sync_service.get_status = lambda: {"spansh_economy": {"status": "ok"}}
         res = sync_service.run_sync("economy")
         check(len(build_calls) == 1, "CR-2: 'economy' -> rebuild_db ровно 1 раз")

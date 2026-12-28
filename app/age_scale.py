@@ -30,9 +30,10 @@ SOURCE_MARKET_PRICE = "market_price"   # время рынка станции (p
 SOURCE_DOWNLOAD = "download"           # время скачивания данных
 SOURCE_REGION_SYNC = "region_sync"     # время синка региона (region-кэш)
 SOURCE_FAST_TTL = "fast_ttl"           # fast-TTL кэш (fast_economy.ts)
+SOURCE_DUMP_DATE = "dump_date"         # снимок цен Spansh в локальной БД
 
 SOURCE_KINDS = (SOURCE_MARKET_PRICE, SOURCE_DOWNLOAD,
-                SOURCE_REGION_SYNC, SOURCE_FAST_TTL)
+                SOURCE_REGION_SYNC, SOURCE_FAST_TTL, SOURCE_DUMP_DATE)
 
 # «Что за время показано» — формулировки для тултипов у меток возраста.
 SOURCE_TIME_DESC = {
@@ -40,6 +41,7 @@ SOURCE_TIME_DESC = {
     SOURCE_DOWNLOAD: "время скачивания данных",
     SOURCE_REGION_SYNC: "время синхронизации региона (кэш region-данных)",
     SOURCE_FAST_TTL: "время fast-TTL кэша (быстрая проверка экономики)",
+    SOURCE_DUMP_DATE: "время снимка данных Spansh (когда Spansh выгрузил цены)",
 }
 
 # Флаги и подписи — те же слова, что AGE_LABELS приложения.

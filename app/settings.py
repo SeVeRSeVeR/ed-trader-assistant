@@ -1,5 +1,7 @@
 """Настройки приложения-помощника: %LOCALAPPDATA%\\EDTraderAssistant\\settings.json
-(датакласс + load/save; переопределение ED_TRADER_USER_DATA, миграция старого файла).
+(датакласс + load/save; переопределение ED_TRADER_USER_DATA, миграция старого файла,
+резервная копия settings.json.bak: save сохраняет валидное старое состояние,
+load восстанавливает его при повреждении основного файла — вердикт 05 §7).
 
 БЕЗ Qt. Мост в trade-engine — to_trade_config(s, ship) (контракт отчёта 06a §1.4);
 импорт trade_engine — ЛЕНИВЫЙ (внутри функции), чтобы модуль импортировался и
@@ -11,6 +13,8 @@ sco_multiplier) — [ОЦЕНКА] с default-значениями trade_engine;
 Основания дефолтов — docstrings trade_engine.TradeConfig и app-spec §5.3.
 """
 import json
+import logging
+import os
 import shutil
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
@@ -19,6 +23,9 @@ from app.paths import project_root, user_data_root
 
 ROOT = project_root()
 SETTINGS_PATH = ROOT / "app" / "settings.json"
+# Имя-потомок «app» — строки уходят в handler из configure_logging через propagate
+# (как у «app.ui», app/window.py:284).
+log = logging.getLogger("app.settings")
 
 
 @dataclass
@@ -335,14 +342,75 @@ def _default_settings_path() -> Path:
         if not p.exists() and legacy.exists() and p != legacy:
             p.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(legacy, p)
-    except OSError:
-        pass
+    except OSError as exc:
+        log.warning("settings.json: не удалось выполнить миграцию старых "
+                    "настроек в %s: %s", p, exc)
     return p
+
+
+def _settings_backup_path(p: Path) -> Path:
+    """Единое имя резервной копии: <файл>.bak (settings.json.bak).
+
+    Единственный источник имени для save И load (вердикт 05 §7.1)."""
+    return p.with_name(p.name + ".bak")
+
+
+def _read_valid_dict(p: Path):
+    """Прочитать dict из JSON-файла или None (битый/отсутствующий/не-dict
+    корень — молча отбрасывается). Те же проверки, что и в `_backup_valid_old`."""
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _backup_valid_old(p: Path) -> None:
+    """Best-effort: валидное старое содержимое основного файла скопировать
+    в .bak перед перезаписью (вердикт 05 §7.2).
+
+    НИКОГДА не роняет сохранение. Битый/не-dict основной файл НЕ затирает
+    хороший .bak; после сбоя записи остатков .bak.tmp не остаётся."""
+    bak = _settings_backup_path(p)
+    try:
+        raw = p.read_text(encoding="utf-8")
+    except OSError:
+        return  # нет старого файла (первый запуск) или чтение невозможно — бэкап не нужен
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return  # битый основной файл — .bak НЕ трогаем (ключевое правило)
+    if not isinstance(data, dict):
+        return  # валидный JSON, но не объект — тоже не бэкапим
+    tmp = bak.with_name(bak.name + ".tmp")
+    try:
+        tmp.write_text(raw, encoding="utf-8")
+        os.replace(str(tmp), str(bak))
+    except OSError as exc:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        log.warning("settings.json.bak не записан: %s", exc)
+
+
+def _settings_from_dict(data: dict, defaults: AppSettings,
+                        warnings: list[str]) -> AppSettings:
+    """Единый внутренний путь применения словаря к AppSettings: _coerce +
+    проверка player_system. Общий для основного файла и восстановления из .bak
+    (копипасты парсинга нет — вердикт 05 §7.3 п.2)."""
+    s = _coerce(data, defaults, warnings)
+    if not s.player_system:
+        warnings.append("система игрока не задана (player_system пуст) — укажите её в настройках")
+    return s
 
 
 def load_settings(path: Path | None = None) -> tuple[AppSettings, list[str]]:
     """(настройки, список предупреждений). Битый/отсутствующий файл -> defaults +
-    warning, НЕ raise. Первый запуск (файла нет) — warning о настройках по умолчанию."""
+    warning, НЕ raise. Первый запуск (файла нет) — warning о настройках по
+    умолчанию (при наличии .bak он НЕ читается — вердикт 05 §7.3 п.1).
+    Повреждение основного файла — восстановление из settings.json.bak через
+    ту же нормализацию `_coerce` (вердикт 05 §7.3 п.2)."""
     p = Path(path) if path is not None else _default_settings_path()
     warnings: list[str] = []
     defaults = default_settings()
@@ -354,21 +422,26 @@ def load_settings(path: Path | None = None) -> tuple[AppSettings, list[str]]:
         if not isinstance(data, dict):
             raise ValueError("ожидался JSON-объект")
     except Exception as e:
+        bak_data = _read_valid_dict(_settings_backup_path(p))
+        if bak_data is not None:
+            warnings.append(
+                "settings.json повреждён (%s) — применена резервная копия "
+                "settings.json.bak (последние сохранённые настройки)" % e)
+            return _settings_from_dict(bak_data, defaults, warnings), warnings
         warnings.append("settings.json повреждён (%s) — применены настройки по умолчанию" % e)
         return defaults, warnings
-    s = _coerce(data, defaults, warnings)
-    if not s.player_system:
-        warnings.append("система игрока не задана (player_system пуст) — укажите её в настройках")
-    return s, warnings
+    return _settings_from_dict(data, defaults, warnings), warnings
 
 
 def save_settings(s: AppSettings, path: Path | None = None) -> None:
     """Атомарная запись settings.json: временный файл в той же папке + replace.
     Защищает от частично записанного JSON при одновременной записи из фонового
-    тика журнала и кнопок окна (а также от чтения пустого файла в момент записи)."""
-    import os
+    тика журнала и кнопок окна (а также от чтения пустого файла в момент записи).
+    Перед перезаписью валидное старое состояние копируется в settings.json.bak
+    (best-effort — сбой бэкапа сохранение не ломает; вердикт 05 §7.2)."""
     p = Path(path) if path is not None else _default_settings_path()
     p.parent.mkdir(parents=True, exist_ok=True)
+    _backup_valid_old(p)
     tmp = p.with_name(p.name + ".tmp")
     tmp.write_text(json.dumps(asdict(s), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     os.replace(str(tmp), str(p))

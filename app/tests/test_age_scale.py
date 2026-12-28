@@ -14,8 +14,9 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from app.age_scale import (AGE_LABELS, FRESH_LIMIT_H, SOURCE_DOWNLOAD,  # noqa: E402
-                           SOURCE_FAST_TTL, SOURCE_KINDS, SOURCE_MARKET_PRICE,
-                           SOURCE_REGION_SYNC, SOURCE_TIME_DESC, STALE_LIMIT_H,
+                           SOURCE_DUMP_DATE, SOURCE_FAST_TTL, SOURCE_KINDS,
+                           SOURCE_MARKET_PRICE, SOURCE_REGION_SYNC,
+                           SOURCE_TIME_DESC, STALE_LIMIT_H,
                            age_flag, age_label, age_text, age_tooltip)
 
 NOW = datetime(2026, 12, 28, 12, 0, 0, tzinfo=timezone.utc)
@@ -63,6 +64,11 @@ def test_tooltip_wording_per_source():
     assert "скачивания" in age_tooltip(SOURCE_DOWNLOAD)
     assert "синхронизации региона" in age_tooltip(SOURCE_REGION_SYNC)
     assert "fast-TTL" in age_tooltip(SOURCE_FAST_TTL)
+    # Вердикт 05 §3.2 п.1: явный якорь на новый вид SOURCE_DUMP_DATE
+    # (строки из локальной базы — время снимка данных Spansh).
+    assert SOURCE_DUMP_DATE in SOURCE_KINDS
+    assert "снимка данных Spansh" in age_tooltip(SOURCE_DUMP_DATE)
+    assert "когда Spansh выгрузил цены" in SOURCE_TIME_DESC[SOURCE_DUMP_DATE]
     for kind in SOURCE_KINDS:
         assert len(SOURCE_TIME_DESC[kind]) > 10
 

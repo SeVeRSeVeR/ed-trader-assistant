@@ -31,7 +31,6 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field, replace
-from pathlib import Path
 
 # ОБЯЗАТЕЛЬНАЯ пометка честности (карточка № 7, ОБЩИЕ ТРЕБОВАНИЯ).
 HEURISTIC_NOTE = ("Эвристика порядка (nearest-neighbour от якоря) — не оптимум: "

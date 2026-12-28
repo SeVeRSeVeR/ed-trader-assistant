@@ -273,6 +273,11 @@ def main(argv: list[str] | None = None) -> int:
     from app.window import MainWindow
     window = MainWindow(data, settings, bridge)
 
+    # Вердикт 05 §7.4: UX-трек восстановления из settings.json.bak —
+    # не-модальная строка в statusBar (log.warning всех warns выше остаётся
+    # как есть; QMessageBox на старте ЗАПРЕЩЁН).
+    window.show_settings_warnings(warnings)
+
     # Авто-синк региона (вердикт 03 §3.3): дефолт ВЫКЛ — поле настроек
     # region_auto_sync_interval_h (владелец — волна настроек; чтение
     # ОБОРОНЧИВОЕ через getattr). Начальный контекст — из настроек; окно

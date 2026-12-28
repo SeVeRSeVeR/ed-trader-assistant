@@ -136,11 +136,13 @@ def _norm_ts(v):
     return s
 
 
-def _load_symbol_map() -> dict:
+def _load_symbol_map(log=None) -> dict:
     """Имя товара (lower) -> канонический symbol FDEV (data/fdevids/commodity.csv,
     270 строк; покрытие 109/109 позиций /api/station проверено E2-r2). В frozen-
     сборке файл может отсутствовать — тогда пустая карта: немаппящееся имя
-    пойдёт в symbol КАК ЕСТЬ (правило вердикта §1.2: строка НЕ отбрасывается)."""
+    пойдёт в symbol КАК ЕСТЬ (правило вердикта §1.2: строка НЕ отбрасывается).
+    log — канал вывода предупреждения (вердикт 05 §6.1 место 13); по умолчанию
+    _default_log (STDERR — stdout занят JSON-результатом)."""
     m: dict = {}
     p = ROOT / "data" / "fdevids" / "commodity.csv"
     try:
@@ -150,8 +152,10 @@ def _load_symbol_map() -> dict:
                 sym = str(r.get("symbol") or "").strip()
                 if name and sym:
                     m[name.lower()] = sym
-    except OSError:
-        pass
+    except OSError as exc:
+        (log or _default_log)("WARNING: commodity.csv не прочитан (%s) — "
+                              "symbol-карта пуста, имена пойдут как есть: %s"
+                              % (exc, p))
     return m
 
 
@@ -481,7 +485,7 @@ def run(near_market_id, within=DEFAULT_WITHIN_LY,
     if log is None:
         log = _default_log
     pacer = _Pacer(sleep)
-    sym_map = _load_symbol_map()
+    sym_map = _load_symbol_map(log=log)
     t_start = monotonic()
     requests_n = [0]
 

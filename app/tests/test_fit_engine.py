@@ -243,6 +243,29 @@ def run():
        and "Cobra Mk III/V" not in note_names[0],
        "FIX-18d: заметка core_mining перечисляет корпуса официальными именами из ships ed.db")
 
+    # === P2 (вердикт 05 §6.4 п.2): self_label_safe (app/fit_engine.py:466,
+    # используется :396) — сигнатура НЕ меняется (артефакт `mw: float`
+    # зафиксирован кейсом (г), иначе сломается вызов :396) ===
+    p_full = {"module": {"name": "Beam Laser"}, "cls": "MediumBeam",
+              "rating": "F"}
+    ok(fe.self_label_safe(p_full, 0.5) == "Beam Laser [MediumBeam F]",
+       "P2 self_label_safe (а): полный p -> 'Beam Laser [MediumBeam F]'")
+    p_no_name = {"module": {}, "label": "Beam Laser 2", "cls": "MediumBeam",
+                 "rating": "F"}
+    p_no_module = {"label": "Beam Laser 3", "cls": "MediumBeam",
+                   "rating": "F"}
+    ok(fe.self_label_safe(p_no_name, 0.5) == "Beam Laser 2 [MediumBeam F]",
+       "P2 self_label_safe (б): без module.name -> fallback на p['label']")
+    ok(fe.self_label_safe(p_no_module, 0.5) == "Beam Laser 3 [MediumBeam F]",
+       "P2 self_label_safe (б): без module вовсе -> тот же fallback на label")
+    p_bare = {"cls": "SmallBeam", "rating": "I"}
+    ok(fe.self_label_safe(p_bare, 0.25) == "модуль [SmallBeam I]",
+       "P2 self_label_safe (в): без module/label -> 'модуль [cls rating]'")
+    labels = {fe.self_label_safe(p_full, mw) for mw in (0.0, 12.5, -1.0)}
+    ok(len(labels) == 1 and labels == {"Beam Laser [MediumBeam F]"},
+       "P2 self_label_safe (г): mw — любое значение, на результат не влияет "
+       "(сигнатура (p: dict, mw: float) сохранена)")
+
 
 if __name__ == "__main__":
     try:

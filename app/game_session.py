@@ -348,6 +348,9 @@ def read_player_status_extras(journal_dir=None) -> dict:
 
 
 def _age_flag_simple(age_h: float) -> str:
+    """Флаг возраста по порогам 6/24 ч для предложений С Известной датой
+    снимка данных рынка; при отсутствии даты вызывающий код сам передаёт
+    'unknown' (вердикт 05 §3.2 п.9)."""
     if age_h < FRESH_LIMIT_H:
         return "fresh"
     if age_h <= STALE_LIMIT_H:
@@ -444,7 +447,10 @@ def evaluate_cargo_offers(items: list[dict], buy_price_lookup: dict,
                 cr_per_h=cr_h, legs=1, data_age_h=age_h,
                 data_date=str(m.get("data_date") or ""),
                 source="cargo_sell" if has_cost else "cargo_sell_nocost",
-                age_flag=_age_flag_simple(age_h))
+                # Вердикт 05 §3.2 п.9: data_date отсутствует — честный
+                # 'unknown' вместо ложного 'fresh' (образец quick_check).
+                age_flag=("unknown" if ts_dt is None
+                          else _age_flag_simple(age_h)))
             out.append(off)
             details[(off.sell_station_id, off.symbol)] = {
                 "sell_p": sell_p, "buy_paid": buy_paid, "cargo_t": cargo_t,

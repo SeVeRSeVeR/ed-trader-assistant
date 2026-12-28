@@ -14,9 +14,11 @@
 """
 import json
 import logging
+import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -171,25 +173,242 @@ def _tail(text: str, limit: int = DETAIL_LIMIT) -> str:
 
 _STATUS_SEVERITY = {"ok": 0, "partial": 1, "error": 2}
 
+# --- Вердикт 05 §1.3/§2.1: контракт RESULT_JSON и формат причины ---
+RESULT_JSON_PREFIX = "RESULT_JSON "
+# Допустимые статусы маркера RESULT_JSON (К5б): таблица-константа по скриптам.
+# Источник: rc-маппинг main() fetch_equipment.py:362-364 / fetch_mining.py:334-336
+# (rc=0 только для status ∈ {ok, cache_hit}) + ветки cache_hit (:286/:245).
+MARKER_ALLOWED_STATUSES = {
+    "fetch_equipment.py": ("ok", "cache_hit"),
+    "fetch_mining.py": ("ok", "cache_hit"),
+}
+CAUSE_DETAIL_LIMIT = 500   # причина в SyncResult/dict.detail — одна строка ≤500
+STATE_ERROR_LIMIT = 300    # поле error в sync_state.json — одна строка ≤300
+# Сентинел «поля нет» для result.get("status", ...) в JSON-результатах
+# fetch_economy_fast/fetch_route_prices: отсутствие поля — прежний rc-маппинг,
+# значение ВНЕ множества — error (вердикт 05 §2.3).
+_STATUS_FIELD_MISSING = object()
+
+
+def _one_line_cause(text, limit: int = CAUSE_DETAIL_LIMIT) -> str:
+    """Текст причины В ОДНУ строку (свёртка всех переносов и пробелов) с
+    обрезкой — образец tools/knowledge/build_db.py flat_error. ИМПОРТ из
+    tools НЕ делаем (app не зависит от tools-скриптов) — вердикт 05 §2.1."""
+    return " ".join(str(text or "").split())[:limit]
+
+
+def _with_cause(cause: str, tail: str) -> str:
+    """Формат «Деталей» при ошибке (вердикт 05 §2.1): причина ОДНОЙ строкой
+    ПЕРВАЯ, сепаратор «---», затем хвост stdout+stderr (_tail, 2000).
+    Пустой хвост — только причина (сепаратор не добавляется)."""
+    cause = _one_line_cause(cause, CAUSE_DETAIL_LIMIT)
+    tail = (tail or "").strip()
+    return "%s\n---\n%s" % (cause, tail) if tail else cause
+
+
+def _rc_floor(rc: int) -> str:
+    """К1 (вердикт 05 §1.4): rc-маппинг — 0 -> ok; 2 -> partial; прочее
+    (1, -1, N) -> error. rc != 0 НИКОГДА не даёт ok."""
+    if rc == 0:
+        return "ok"
+    return "partial" if rc == 2 else "error"
+
+
+def _worse(a: str, b: str) -> str:
+    """Худший из двух статусов (error > partial > ok; _STATUS_SEVERITY)."""
+    return a if _STATUS_SEVERITY.get(a, 0) >= _STATUS_SEVERITY.get(b, 0) else b
+
+
+def _parse_result_status(stdout: str, script_name: str):
+    """Единый алгоритм разбора маркера RESULT_JSON (вердикт 05 §1.3) — один
+    хелпер на оба пути контракта (fetch_mining_data / fetch_equipment_data).
+
+    Строки stdout без префикса «RESULT_JSON » игнорируются (это лог-строки
+    sc.log — они смешаны в stdout штатно); побеждает ПОСЛЕДНЯЯ строка с
+    префиксом. Шесть исходов:
+      К2 — ноль строк при rc=0 -> error (контракт вывода нарушен: маркер
+           печатается на ВСЕХ rc=0-путях скриптов);
+      К3 — битый JSON -> error (молчаливый pass не остаётся ни в одной ветке);
+      К4 — JSON валидный, но не объект -> error (закрывает неперехватываемый
+           AttributeError от .get на не-dict);
+      К5а — объект, но status отсутствует/не строка -> error;
+      К5б — status вне допустимого множества модуля -> error;
+      К7 — всё валидно -> статус из маркера насквозь (cache_hit НЕ приводить
+           к ok).
+    Возврат: (status, cause); cause — одна строка или None при успехе.
+    """
+    allowed = MARKER_ALLOWED_STATUSES.get(script_name, ("ok", "cache_hit"))
+    lines = [ln[len(RESULT_JSON_PREFIX):]
+             for ln in (stdout or "").splitlines()
+             if ln.startswith(RESULT_JSON_PREFIX)]
+    if not lines:
+        return "error", ("скрипт не вывел маркер RESULT_JSON при rc=0 — "
+                         "сбой контракта вывода (данные сохранены, но "
+                         "статус непроверяем)")
+    payload = lines[-1]
+    try:
+        obj = json.loads(payload)
+    except json.JSONDecodeError:
+        return "error", ("RESULT_JSON: невалидный JSON: %s"
+                         % _one_line_cause(payload, 120))
+    if not isinstance(obj, dict):
+        return "error", ("RESULT_JSON: ожидался объект, получен %s"
+                         % type(obj).__name__)
+    status = obj.get("status")
+    if not isinstance(status, str):
+        return "error", "RESULT_JSON: поле status отсутствует или не строка"
+    if status not in allowed:
+        return "error", ("RESULT_JSON: неизвестный статус \"%s\" "
+                         "(ожидается: %s)" % (status, "|".join(allowed)))
+    return status, None
+
+
+def _log_marker_break(where: str, log: logging.Logger, stdout: str,
+                      cause: str) -> None:
+    """§6.1 места 10-11 (вердикт 05): сбой контракта RESULT_JSON — log.error
+    с причиной и обрезком строки маркера ≤200 симв. (полный хвост уже уходит
+    в detail результата и в app.log построчно)."""
+    frag = ""
+    for ln in (stdout or "").splitlines():
+        if ln.startswith(RESULT_JSON_PREFIX):
+            frag = ln
+    if frag:
+        log.error("%s: %s | маркер: %s", where, cause,
+                  _one_line_cause(frag, 200))
+    else:
+        log.error("%s: %s", where, cause)
+
 
 def _status_from_state(module: str, state: dict, rc: int) -> str:
+    """К1 (вердикт 05 §1.4): статус = ХУДШЕЕ из (state-статус модуля,
+    rc-маппинг). rc != 0 НИКОГДА не даёт ok: state-статус может только
+    ПОВЫСИТЬ severity не выше rc_floor — валидный статус в sync_state при
+    rc!=0 больше НЕ возвращается как есть (прежний дефект :185-189 исправлен).
+    Fallback при отсутствии валидного состояния в state — прежний rc-маппинг.
+    CR-2: агрегат 'all' — худший из ТРЁХ ключей MODULE_STATUS_KEYS; ed_db в
+    агрегат НЕ вводится (решение ГЧ вердикта 05 §1.4 — строка «База данных»
+    видна на вкладке отдельно; rc-пол не даёт ложного ok)."""
+    rc_floor = _rc_floor(rc)
     if module == "all":
-        # CR-2: статус 'all' — агрегат (худший из) статусов модулей, а не rc:
-        # ships ok + modules error при rc=1 -> 'error' с деталями в state.
+        # CR-2: статус 'all' — агрегат (худший из) статусов модулей.
         statuses = [s for s in ((state.get(k) or {}).get("status")
                                 for k in MODULE_STATUS_KEYS.values())
                     if s in _STATUS_SEVERITY]
         if statuses:
-            return max(statuses, key=_STATUS_SEVERITY.get)
-        # состояний модулей в state нет — fallback по коду возврата
+            return _worse(max(statuses, key=_STATUS_SEVERITY.get), rc_floor)
+        # состояний модулей в state нет — fallback по rc-полу
+        return rc_floor
     key = MODULE_STATUS_KEYS.get(module)
     if key is not None:
         s = (state.get(key) or {}).get("status")
-        if s in ("ok", "partial", "error"):
-            return s
+        if s in _STATUS_SEVERITY:
+            return _worse(s, rc_floor)
+    return rc_floor
+
+
+def _state_entry(state: dict, key: str | None) -> dict:
+    """Запись state по ключу; не-dict/отсутствующая — пустой dict."""
+    raw = state.get(key) if key else None
+    return raw if isinstance(raw, dict) else {}
+
+
+def _first_last_sync(state: dict) -> str | None:
+    """last_sync первого ключа MODULE_STATUS_KEYS (для причины К1 у 'all')."""
+    for k in MODULE_STATUS_KEYS.values():
+        ls = _state_entry(state, k).get("last_sync")
+        if ls:
+            return str(ls)
+    return None
+
+
+def _rc_demotion_cause(module: str, state: dict, rc: int) -> str | None:
+    """Причина К1-понижения (вердикт 05 §1.4/§2.3): rc != 0, а state дал
+    «ok» — процесс завершился неуспешно, состояние в sync_state.json не
+    подтверждает текущий прогон. None — понижения не было (rc==0 либо
+    state-статус не ok / отсутствует)."""
     if rc == 0:
-        return "ok"
-    return "partial" if rc == 2 else "error"
+        return None
+    if module == "all":
+        statuses = [s for s in (_state_entry(state, k).get("status")
+                                for k in MODULE_STATUS_KEYS.values())
+                    if s in _STATUS_SEVERITY]
+        state_status = (max(statuses, key=_STATUS_SEVERITY.get)
+                        if statuses else None)
+        if state_status != "ok":
+            return None
+        if rc == 1:
+            # единственный источник rc==1 при ok-агрегате — провал
+            # пересборки ed.db внутри run_all (tools/sync/run_all.py:29-36)
+            return ("всё синхронизировано, но пересборка базы данных "
+                    "завершилась с ошибкой (rc=1) — см. строку \"База данных\"")
+        last_sync = _first_last_sync(state)
+    else:
+        entry = _state_entry(state, MODULE_STATUS_KEYS.get(module))
+        if entry.get("status") != "ok":
+            return None
+        last_sync = entry.get("last_sync")
+    text = ("процесс завершился с rc=%d; состояние в sync_state.json не "
+            "подтверждает текущий прогон" % rc)
+    if last_sync:
+        text += " (последний успешный синк %s)" % last_sync
+    return text
+
+
+def _write_state_failure(state_key: str, status: str, cause: str) -> None:
+    """Запись сбоя сервиса в sync_state.json (вердикт 05 §2.4):
+    read-modify-write СВЕЖИМ чтением непосредственно перед записью; в свой
+    ключ пишутся ТОЛЬКО поля status (error или пониженный по К1), error
+    (однострочная свёртка ≤300, _one_line_cause) и failed_at (iso now) —
+    last_sync НЕ трогается (последний успешный синк — честный возраст для
+    «Когда»/баннера). Атомарность: tmp-файл в том же каталоге + os.replace
+    (образец quick_check.mark_fast_economy). Пишется ТОЛЬКО при своих сбоях
+    (таймаут/quit/OSError, К1-понижение); нарушения маркера mining/equipment
+    (К2-К5) НЕ пишутся (§2.4 п.3 — ключи вне вкладки). В logs/sync.log
+    сервис НЕ пишет (разделение — шапка модуля)."""
+    log = _logger("sync_state")
+    try:
+        state: dict = {}
+        try:
+            if STATE_FILE.exists():
+                loaded = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    state = loaded
+        except (OSError, ValueError):
+            state = {}
+        raw_entry = state.get(state_key)
+        entry = dict(raw_entry) if isinstance(raw_entry, dict) else {}
+        entry["status"] = status
+        entry["error"] = _one_line_cause(cause, STATE_ERROR_LIMIT)
+        entry["failed_at"] = _utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
+        state[state_key] = entry
+        path = STATE_FILE
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(state, fh, ensure_ascii=False, indent=2)
+            os.replace(tmp, str(path))
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+        log.error("sync_state: %s — status=%s, error=%s",
+                  state_key, status, entry["error"])
+    except OSError as exc:
+        log.error("sync_state: ключ %s не записан: %s", state_key, exc)
+
+
+def _write_module_state_failure(module: str, status: str, cause: str) -> None:
+    """Обёртка §2.4 п.1 для run_sync: запись только для 1:1-модулей (есть
+    ключ MODULE_STATUS_KEYS). Модуль 'all' — НЕ пишется (агрегат из трёх
+    ключей гнался бы с собственными mark run_all'а — риск гонок; ограничение
+    зафиксировано вердиктом: причина идёт в detail диалога и app.log)."""
+    key = MODULE_STATUS_KEYS.get(module)
+    if key is None:
+        return
+    _write_state_failure(key, status, cause)
 
 
 def _run_subprocess(script: Path, timeout_s: int) -> tuple[int, str, str]:
@@ -242,6 +461,10 @@ def rebuild_db(timeout_s: int = REBUILD_TIMEOUT_S, data_layer=None,
             rc, out, err = _run_build(timeout_s)
     except subprocess.TimeoutExpired:
         rc, out, err = -1, "", "rebuild_db: таймаут %d с" % timeout_s
+        # Вердикт 05 §2.4 п.2: build_db при таком сбое не запускался и своего
+        # mark не ставил — пишем ed_db сами (штатный провал build_db mark
+        # ставит сам — сервис НЕ дублирует)
+        _write_state_failure("ed_db", "error", err)
     except (SyncInterpreterMissing, FileNotFoundError, OSError) as exc:
         # Follow-up R3-1 (этап 05): интерпретатор не найден / подпроцесс не
         # запускается — атрибутируем в detail (раньше исключение уходило
@@ -252,6 +475,8 @@ def rebuild_db(timeout_s: int = REBUILD_TIMEOUT_S, data_layer=None,
             detail = "rebuild_db: ошибка запуска пересборки: %s" % exc
         log.error("rebuild_db: %s", detail)
         rc, out, err = -1, "", detail
+        # Вердикт 05 §2.4 п.2: сбой запуска — своего mark у build_db нет
+        _write_state_failure("ed_db", "error", detail)
     _reopen_data_layer(data_layer, log)
     duration = time.monotonic() - t0
     for line in (out or "").splitlines():
@@ -338,7 +563,9 @@ def _untrack_proc(proc) -> None:
         try:
             _ACTIVE_PROCS.remove(proc)
         except ValueError:
-            pass
+            # Вердикт 05 §6.1 место 8: процесс уже снят реестром — не ошибка
+            _logger("terminate").debug(
+                "_untrack_proc: процесс уже отсутствует в реестре")
 
 
 def live_proc_count() -> int:
@@ -513,6 +740,9 @@ def run_sync(module: str, timeout_s: int = DEFAULT_TIMEOUT_S,
         except subprocess.TimeoutExpired:
             duration = time.monotonic() - t0
             log.error("run_sync: %s ТАЙМАУТ %d с", module, timeout_s)
+            # Вердикт 05 §2.4 п.1: сбой сервиса — подпроцесс mark не ставил
+            _write_module_state_failure(module, "error",
+                                        "таймаут %d с" % timeout_s)
             return SyncResult(module=module, rc=-1, status="error",
                               detail="таймаут %d с" % timeout_s,
                               duration_s=duration)
@@ -526,6 +756,8 @@ def run_sync(module: str, timeout_s: int = DEFAULT_TIMEOUT_S,
             else:
                 detail = "run_sync: ошибка запуска синхронизации: %s" % exc
             log.error("run_sync: %s — %s", module, detail)
+            # Вердикт 05 §2.4 п.1: сбой сервиса — подпроцесс mark не ставил
+            _write_module_state_failure(module, "error", detail)
             return SyncResult(module=module, rc=-1, status="error",
                               detail=detail, duration_s=duration)
     finally:
@@ -536,6 +768,8 @@ def run_sync(module: str, timeout_s: int = DEFAULT_TIMEOUT_S,
         # R1-P2-2 (вердикт этапа 05): приложение закрывалось — подпроцесс
         # не запускался; состоянию sync_state.json НЕ доверяем (оно устарело)
         log.warning("run_sync: %s — %s", module, QUIT_INTERRUPTED_DETAIL)
+        # Вердикт 05 §2.4 п.1: quit-путь — запись сбоя в sync_state
+        _write_module_state_failure(module, "error", QUIT_INTERRUPTED_DETAIL)
         return SyncResult(module=module, rc=-1, status="error",
                           detail=QUIT_INTERRUPTED_DETAIL, duration_s=duration)
     for line in (out or "").splitlines():
@@ -546,6 +780,12 @@ def run_sync(module: str, timeout_s: int = DEFAULT_TIMEOUT_S,
     state = get_status()
     status = _status_from_state(module, state, rc)
     detail = _tail((out or "") + "\n" + (err or ""))
+    # К1 (вердикт 05 §1.4/§2.3): rc!=0 при state-ok — понижение с причиной
+    # первой в detail и записью в sync_state (только 1:1-модули, §2.4 п.1)
+    cause = _rc_demotion_cause(module, state, rc)
+    if cause is not None:
+        detail = _with_cause(cause, detail)
+        _write_module_state_failure(module, status, cause)
     log.info("run_sync: %s rc=%d status=%s (%.1f с)", module, rc, status, duration)
 
     if module == "economy" and status in ("ok", "partial"):
@@ -769,10 +1009,12 @@ def region_cache_dir() -> Path:
                     if f.is_file() and not (d / f.name).exists():
                         try:
                             _shutil.copy2(f, d / f.name)
-                        except OSError:
-                            pass
-        except OSError:
-            pass
+                        except OSError as exc:
+                            # Вердикт 05 §6.1 место 9: best-effort (файлов много)
+                            _logger("region").debug("Не скопирован %s: %s", f, exc)
+        except OSError as exc:
+            # Вердикт 05 §6.1 место 9: внешний сбой миграции виден
+            _logger("region").warning("Миграция legacy-кэша не удалась: %s", exc)
         _MIGRATED_USER_CACHE_DIR.add(key)
     return d
 
@@ -942,14 +1184,15 @@ def fetch_mining_data(anchor: str, radius_ly: float = 60.0,
                          candidates_rings=len(sites), only_system=bool(only_system)),
             "sites": sites}
     log.info("fetch_mining_data: объектный кэш БД обновлён — %d объектов колец прочитано из БД", len(sites))
-    status = "ok"
-    for line in out_s.splitlines():
-        if line.startswith("RESULT_JSON "):
-            try:
-                status = json.loads(line[len("RESULT_JSON "):]).get("status") or "ok"
-            except json.JSONDecodeError:
-                pass
-    return {"status": status, "data": data, "detail": _tail(out_s + "\n" + err_s)}
+    # Вердикт 05 §1.3/§2.2: единый алгоритм разбора маркера (К2-К7); статус
+    # из маркера проходит насквозь (cache_hit НЕ приводить к ok)
+    status, cause = _parse_result_status(out_s, MINING_SCRIPT)
+    if cause is not None:
+        _log_marker_break("fetch_mining_data", log, out_s, cause)
+    detail = _tail(out_s + "\n" + err_s)
+    if cause is not None:
+        detail = _with_cause(cause, detail)
+    return {"status": status, "data": data, "detail": detail}
 
 
 EQUIP_SCRIPT = "fetch_equipment.py"
@@ -1039,22 +1282,22 @@ def fetch_equipment_data(anchor: str, radius_ly: float = 20.0,
         log.exception("local_cache.db: запись наличия станций: %s", exc)
         return {"status": "error", "data": None,
                 "detail": "ошибка сохранения наличия в local_cache.db: %s" % exc}
-    status = "ok"
-    for line in out_s.splitlines():
-        if line.startswith("RESULT_JSON "):
-            try:
-                status = json.loads(line[len("RESULT_JSON "):]).get("status") or "ok"
-            except json.JSONDecodeError:
-                pass
+    # Вердикт 05 §1.3/§2.2: единый алгоритм разбора маркера (К2-К7); статус
+    # из маркера проходит насквозь — принудительное приведение к ok УДАЛЕНО
+    status, cause = _parse_result_status(out_s, EQUIP_SCRIPT)
+    if cause is not None:
+        _log_marker_break("fetch_equipment_data", log, out_s, cause)
     meta = dict(rmeta, from_db_cache=True, generated_at=fetched_at,
                 stations_saved=counts["stations"], modules_saved=counts["modules"],
                 ships_saved=counts["ships"], pages_fetched=rmeta.get("pages_fetched"))
     db_stats = cache_db.equip_stats(db_path)
     log.info("fetch_equipment_data: сохранено %d станций (%d модулей, %d кораблей) в local_cache.db",
              counts["stations"], counts["modules"], counts["ships"])
-    return {"status": status if status in ("ok", "cache_hit") else "ok",
-            "data": {"meta": meta, "db_stats": db_stats},
-            "detail": _tail(out_s + "\n" + err_s)}
+    detail = _tail(out_s + "\n" + err_s)
+    if cause is not None:
+        detail = _with_cause(cause, detail)
+    return {"status": status, "data": {"meta": meta, "db_stats": db_stats},
+            "detail": detail}
 
 
 def import_local_equipment_files(catalog: dict, journal_dir=None) -> dict:
@@ -1645,12 +1888,27 @@ def fetch_economy_fast(near_market_id, within_ly: float = 25.0,
     if result is None:
         return {"status": "error", "result": None, "duration_s": duration,
                 "detail": detail or "скрипт не вернул JSON-результат"}
-    status = str(result.get("status") or ("ok" if rc == 0 else "partial"))
-    if status not in ("ok", "partial", "error"):
+    # Вердикт 05 §2.3 (симметрично К5): status ПРИСУТСТВУЕТ, но вне
+    # {ok, partial, error} при rc∈{0,2} -> error с причиной (раньше молча
+    # приводился по rc). Поле ОТСУТСТВУЕТ — прежний rc-маппинг (контракт
+    # тестов test_fetch_economy_fast: JSON-результат без status-поля).
+    raw_status = result.get("status", _STATUS_FIELD_MISSING)
+    if raw_status is _STATUS_FIELD_MISSING:
         status = "ok" if rc == 0 else "partial"
+        cause = None
+    elif raw_status in ("ok", "partial", "error"):
+        status = raw_status
+        cause = None
+    else:
+        status = "error"
+        cause = "неизвестный статус \"%s\" в JSON-результате" % (raw_status,)
     log.info("fetch_economy_fast: %s (%.1f с)", status, duration)
+    detail_out = str(result.get("detail") or detail or "")
+    if cause is not None:
+        log.error("fetch_economy_fast: %s", cause)
+        detail_out = _with_cause(cause, detail_out)
     return {"status": status, "result": result, "duration_s": duration,
-            "detail": str(result.get("detail") or detail or "")}
+            "detail": detail_out}
 
 
 # --- Точечное обновление цен леги маршрута (волна 2B, N4-4/P1; арбитраж
@@ -1755,9 +2013,23 @@ def fetch_route_prices(market_ids, timeout_s: float = ROUTE_TIMEOUT_S,
     if result is None:
         return {"status": "error", "result": None, "duration_s": duration,
                 "detail": detail or "скрипт не вернул JSON-результат"}
-    status = str(result.get("status") or ("ok" if rc == 0 else "partial"))
-    if status not in ("ok", "partial", "error"):
+    # Вердикт 05 §2.3 (симметрично К5): status ПРИСУТСТВУЕТ, но вне
+    # {ok, partial, error} при rc∈{0,2} -> error с причиной (раньше молча
+    # приводился по rc). Поле ОТСУТСТВУЕТ — прежний rc-маппинг.
+    raw_status = result.get("status", _STATUS_FIELD_MISSING)
+    if raw_status is _STATUS_FIELD_MISSING:
         status = "ok" if rc == 0 else "partial"
+        cause = None
+    elif raw_status in ("ok", "partial", "error"):
+        status = raw_status
+        cause = None
+    else:
+        status = "error"
+        cause = "неизвестный статус \"%s\" в JSON-результате" % (raw_status,)
     log.info("fetch_route_prices: %s (%.1f с)", status, duration)
+    detail_out = str(result.get("detail") or detail or "")
+    if cause is not None:
+        log.error("fetch_route_prices: %s", cause)
+        detail_out = _with_cause(cause, detail_out)
     return {"status": status, "result": result, "duration_s": duration,
-            "detail": str(result.get("detail") or detail or "")}
+            "detail": detail_out}

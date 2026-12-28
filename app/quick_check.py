@@ -96,7 +96,12 @@ def _coords_of(d) -> dict | None:
 
 
 def _age_flag_of(age_h: float | None) -> str:
-    """Флаг возраста по порогам trade_engine (единый источник 6/24 ч)."""
+    """Флаг возраста по порогам trade_engine (единый источник 6/24 ч).
+    Эквивалентно _age_flag trade_engine при едином timestamp price_ts;
+    7-дневный downgrade недостижим (доказательство эквивалентности —
+    вердикт 05, E2-r2 §2.1). Поведение НЕ менять (вердикт 05 §2.6 п.3 —
+    comment-only уточнение; расхождение в UI-тексты НЕ выносится —
+    режимы не показываются одновременно)."""
     if age_h is None:
         return "unknown"
     if age_h < FRESH_LIMIT_H:
@@ -119,10 +124,16 @@ def local_db() -> Path:
 # ------------------------------------------------------------ sync_state mark
 
 def mark_fast_economy(anchor: str | None, within_ly: float | None,
-                      stations_ok: int, status: str) -> None:
+                      stations_ok: int, status: str,
+                      error: str | None = None) -> None:
     """Ключ `fast_economy` в data/sync_state.json (арбитраж B): ОТДЕЛЬНЫЙ
     верхнеуровневый ключ; `edsm_region` НЕ трогается. Атомарная запись
-    (tmp + os.replace — образец settings.save_settings)."""
+    (tmp + os.replace — образец settings.save_settings).
+
+    Вердикт 05 §2.6 п.1: при status=="error" пишется ПОЛЕ `error` —
+    однострочная причина из результата сервиса (result["detail"]/detail,
+    свёртка ≤300), иначе «Детали» строки молчат при ошибке; при status
+    != "error" остаточный `error` убирается (симметрично sc.mark, §2.5)."""
     state = {}
     try:
         if sync_service.STATE_FILE.exists():
@@ -138,6 +149,11 @@ def mark_fast_economy(anchor: str | None, within_ly: float | None,
                   "within_ly": float(within_ly) if within_ly else None,
                   "stations_ok": int(stations_ok), "status": status,
                   "ts": ts, "last_sync": ts})
+    if status == "error":
+        entry["error"] = sync_service._one_line_cause(
+            error or "быстрое обновление цен не выполнено", 300)
+    else:
+        entry.pop("error", None)
     state["fast_economy"] = entry
     path = sync_service.STATE_FILE
     try:
@@ -210,6 +226,14 @@ def run_quick_check(settings, within_ly: float,
         base["detail"] = res.get("detail", "")
         if base["status"] == "ok":
             base["status"] = "error"
+        if base["status"] == "error":
+            # Вердикт 05 §2.6 п.1: причина ошибки сервиса — в поле error
+            # ключа fast_economy (иначе «Детали» строки молчат при ошибке)
+            try:
+                mark_fast_economy(anchor_system, within_ly, 0, "error",
+                                  error=base["detail"])
+            except Exception:  # noqa: BLE001 — mark не критичен
+                log.exception("fast_economy: mark ошибки не выполнен")
         return base
     result = res["result"]
     base.update(process_result(result, anchor_system=anchor_system,
@@ -248,9 +272,14 @@ def process_result(result: dict, anchor_system: str | None = None,
             except Exception:  # noqa: BLE001
                 log.exception("fast_*: prune не выполнен (не критично)")
     try:
+        # Вердикт 05 §2.6 п.2: «ok» — ТОЛЬКО при stations_ok > 0; при нуле
+        # доверенных станций вкладка показывала бы «готово» без данных —
+        # «partial» (UI-рендер «частично» существует, window.py:7750-7751)
+        mark_status = ("ok" if stations
+                       and not (verify.get("errors") or [])
+                       else "partial")
         mark_fast_economy(anchor_system, within_ly, len(stations),
-                          "ok" if not (verify.get("errors") or [])
-                          else "partial")
+                          mark_status)
     except Exception:  # noqa: BLE001
         log.exception("fast_economy: mark не выполнен (не критично)")
     return {"loops_items": loops_items, "loops_n": len(loops_items),

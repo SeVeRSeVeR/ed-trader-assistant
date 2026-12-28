@@ -14,7 +14,19 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
+
+# Изоляция профиля (вердикт 05 §6.4 п.3, образец test_app_extras.py:33-38):
+# setdefault ДО ЛЮБЫХ импортов app и до вызова main — при прямом запуске
+# `python app/tests/test_cli.py` тест НЕ читает/НЕ пишет реальный профиль
+# LOCALAPPDATA; setdefault сохраняет env, заданный run_all.py, а run_cli
+# наследует os.environ — подпроцессы изолированы так же.
+_ISOLATION_TMP = tempfile.mkdtemp(prefix="ed_test_cli_")
+os.environ.setdefault("ED_TRADER_USER_DATA", _ISOLATION_TMP)
+_CLI_JDIR = Path(_ISOLATION_TMP) / "empty_journal"
+_CLI_JDIR.mkdir(parents=True, exist_ok=True)
+os.environ.setdefault("ED_JOURNAL_DIR", str(_CLI_JDIR))
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
