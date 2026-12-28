@@ -273,6 +273,38 @@ def _sync_module_label(module: str) -> str:
     затем по ключу статуса (MODULE_LABELS), иначе — сырой ключ."""
     return SYNC_MODULE_NAMES.get(module) or MODULE_LABELS.get(module, module)
 
+
+# Примерные оценки длительности операций (запрос пользователя 28.12.2026:
+# «писать примерное время ожидания»). Основы: наблюдавшаяся длительность
+# прогонов в logs/app.log и pacing sync-скриптов (≥2 с на запрос, ~2 запроса
+# на систему). Оценки — грубые ориентиры, а не обещание.
+SYNC_ESTIMATES = {
+    "ships": "~1 мин",
+    "modules": "~1 мин",
+    "economy": "~10 сек",
+    "coords": "~10 сек",
+    "all": "~2–3 мин",
+}
+
+
+def _region_sync_estimate(radius: float, only_anchor: bool) -> str:
+    """Примерная длительность синка региона по радиусу. Плотность систем
+    зависит от направления (пузырь/пустота galactic), поэтому — грубые
+    полосы; цена системы ~4 с (2 запроса × pacing 2 с, формула fetch_region)."""
+    if only_anchor:
+        return "~10 сек"
+    if radius <= 2:
+        return "~10–20 сек"
+    if radius <= 5:
+        return "~20–40 сек"
+    if radius <= 10:
+        return "~1–2 мин"
+    if radius <= 20:
+        return "~2–4 мин"
+    if radius <= 50:
+        return "~5–10 мин"
+    return "~10–20 мин"
+
 MODULE_SOURCES = {
     "ed_commons_ships": "EDCommons",
     "coriolis_modules": "coriolis-data",
@@ -1663,6 +1695,20 @@ class MainWindow(QMainWindow):
         # A2 (волна 3): единый язык возраста — источник баннера (канон-экономика)
         self._age_banner.setToolTip(AGE_TIP_DOWNLOAD)
         self.statusBar().addWidget(self._age_banner)
+        # Глобальный индикатор длительных операций (статус-бар, виден с ЛЮБОЙ
+        # вкладки): синки, регион, наличие, сканы колец, быстрая проверка,
+        # обновление цен маршрута, пересборка БД. Запрос пользователя
+        # 28.12.2026: прогресс должен быть виден там, где запущена операция.
+        self._activities: dict = {}
+        self._activity_label = QLabel("", self)
+        self._activity_label.setObjectName("activity_status_label")
+        self._activity_label.setTextFormat(Qt.TextFormat.PlainText)
+        self._activity_label.setStyleSheet(_muted_style())
+        self._activity_label.setToolTip(
+            "Текущая длительная операция: прошедшее время и примерная оценка. "
+            "Подробности — вкладка «Синхронизация» и logs/app.log.")
+        self._activity_label.setVisible(False)
+        self.statusBar().addWidget(self._activity_label)
         self._build_search_tab()
         self._build_sync_tab()
         self._build_settings_tab()
@@ -2987,6 +3033,8 @@ class MainWindow(QMainWindow):
                      "<= %g c), поиск по сохранённым данным", anchor, ttl_s)
             return
         self._quick_running = True
+        self._activity_start("quick",
+                             "Быстрая проверка цен «%s»… до 30 сек" % anchor)
         # ВАЖНО: отдельное имя — лямбда-удалитель захватывает ЯЧЕЙКУ переменной,
         # общее имя для двух воркеров склеила бы их (remove чужого объекта)
         qworker = QuickCheckWorker(self._settings, radius, anchor,
@@ -3050,6 +3098,7 @@ class MainWindow(QMainWindow):
         """§1.7: финальные плашки + фаза 2 таблицы из loops. Sequence-guard
         и check-and-discard по снимку режима (R2). Разблокировка кнопки —
         ВСЕГДА (инвариант 6); голых traceback в UI нет."""
+        self._activity_finish("quick")
         self._quick_running = False
         self._region_running = False
         self.region_search_btn.setEnabled(True)   # инвариант 6: ВСЕГДА
@@ -3709,8 +3758,9 @@ class MainWindow(QMainWindow):
             self.sync_region_refresh_btn.setEnabled(False)
         if hasattr(self, "econ_from_pos_btn"):
             self.econ_from_pos_btn.setEnabled(False)
-        self._sync_progress_start("Синхронизация региона «%s» (r=%g ly)…"
-                                  % (anchor, radius))
+        self._sync_progress_start(
+            "Синхронизация региона «%s» (r=%g ly)… оценка %s"
+            % (anchor, radius, _region_sync_estimate(radius, only_anchor)))
         worker = RegionSyncWorker(anchor, radius, only_anchor=only_anchor,
                                   refresh=refresh, force=force)
         worker.finished.connect(self._on_region_sync_finished)
@@ -3825,6 +3875,8 @@ class MainWindow(QMainWindow):
             return False
         self._db_rebuild_running = True
         self._db_rebuild_pending = False
+        self._activity_start("db_rebuild",
+                             "Пересборка базы данных… оценка ~15–30 сек")
         worker = DbRebuildWorker(self._data)
         worker.finished.connect(self._on_db_rebuilt)
         self._active_workers.append(worker)
@@ -3835,6 +3887,7 @@ class MainWindow(QMainWindow):
         return True
 
     def _on_db_rebuilt(self, result: dict):
+        self._activity_finish("db_rebuild")
         self._db_rebuild_running = False
         status = (result or {}).get("status", "error")
         log.info("Пересборка ed.db после региона завершена: %s", status)
@@ -5225,6 +5278,8 @@ class MainWindow(QMainWindow):
         self.chain_refresh_btn.setEnabled(False)
         self.chain_refresh_label.setText("Обновляем цены лег маршрута…")
         self.chain_refresh_label.setVisible(True)
+        self._activity_start("route_refresh",
+                             "Обновление цен маршрута… оценка ~30–60 сек")
         worker = RouteRefreshWorker(anchor, radius, self._chains[0].legs,
                                     self._last_chain_cfg, anchor_sys,
                                     anchor_station, self._economy_mode)
@@ -5237,6 +5292,7 @@ class MainWindow(QMainWindow):
 
     @Slot(object)
     def _on_route_refresh_finished(self, res):
+        self._activity_finish("route_refresh")
         self._route_refresh_running = False
         try:
             status = str(res.get("status") or "")
@@ -6005,31 +6061,85 @@ class MainWindow(QMainWindow):
             self._start_region_sync_worker(ps, float(
                 self.region_radius_spin.value()), only_anchor=True)
 
-    # --- Прогресс синхронизаций (запрос пользователя 2026-12-28) ---
+    # --- Прогресс длительных операций (запросы пользователя 2026-12-28) ---
     # Консольные окна подпроцессов подавлены в sync_service._spawn_kwargs;
-    # прогресс и статусы — на вкладке «Синхронизация»: индикатор без
-    # процентов + строка статуса с прошедшим временем. Трей-уведомления
-    # (tray.py) не изменены.
+    # прогресс виден глобально — индикатор в статус-баре (с любой вкладки)
+    # + детальная строка на вкладке «Синхронизация» для синков. Трей-
+    # уведомления (tray.py) не изменены.
 
     @Slot(str)
     def _on_sync_started(self, module: str):
-        """bridge.sync_started: показать прогресс — имя модуля + индикатор."""
-        self._sync_progress_start("Синхронизация «%s»…"
-                                  % _sync_module_label(module))
+        """bridge.sync_started: показать прогресс — имя модуля + индикатор
+        + примерная оценка ожидания."""
+        text = "Синхронизация «%s»…" % _sync_module_label(module)
+        est = SYNC_ESTIMATES.get(module)
+        if est:
+            text += " оценка %s" % est
+        self._sync_progress_start(text)
+
+    # --- Реестр длительных операций + глобальный индикатор (статус-бар) ---
+    # Запрос пользователя 28.12.2026: прогресс виден там, где запущена
+    # операция (статус-бар — с любой вкладки); строка вкладки «Синхронизация»
+    # — детальный дубль для синков. Ключи: sync/quick/equip/mining/
+    # route_refresh/db_rebuild. Параллельные операции — индикатор показывает
+    # первую + счётчик «+N».
+
+    def _ensure_activity_timer(self) -> QTimer:
+        t = getattr(self, "_activity_timer", None)
+        if t is None:
+            t = QTimer(self)
+            t.setObjectName("activity_timer")
+            t.setInterval(1000)
+            t.timeout.connect(self._activity_tick)
+            self._activity_timer = t
+        return t
+
+    def _activity_start(self, key: str, text: str):
+        """Зарегистрировать длительную операцию (повторный ключ не сбрасывает
+        часы) и показать её в статус-баре."""
+        act = self._activities
+        if key not in act:
+            act[key] = {"text": text, "t0": time.monotonic()}
+            self._ensure_activity_timer().start()
+        self._render_activity()
+
+    def _activity_finish(self, key: str):
+        self._activities.pop(key, None)
+        if not self._activities:
+            t = getattr(self, "_activity_timer", None)
+            if t is not None:
+                t.stop()
+        self._render_activity()
+
+    def _activity_tick(self):
+        self._render_activity()
+        if getattr(self, "_sync_t0", None) is not None:
+            self._sync_elapsed_tick()
+
+    def _render_activity(self):
+        lbl = getattr(self, "_activity_label", None)
+        if lbl is None:
+            return
+        act = getattr(self, "_activities", None) or {}
+        if not act:
+            lbl.setText("")
+            lbl.setVisible(False)
+            return
+        _key, a = next(iter(act.items()))
+        secs = max(0, int(time.monotonic() - a["t0"]))
+        more = "" if len(act) == 1 else " +%d" % (len(act) - 1)
+        lbl.setText("%s (%d с)%s" % (a["text"], secs, more))
+        lbl.setVisible(True)
 
     def _sync_progress_start(self, text: str):
-        """Показать полосу прогресса и строку статуса; запустить таймер
-        прошедшего времени (обновление строки раз в секунду)."""
+        """Показать полосу прогресса и строку статуса вкладки «Синхронизация»
+        + глобальный индикатор в статус-баре."""
         self._sync_t0 = time.monotonic()
         self._sync_status_text = text
-        if not hasattr(self, "_sync_elapsed_timer"):
-            self._sync_elapsed_timer = QTimer(self)
-            self._sync_elapsed_timer.setInterval(1000)
-            self._sync_elapsed_timer.timeout.connect(self._sync_elapsed_tick)
-        self._sync_elapsed_timer.start()
         self.sync_progress_bar.setVisible(True)
         self.sync_status_label.setText(text)
         self.sync_status_label.setVisible(True)
+        self._activity_start("sync", text)
 
     def _sync_elapsed_tick(self):
         """Раз в секунду — дописывать прошедшее время к строке статуса."""
@@ -6042,11 +6152,8 @@ class MainWindow(QMainWindow):
             "%s (%d с)" % (base, int(time.monotonic() - t0)))
 
     def _sync_progress_finish(self, text: str):
-        """Итоговый статус: таймер остановлен, индикатор скрыт, строка
-        заморожена с общим временем. Строка остаётся до следующего синка."""
-        timer = getattr(self, "_sync_elapsed_timer", None)
-        if timer is not None:
-            timer.stop()
+        """Итоговый статус: индикатор скрыт, строка заморожена с общим
+        временем. Строка вкладки остаётся до следующего синка."""
         t0 = getattr(self, "_sync_t0", None)
         self._sync_t0 = None
         self.sync_progress_bar.setVisible(False)
@@ -6054,6 +6161,7 @@ class MainWindow(QMainWindow):
             text = "%s (%d с)" % (text, int(time.monotonic() - t0))
         self.sync_status_label.setText(text)
         self.sync_status_label.setVisible(True)
+        self._activity_finish("sync")
 
     def _update_sync_region_age_line(self):
         """Строка возраста региона на вкладке «Синхронизация» (вынесена из
@@ -7749,6 +7857,9 @@ class MainWindow(QMainWindow):
         self._equip_worker_origin = "equip"
         for b in (self.eq_sync_btn, self.eq_force_btn, self.eq_db_btn):
             b.setEnabled(False)
+        self._activity_start(
+            "equip",
+            "Синхронизация наличия станций от «%s»… оценка ~1–2 мин" % anchor)
         self.eq_status_label.setText(
             "Синхронизация наличия станций от «%s» (%s)%s через sync-подпроцесс… Если в local_cache.db есть "
             "свежий охват (<24 ч), сеть не вызывается." % (anchor, "только эта система" if only_sys else "радиус %g ly" % radius,
@@ -7761,6 +7872,7 @@ class MainWindow(QMainWindow):
         QThreadPool.globalInstance().start(w)
 
     def _on_equip_sync_finished(self, result):
+        self._activity_finish("equip")
         self._eq_running = False
         for b in (getattr(self, "eq_sync_btn", None), getattr(self, "eq_force_btn", None), getattr(self, "eq_db_btn", None),
                   getattr(self, "ft_sync_plan_btn", None), getattr(self, "ft_db_plan_btn", None)):
@@ -9745,6 +9857,9 @@ class MainWindow(QMainWindow):
         self._equip_worker_origin = "fit"
         for b in (self.ft_db_plan_btn, self.ft_sync_plan_btn):
             b.setEnabled(False)
+        self._activity_start(
+            "equip",
+            "Синхронизация наличия станций от «%s»… оценка ~1–2 мин" % anchor)
         self.ft_plan_status_label.setText("Загружаю наличие станций вокруг «%s» (%s) через sync-подпроцесс в local_cache.db…"
                                           % (anchor, "только эта система" if only_sys else "радиус %g ly" % radius))
         from PySide6.QtCore import QThreadPool
@@ -10787,7 +10902,7 @@ class MainWindow(QMainWindow):
             log.exception("terminate_active: непредвиденная ошибка при "
                           "закрытии окна")
         for timer_name in ("_journal_timer", "_recalc_timer", "_bg_timer",
-                           "_coverage_debounce", "_sync_elapsed_timer"):
+                           "_coverage_debounce", "_activity_timer"):
             timer = getattr(self, timer_name, None)
             if timer is not None:
                 try:
@@ -11985,6 +12100,10 @@ class MainWindow(QMainWindow):
         self._mining_running = True
         self.mining_search_btn.setEnabled(False)
         self.mining_force_btn.setEnabled(False)
+        self._activity_start(
+            "mining",
+            "Запрос сканов колец «%s» (r=%g ly)… оценка ~1 мин"
+            % (anchor, radius))
         self.mining_status_label.setText(
             "Запрашиваю сканы колец Spansh через sync-модуль (точка «%s», радиус "
             "%g ly)%s. Если кэш этих параметров свежий — сеть не вызывается…"
@@ -11999,6 +12118,7 @@ class MainWindow(QMainWindow):
         QThreadPool.globalInstance().start(worker)
 
     def _on_mining_finished(self, result: dict):
+        self._activity_finish("mining")
         self._mining_running = False
         self.mining_search_btn.setEnabled(True)
         self.mining_force_btn.setEnabled(True)
