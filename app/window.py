@@ -30,14 +30,15 @@ from PySide6.QtWidgets import (
     QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
     QListWidget, QListWidgetItem, QMenu, QMessageBox, QProgressBar, QPushButton,
     QRadioButton,
-    QScrollArea, QSizePolicy, QSpinBox, QStackedWidget, QTabWidget, QTableWidget,
-    QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget,
+    QScrollArea, QSizePolicy, QSpinBox, QStackedWidget, QSystemTrayIcon,
+    QTabWidget, QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget,
 )
 
-from app import (age_scale, cache_db, equipment_engine, fit_engine,
+from app import (age_scale, autostart, cache_db, equipment_engine, fit_engine,
                  game_session, i18n, journal_tracker, jump_range,
                  loadout_fit, market_import, mining_trade_bridge, quick_check,
                  refresh_service, ship_guide, sync_service)
+from app.version_info import APP_VERSION, RELEASE_NOTES
 from app.chain_engine import ChainConfig, build_chains
 from app.data_layer import DataLayerError
 from app.mining_engine import (MiningConfig, evaluate_res_sites, evaluate_sites,
@@ -2693,6 +2694,7 @@ class MainWindow(QMainWindow):
             self._set_error("Настройки поиска некорректны: %s" % exc)
             return
         self._region_running = True
+        self._search_t0 = time.monotonic()  # для трей-уведомления о долгом поиске
         self.region_search_btn.setEnabled(False)
         self._busy_label.setText(
             "Загружаем регион «%s» (радиус %g ly) и ищем контракты…"
@@ -2905,6 +2907,26 @@ class MainWindow(QMainWindow):
         return ("Показаны сохранённые данные региона, синхронизация %s."
                 % fmt_hours(age_h))
 
+    # Запрос пользователя 2026-12-28: трей-уведомление, когда ДОЛГИЙ поиск
+    # (регион/гибрид) завершён — окно может быть свёрнуто в трей. Быстрые
+    # поиски (< SEARCH_NOTIFY_MIN_S) уведомление не дают.
+    SEARCH_NOTIFY_MIN_S = 5.0
+
+    def _notify_long_search_finished(self, summary: str):
+        """Баллун в трей по завершении поиска: _search_t0 ставится в начале
+        _proceed_region_search/_proceed_hybrid_search; уведомление только
+        если прошло не меньше SEARCH_NOTIFY_MIN_S секунд. Маркер сбрасывается
+        (повторный вызов в том же поиске молчит)."""
+        t0 = getattr(self, "_search_t0", None)
+        self._search_t0 = None
+        if t0 is None:
+            return
+        secs = int(time.monotonic() - t0)
+        if secs < self.SEARCH_NOTIFY_MIN_S:
+            return
+        self.region_tray_message.emit(
+            "Поиск завершён", "%s (%d с)." % (summary, secs))
+
     def _proceed_hybrid_search(self):
         """§1.7 hybrid: фаза 0 — мгновенный рендер сохранённых данных
         (fast_* через нормализатор; busy-страница НЕ используется); фаза 1 —
@@ -2935,6 +2957,7 @@ class MainWindow(QMainWindow):
         self._quick_mode_snapshot = self._economy_mode()
         self._quick_anchor_coords = self._anchor_coords(anchor)
         self._region_running = True
+        self._search_t0 = time.monotonic()  # для трей-уведомления о долгом поиске
         self.region_search_btn.setEnabled(False)  # восстановление ВСЕГДА в обработчиках (инвариант 6)
         self._hide_quick_plate()
         self._quick_last = None
@@ -3031,6 +3054,7 @@ class MainWindow(QMainWindow):
             self._quick_running = False
             log.info("Hybrid «%s»: TTL-шлюз — онлайн-пропуск (данные свежи "
                      "<= %g c), поиск по сохранённым данным", anchor, ttl_s)
+            self._notify_long_search_finished("Поиск завершён (сохранённые данные)")
             return
         self._quick_running = True
         self._activity_start("quick",
@@ -3115,6 +3139,15 @@ class MainWindow(QMainWindow):
         detail = str(summary.get("detail") or "")
         loops_items = [l for l in (summary.get("loops_items") or [])
                        if isinstance(l, dict)]
+        # Трей-уведомление о долгом поиске (запрос 2026-12-28): до разбора
+        # статусов — окно могло быть свёрнуто в трей.
+        if status in ("error", "offline"):
+            self._notify_long_search_finished(
+                "Онлайн-проверка не удалась: %s" % _quick_fail_reason(detail))
+        else:
+            self._notify_long_search_finished(
+                "Онлайн-поиск завершён, петель от сервера: %d"
+                % len(loops_items))
         radius = float(self.region_radius_spin.value())
         overall_age_h, unknown_n = quick_check.fast_overall_age_h()
         age_txt = _fmt_age_hours(overall_age_h)
@@ -3582,6 +3615,9 @@ class MainWindow(QMainWindow):
         # (поиск мог догрузить кэш региона с диска/сети)
         self._update_region_cache_label()
         if result["error"]:
+            # Трей-уведомление о долгом поиске (запрос 2026-12-28)
+            self._notify_long_search_finished(
+                "Поиск завершился ошибкой: %s" % result["error"])
             self._set_error("Межзвёздный поиск завершился ошибкой: %s"
                             % result["error"])
             return
@@ -3591,6 +3627,8 @@ class MainWindow(QMainWindow):
             log.warning("Регион «%s»: %s", anchor, warning)
         rows = result["offers"]
         self._region_offers = rows
+        # Трей-уведомление о долгом поиске (запрос 2026-12-28)
+        self._notify_long_search_finished("Контрактов найдено: %d" % len(rows))
         # BD-1 (ревью night-16): цепочки, ждущие синка региона (D3), строятся
         # на свежем кэше ВКЛЮЧАЯ случай пустого результата одиночного поиска —
         # критерии цепочки ≠ критерии одиночного поиска, кэш для цепочек
@@ -6708,6 +6746,38 @@ class MainWindow(QMainWindow):
         form_forbidden.addRow(self.set_forbidden_edit)
         root.addWidget(grp_forbidden)
 
+        # Запрос пользователя 2026-12-28: поведение окна при закрытии и
+        # автозапуск с Windows (по умолчанию автозапуск ВЫКЛЮЧЕН).
+        grp_app = QGroupBox("Программа")
+        form_app = QVBoxLayout(grp_app)
+        self.set_close_to_tray_chk = QCheckBox(
+            "Сворачивать в трей при закрытии (вместо выхода)")
+        self.set_close_to_tray_chk.setChecked(
+            bool(getattr(self._settings, "close_to_tray", True)))
+        self.set_close_to_tray_chk.setToolTip(
+            "Крестик закрывает не приложение, а сворачивает помощника в "
+            "системный трей: двойной клик по значку или «Поиск контрактов» "
+            "в его меню вернут окно. Выход — «Выход» в меню трея. Действует, "
+            "только если системный трей доступен (иначе окно закрывается "
+            "как обычно).")
+        self.set_close_to_tray_chk.toggled.connect(self._toggle_close_to_tray)
+        form_app.addWidget(self.set_close_to_tray_chk)
+        self.set_autostart_chk = QCheckBox(
+            "Запускать приложение вместе с Windows")
+        self.set_autostart_chk.setChecked(
+            bool(getattr(self._settings, "autostart_with_windows", False)))
+        self.set_autostart_chk.setToolTip(
+            "Добавляет запуск помощника в автозагрузку Windows "
+            "(HKEY_CURRENT_USER\\...\\CurrentVersion\\Run). По умолчанию "
+            "выключено.")
+        if not autostart.is_available():
+            self.set_autostart_chk.setEnabled(False)
+            self.set_autostart_chk.setToolTip(
+                "Автозапуск вместе с Windows доступен только в Windows.")
+        self.set_autostart_chk.toggled.connect(self._toggle_autostart)
+        form_app.addWidget(self.set_autostart_chk)
+        root.addWidget(grp_app)
+
         # U9: «Мин. прибыль» — только на вкладке поиска (здесь дубля нет)
         self.save_btn = QPushButton("Сохранить")
         self.save_btn.setToolTip(
@@ -7107,6 +7177,43 @@ class MainWindow(QMainWindow):
             save_settings(self._settings)
         except OSError:
             pass
+
+    def _toggle_close_to_tray(self, checked: bool):
+        """Запрос пользователя 2026-12-28: сворачивание в трей при закрытии."""
+        self._settings.close_to_tray = bool(checked)
+        try:
+            save_settings(self._settings)
+        except OSError as exc:
+            self.settings_status.setText("Не удалось сохранить: %s" % exc)
+            return
+        self.settings_status.setText("Настройки сохранены.")
+
+    def _toggle_autostart(self, checked: bool):
+        """Запрос пользователя 2026-12-28: автозапуск с Windows (по умолчанию
+        выключен). Запись в HKCU\\...\\Run — app/autostart.py; при отказе
+        реестра — откат чекбокса и предупреждение."""
+        self._settings.autostart_with_windows = bool(checked)
+        try:
+            save_settings(self._settings)
+        except OSError as exc:
+            self.settings_status.setText("Не удалось сохранить: %s" % exc)
+            return
+        try:
+            if checked:
+                autostart.enable()
+            else:
+                autostart.disable()
+        except OSError as exc:
+            self.set_autostart_chk.blockSignals(True)
+            self.set_autostart_chk.setChecked(not checked)
+            self.set_autostart_chk.blockSignals(False)
+            self._settings.autostart_with_windows = not checked
+            QMessageBox.warning(
+                self, "Автозапуск",
+                "Не удалось изменить автозапуск Windows: %s" % exc)
+            return
+        self.settings_status.setText(
+            "Автозапуск %s." % ("включён" if checked else "выключен"))
 
     # ------------------------------------ «Где купить» и «Оснащение (фит)»
 
@@ -10705,6 +10812,18 @@ class MainWindow(QMainWindow):
             "показываются. Числа каталожные: сравнивать можно порядок "
             "величины, не «эффективность» оружия. Только ed.db — без сети."
         ))
+        # Запрос пользователя 2026-12-28: версия и список изменений.
+        _notes_lines = []
+        for _ver, _date, _bullets in RELEASE_NOTES:
+            _notes_lines.append("Версия %s от %s:" % (_ver, _date))
+            _notes_lines.extend("  • %s" % b for b in _bullets)
+            _notes_lines.append("")
+        self._help_topics.append((
+            "32. О программе — версия и список изменений",
+            "Версия программы: %s.\n\n"
+            "Список изменений (новая версия — первой):\n\n%s"
+            % (APP_VERSION, "\n".join(_notes_lines).rstrip())
+        ))
         self.help_list.currentRowChanged.connect(self._show_help_row)
         self.help_tab = page
         self.tabs.addTab(page, "Помощь")
@@ -10720,7 +10839,7 @@ class MainWindow(QMainWindow):
         ("Маршруты и цепочки", (8, 20)),
         ("Добыча", (9, 19)),
         ("Оснащение и закупка", (15, 16, 18, 22, 23, 24, 25, 26, 30, 31)),
-        ("Сессии и разное", (14, 28, 29)),
+        ("Сессии и разное", (14, 28, 29, 32)),
     )
 
     def _filter_help_topics(self, query: str):
@@ -12434,6 +12553,21 @@ class MainWindow(QMainWindow):
                 self.run_search()
 
     def closeEvent(self, event):
+        """Запрос пользователя 2026-12-28: крестик при settings.close_to_tray
+        и доступном системном трее сворачивает помощника в трей вместо
+        выхода (выход — «Выход» в меню трея). Иначе — обычное закрытие с
+        очисткой (таймеры, размеры, слой данных)."""
+        if (bool(getattr(self._settings, "close_to_tray", True))
+                and QSystemTrayIcon.isSystemTrayAvailable()):
+            event.ignore()
+            self.hide()
+            log.info("Окно свёрнуто в трей (close_to_tray)")
+            self.region_tray_message.emit(
+                "Свёрнуто в трей",
+                "Помощник работает в трее: двойной клик по значку или "
+                "«Поиск контрактов» в меню вернут окно. Выход — «Выход» в "
+                "меню трея.")
+            return
         self._bg_timer.stop()
         if hasattr(self, "_journal_timer"):
             self._journal_timer.stop()

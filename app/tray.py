@@ -90,8 +90,16 @@ class TrayController:
         region_msg = getattr(window, "region_tray_message", None)
         if region_msg is not None:
             region_msg.connect(self._on_region_tray_message)
+        # Запрос пользователя 2026-12-28: двойной клик по значку — вернуть
+        # окно (оно сворачивается в трей при закрытии).
+        self.tray.activated.connect(self._on_tray_activated)
         self.tray.show()
         log.info("Трей создан (иконка сгенерирована в runtime)")
+
+    def _on_tray_activated(self, reason):
+        """Активация значка: двойной клик — показать окно."""
+        if int(reason) == int(QSystemTrayIcon.ActivationReason.DoubleClick):
+            self._show_window()
 
     # ----------------------------------------------------------------- menu
 
