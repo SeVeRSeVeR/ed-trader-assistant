@@ -330,7 +330,8 @@ def _find_core_by_class(core_modules: list, grp: str, std_name: str, size: int, 
 def compute_power_stats(ship: dict, positions: list, core_modules: list,
                         core_by_symbol: dict, *, pp_rating: str = "A",
                         installed_items: list | None = None,
-                        comparison_active: bool = False) -> dict:
+                        comparison_active: bool = False,
+                        bulkhead_mass_t: float = 0.0) -> dict:
     """Расчёт энергобаланса и массы по данным каталога ed.db (без эмпирических констант).
 
     Что берётся фактически из таблицы modules (проверено 2026-12-27):
@@ -346,7 +347,11 @@ def compute_power_stats(ship: dict, positions: list, core_modules: list,
       Иначе — стандартные модули заводского рейтинга E той же размерности;
     - выработка PP считается по ВЫБРАННОМУ в интерфейсе рейтингу pp_rating для
       класса из core_slots[0] (даже если на корабле сейчас стоит другой — чтобы
-      можно было проверить апгрейд генератора)."""
+      можно было проверить апгрейд генератора).
+
+    bulkhead_mass_t — сырая масса установленной брони корпуса (тонны,
+    ship_bulkheads.mass; вердикт 01 §7.1 — единая точка прибавки). По умолчанию
+    0.0: стоковый расчёт по голому корпусу не меняется."""
     core_slots = [int(x) for x in ship.get("core_slots") or []]
     pp_size = core_slots[0] if core_slots else 2
     pp_rec = _find_core_by_class(core_modules, "pp", "Power Plant", pp_size, pp_rating)
@@ -399,11 +404,18 @@ def compute_power_stats(ship: dict, positions: list, core_modules: list,
             rec_pp = str(cand.get("rating"))
             break
 
-    # Масса (корпус + базовые модули с учётом выбранного PP + модули фита; топливо не учитывается)
+    # Масса (корпус + броня bulkhead + базовые модули с учётом выбранного PP +
+    # модули фита; топливо не учитывается). ЕДИНСТВЕННАЯ точка прибавки массы
+    # брони (вердикт 01 §7.1): масса bulkhead передаётся снаружи сырым значением
+    # (ship_bulkheads.mass); внутри движка больше нигде не прибавляется — иначе
+    # двойной счёт с mass_override_t в jump_range.py. По умолчанию 0.0 —
+    # стоковый расчёт (голый корпус) не меняется; семантика ships.hull_mass_t
+    # НЕ изменилась.
     mass_hull = float(ship.get("hull_mass_t") or 0.0)
+    mass_bulkhead = float(bulkhead_mass_t or 0.0)
     mass_core = sum(float(r.get("mass") or 0.0) for r in used_core.values())
     mass_fit = sum(float(p.get("mass") or 0.0) for p in fitted)
-    mass_total = mass_hull + mass_core + mass_fit
+    mass_total = mass_hull + mass_bulkhead + mass_core + mass_fit
     tr = used_core.get("t") or {}
     opt_mass = (tr.get("extra") or {}).get("optmass")
     opt_mass_f = float(opt_mass) if isinstance(opt_mass, (int, float)) and opt_mass > 0 else None

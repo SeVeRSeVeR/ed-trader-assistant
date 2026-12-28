@@ -42,6 +42,23 @@ MODULE_KEYS = {"symbol", "grp", "id", "class", "rating", "cost", "mass", "power"
 # Прозаические поля датасета — в БД не переносятся (правило 4 db-rules).
 MODULE_PROSE = {"ukDiscript", "info", "notes"}
 
+# Кросс-валидация EDCommons <-> coriolis (вердикт 01 §6): поле ships (EDCommons,
+# канон) -> ключ coriolis properties. Порог — строгое равенство (допуск 1e-9):
+# величины целые игровые, относительный % порог замаскировал бы реальный патч.
+HULL_XVAL_FIELDS = (
+    ("base_armour", "baseArmour"),
+    ("hull_mass_t", "hullMass"),
+    ("hardness", "hardness"),
+    ("speed_ms", "speed"),
+    ("boost_ms", "boost"),
+    ("base_shield_mj", "baseShieldStrength"),
+    ("mass_lock", "masslock"),
+    ("pitch_dps", "pitch"),
+    ("roll_dps", "roll"),
+    ("yaw_dps", "yaw"),
+    ("crew", "crew"),
+)
+
 SCHEMA = """
 CREATE TABLE ships (
     id                   TEXT PRIMARY KEY,          -- journal id, напр. 'adder'
@@ -54,6 +71,9 @@ CREATE TABLE ships (
     base_armour          REAL,
     base_shield_mj       REAL,
     hardness             REAL,
+    heat_capacity        REAL,                       -- coriolis properties.heatCapacity (49/49: python=300, adder=170,
+                                                     -- anaconda=334); field-level provenance: значение — из coriolis,
+                                                     -- строка — из EDCommons (ships.source); вердикт 01 §4.2
     speed_ms             REAL,
     boost_ms             REAL,
     pitch_dps            REAL,
@@ -77,6 +97,29 @@ CREATE TABLE ships (
     source               TEXT NOT NULL,
     verified_at          TEXT NOT NULL              -- ISO YYYY-MM-DD
 );
+
+CREATE TABLE ship_bulkheads (
+    ship_id     TEXT NOT NULL REFERENCES ships (id), -- ключ coriolis-обёртки == ships.id (49/49); НЕ имя файла
+    id          TEXT NOT NULL,                       -- coriolis bulkhead id ('bO'..'bS', 'ba'-'be', '6R'-'6W')
+    name        TEXT NOT NULL,                       -- EN-имя из источника (зеркало); name_ru в ed.db не вводится
+    mass        REAL NOT NULL,                       -- тонны; Lightweight = 0 (реальные данные coriolis, НОЛЬ, не NULL)
+    hullboost   REAL NOT NULL,                       -- сырое значение (доля прибавки); итоговая броня = base_armour * (1 + hullboost)
+                                                     -- — EDCD/coriolis Calculations.js:616; игровая сверка — CLIENT_CHECKS этапа 02
+    cost_cr     INTEGER NOT NULL,                    -- у Lightweight Alloy = 0 (реальные данные, НОЛЬ, не NULL)
+    kinres      REAL,                                -- резисты: ключи coriolis дословно; nullable осознанно
+    thermres    REAL,                                -- (устойчивое зеркалирование будущего апстрима)
+    explres     REAL,
+    causres     REAL,
+    edid        INTEGER,                             -- FDev id
+    eddbid      INTEGER,                             -- нормализация при импорте: eddbID == 0 -> NULL
+                                                     -- (итог NULL: 57 из 247 = 52 key-absent + 5 == 0 у python_nx)
+    symbol      TEXT,                                -- NULL у 236 из 247 (заполнен только у anaconda2/explorer_nx)
+    source      TEXT NOT NULL,                       -- 'data/coriolis/ships/<файл>.json' (относительный путь проекта)
+    verified_at TEXT NOT NULL,                       -- дата синка coriolis-датасета (sync_state: coriolis_modules),
+                                                     -- НЕ дата запуска сборки
+    PRIMARY KEY (ship_id, id)
+);
+CREATE INDEX idx_ship_bulkheads_symbol ON ship_bulkheads (symbol);
 
 CREATE TABLE modules (
     category   TEXT NOT NULL CHECK (category IN ('hardpoint','standard','internal')),
@@ -279,6 +322,7 @@ def load_ships():
         raise ValueError("data/ed_commons/ships.json: ожидался непустой список")
     verified = _state_date("ed_commons_ships") or _file_date(path)
     src = _rel(path)
+    heat = _coriolis_heat_map()
     rows = []
     for s in ships:
         evidence = s.get("evidence") or [{}]
@@ -287,6 +331,7 @@ def load_ships():
             s["id"], s.get("journal_symbol"), s.get("fdev_id"), s["name"],
             s.get("manufacturer"), s.get("pad_size"), s.get("hull_mass_t"),
             s.get("base_armour"), s.get("base_shield_mj"), s.get("hardness"),
+            heat.get(s["id"]),
             s.get("speed_ms"), s.get("boost_ms"), s.get("pitch_dps"),
             s.get("roll_dps"), s.get("yaw_dps"), s.get("crew"), s.get("mass_lock"),
             s.get("retail_cost_cr"), s.get("fuel_tank_t"), s.get("cargo_max_t"),
@@ -297,6 +342,110 @@ def load_ships():
             ev.get("game_version"), src, verified,
         ))
     return rows
+
+
+def _coriolis_ship_files():
+    """(path, ключ_обёртки, ship) по data/coriolis/ships/*.json: ship-slots.json
+    исключён; ключ обёртки верхнего уровня == ships.id (49/49); сопоставление
+    НИКОГДА не по имени файла (вердикт 01 §6: у 3 файлов ключ != stem файла —
+    cobramkv/diamondback/panthermkii)."""
+    root = sc.DATA / "coriolis" / "ships"
+    if not root.is_dir():
+        raise ValueError("нет каталога кораблей coriolis: %s" % _rel(root))
+    out = []
+    for f in sorted(root.glob("*.json")):
+        if f.name == "ship-slots.json":
+            continue
+        data = json.loads(f.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("coriolis ships %s: ожидался объект" % _rel(f))
+        for key in sorted(data):
+            out.append((f, key, data[key]))
+    return out
+
+
+def _coriolis_heat_map():
+    """heatCapacity по кораблям (ключ обёртки == ships.id); пропуск -> None
+    (ловится acceptance 'heat_capacity IS NOT NULL == 49')."""
+    return {key: (ship.get("properties") or {}).get("heatCapacity")
+            for _f, key, ship in _coriolis_ship_files()}
+
+
+def load_ship_bulkheads():
+    """Импорт брони корпусов из data/coriolis/ships/*.json (вердикт 01 §4.1).
+    Нормализация eddbID == 0 -> NULL (0 не валидный EDDB id); Lightweight
+    mass=0/cost=0 — НОЛЬ, не NULL; source — относительный путь проекта;
+    verified_at — дата синка coriolis-датасета, НЕ дата запуска сборки."""
+    root = sc.DATA / "coriolis" / "ships"
+    verified = _state_date("coriolis_modules") or _file_date(root)
+    rows = []
+    seen = set()
+    for f, key, ship in _coriolis_ship_files():
+        src = _rel(f)
+        for v in ship.get("bulkheads") or []:
+            vid = v.get("id")
+            if vid is None:
+                raise ValueError("bulkhead без id (корабль %s, %s)" % (key, src))
+            pair = (key, vid)
+            if pair in seen:
+                raise ValueError("дубль пары bulkhead (ship_id=%s, id=%s) в %s"
+                                 % (key, vid, src))
+            seen.add(pair)
+            eddbid = v.get("eddbID")
+            if eddbid == 0:
+                eddbid = None
+            rows.append((
+                key, vid, v.get("name"), v.get("mass"), v.get("hullboost"),
+                v.get("cost"), v.get("kinres"), v.get("thermres"),
+                v.get("explres"), v.get("causres"), v.get("edID"), eddbid,
+                v.get("symbol"), src, verified,
+            ))
+    if not rows:
+        raise ValueError("брони корпусов не распознаны: %s" % _rel(root))
+    return rows
+
+
+def cross_validate_hulls():
+    """Fail-fast кросс-валидация EDCommons <-> coriolis (вердикт 01 §6): 11 полей
+    на корабль, строгое равенство (допуск 1e-9). Пустое множество расхождений —
+    сборка идёт; ЛЮБОЕ расхождение — сборка падает с отчётом; канонические
+    значения EDCommons сохраняются (молчаливая замена coriolis-значениями
+    запрещена). Ключи сопоставляются по обёртке == ships.id, не по имени файла."""
+    edc_path = sc.DATA / "ed_commons" / "ships.json"
+    edc = json.loads(edc_path.read_text(encoding="utf-8"))
+    cor = {}
+    for f, key, ship in _coriolis_ship_files():
+        if key in cor:
+            raise RuntimeError("кросс-валидация EDCommons <-> coriolis: дубль ключа "
+                               "обёртки '%s' (%s и %s)" % (key, _rel(cor[key][0]), _rel(f)))
+        cor[key] = (f, ship)
+    edc_ids = {s["id"] for s in edc}
+    diffs = []
+    only_edc = sorted(edc_ids - set(cor))
+    only_cor = sorted(set(cor) - edc_ids)
+    if only_edc:
+        diffs.append("корабли только в EDCommons: %s" % ", ".join(only_edc))
+    if only_cor:
+        diffs.append("корабли только в coriolis: %s" % ", ".join(only_cor))
+    for s in edc:
+        sid = s["id"]
+        if sid not in cor:
+            continue
+        props = cor[sid][1].get("properties") or {}
+        for edf, corf in HULL_XVAL_FIELDS:
+            ev, cv = s.get(edf), props.get(corf)
+            if ev is None or cv is None:
+                diffs.append("%s.%s: EDCommons=%r, coriolis=%r (пропуск значения)"
+                             % (sid, edf, ev, cv))
+            elif abs(float(ev) - float(cv)) > 1e-9:
+                diffs.append("%s.%s: EDCommons=%r, coriolis=%r" % (sid, edf, ev, cv))
+    if diffs:
+        raise RuntimeError("кросс-валидация EDCommons <-> coriolis провалена "
+                           "(расхождений: %d, порог — строгое равенство 1e-9):\n  - "
+                           % len(diffs) + "\n  - ".join(diffs))
+    sc.log(SOURCE_TAG,
+           "кросс-валидация EDCommons <-> coriolis: OK (%d кораблей x %d полей)"
+           % (len(edc), len(HULL_XVAL_FIELDS)))
 
 
 def _fdev_symbol_names():
@@ -605,9 +754,9 @@ def merge_region_caches(systems, markets, commodities, region_dir=None):
     return out_sys, markets + add_mkts, commodities + add_coms
 
 
-TABLES = ("ships", "modules", "ship_slots", "fdev_outfitting", "fdev_shipyard",
-          "fdev_commodity", "fdev_economy", "econ_systems", "econ_factions",
-          "econ_markets", "econ_commodities")
+TABLES = ("ships", "ship_bulkheads", "modules", "ship_slots", "fdev_outfitting",
+          "fdev_shipyard", "fdev_commodity", "fdev_economy", "econ_systems",
+          "econ_factions", "econ_markets", "econ_commodities")
 
 
 def insert_all(conn, data):
@@ -651,6 +800,31 @@ def acceptance(conn):
     check(n_ships == 49, "ships: %d строк, ожидается 49" % n_ships)
     check(conn.execute("SELECT 1 FROM ships WHERE id='adder' AND retail_cost_cr > 0").fetchone()
           is not None, "spot-check: корабль 'adder' с retail_cost_cr > 0 не найден")
+
+    # Брони корпусов и теплоёмкость (вердикт 01 §10.1; наблюдение 2026-12-29:
+    # 247 строк = 47x5 + anaconda2 x6 + explorer_nx x6; порог 240 = -2.8%).
+    n_bulkheads = count("ship_bulkheads")
+    check(n_bulkheads >= 240, "ship_bulkheads: %d строк, порог >= 240" % n_bulkheads)
+    check(scalar("SELECT COUNT(*) FROM ship_bulkheads WHERE ship_id='python' AND id='bQ'"
+                 " AND mass=53 AND hullboost=2.5 AND cost_cr=51280361") == 1,
+          "spot-check: python bQ (Military Grade Composite) "
+          "mass=53/hullboost=2.5/cost_cr=51280361 — не 1 строка")
+    check(scalar("SELECT COUNT(*) FROM ship_bulkheads WHERE ship_id='adder'") == 5,
+          "spot-check: у adder != 5 строк брони")
+    check(scalar("SELECT COUNT(*) FROM ships WHERE heat_capacity IS NOT NULL") == 49,
+          "ships.heat_capacity IS NOT NULL != 49")
+    check(scalar("SELECT heat_capacity FROM ships WHERE id='python'") == 300,
+          "spot-check: heat_capacity('python') != 300")
+    check(scalar("SELECT heat_capacity FROM ships WHERE id='adder'") == 170,
+          "spot-check: heat_capacity('adder') != 170")
+    # Аномалия OI-9 (вердикт §3/§10.1): DBX Mirrored mass=26 импортируется КАК ЕСТЬ
+    # (зеркало апстрима EDCD/coriolis-data); легитимное исправление апстрима должно
+    # быть видно как изменение spot-check'а, а не «пропасть молча».
+    check(scalar("SELECT COUNT(*) FROM ship_bulkheads "
+                 "WHERE ship_id='diamondback_explorer' "
+                 "AND name='Mirrored Surface Composite' AND mass=26") == 1,
+          "spot-check: diamondback_explorer 'Mirrored Surface Composite' "
+          "mass=26 — не 1 строка")
 
     n_mod = count("modules")
     check(n_mod >= 90, "modules: %d строк, порог >= 90" % n_mod)
@@ -702,6 +876,8 @@ def build(skip_fetch=False):
         DB_TMP.unlink()
 
     ships = load_ships()
+    bulkheads = load_ship_bulkheads()
+    cross_validate_hulls()
     modules = load_modules()
     ship_slots = load_ship_slots()
     fdev_outfitting = load_fdev_csv("outfitting.csv",
@@ -718,7 +894,7 @@ def build(skip_fetch=False):
     try:
         conn.execute("PRAGMA foreign_keys=ON")
         conn.executescript(SCHEMA)
-        insert_all(conn, [ships, modules, ship_slots,
+        insert_all(conn, [ships, bulkheads, modules, ship_slots,
                           fdev_outfitting, fdev_shipyard, fdev_commodity, fdev_economy,
                           econ_systems, econ_factions, econ_markets, econ_commodities])
         conn.commit()
@@ -731,7 +907,8 @@ def build(skip_fetch=False):
     os.replace(DB_TMP, DB)
     sha = hashlib.sha256(DB.read_bytes()).hexdigest()
     sc.mark(SOURCE_TAG, "ok", path=str(_rel(DB)), sha256=sha,
-            rows={"ships": len(ships), "modules": len(modules), "ship_slots": len(ship_slots),
+            rows={"ships": len(ships), "ship_bulkheads": len(bulkheads),
+                  "modules": len(modules), "ship_slots": len(ship_slots),
                   "fdev_outfitting": len(fdev_outfitting), "econ_systems": len(econ_systems),
                   "econ_markets": len(econ_markets), "econ_commodities": len(econ_commodities)})
     sc.log(SOURCE_TAG, "ok: %s пересобран, sha256=%s" % (_rel(DB), sha))

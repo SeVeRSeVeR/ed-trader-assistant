@@ -17,7 +17,9 @@ ED_JOURNAL_DIR до импорта PySide6/app — изоляция как у ru
   3. guard: порог Sol допускает наблюдённый легитимный минимум (дамп
      28.12.2026 — 682 строки; станция Galileo плавает между ~102 и ~355);
   4. UI: причина ошибки видна в колонке «Детали» строки «База данных»
-     вкладки «Синхронизация» (полный текст — в logs/sync.log).
+     вкладки «Синхронизация» (полный текст — в logs/sync.log);
+  5. guard: порог ship_bulkheads в коридоре [200, 247] (вердикт 01 §10.1;
+     любое обновление coriolis-датасета требует явного пересмотра порога).
 """
 import importlib.util
 import os
@@ -97,6 +99,23 @@ def test_sol_threshold_tolerates_live_dumps():
     check(th >= 300, "порог %d не обесценен (>= 300)" % th)
 
 
+def test_bulkheads_threshold_guard():
+    """Guard порога ship_bulkheads (вердикт 01 §10.1, решение ГЧ OI-7 + H5 r2):
+    порог в коридоре [200, 247] — не выше наблюдённых данных (247 строк =
+    47x5 + anaconda2 x6 + explorer_nx x6) и не ниже обесценивающего минимума
+    (240 = -2.8% от наблюдения, строгже коридора правила 6 db-rules ~[235; 259]);
+    240 ∈ коридора. Любое обновление coriolis-датасета требует явного
+    пересмотра порога. По образцу test_sol_threshold_tolerates_live_dumps."""
+    src = (ROOT / "tools" / "knowledge" / "build_db.py").read_text(
+        encoding="utf-8")
+    m = re.search(r"n_bulkheads >= (\d+)", src)
+    check(m is not None, "порог n_bulkheads найден в исходнике build_db.py")
+    th = int(m.group(1))
+    check(th <= 247,
+          "порог %d не выше наблюдённых данных ship_bulkheads (247)" % th)
+    check(th >= 200, "порог %d не обесценен (>= 200)" % th)
+
+
 def test_ui_error_reason_in_details():
     """«Детали» строки «База данных» при статусе error показывают причину."""
     from app import sync_service as ss
@@ -141,6 +160,7 @@ def main() -> int:
     test_flat_error_single_line()
     test_no_splitlines_truncation()
     test_sol_threshold_tolerates_live_dumps()
+    test_bulkheads_threshold_guard()
 
     from PySide6.QtWidgets import QApplication
     app = QApplication.instance() or QApplication([])
