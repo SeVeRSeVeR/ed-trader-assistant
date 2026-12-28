@@ -116,7 +116,9 @@ def _eco_offer():
         sell_system_name="Alpha Centauri", sell_station_id=222,
         unit_margin_cr=1000, margin_pct=12.5, profit_cr=12000,
         time_min=7.0, cr_per_h=1714.0,
-        data_date="2026-12-28T00:00:00Z", source="dump", age_flag="fresh")
+        data_date="2026-12-28T00:00:00Z", source="dump", age_flag="fresh",
+        # План 06 K-C: возраст ДАННЫХ оффера (TradeOffer.data_age_h).
+        data_age_h=5.0)
 
 
 # =========================================================================
@@ -333,10 +335,15 @@ def test_q5_capture_on_take_and_clear_on_reset():
               and win._route_offer_econ.get("data_date") == "2026-12-28T00:00:00Z"
               and win._route_offer_econ.get("source") == "dump",
               "Q5: economics-поля оффера захвачены дословно")
+        # K-C (план 06 §1): data_age_h захвачен и доезжает до снимка.
+        check(win._route_offer_econ.get("data_age_h") == 5.0,
+              "K-C: Q5-захват содержит data_age_h оффера")
         snap = win._build_overlay_snapshot()
         check(snap.plan_profit_cr == 12000 and snap.plan_margin_pct == 12.5
               and snap.route_active,
               "снимок: B3-план из захвата + route_active")
+        check(snap.econ_age_flag == "fresh" and snap.econ_data_age_h == 5.0,
+              "K-C: снимок несёт econ_age_flag/econ_data_age_h оффера")
 
         win._tracker_reset_clicked()
         # АССЕРТ 2: очистка при сбросе маршрута.
@@ -371,6 +378,102 @@ def test_q5_capture_defensive_without_econ_fields():
               "B3 без захвата: плановая маржа — None (честное молчание)")
         check(snap.route_active and snap.bought_t == 0.0,
               "страховка B3: трекер-факты в снимке есть всегда")
+
+
+# =========================================================================
+# 6b. План 06 N-7/N-8: первый показ — высота по контенту; пуш после «взять»
+# =========================================================================
+
+def test_first_show_height_matches_content_not_stale():
+    """N-7 (план 06 §2): пуш снимка В КЭШ до show_overlay() — первый показ
+    рендерит актуальные данные и честную высоту по контенту (дефект: показ
+    без данных -> устаревшая высота, push после show не делает adjustSize);
+    adjustSize+clamp выполняет уже ВИДИМЫЙ оверлей (§10.2)."""
+    _fresh_journal_dir()
+    with _Ctx() as c:
+        win = c.win
+        # Эталон: оверлей БЕЗ данных — высота первого показа «пустого» окна.
+        win.show_overlay()
+        ov_empty = win._overlay
+        for _ in range(5):
+            QAPP.processEvents()
+        h_empty = ov_empty.height()
+        win.hide_overlay()
+
+        win.search_cargo_spin.setValue(12)
+        win._region_offers = [SimpleNamespace(offer=_eco_offer())]
+        win._tracker_take_from_row("region", 0)     # маршрут + Q5-захват
+        # Спай show_overlay оверлея: снимок ДОЛЖЕН быть уже в кэше.
+        seen = {}
+        orig_show = ov_empty.show_overlay
+
+        def _spy_show():
+            seen["snap_at_show"] = ov_empty._snapshot
+            return orig_show()
+
+        ov_empty.show_overlay = _spy_show
+        win.show_overlay()                          # ПЕРВЫЙ показ с данными
+        for _ in range(5):
+            QAPP.processEvents()
+        ov = win._overlay
+        check(ov is ov_empty and ov.isVisible(),
+              "оверлей видим после первого показа")
+        snap_at_show = seen.get("snap_at_show")
+        check(snap_at_show is not None
+              and snap_at_show.route_active
+              and snap_at_show.plan_profit_cr == 12000,
+              "N-7: пуш снимка В КЭШ ДО show_overlay() (на момент show "
+              "кэш уже содержит маршрут и B3-план)")
+        check(ov._title_label.text() == "Маршрут",
+              "N-7: первый показ отрендерил контент (B0), не пустой окна")
+        hint_h = ov.sizeHint().height()
+        check(ov.height() == hint_h,
+              "N-7: высота после первого показа == sizeHint по контенту "
+              "(%d == %d) — adjustSize на видимом окне" % (ov.height(), hint_h))
+        check(ov.height() > h_empty,
+              "N-7: высота с контентом %d больше пустого первого показа %d"
+              % (ov.height(), h_empty))
+        win.hide_overlay()
+        ov.deleteLater()
+
+
+def test_take_row_pushes_snapshot_immediately():
+    """N-8 (план 06 §2): успех _tracker_take_from_row пушит снимок НЕМЕДЛЕННО
+    (без ожидания _poll_journal_location / тика журнала до 15 с)."""
+    _fresh_journal_dir()
+    with _Ctx() as c:
+        win = c.win
+        win.show_overlay()                 # реальный показ (offscreen)
+        ov = win._overlay
+        pushed = []
+        orig = ov.refresh_from_snapshot
+
+        def _spy(snap):
+            pushed.append(snap)
+            return orig(snap)
+
+        ov.refresh_from_snapshot = _spy
+        polls = []
+        orig_poll = win._poll_journal_location
+        win._poll_journal_location = lambda: polls.append(1)
+        win.search_cargo_spin.setValue(12)
+        win._region_offers = [SimpleNamespace(offer=_eco_offer())]
+        n_before = len(pushed)
+        win._tracker_take_from_row("region", 0)
+        check(polls == [],
+              "N-8: пуш НЕ ждёт _poll_journal_location")
+        fresh = [s for s in pushed[n_before:] if s is not None]
+        check(bool(fresh),
+              "N-8: «взять строку» запушило снимок сразу (%d пушей)"
+              % len(fresh))
+        check(any(s.plan_profit_cr == 12000 for s in fresh),
+              "N-8: свежий снимок с plan_profit_cr=12000 НЕМЕДЛЕННО")
+        check(all(s.econ_age_flag == "fresh" and s.econ_data_age_h == 5.0
+                  for s in fresh if s.route_active),
+              "N-8: в свежем снимке K-C-поля оффера")
+        win.hide_overlay()
+        win._poll_journal_location = orig_poll
+        ov.deleteLater()
 
 
 # =========================================================================
@@ -499,6 +602,35 @@ def test_help_topic_contains_real_ui_strings():
                      "снимок Status.json"):
             check(frag in text, "«Помощь»: содержит «%s»" % frag)
 
+        # N-1 (план 06 §2): способ 4 — честная формулировка при
+        # close_to_tray=True (крестик НЕ завершает программу по умолчанию).
+        check("«Выход» в меню трея — программа завершается полностью" in text,
+              "N-1: способ 4 — «Выход» в трея завершает программу полностью")
+        check("Сворачивать в трей при закрытии" in text
+              and "в «Программе»" in text,
+              "N-1: оговорка про «Сворачивать в трей при закрытии» в "
+              "«Программе»")
+        check("закрытие главного окна — программа завершается" not in text,
+              "N-1: утверждение «закрытие главного окна — программа "
+              "завершается» ОТСУТСТВУЕТ")
+        check("оверлей останется виден" in text
+              and "способами 1–3" in text,
+              "N-1: оверлей останется виден — скрывать способами 1–3")
+        # Реальный элемент UI назван точно (сверка с виджетом окна).
+        tray_chk = win.set_close_to_tray_chk.text()
+        check(tray_chk.startswith("Сворачивать в трей при закрытии"),
+              "N-1: чекбокс трея существует: %r" % tray_chk)
+        # N-2: цитата без просклоненного «Настройках».
+        check("в «Настройках»" not in text,
+              "N-2: подстрока «в «Настройках»» отсутствует")
+        check("на вкладке «Настройки»" in text,
+              "N-2: отсылка «на вкладке «Настройки»»")
+        # N-3: «скрыто» — дословно вердикта §13.2.
+        check("может быть скрыто" in text,
+              "N-3: «может быть скрыто» присутствует")
+        check("может быть скрыт." not in text,
+              "N-3: «может быть скрыт.» отсутствует")
+
         # Тема доступна в оглавлении через фильтр (не вне карты).
         win.help_filter_edit.setText("оверлей")
         titles = [win.help_list.item(i).text()
@@ -528,7 +660,17 @@ def test_overlay_settings_widgets():
               "шрифт оверлея: диапазон 80-150")
         check("80–99 %" in fs.toolTip() and "отступы" in fs.toolTip(),
               "шрифт оверлея: тултип про 80–99 % (только отступы)")
+        # N-5 (план 06 §2): полфразы про увеличение шрифта.
+        check("100–150 %" in fs.toolTip()
+              and "увеличивает шрифт" in fs.toolTip(),
+              "N-5: тултип шрифта содержит «100–150 % увеличивает шрифт»")
         check(fs.value() == 100, "шрифт оверлея: дефолт 100")
+        # N-5: плейсхолдер «<уровень>» заменён живой формулировкой AGE_LABELS.
+        age_tip = win.set_overlay_show_age_chk.toolTip()
+        check("<уровень>" not in age_tip,
+              "N-5: плейсхолдер «<уровень>» отсутствует")
+        check("свежие / возможно устарело / устарели" in age_tip,
+              "N-5: живая формулировка уровней возраста: %s" % age_tip)
         # Блоки B0-B7: дефолты (§5, binding ГЧ 1).
         check(win.set_overlay_show_route_chk.isChecked(),
               "блок «маршрут и план» — по умолчанию ВКЛ")

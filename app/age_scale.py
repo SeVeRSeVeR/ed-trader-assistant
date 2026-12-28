@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
 from app.equipment_engine import age_hours_from_iso, format_age_ru
 from app.trade_engine import FRESH_LIMIT_H, STALE_LIMIT_H
@@ -31,9 +32,15 @@ SOURCE_DOWNLOAD = "download"           # время скачивания дан�
 SOURCE_REGION_SYNC = "region_sync"     # время синка региона (region-кэш)
 SOURCE_FAST_TTL = "fast_ttl"           # fast-TTL кэш (fast_economy.ts)
 SOURCE_DUMP_DATE = "dump_date"         # снимок цен Spansh в локальной БД
+# План 06 K-C (предложение UXO-5 r2, имя финально): время ДАННЫХ оффера
+# экономики (econ_data_date TradeOffer) — оверлей B3/B7. Маппинг
+# «region:*» -> market_price ЗАПРЕЩЁН (у станции data_date !=
+# market_update_time — P3 вердикта 05), поэтому у оффера свой kind.
+SOURCE_OFFER_DATA_DATE = "offer_data_date"
 
 SOURCE_KINDS = (SOURCE_MARKET_PRICE, SOURCE_DOWNLOAD,
-                SOURCE_REGION_SYNC, SOURCE_FAST_TTL, SOURCE_DUMP_DATE)
+                SOURCE_REGION_SYNC, SOURCE_FAST_TTL, SOURCE_DUMP_DATE,
+                SOURCE_OFFER_DATA_DATE)
 
 # «Что за время показано» — формулировки для тултипов у меток возраста.
 SOURCE_TIME_DESC = {
@@ -42,6 +49,7 @@ SOURCE_TIME_DESC = {
     SOURCE_REGION_SYNC: "время синхронизации региона (кэш region-данных)",
     SOURCE_FAST_TTL: "время fast-TTL кэша (быстрая проверка экономики)",
     SOURCE_DUMP_DATE: "время снимка данных Spansh (когда Spansh выгрузил цены)",
+    SOURCE_OFFER_DATA_DATE: "время данных оффера экономики (econ_data_date)",
 }
 
 # Флаги и подписи — те же слова, что AGE_LABELS приложения.
@@ -122,3 +130,44 @@ def age_text(source_kind: str, ts, now=None) -> str:
     if a.age_hours is None:
         return a.label
     return "%s, %s" % (a.label, format_age_ru(a.age_hours))
+
+
+# ---------------------------------------------------------------- формат
+# Канон человеческой даты данных — ЗДЕСЬ (план 06 N-4: канон возраста —
+# единый источник; window.py ре-экспортирует fmt_data_date отсюда,
+# поведение без изменений). Зависимости _parse/_fmt_hours — локальные
+# копии конвенций window.py (_parse_iso: naive -> UTC, CR-10; fmt_hours:
+# лексика «N ч назад»); модуль остаётся чистым (без Qt/сети/записи).
+def _parse_iso_utc(ts):
+    """ISO-метка -> aware datetime (UTC); None/битая -> None."""
+    if not ts or not isinstance(ts, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(ts.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _fmt_hours(h: float | None) -> str:
+    """'15,3 ч назад' / '<1 ч назад'; None -> '—' (лексика window.fmt_hours —
+    перенесена вместе с fmt_data_date, план 06 N-4)."""
+    if h is None:
+        return "—"
+    if h < 1.0:
+        return "<1 ч назад"
+    if h < 48.0:
+        return "%.1f ч назад" % h
+    return "%.1f дн назад" % (h / 24.0)
+
+
+def fmt_data_date(iso: str | None) -> str:
+    """Человеческая дата данных (D11/U4): '26.12.2026 21:41 UTC (2.1 ч назад)'.
+    Сырой ISO с T/Z в пользовательском тексте не показывается."""
+    dt = _parse_iso_utc(iso)
+    if dt is None:
+        return "нет данных" if not iso else str(iso)
+    age_h = max(0.0, (datetime.now(timezone.utc) - dt).total_seconds() / 3600.0)
+    return "%s (%s)" % (dt.strftime("%d.%m.%Y %H:%M UTC"), _fmt_hours(age_h))

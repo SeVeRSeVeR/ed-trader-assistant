@@ -58,6 +58,10 @@ from app.settings import (AppSettings, apply_overlay_clean_start,
 # module-level импорт — видимость в графе модулей PyInstaller (hiddenimports
 # не требуются); модуль оверлея НЕ импортирует app/window (цикла нет).
 from app.overlay_window import OverlaySnapshot, OverlayWindow
+# План 06 N-4: канон fmt_data_date перенесён в app/age_scale.py (канон
+# возраста — единый источник); window ре-экспортирует имя — внутренние
+# вызовы и test_ui_smoke импортируют его отсюда, поведение без изменений.
+from app.age_scale import fmt_data_date  # noqa: F401
 # CR-13/ж: пороги свежести — ЕДИНЫЙ источник (trade_engine); хардкод 6 ч в UI
 # рассинхронизировался бы при изменении порогов движка.
 from app.trade_engine import (CONTRABAND_PROHIBITED, CONTRABAND_UNKNOWN,
@@ -827,14 +831,8 @@ def _parse_iso(ts: str | None) -> datetime | None:
     return dt
 
 
-def fmt_data_date(iso: str | None) -> str:
-    """Человеческая дата данных (D11/U4): '26.12.2026 21:41 UTC (2.1 ч назад)'.
-    Сырой ISO с T/Z в пользовательском тексте не показывается."""
-    dt = _parse_iso(iso)
-    if dt is None:
-        return "нет данных" if not iso else str(iso)
-    age_h = max(0.0, (datetime.now(timezone.utc) - dt).total_seconds() / 3600.0)
-    return "%s (%s)" % (dt.strftime("%d.%m.%Y %H:%M UTC"), fmt_hours(age_h))
+# fmt_data_date — канон перенесён в app/age_scale.py (план 06 N-4);
+# имя ре-экспортировано импортом вверху модуля (from app.age_scale import).
 
 
 def _hops_text(o) -> str:
@@ -8836,9 +8834,9 @@ class MainWindow(QMainWindow):
         self.set_overlay_show_age_chk.setChecked(
             bool(getattr(self._settings, "overlay_show_age", False)))
         self.set_overlay_show_age_chk.setToolTip(
-            "Отдельная строка «Цены: <уровень> — снимок цен от …». По "
-            "умолчанию выключено: возраст цен уже показан внутри строк "
-            "оверлея.")
+            "Отдельная строка «Цены: свежие / возможно устарело / устарели "
+            "— снимок цен от …». По умолчанию выключено: возраст цен уже "
+            "показан внутри строк оверлея.")
         self.set_overlay_show_age_chk.toggled.connect(
             self._overlay_block_toggled)
         form_overlay.addWidget(self.set_overlay_show_age_chk)
@@ -8875,7 +8873,8 @@ class MainWindow(QMainWindow):
                 getattr(self._settings, "overlay_font_scale_pct", 100),
                 80, 150, 100))
         self.set_overlay_font_spin.setToolTip(
-            "80–99 % уменьшает только отступы; шрифт не меньше основного окна.")
+            "80–99 % уменьшает только отступы; шрифт не меньше основного "
+            "окна. 100–150 % увеличивает шрифт.")
         self.set_overlay_font_spin.valueChanged.connect(
             self._overlay_spin_changed)
         font_row.addWidget(self.set_overlay_font_spin)
@@ -9523,6 +9522,9 @@ class MainWindow(QMainWindow):
             "data_date": getattr(offer, "data_date", None),
             "source": getattr(offer, "source", None),
             "age_flag": getattr(offer, "age_flag", None),
+            # План 06 K-C: возраст ДАННЫХ оффера (TradeOffer.data_age_h,
+            # app/trade_engine.py:160) — «N назад» оверлея берёт ИЗ ОФФЕРА.
+            "data_age_h": getattr(offer, "data_age_h", None),
         }
         if confirmed:
             log.info("Трекер маршрута: активный маршрут заменён — купить «%s» "
@@ -9539,6 +9541,11 @@ class MainWindow(QMainWindow):
         self._persist_route_state()
         self._update_route_panel()
         self._ensure_journal_timer_for_tracker()
+        # План 06 N-8: свежая B3-экономика доходит до оверлея НЕМЕДЛЕННО,
+        # не дожидаясь следующего тика журнала (до 15 с задержки). Условие
+        # «overlay не None и isVisible()» и «никогда не бросает» — внутри
+        # _push_overlay_snapshot (образец _route_tracker_tick, §7.4).
+        self._push_overlay_snapshot()
 
     def _persist_route_state(self):
         """Сохранение состояния маршрута в settings.active_route (§4.8):
@@ -9659,6 +9666,11 @@ class MainWindow(QMainWindow):
         — свежий срез данных (§7.4)."""
         overlay = self._ensure_overlay()
         overlay.apply_settings(self._settings)
+        # План 06 N-7: пуш снимка В КЭШ ДО show_overlay() — первый показ
+        # рендерит актуальные данные и честную высоту (adjustSize скрытого
+        # окна запрещён, §10.2; устаревшая высота 340x170 — дефект UXO-5);
+        # один adjustSize+clamp на видимом окне делает сам оверлей.
+        self._prime_overlay_snapshot()
         overlay.show_overlay()
         self._push_overlay_snapshot()
 
@@ -9827,6 +9839,10 @@ class MainWindow(QMainWindow):
             plan_time_min=_num(econ.get("time_min")),
             econ_source=_str(econ.get("source")),
             econ_data_date=_str(econ.get("data_date")),
+            # План 06 K-C (addition-only): флаг и возраст данных оффера —
+            # приоритет оверлея B3/B7 над пересчётом по data_date (§8 п.6).
+            econ_age_flag=_str(econ.get("age_flag")),
+            econ_data_age_h=_num(econ.get("data_age_h")),
             # B3 факт (RouteTracker.state — доступен ВСЕГДА при route_active).
             bought_t=_num(state.get("bought_t")) if state else None,
             spent_cr=_int(state.get("spent_cr")) if state else None,
@@ -9846,6 +9862,20 @@ class MainWindow(QMainWindow):
             last_event=_str(last_event.get("event")) if last_event else None,
             last_event_ts=_str(last_event.get("timestamp")) if last_event else None,
         )
+
+    def _prime_overlay_snapshot(self):
+        """Кэш среза данных в оверлей ДО show (план 06 N-7): первый показ
+        рендерит актуальный контент и честную высоту — adjustSize скрытого
+        окна запрещён (§10.2), поэтому до показа оверлей хранит кэш
+        (refresh_from_snapshot скрытого окна — тихое обновление кэша).
+        Никогда не бросает (образец _push_overlay_snapshot)."""
+        overlay = getattr(self, "_overlay", None)
+        if overlay is None:
+            return
+        try:
+            overlay.refresh_from_snapshot(self._build_overlay_snapshot())
+        except Exception as exc:  # noqa: BLE001 — оверлей не роняет окно
+            log.warning("Оверлей: сбой кэша снимка перед показом: %s", exc)
 
     def _push_overlay_snapshot(self):
         """Пуш среза данных в ВИДИМЫЙ оверлей (вердикт 06 §7.4). Точки
@@ -14179,11 +14209,15 @@ class MainWindow(QMainWindow):
             "когда выключен режим «Пропускать клики мыши сквозь оверлей».\n"
             "3. Снять галочку «Показывать оверлей поверх игры» на вкладке "
             "«Настройки».\n"
-            "4. «Выход» в меню трея или закрытие главного окна — программа "
-            "завершается, оверлей гаснет вместе с ней.\n"
+            "4. «Выход» в меню трея — программа завершается полностью, "
+            "оверлей гаснет вместе с ней. Простое закрытие главного окна "
+            "крестиком программу НЕ завершает: по умолчанию она сворачивается "
+            "в трей (см. «Сворачивать в трей при закрытии» в «Программе»), "
+            "а оверлей останется виден — в этом случае скрывайте оверлей "
+            "способами 1–3.\n"
             "Если системный трей недоступен (политика/RDP-сессия), способы 1 и 4 "
-            "недоступны — используйте галочку в «Настройках» или кнопку «×» "
-            "на оверлее.\n\n"
+            "недоступны — используйте галочку на вкладке «Настройки» или "
+            "кнопку «×» на оверлее.\n\n"
             "НАСТРОЙКИ ОВЕРЛЕЯ (вкладка «Настройки», группа «Оверлей поверх игры»):\n"
             "• «Прозрачность оверлея» — 0–25 % (шаг 5 %): прозрачность подложки; "
             "0 % — максимальный контраст текста (рекомендуется).\n"
@@ -14218,7 +14252,7 @@ class MainWindow(QMainWindow):
             "гарантированно видим поверх игрового окна.\n"
             "В полноэкранном монопольном режиме (Fullscreen / exclusive "
             "fullscreen) игра захватывает экран напрямую: поверх неё окно "
-            "оверлея может быть скрыт.\n"
+            "оверлея может быть скрыто.\n"
             "Штатных средств показать обычное окно поверх такого режима Windows "
             "не даёт, а обходные приёмы (перехват кадра, системные хуки, "
             "внедрение в процесс игры) программой НЕ используются намеренно — "

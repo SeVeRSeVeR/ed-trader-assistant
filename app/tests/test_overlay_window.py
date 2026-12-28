@@ -25,6 +25,7 @@ test_tracker_ui.py:41-47).
 Сеть не используется; реальные журналы/настройки игрока не трогаются.
 """
 import os
+import re
 import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
@@ -48,10 +49,11 @@ from PySide6.QtGui import QFontMetrics, QGuiApplication, QMouseEvent  # noqa: E4
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from app.overlay_window import (  # noqa: E402
-    BASE_RGB, CLOSE_BTN_TOOLTIP, HINT_CLICK_THROUGH, OVERLAY_REPAINT_MS,
-    OVERLAY_WINDOW_FLAGS, OVERLAY_WIDTH_MAX, OVERLAY_WIDTH_MIN, TEXT_RGB,
-    TITLE_NO_ROUTE, TRANSP_GRID, TRANSP_MAX_PCT, TRANSP_STEP_PCT,
-    OverlaySnapshot, OverlayWindow, alpha_for_pct, clamp_position)
+    BASE_RGB, CLOSE_BTN_SIZE_PX, CLOSE_BTN_TOOLTIP, HINT_CLICK_THROUGH,
+    OVERLAY_REPAINT_MS, OVERLAY_WINDOW_FLAGS, OVERLAY_WIDTH_MAX,
+    OVERLAY_WIDTH_MIN, TEXT_RGB, TITLE_NO_ROUTE, TRANSP_GRID, TRANSP_MAX_PCT,
+    TRANSP_STEP_PCT, OverlaySnapshot, OverlayWindow, alpha_for_pct,
+    clamp_position)
 from app.settings import default_settings  # noqa: E402
 
 QAPP = QApplication.instance() or QApplication([])
@@ -101,6 +103,7 @@ def _snapshot(**over):
         sell_system=None, planned_t=None,
         plan_profit_cr=None, plan_margin_pct=None, plan_time_min=None,
         econ_source=None, econ_data_date=None,
+        econ_age_flag=None, econ_data_age_h=None,
         bought_t=None, spent_cr=None, sold_t=None, revenue_cr=None,
         cargo_capacity_t=None, cargo_used_t=None,
         balance_cr=None, fuel_main_t=None, fuel_reserve_t=None,
@@ -595,9 +598,19 @@ def test_elide_tooltip_geometry_100_and_150():
             # B1 — единственный блок с переносом на максимум 2 строки.
             check(ov._step_label.wordWrap(),
                   "scale=%d: B1 wordWrap=True" % scale)
+            # N-6 (план 06): запас высоты — лидбокс + descenders
+            # (boundingRect), НЕ только 2*fm.height().
+            _fm = QFontMetrics(ov._step_label.font())
+            _br = max(0, _fm.boundingRect("ЙЩЭЪjbpgdq").height()
+                      - _fm.height())
             check(ov._step_label.maximumHeight()
-                  == 2 * QFontMetrics(ov._step_label.font()).height(),
-                  "scale=%d: B1 maximumHeight == 2*fm.height()" % scale)
+                  == _fm.height() + max(_fm.height(), _fm.lineSpacing())
+                  + _br,
+                  "scale=%d: B1 maximumHeight == height+lineSpacing+запас"
+                  % scale)
+            check(ov._step_label.maximumHeight()
+                  >= 2 * _fm.height(),
+                  "scale=%d: запас высоты B1 не меньше 2*fm.height()" % scale)
             check(ov._step_label.toolTip()
                   == "\n".join(_LONG_SNAP["route_lines"]),
                   "scale=%d: тултип B1 == полный status_text" % scale)
@@ -709,8 +722,13 @@ def test_blocks_content_and_toggles():
         # geometry-тесте) — состав СОДЕРЖИМОГО сверяем по полному тексту
         # (тултип == полный текст, вердикт §10.3).
         check(ov._title_label.text() == "Маршрут", "B0: активный маршрут")
-        check(ov._step_label.text().startswith("Шаг 1/2 — купить «Lepidolite»"),
-              "B1: короткий шаг из сырых полей")
+        # B1: полный шаг из сырых полей — в _full_text/тултипе; ОТОБРАЖЕНИЕ
+        # может нести эллипс «…» при переполнении 2 строк (план 06 N-6).
+        step_full = ov._full_text[ov._step_label]
+        check(step_full.startswith("Шаг 1/2 — купить «Lepidolite»"),
+              "B1: короткий шаг из сырых полей (полный текст): %s" % step_full)
+        check(ov._step_label.text().startswith("Шаг 1/2"),
+              "B1: отображение начинается с шага: %r" % ov._step_label.text())
         check("Купить: Lepidolite — Hausdorff Holdings (HIP 97950)"
               == ov._buy_label.toolTip(), "B2: строка покупки (полный текст)")
         check("Продать: Lepidolite — Opara Vision (Alpha Centauri)"
@@ -732,8 +750,12 @@ def test_blocks_content_and_toggles():
         check(not pos.endswith("данные могут быть устарели"),
               "B6: 5 мин < STALE_MINUTES — без пометки устаревания")
         age = ov._age_label.toolTip().splitlines()[0]
-        check(age.startswith("Цены: свежие — снимок цен от "),
+        check(age.startswith("Цены: свежие") and "снимок цен от " in age,
               "B7: строка возраста: %s" % age)
+        # N-4 (план 06 §2): дата — человеческий формат fmt_data_date,
+        # сырого ISO с T/Z в тексте нет.
+        check(not re.search(r"\d[TZ]", age),
+              "N-4: B7 без сырого ISO T/Z: %s" % age)
 
         # B6 устаревание: 30 мин >= STALE_MINUTES=15.
         from app.route_tracker import STALE_MINUTES
@@ -759,8 +781,9 @@ def test_blocks_content_and_toggles():
               and ov._sell_label.isHidden() and ov._plan_label.isHidden(),
               "B1-B3 скрыты без маршрута")
 
-        # Переключатели блоков: show_route=False прячет B0-B3; штамы возраста
-        # ВНУТРИ B3/B5/B6 НЕ регулируются overlay_show_age (§7.1, ГЧ 1).
+        # Переключатели блоков: show_route=False прячет B0-B3 (K-B плана 06:
+        # гейт В ОБЕИХ ветках «План»/«Факт»); штамы возраста ВНУТРИ B5/B6 НЕ
+        # регулируются overlay_show_age (§7.1, ГЧ 1).
         s2 = _settings(overlay_show_route=False, overlay_show_cargo=False,
                        overlay_show_age=False)
         ov.apply_settings(s2)
@@ -769,6 +792,12 @@ def test_blocks_content_and_toggles():
         check(ov._title_label.isHidden() and ov._step_label.isHidden()
               and ov._buy_label.isHidden(),
               "show_route=False: B0-B3 скрыты")
+        # K-B: ветка «План» (захват Q5 есть) — B3 скрыт И пуст.
+        check(ov._plan_label.isHidden(),
+              "K-B: show_route=False — B3 «План» скрыт")
+        check(ov._plan_label.text() == "",
+              "K-B: show_route=False — текст B3 пуст: %r"
+              % ov._plan_label.text())
         check("снимок Status.json" in ov._status_label.toolTip(),
               "штамп B5 ВСЕГДА при данных блока (§7.1)")
         check("назад" in ov._position_label.toolTip(),
@@ -790,7 +819,20 @@ def test_blocks_content_and_toggles():
               and "ОЦЕНКА" not in ov._plan_label.toolTip(),
               "B3 без захвата НЕ выдумывает маржу")
 
-        # Пустой снимок — честные «данных нет»/пусто.
+        # K-B: ветка «Факт» (трекер-факты, без захвата Q5) тоже гейтится.
+        facts_snap = _snapshot(
+            route_active=True, route_step=1, route_status="active",
+            bought_t=40.0, spent_cr=480000, sold_t=None, revenue_cr=None)
+        ov.apply_settings(_settings(overlay_show_route=False))
+        ov.refresh_from_snapshot(facts_snap)
+        _app_pump(3)
+        check(ov._plan_label.isHidden() and ov._plan_label.text() == "",
+              "K-B: show_route=False — B3 «Факт» скрыт и пуст: %r"
+              % ov._plan_label.text())
+
+        # Пустой снимок — честные «данных нет»/пусто (настройки по умолчанию:
+        # после K-B-кейса show_route снова ВКЛ).
+        ov.apply_settings(_settings())
         ov.refresh_from_snapshot(_snapshot())
         _app_pump(3)
         check(ov._title_label.toolTip() == TITLE_NO_ROUTE, "пустой: B0")
@@ -815,6 +857,382 @@ def test_snapshot_helpers():
         raise AssertionError("FAIL: OverlaySnapshot НЕ frozen")
     except AttributeError:
         check(True, "OverlaySnapshot frozen: запись поля отвергнута")
+
+
+# =========================================================================
+# K-C (план 06 §1): возраст цен — приоритет флага оффера, реальные source,
+# согласованность «окно aged/unknown/stale — оверлей тот же флаг» (§8 п.6)
+# =========================================================================
+
+def _iso(hours_ago: float) -> str:
+    return (datetime.now(timezone.utc)
+            - timedelta(hours=hours_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def test_econ_age_offer_flag_priority_consistency():
+    """§8 п.6 вердикта 05: снимок с econ_age_flag='stale' и
+    econ_data_age_h=30.0 — B3/B7 показывают ровно «stale»-формулировку и
+    «30 ч назад» БЕЗ пересчёта по data_date (дата в фикстуре сознательно
+    «свежая» — пересчёт дал бы противоположный флаг)."""
+    ov = OverlayWindow()
+    try:
+        ov.apply_settings(_settings(overlay_show_age=True))
+        ov.show_overlay()
+        _app_pump(5)
+        ov.refresh_from_snapshot(_snapshot(
+            route_active=True, route_step=1, route_status="active",
+            plan_profit_cr=1000, econ_source="region:spansh",
+            econ_data_date=_iso(1.0),
+            econ_age_flag="stale", econ_data_age_h=30.0))
+        _app_pump(3)
+        plan = ov._plan_label.toolTip().splitlines()[0]
+        check("устарело, 30 ч назад" in plan,
+              "K-C: B3 — флаг оффера + «30 ч назад»: %s" % plan)
+        check("свежие" not in plan,
+              "K-C: пересчёт по data_date НЕ выполнен (приоритет флаг)")
+        age = ov._age_label.toolTip().splitlines()[0]
+        check(age.startswith("Цены: устарело, 30 ч назад"),
+              "K-C: B7 — тот же флаг: %s" % age)
+        # Оговорка UXO-5 (binding): при наличии флага тултип берёт описание
+        # из нового kind offer_data_date («время данных оффера экономики» —
+        # econ_data_date), а не из неизвестного source «region:spansh».
+        for lbl, tag in ((ov._plan_label, "B3"), (ov._age_label, "B7")):
+            tip = lbl.toolTip()
+            check("Показано время" in tip and "econ_data_date" in tip,
+                  "K-C: %s тултип — описание kind offer_data_date: %s"
+                  % (tag, tip.splitlines()[-1]))
+            check("region" not in tip.splitlines()[-1],
+                  "K-C: %s — source «region:*» НЕ замаплен в тултип" % tag)
+        ov.hide_overlay()
+    finally:
+        ov.deleteLater()
+
+
+def test_econ_age_real_sources_never_silent():
+    """Регрессия ValueError-глушения (_price_age_anchor раньше глотал
+    исключение и молчал): реальные source кода — «region:spansh»
+    (trade_engine.py:581/:809), путь БД, «cargo_sell» (game_session.py:449)
+    — якорь ИЛИ «возраст неизвестен», НИКОГДА не пустая строка."""
+    for src in ("region:spansh", "knowledge/ed.db", "cargo_sell"):
+        ov = OverlayWindow()
+        try:
+            ov.apply_settings(_settings(overlay_show_age=True))
+            ov.show_overlay()
+            _app_pump(5)
+            ov.refresh_from_snapshot(_snapshot(
+                route_active=True, route_step=1, route_status="active",
+                plan_profit_cr=1000, econ_source=src,
+                econ_data_date=_iso(3.0)))
+            _app_pump(3)
+            plan = ov._plan_label.toolTip().splitlines()[0]
+            check("— цены: " in plan,
+                  "K-C source=%r: якорь B3 НЕ пуст: %s" % (src, plan))
+            tail = plan.split("— цены: ", 1)[1].strip()
+            check(tail != "", "K-C source=%r: якорь непустой" % src)
+            age = ov._age_label.text()
+            check(age.startswith("Цены: "),
+                  "K-C source=%r: B7 непустой: %s" % (src, age))
+            # Неизвестный age_scale kind — честный fallback (P4), маппинг
+            # region:* -> market_price запрещён: возраст не заявляется.
+            check("возраст неизвестен" in tail,
+                  "K-C source=%r: fallback «возраст неизвестен»: %s"
+                  % (src, tail))
+            check("возраст неизвестен" in age,
+                  "K-C source=%r: B7 fallback: %s" % (src, age))
+            ov.hide_overlay()
+        finally:
+            ov.deleteLater()
+
+
+def test_econ_age_unknown_flag_and_known_flag_without_hours():
+    """«возраст неизвестен» — при флаге оффера 'unknown' (битое/отсутствующее
+    время, контракт д3/P4); известный флаг без data_age_h — подпись без
+    числа (дату покажет fmt_data_date в B7)."""
+    ov = OverlayWindow()
+    try:
+        ov.apply_settings(_settings(overlay_show_age=True))
+        ov.show_overlay()
+        _app_pump(5)
+        ov.refresh_from_snapshot(_snapshot(
+            route_active=True, route_step=1, route_status="active",
+            plan_profit_cr=1000, econ_source="cargo_sell",
+            econ_data_date=_iso(2.0),
+            econ_age_flag="unknown", econ_data_age_h=None))
+        _app_pump(3)
+        plan = ov._plan_label.toolTip().splitlines()[0]
+        check("цены: возраст неизвестен" in plan,
+              "K-C: флаг 'unknown' — «возраст неизвестен»: %s" % plan)
+        check(ov._age_label.text().startswith("Цены: возраст неизвестен"),
+              "K-C: B7 при флаге 'unknown': %s" % ov._age_label.text())
+        # Известный флаг, часов нет — подпись БЕЗ числа, НЕ «неизвестен».
+        ov.refresh_from_snapshot(_snapshot(
+            route_active=True, route_step=1, route_status="active",
+            plan_profit_cr=1000, econ_source="dump_date",
+            econ_data_date=_iso(2.0),
+            econ_age_flag="fresh", econ_data_age_h=None))
+        _app_pump(3)
+        plan = ov._plan_label.toolTip().splitlines()[0]
+        check("цены: свежие" in plan and "назад" not in plan.split(
+            "— цены: ", 1)[1],
+              "K-C: флаг без часов — подпись без числа: %s" % plan)
+        ov.hide_overlay()
+    finally:
+        ov.deleteLater()
+
+
+def test_econ_age_same_text_as_window():
+    """§8 п.6: согласованность «тот же age_text, что в окне» — для известного
+    source_kind (dump_date) и той же метки оверлей рендерит ровно то, что
+    age_scale.age_text (окно потребляет те же расчётные поля)."""
+    from app.age_scale import age_text
+    ts = _iso(3.0)
+    ov = OverlayWindow()
+    try:
+        ov.apply_settings(_settings())
+        ov.show_overlay()
+        _app_pump(5)
+        ov.refresh_from_snapshot(_snapshot(
+            route_active=True, route_step=1, route_status="active",
+            plan_profit_cr=1000, econ_source="dump_date",
+            econ_data_date=ts))
+        _app_pump(3)
+        plan = ov._plan_label.toolTip().splitlines()[0]
+        tail = plan.split("— цены: ", 1)[1]
+        expected = age_text("dump_date", ts, datetime.now(timezone.utc))
+        check(tail == expected,
+              "§8 п.6: оверлей «%s» == age_text окна «%s»" % (tail, expected))
+        ov.hide_overlay()
+    finally:
+        ov.deleteLater()
+
+
+def test_b7_no_raw_iso_after_fmt_move():
+    """N-4: при econ_data_date='2026-12-28T20:10:38Z' текст B7 —
+    человекочитаемый формат, сырых T/Z-adjacency нет."""
+    ov = OverlayWindow()
+    try:
+        ov.apply_settings(_settings(overlay_show_age=True))
+        ov.show_overlay()
+        _app_pump(5)
+        ov.refresh_from_snapshot(_snapshot(
+            econ_source="dump_date", econ_data_date="2026-12-28T20:10:38Z"))
+        _app_pump(3)
+        age = ov._age_label.toolTip().splitlines()[0]
+        check("2026-12-28T20:10:38Z" not in age,
+              "N-4: сырой ISO отсутствует: %s" % age)
+        check(not re.search(r"\d[TZ]", age),
+              "N-4: T/Z-adjacency нет: %s" % age)
+        check("28.12.2026 20:10 UTC" in age,
+              "N-4: формат fmt_data_date: %s" % age)
+        ov.hide_overlay()
+    finally:
+        ov.deleteLater()
+
+
+# =========================================================================
+# K-A (план 06 §1): ЯВНЫЙ цвет TEXT_RGB — пиксельный зонд ОТРИСОВАННЫХ
+# глифов при светлой палитре (образец _scratch/night29-06-uxo2/
+# uxo2_audit.py::rendered_color_section, offscreen grab())
+# =========================================================================
+
+def _glyph_color(img, plate, x0=4, x1=336, y0=24, y1=160):
+    """Самый частый цвет НЕПРОЗРАЧНЫХ пикселей области меток, заметно
+    отличный от подложки (ядро глифа). grab() отдаёт
+    ARGB32_Premultiplied: полупрозрачные пиксели подложки (alpha<255) —
+    НЕ глифы (текст оверлея непрозрачен, вердикт §9.3); AA-края глифов
+    тоже имеют alpha<255 и в ядро не попадают."""
+    from collections import Counter
+    cnt = Counter()
+    for y in range(y0, min(y1, img.height())):
+        for x in range(x0, min(x1, img.width())):
+            pc = img.pixelColor(x, y)
+            if pc.alpha() == 255:
+                cnt[pc.getRgb()[:3]] += 1
+    for color, _n in cnt.most_common(8):
+        if sum(abs(a - b) for a, b in zip(color, plate)) > 60:
+            return color
+    return None
+
+
+def test_rendered_glyph_color_text_rgb_light_palette():
+    """K-A: при СВЕТЛОЙ палитре ОС (дефолт Windows) глифы оверлея отрисованы
+    цветом TEXT_RGB (#e8e8e8) — палитра ОС на текст НЕ влияет; контраст
+    отрисованного текста против композита подложки >= 4.5 на всей сетке
+    TRANSP_GRID. Пиксели — ИЗ РЕНДЕРА (grab()), не палитра виджета."""
+    from PySide6.QtGui import QColor, QPalette
+    saved = QAPP.palette()
+    try:
+        for pct in TRANSP_GRID:
+            pal = QPalette(saved)
+            pal.setColor(QPalette.ColorRole.Window, QColor(240, 240, 240))
+            pal.setColor(QPalette.ColorRole.WindowText, QColor(0, 0, 0))
+            QAPP.setPalette(pal)
+            ov = OverlayWindow()
+            try:
+                ov.apply_settings(_settings(overlay_transparency_pct=pct))
+                ov.refresh_from_snapshot(_full_snapshot())
+                ov.show_overlay()
+                _app_pump(5)
+                img = ov.grab().toImage()
+                plate = _composite((255, 255, 255), BASE_RGB,
+                                   1.0 - pct / 100.0)
+                glyph = _glyph_color(img, plate)
+                check(glyph is not None,
+                      "K-A pct=%d: глифы отрисованы в области меток" % pct)
+                for got, exp in zip(glyph, TEXT_RGB):
+                    check(abs(got - exp) <= 1,
+                          "K-A pct=%d: канал глифа %d ~ TEXT_RGB %d (±1)"
+                          % (pct, got, exp))
+                c = _contrast(glyph, plate)
+                check(c >= 4.5,
+                      "K-A pct=%d: контраст ОТРИСОВАННОГО текста %.2f >= 4.5"
+                      % (pct, c))
+                ov.hide_overlay()
+            finally:
+                ov.deleteLater()
+        # Смена системной темы ПОСЛЕ создания окна: палитра ОС переключилась
+        # на тёмную — цвет текста оверлея всё равно TEXT_RGB.
+        dark = QPalette(saved)
+        dark.setColor(QPalette.ColorRole.Window, QColor(32, 34, 37))
+        dark.setColor(QPalette.ColorRole.WindowText, QColor(239, 240, 241))
+        QAPP.setPalette(dark)
+        ov = OverlayWindow()
+        try:
+            ov.apply_settings(_settings())
+            ov.refresh_from_snapshot(_full_snapshot())
+            ov.show_overlay()
+            _app_pump(5)
+            img = ov.grab().toImage()
+            plate = _composite((5, 6, 12), BASE_RGB, 1.0)
+            glyph = _glyph_color(img, plate)
+            check(glyph is not None
+                  and all(abs(g - e) <= 1 for g, e in zip(glyph, TEXT_RGB)),
+                  "K-A: смена палитры ОС после создания — глифы TEXT_RGB: %s"
+                  % (glyph,))
+            ov.hide_overlay()
+        finally:
+            ov.deleteLater()
+    finally:
+        QAPP.setPalette(saved)
+
+
+# =========================================================================
+# K-D (план 06 §1): эллипс B0 — по ширине ПОЛОСЫ + пересчёт при смене текста
+# =========================================================================
+
+def test_title_elide_by_strip_and_recompute_on_change():
+    """Длинный TITLE_NO_ROUTE при узкой геометрии (280 px, 150 %) -> короткий
+    заголовок рендерится ПОЛНЫМ (эллипс не кэшируется в текст виджета);
+    geometry().right() <= width() полосы при 100 % и 150 % (§10.3)."""
+    for scale in (100, 150):
+        ov = OverlayWindow()
+        try:
+            ov.setFixedWidth(280)
+            ov.apply_settings(_settings(overlay_font_scale_pct=scale))
+            ov.show_overlay()
+            _app_pump(5)
+            # Длинный заголовок (маршрут не выбран).
+            ov.refresh_from_snapshot(_snapshot())
+            _app_pump(5)
+            fm = ov._title_label.fontMetrics()
+            avail = ov._title_available_width()
+            check(0 < avail <= ov.width() - CLOSE_BTN_SIZE_PX,
+                  "K-D scale=%d: полоса заголовка %d px (минус кнопка 20)"
+                  % (scale, avail))
+            if fm.horizontalAdvance(TITLE_NO_ROUTE) > avail:
+                check(ov._title_label.text().endswith("…")
+                      or ov._title_label.text() != TITLE_NO_ROUTE,
+                      "K-D scale=%d: длинный заголовок эллипсован по полосе"
+                      % scale)
+            # Геометрия: метка внутри границ окна (§10.3).
+            g = ov._title_label.geometry()
+            check(g.left() >= 0 and g.right() <= ov.width(),
+                  "K-D scale=%d: geometry.right()=%d <= width=%d"
+                  % (scale, g.right(), ov.width()))
+            # Короткий заголовок ПОСЛЕ длинного — полный текст, НЕ «Марш…».
+            ov.refresh_from_snapshot(_full_snapshot())
+            _app_pump(5)
+            check(ov._title_label.text() == "Маршрут",
+                  "K-D scale=%d: короткий заголовок полный: %r"
+                  % (scale, ov._title_label.text()))
+            check(ov._title_label.toolTip() == "Маршрут",
+                  "K-D scale=%d: тултип полный" % scale)
+            # И обратно: длинный снова эллипсуется от исходного полного
+            # текста (пересчёт при каждой смене, не кэш).
+            ov.refresh_from_snapshot(_snapshot())
+            _app_pump(5)
+            check(ov._full_text[ov._title_label] == TITLE_NO_ROUTE,
+                  "K-D scale=%d: _full_text хранит исходный полный текст"
+                  % scale)
+            if fm.horizontalAdvance(TITLE_NO_ROUTE) > avail:
+                check(ov._title_label.text() != TITLE_NO_ROUTE,
+                      "K-D scale=%d: повторный эллипс от полного текста" % scale)
+            ov.hide_overlay()
+        finally:
+            ov.deleteLater()
+
+
+# =========================================================================
+# N-6 (план 06 §2): B1 — маркер «…» при переполнении 2-й строки + запас
+# высоты (фикстур-переполнение по образцу long_snapshot(), _scratch/
+# night29-06-uxo2/uxo2_fixture.py r1)
+# =========================================================================
+
+def _overflow_step_snapshot():
+    """B1 с заведомым переполнением 2 строк (образец long_snapshot r1)."""
+    return _snapshot(
+        route_active=True, route_step=1, route_status="active",
+        route_lines=("Шаг 1/2 — купить «BD-12 3456 6 A a» 120 т на «Hausdorff "
+                     "Holdings Platform Ultimate Engineering Name» (HIP "
+                     "97950), станция в трёх парсеках от точки прыжка.",
+                     "Последнее событие журнала: Docked (5 мин назад)."),
+        commodity_name="BD-12 3456 6 A a",
+        buy_station="Hausdorff Holdings Platform Ultimate Engineering Name",
+        buy_system="HIP 97950", sell_station="Opara Vision",
+        sell_system="Alpha Centauri", planned_t=120.0)
+
+
+def test_step_label_elipsis_and_height_margin():
+    for scale in (100, 150):
+        ov = OverlayWindow()
+        try:
+            ov.setFixedWidth(280)
+            ov.apply_settings(_settings(overlay_font_scale_pct=scale))
+            ov.show_overlay()
+            _app_pump(5)
+            from app.overlay_window import _wrap_lines
+            ov.refresh_from_snapshot(_overflow_step_snapshot())
+            _app_pump(5)
+            lbl = ov._step_label
+            fm = lbl.fontMetrics()
+            full = ov._full_text[lbl]
+            wrapped = _wrap_lines(fm, full, lbl.width())
+            # Фикстур ЗАВЕДОМА переполняет 2 строки (иначе кейс не тестовый).
+            check(len(wrapped) > 2,
+                  "N-6 scale=%d: фикстур переполняет 2 строки (%d строк)"
+                  % (scale, len(wrapped)))
+            check(lbl.height() <= lbl.maximumHeight(),
+                  "N-6 scale=%d: height %d <= maximumHeight %d"
+                  % (scale, lbl.height(), lbl.maximumHeight()))
+            check(lbl.text().endswith("…") and lbl.text().count("\n") == 1,
+                  "N-6 scale=%d: переполнение — маркер «…» на 2-й строке: %r"
+                  % (scale, lbl.text()))
+            # Тултип == полный status_text (не обрезанный display).
+            check(lbl.toolTip() == "\n".join(
+                _overflow_step_snapshot().route_lines),
+                  "N-6 scale=%d: тултип == полный status_text" % scale)
+            # Эллипс НЕ кэшируется: смена текста пересчитывается от полного
+            # исходного (короткий «Маршрут выполнен» — без «…» и без хвоста
+            # предыдущего эллипса).
+            ov.refresh_from_snapshot(_snapshot(route_active=True,
+                                               route_status="done"))
+            _app_pump(5)
+            check(lbl.text() == "Маршрут выполнен",
+                  "N-6 scale=%d: смена текста — пересчёт от полного: %r"
+                  % (scale, lbl.text()))
+            ov.hide_overlay()
+        finally:
+            ov.deleteLater()
 
 
 # =========================================================================

@@ -28,13 +28,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from PySide6.QtCore import QPoint, Qt, QTimer, Signal
+from PySide6.QtCore import QPoint, Qt, QTimer, QEvent, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QGuiApplication, QPainter
 from PySide6.QtWidgets import (QHBoxLayout, QLabel, QPushButton, QVBoxLayout,
                                QWidget)
 
-from app.age_scale import AGE_LABELS, age_flag, age_text, age_tooltip
-from app.equipment_engine import age_hours_from_iso
+from app.age_scale import (AGE_LABELS, FLAG_UNKNOWN, SOURCE_KINDS,
+                           SOURCE_OFFER_DATA_DATE, age_text, age_tooltip,
+                           fmt_data_date)
+from app.equipment_engine import format_age_ru
 from app.route_tracker import STALE_MINUTES
 
 # ---------------------------------------------------------------- константы
@@ -136,6 +138,34 @@ def _age_str_sec(age_sec: float) -> str:
     return "%d ч" % (minutes // 60)
 
 
+def _wrap_lines(fm: QFontMetrics, text: str, width: int) -> list[tuple[str, int]]:
+    """Жадный перенос по словам (лексика wordWrap QLabel) на НЕОГРАНИЧЕННОЕ
+    число строк (план 06 N-6: вызывающий сам решает, что делать при >2).
+    Возвращает [(строка, стартовое_смещение_в_text)] — смещение нужно,
+    чтобы «…» показывало именно ВЫПАВШЕЕ хвостовое содержимое. Слово шире
+    строки остаётся одним «слово-строкой» — эллипс навесит вызывающий."""
+    lines: list[tuple[str, int]] = []
+    cur = ""
+    cur_off = 0
+    start = 0
+    for word in text.split(" "):
+        w_off = text.index(word, start)
+        end = w_off + len(word)
+        cand = word if not cur else cur + " " + word
+        if fm.horizontalAdvance(cand) <= width or not cur:
+            if not cur:
+                cur_off = w_off
+            cur = cand
+        else:
+            lines.append((cur, cur_off))
+            cur_off = w_off
+            cur = word
+        start = end
+    if cur:
+        lines.append((cur, cur_off))
+    return lines
+
+
 def clamp_position(x: int, y: int, w: int, h: int, screens=None):
     """Clamp позиции окна в availableGeometry экранов (вердикт §11.3).
 
@@ -208,6 +238,12 @@ class OverlaySnapshot:
     position_station: str | None
     last_event: str | None             # «Docked»/«FSDJump»/...
     last_event_ts: str | None          # timestamp последнего события журнала
+    # --- План 06 K-C (addition-only, имена финальны): флаг и возраст ДАННЫХ
+    #     оффера экономики (TradeOffer.age_flag/data_age_h через Q5-захват
+    #     окна). None — флаг отсутствует: B3/B7 пересчитывают возраст по
+    #     econ_data_date; деградация честная (§7.3). ---
+    econ_age_flag: str | None = None       # 'fresh'|'aged'|'stale'|'unknown'|None
+    econ_data_age_h: float | None = None   # возраст данных оффера, часы
 
     def free_cargo_t(self) -> float | None:
         if self.cargo_capacity_t is None or self.cargo_used_t is None:
@@ -320,6 +356,45 @@ class OverlayWindow(QWidget):
         self._line_labels = (self._buy_label, self._sell_label, self._plan_label,
                              self._cargo_label, self._status_label,
                              self._position_label, self._age_label)
+        # K-A (план 06 §1): TEXT_RGB — ЕДИНСТВЕННЫЙ цвет ВСЕХ меток оверлея
+        # (вердикт §9.3); палитра ОС (светлая тема Windows) на цвет НЕ влияет.
+        self._applying_text_css = False
+        self._apply_text_colors()
+
+    def _apply_text_colors(self) -> None:
+        """Явный цвет текста всех меток — TEXT_RGB через stylesheet: палитра
+        ОС не красит текст оверлея в чёрный на тёмной подложке (контраст
+        ~1.54 < 4.5 при светлой теме — критика K-A плана 06). Кнопка «Скрыть»
+        стилизована под палитру оверлея (подложка BASE_RGB + глиф TEXT_RGB) —
+        судьба кнопки отдана исполнителю планом, на метки не влияет."""
+        if self._applying_text_css:
+            return
+        self._applying_text_css = True
+        try:
+            css = "color: rgb(%d, %d, %d);" % TEXT_RGB
+            for lbl in (self._title_label, self._hint_label,
+                        self._step_label) + tuple(self._line_labels):
+                lbl.setStyleSheet(css)
+            self._close_btn.setStyleSheet(
+                "QPushButton { background: rgb(%d, %d, %d);"
+                " color: rgb(%d, %d, %d); border: none; }"
+                "QPushButton:hover { background: rgb(60, 64, 70); }"
+                % (BASE_RGB[0], BASE_RGB[1], BASE_RGB[2],
+                   TEXT_RGB[0], TEXT_RGB[1], TEXT_RGB[2]))
+        finally:
+            self._applying_text_css = False
+
+    def changeEvent(self, event) -> None:
+        """Смена системной темы/стиля/палитры (K-A): цвет текста оверлея НЕ
+        зависит от палитры ОС — повторное явное применение TEXT_RGB.
+        Триггеры — ApplicationPaletteChange (смена палитры ОС) и ThemeChange
+        (смена системной темы): StyleChange метки порождает сам
+        setStyleSheet — он в списке НЕ используется (иначе цикл);
+        stylesheet на метках и так персистентен."""
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.ApplicationPaletteChange,
+                            QEvent.Type.ThemeChange):
+            self._apply_text_colors()
 
     def _apply_width(self) -> None:
         """Ширина: дефолт 340, диапазон [280,460], потолок min(460, 0.45*ширины
@@ -418,8 +493,13 @@ class OverlayWindow(QWidget):
             lbl.setFont(base)
         self._step_label.setFont(base)
         fm = QFontMetrics(base)
-        # B1 — максимум 2 строки (§10.3).
-        self._step_label.setMaximumHeight(2 * fm.height())
+        # B1 — максимум 2 строки (§10.3) + ЗАПАС высоты (план 06 N-6):
+        # лидбокс (lineSpacing) и descenders по критерию boundingRect, не
+        # только ascent — 2*fm.height() обрезает вторую строку.
+        br_margin = max(0, fm.boundingRect("ЙЩЭЪjbpgdq").height()
+                          - fm.height())
+        self._step_label.setMaximumHeight(
+            fm.height() + max(fm.height(), fm.lineSpacing()) + br_margin)
         self._fit_hint_font()
 
     def _fit_hint_font(self) -> None:
@@ -606,16 +686,30 @@ class OverlayWindow(QWidget):
         y = avail.bottom() + 1 - OVERLAY_EDGE_MARGIN_PX - h
         self._move_clamped(x, y)
 
+    def _title_available_width(self) -> int:
+        """Доступная ширина B0-заголовка — по ширине ПОЛОСЫ заголовка минус
+        кнопка «Скрыть» (20x20) и отступ hbox (4 px) (план 06 K-D): эллипс
+        по устаревшей ширине МЕТКИ кэшируется в текст и самоподдерживается
+        (короткий заголовок после длинного оставался обрезанным)."""
+        header_w = self._header.width() or self.width()
+        return max(0, header_w - CLOSE_BTN_SIZE_PX - 4)
+
     def _elide_labels(self) -> None:
         """Эллипс длинных строк (вердикт §10.3): все однострочные метки —
-        ElideRight в ширину метки; полный текст — в тултипе (self._full_text).
-        B1 (перенос на 2 строки) и заголовок-подсказка click-through (эллипс в
+        ElideRight; полный текст — в тултипе (self._full_text), setText
+        ВСЕГДА от исходного полного значения (эллипс — производная текущего
+        layout, ПЕРЕСЧЁТ при каждой смене текста, не кэшируется). B0
+        эллипсуется по ПОЛОСЕ заголовка (K-D); B1 (перенос на 2 строки —
+        _elide_step, N-6) и заголовок-подсказка click-through (эллипс в
         заголовке недопустим, §12.3) через этот путь НЕ обрезаются."""
         for label in (self._title_label,) + self._line_labels:
             full = self._full_text.get(label)
             if not full or not label.isVisible():
                 continue
-            avail = label.width()
+            if label is self._title_label:
+                avail = self._title_available_width()
+            else:
+                avail = label.width()
             if avail <= 0:
                 continue
             fm = label.fontMetrics()
@@ -624,6 +718,31 @@ class OverlayWindow(QWidget):
                                             Qt.TextElideMode.ElideRight, avail))
             elif label.text() != full:
                 label.setText(full)
+        self._elide_step()
+
+    def _elide_step(self) -> None:
+        """B1 «Текущий шаг» (план 06 N-6): переполнение 2-й строки — маркер
+        «…» (ElideRight на последней из 2 строк); полный текст — в тултипе
+        (self._full_text), пересчёт при каждой смене текста."""
+        lbl = self._step_label
+        full = self._full_text.get(lbl)
+        if not full or not lbl.isVisible():
+            return
+        avail = lbl.width()
+        if avail <= 0:
+            return
+        fm = lbl.fontMetrics()
+        wrapped = _wrap_lines(fm, full, avail)
+        if len(wrapped) > 2:
+            # 2-я строка = хвост полного текста от начала 2-й строки переноса,
+            # эллипс «…» — иначе маркер НЕ показывал бы выпавшее содержимое.
+            off1 = wrapped[1][1]
+            last = fm.elidedText(full[off1:], Qt.TextElideMode.ElideRight,
+                                 avail)
+            lbl.setText(wrapped[0][0] + "\n" + last)
+        elif lbl.text() != full:
+            # <= 2 строк — отдаём полный текст, wordWrap перенесёт сам.
+            lbl.setText(full)
 
     # -- данные ---------------------------------------------------------------
     def refresh_from_snapshot(self, snapshot) -> None:
@@ -704,19 +823,28 @@ class OverlayWindow(QWidget):
             self._sell_label.setVisible(False)
 
         # B3 — плановая маржа/прибыль + оценка времени; БЕЗ захвата Q5 — только
-        # трекер-факты; ни того, ни другого — блок молчит (§7).
-        plan_txt, plan_tip = self._plan_text(snap, now)
-        self._set_line(self._plan_label, plan_txt, bool(plan_txt),
-                       tooltip=plan_tip)
-        if plan_txt:
-            # Якорь возраста снимка цен — тултип «Показано время: …» (P3).
-            if snap.econ_source:
-                try:
+        # трекер-факты; ни того, ни другого — блок молчит (§7). Гейт
+        # overlay_show_route — В ОБЕИХ ветках «План»/«Факт» (план 06 K-B):
+        # настройка скрывает обещанную строку целиком; штамы возраста внутри
+        # скрытых строк отдельно не регулируются (ГЧ 1, §7.1).
+        if self._show_route:
+            plan_txt, plan_tip = self._plan_text(snap, now)
+            self._set_line(self._plan_label, plan_txt, bool(plan_txt),
+                           tooltip=plan_tip)
+            if plan_txt:
+                # Якорь возраста снимка цен — тултип «Показано время: …» (P3);
+                # описание берёт ТОТ ЖЕ kind, что и якорь (план 06 K-C:
+                # офферный флаг — новый kind offer_data_date).
+                _lbl, kind = self._econ_age(snap, now)
+                if kind:
                     self._plan_label.setToolTip(
                         "%s\n%s" % (plan_tip or plan_txt,
-                                    age_tooltip(snap.econ_source)))
-                except ValueError:
-                    pass
+                                    age_tooltip(kind)))
+        else:
+            self._plan_label.setText("")
+            self._full_text.pop(self._plan_label, None)
+            self._plan_label.setToolTip("")
+            self._plan_label.setVisible(False)
 
         # B4 — трюм (дефолт ВЫКЛ, binding ГЧ 1).
         cargo_txt = self._cargo_text(snap)
@@ -793,16 +921,51 @@ class OverlayWindow(QWidget):
             return txt, txt
         return "", ""
 
+    def _econ_age(self, snap: OverlaySnapshot, now: datetime):
+        """Возраст данных экономики для якоря B3 и строки B7 (план 06 K-C).
+
+        Приоритет — флаг и «N назад» ИЗ ОФФЕРА (econ_age_flag/econ_data_age_h);
+        пересчёт по econ_data_date — только если флаг отсутствует. Неизвестный
+        source_kind (реальные «region:*», «cargo_sell», путь БД) — честный
+        fallback «возраст неизвестен» (P4 вердикта 05), НЕ молчание и НЕ
+        глушение ValueError; маппинг region:* -> market_price запрещён
+        (у станции data_date != market_update_time — P3).
+
+        Возвращает (label, kind): label — текст возраста («свежие, 3 ч назад»,
+        «возраст неизвестен») либо "" (данных нет вовсе); kind — source_kind
+        для тултипа «Показано время: …» (офферный флаг описывается новым
+        kind offer_data_date — оговорка UXO-5, binding)."""
+        flag = snap.econ_age_flag
+        if flag in AGE_LABELS:
+            # «возраст неизвестен» — только при действительно битом/отсутствующем
+            # времени (флаг оффера 'unknown');-known флаг без часов — подпись
+            # без числа (дату покажет fmt_data_date в B7).
+            if flag == FLAG_UNKNOWN:
+                return AGE_LABELS[FLAG_UNKNOWN], SOURCE_OFFER_DATA_DATE
+            if snap.econ_data_age_h is None:
+                return AGE_LABELS[flag], SOURCE_OFFER_DATA_DATE
+            return ("%s, %s назад"
+                    % (AGE_LABELS[flag],
+                       format_age_ru(snap.econ_data_age_h))), \
+                SOURCE_OFFER_DATA_DATE
+        if snap.econ_data_date:
+            if snap.econ_source in SOURCE_KINDS:
+                return age_text(snap.econ_source, snap.econ_data_date, now), \
+                    snap.econ_source
+            # source_kind неизвестен age_scale — возраст по неизвестному
+            # времени не заявляем (P3/P4): честный fallback.
+            return AGE_LABELS[FLAG_UNKNOWN], SOURCE_OFFER_DATA_DATE
+        return "", None
+
     def _price_age_anchor(self, snap: OverlaySnapshot, now: datetime) -> str:
         """Якорь возраста цен для строк B3/B7: age_scale — единый источник
-        (§8 п.1); «N назад» от econ_data_date, числа маржи НЕ пересчитываются."""
-        if not snap.econ_data_date or not snap.econ_source:
-            return ""
-        try:
-            return "цены: %s" % age_text(snap.econ_source,
-                                         snap.econ_data_date, now)
-        except ValueError:
-            return ""
+        (§8 п.1); числа маржи НЕ пересчитываются. Пустая строка — только
+        когда данных о времени нет вовсе; при неизвестном source_kind —
+        «возраст неизвестен», а НЕ молчание (план 06 K-C п.5): при
+        неизвестном source_kind age_scale не вызывается вслепую —
+        _econ_age сам отдаёт fallback."""
+        label, _kind = self._econ_age(snap, now)
+        return "цены: %s" % label if label else ""
 
     def _cargo_text(self, snap: OverlaySnapshot) -> str:
         free = snap.free_cargo_t()
@@ -850,25 +1013,21 @@ class OverlayWindow(QWidget):
         return txt
 
     def _age_text(self, snap: OverlaySnapshot, now: datetime):
-        """B7: «Цены: <уровень> — снимок цен от <fmt_data_date>»; «возраст
-        неизвестен» — неизменный контракт д3 (P4)."""
-        if not snap.econ_data_date:
-            if snap.econ_source:
-                return "", ""
+        """B7: «Цены: <подпись возраста> — снимок цен от <fmt_data_date>»
+        (план 06 N-4: сырой ISO с T/Z в пользовательском тексте — канон
+        fmt_data_date из age_scale); подпись — из _econ_age (приоритет флаг
+        оффера); «возраст неизвестен» — неизменный контракт д3 (P4)."""
+        label, kind = self._econ_age(snap, now)
+        if not label:
             return "", ""
-        try:
-            hours = age_hours_from_iso(snap.econ_data_date, now)
-        except ValueError:
-            hours = None
-        flag = age_flag(hours)
-        txt = "Цены: %s — снимок цен от %s" % (AGE_LABELS[flag],
-                                               snap.econ_data_date)
+        if snap.econ_data_date:
+            txt = "Цены: %s — снимок цен от %s" % (
+                label, fmt_data_date(snap.econ_data_date))
+        else:
+            txt = "Цены: %s" % label
         tip = txt
-        if snap.econ_source:
-            try:
-                tip = "%s\n%s" % (txt, age_tooltip(snap.econ_source))
-            except ValueError:
-                pass
+        if kind:
+            tip = "%s\n%s" % (txt, age_tooltip(kind))
         return txt, tip
 
 

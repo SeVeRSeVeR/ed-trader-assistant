@@ -14,10 +14,12 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from app.age_scale import (AGE_LABELS, FRESH_LIMIT_H, SOURCE_DOWNLOAD,  # noqa: E402
-                           SOURCE_DUMP_DATE, SOURCE_FAST_TTL, SOURCE_KINDS,
+                           SOURCE_DUMP_DATE, SOURCE_FAST_TTL,
+                           SOURCE_OFFER_DATA_DATE, SOURCE_KINDS,
                            SOURCE_MARKET_PRICE, SOURCE_REGION_SYNC,
                            SOURCE_TIME_DESC, STALE_LIMIT_H,
-                           age_flag, age_label, age_text, age_tooltip)
+                           age_flag, age_label, age_text, age_tooltip,
+                           fmt_data_date)
 
 NOW = datetime(2026, 12, 28, 12, 0, 0, tzinfo=timezone.utc)
 
@@ -90,6 +92,35 @@ def test_age_text():
     assert t.startswith("свежие, ")
     assert age_text(SOURCE_REGION_SYNC, None, NOW) == "возраст неизвестен"
     assert age_text(SOURCE_FAST_TTL, _ts(30.0), NOW).startswith("устарело, ")
+
+
+def test_offer_data_date_kind():
+    """План 06 K-C п.4: новый kind offer_data_date — «время данных оффера
+    экономики (econ_data_date)»; тултип работает; в SOURCE_KINDS."""
+    assert SOURCE_OFFER_DATA_DATE in SOURCE_KINDS
+    assert SOURCE_OFFER_DATA_DATE in SOURCE_TIME_DESC
+    tip = age_tooltip(SOURCE_OFFER_DATA_DATE)
+    assert "Показано время" in tip
+    assert "econ_data_date" in tip
+    assert "оффера экономики" in SOURCE_TIME_DESC[SOURCE_OFFER_DATA_DATE]
+    # Маппинг region:* -> market_price запрещён: старый kind НЕ расширен.
+    a = age_label(SOURCE_OFFER_DATA_DATE, _ts(3.0), NOW)
+    assert a.flag == "fresh" and a.source_kind == SOURCE_OFFER_DATA_DATE
+
+
+def test_fmt_data_date_moved_to_age_scale():
+    """План 06 N-4: канон fmt_data_date перенесён в age_scale — поведение
+    прежнее; сырой ISO с T/Z в пользовательском тексте не показывается."""
+    assert fmt_data_date(None) == "нет данных"
+    assert fmt_data_date("битая-метка") == "битая-метка"
+    s = fmt_data_date("2026-12-28T20:10:38Z")
+    assert "28.12.2026 20:10 UTC" in s
+    assert "назад" in s
+    # «T»/«Z» сырого ISO в выводе нет (единственная T — в слове «UTC»).
+    assert s.replace("UTC", "").count("T") == 0
+    assert "Z" not in s
+    # Ре-экспорт из window.py (from app.window import fmt_data_date)
+    # проверяет test_ui_smoke — модуль age_scale держим чистым (без Qt).
 
 
 def test_unknown_source_kind_rejected():
