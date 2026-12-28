@@ -245,7 +245,10 @@ def find_trades(rows: list[MarketRow], cfg: TradeConfig,
     datetime.now(timezone.utc); в тестах передаётся фиксированное.
 
     Алгоритм (06a §1.2.1):
-      1) станции: can_land(cfg.pad_size); pads_*=None → исключить + warning;
+      1) станции: can_land(cfg.pad_size); pads_* все NULL → допустить без
+         проверки палы + warning через on_warning (как v2: цены у таких
+         станций есть, а палы просто неизвестны источнику — решение
+         пользователя 2026-12-28; раньше станция выбрасывалась целиком);
       2) buy-строки: buy_price>0, символ не запрещён, категория ок;
          sell-цели: sell_price>0 на ДРУГОЙ станции (A≠B) В ТОЙ ЖЕ системе
          (CR-5): межсистемные пары в v1 не поддерживаются — intra-модель
@@ -274,15 +277,19 @@ def find_trades(rows: list[MarketRow], cfg: TradeConfig,
     if cfg.mode == "from_station" and cfg.home_station_id is None:
         raise ValueError("mode='from_station' требует cfg.home_station_id")
 
-    # 1) станции, на которые можно сесть
+    # 1) станции, на которые можно сесть (или у которых палы неизвестны)
     landable: dict[int, StationInfo] = {}
     for st in stations:
         if st.pads_large is None and st.pads_medium is None \
                 and st.pads_small is None:
+            # Палы неизвестны источнику — допускаем (семантика v2), но честно
+            # предупреждаем: посадочную проверку игрок делает в игре. Сам
+            # предикат can_land для pads_*=None по-прежнему False.
+            landable[st.station_id] = st
             if on_warning is not None:
                 on_warning(
                     f"Станция '{st.station_name}' (id {st.station_id}): "
-                    "нет данных о палах (NULL) — исключена из поиска")
+                    "нет данных о палах — допущена без проверки палы")
             continue
         if can_land(cfg.pad_size, st):
             landable[st.station_id] = st

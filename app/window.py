@@ -746,6 +746,98 @@ def _show_text_dialog(parent, title: str, text: str):
     dlg.exec()
 
 
+def _unknown_pad_station_names(stations, rows) -> list[str]:
+    """Станции с неизвестными палами (все pads_* None), у которых есть строки рынка."""
+    used = {r.station_id for r in rows}
+    return [st.station_name for st in stations
+            if st.station_id in used
+            and st.pads_large is None and st.pads_medium is None
+            and st.pads_small is None]
+
+
+def _compute_region_offers(cache: dict, cfg: TradeConfig,
+                           area_mode: str = "anchor", only_anchor: bool = False,
+                           area_jumps: int = 3, on_warning=None):
+    """Единый расчёт v2 с возвратом (offers, intra_hidden).
+
+    area_mode != 'anchor' -> find_area_offers, intra_hidden = 0.
+    area_mode == 'anchor' -> find_interstellar_offers(include_intra=only_anchor);
+    при only_anchor=False дополнительно считает вариант include_intra=True,
+    чтобы сообщить игроку точное число скрытых внутрисистемных маршрутов якоря.
+    """
+    if area_mode != "anchor":
+        return find_area_offers(
+            cache, cfg, area_mode=area_mode, area_jumps=area_jumps,
+            on_warning=on_warning), 0
+    offers = find_interstellar_offers(
+        cache, cfg, on_warning=on_warning, include_intra=bool(only_anchor))
+    intra_hidden = 0
+    if not only_anchor:
+        try:
+            all_intra = find_interstellar_offers(cache, cfg, include_intra=True)
+            intra_hidden = max(0, len(all_intra) - len(offers))
+        except Exception:  # noqa: BLE001 — оценка скрытых пар не критична
+            intra_hidden = 0
+    return offers, intra_hidden
+
+
+def _anchor_home_station_name(cache: dict, home_station_id) -> str | None:
+    """Имя станции якоря по id, если cfg.home_station_id сузил закупку в anchor-режиме."""
+    if home_station_id is None or not isinstance(cache, dict):
+        return None
+    anchor_name = (cache.get("anchor") or {}).get("name")
+    for sysrec in cache.get("systems") or []:
+        if not isinstance(sysrec, dict) or sysrec.get("name") != anchor_name:
+            continue
+        for st in sysrec.get("stations") or []:
+            if isinstance(st, dict) and st.get("id") == home_station_id:
+                return str(st.get("name") or "") or None
+    return None
+
+
+def _region_scope_notes(anchor: str, area_mode: str, only_anchor: bool,
+                        radius: float, area_jumps: int, intra_hidden: int = 0,
+                        home_station_name: str | None = None) -> list[str]:
+    """Пояснения к реальному охвату выдачи (отдельная строка search_notes_label)."""
+    notes: list[str] = []
+    if area_mode == "anchor":
+        if only_anchor:
+            notes.append(
+                "Охват: сделки между разными станциями системы-якоря «%s» "
+                "(без прыжков); время — модель петли [ОЦЕНКА]." % anchor)
+        else:
+            notes.append(
+                "Охват «Покупка в системе-якоре»: продажа ищется ТОЛЬКО в "
+                "соседних системах, внутри самого «%s» сделки сейчас не "
+                "показываются." % anchor)
+            if intra_hidden > 0:
+                notes.append(
+                    "Скрыто этим охватом внутрисистемных маршрутов: %d. "
+                    "Включите «Только система якоря» (продажа внутри якоря) или "
+                    "выберите «В текущей системе (любые станции, не от якоря)»."
+                    % intra_hidden)
+        if home_station_name:
+            notes.append(
+                "Покупка ограничена вашей станцией «%s» (станция игрока в "
+                "настройках) — все строки выдачи начинаются с неё. Для закупки "
+                "на любой станции выберите «В текущей системе (любые станции…)»."
+                % home_station_name)
+    else:
+        am_titles = {
+            "system": "в текущей системе «%s» (любые станции)" % anchor,
+            "radius": "в радиусе %g ly от «%s» (любые станции области)" % (radius, anchor),
+            "jumps": "в пределах %d прыжков от «%s» (внутри загруженного радиуса %g ly)"
+                     % (area_jumps, anchor, radius),
+        }
+        notes.append(
+            "Показаны сделки «купить в A → продать в B» %s — не привязаны к "
+            "товарам якоря и не возвращаются в него; время — односторонний "
+            "рейс без обратного плеча [ОЦЕНКА]. Станция покупки — в последней "
+            "колонке «Покупка: система/станция»."
+            % am_titles.get(area_mode, ""))
+    return notes
+
+
 class SearchWorker(QRunnable, QObject):
     """Поиск контрактов в пуле потоков (UI не блокируется).
 
@@ -767,20 +859,28 @@ class SearchWorker(QRunnable, QObject):
         self._cfg = cfg
         self._stations = stations
         self._pad_filter = pad_filter
+        self.warnings: list[str] = []
+        self.unknown_pad_names = _unknown_pad_station_names(stations, rows)
 
-    def _find(self, cfg: TradeConfig) -> list:
-        offers = find_trades(self._rows, cfg, self._stations)
+    def _find(self, cfg: TradeConfig, collect_warnings: bool = False) -> list:
+        offers = find_trades(
+            self._rows, cfg, self._stations,
+            on_warning=(self.warnings.append if collect_warnings else None))
         if self._pad_filter is not None:
             by_id = {st.station_id: st for st in self._stations}
             from app.trade_engine import can_land
             offers = [o for o in offers
-                      if can_land(self._pad_filter, by_id.get(o.buy_station_id))
-                      and can_land(self._pad_filter, by_id.get(o.sell_station_id))]
+                      if by_id.get(o.buy_station_id) is not None
+                      and by_id.get(o.sell_station_id) is not None
+                      and can_land(self._pad_filter, by_id[o.buy_station_id])
+                      and can_land(self._pad_filter, by_id[o.sell_station_id])]
         return offers
 
     def run(self):
         try:
-            offers = self._find(self._cfg)
+            offers = self._find(self._cfg, collect_warnings=True)
+            for w in self.warnings:
+                log.warning("Обычный поиск: %s", w)
             stale_hint = 0
             if not offers and self._cfg.max_price_age_h is not None:
                 try:
@@ -939,14 +1039,10 @@ class RegionWorker(QRunnable, QObject):
                 return
             cache = res["cache"]
             warnings: list = []
-            if self.area_mode != "anchor":
-                offers = find_area_offers(
-                    cache, self._cfg, area_mode=self.area_mode,
-                    area_jumps=self.area_jumps, on_warning=warnings.append)
-            else:
-                offers = find_interstellar_offers(
-                    cache, self._cfg, on_warning=warnings.append,
-                    include_intra=self.only_anchor)
+            offers, intra_hidden = _compute_region_offers(
+                cache, self._cfg, area_mode=self.area_mode,
+                only_anchor=self.only_anchor, area_jumps=self.area_jumps,
+                on_warning=warnings.append)
             stale_hint = 0
             if not offers and self._cfg.max_price_age_h is not None:
                 try:
@@ -987,9 +1083,11 @@ class RegionWorker(QRunnable, QObject):
                             buy_p, sell_p = _prices_of(idx, o)
                             rows.append(_RegionRow(o, buy_p, sell_p))
                         intra_fallback = True
+                        intra_hidden = 0
             self._emit(status=res["status"], offers=rows,
                        stale_hint=stale_hint, warnings=warnings, cache=cache,
-                       intra_fallback=intra_fallback)
+                       intra_fallback=intra_fallback,
+                       intra_hidden=intra_hidden)
         except Exception as exc:  # noqa: BLE001 — любая ошибка -> состояние error
             log.exception("RegionWorker: ошибка межзвёздного поиска")
             self._emit(error=str(exc))
@@ -1033,21 +1131,18 @@ class FastLocalWorker(QRunnable, QObject):
         try:
             cache = self.cache
             warnings: list = []
-            if self.area_mode != "anchor":
-                offers = find_area_offers(
-                    cache, self._cfg, area_mode=self.area_mode,
-                    area_jumps=self.area_jumps, on_warning=warnings.append)
-            else:
-                offers = find_interstellar_offers(
-                    cache, self._cfg, on_warning=warnings.append,
-                    include_intra=self.only_anchor)
+            offers, intra_hidden = _compute_region_offers(
+                cache, self._cfg, area_mode=self.area_mode,
+                only_anchor=self.only_anchor, area_jumps=self.area_jumps,
+                on_warning=warnings.append)
             ranked = rank_interstellar_offers(offers)
             idx = _price_index(cache)
             rows = []
             for o in ranked:
                 buy_p, sell_p = _prices_of(idx, o)
                 rows.append(_RegionRow(o, buy_p, sell_p))
-            self._emit(status="ok", offers=rows, warnings=warnings)
+            self._emit(status="ok", offers=rows, warnings=warnings,
+                       intra_hidden=intra_hidden)
         except Exception as exc:  # noqa: BLE001 — любая ошибка -> состояние error
             log.exception("FastLocalWorker: ошибка расчёта по сохранённым данным")
             self._emit(status="error", error=str(exc))
@@ -2402,6 +2497,16 @@ class MainWindow(QMainWindow):
         self.states.addWidget(empty)
         self.states.addWidget(self._results_page)
         self.states.addWidget(self._region_results_page)
+        self.search_notes_label = QLabel("")
+        self.search_notes_label.setWordWrap(True)
+        self.search_notes_label.setStyleSheet(_muted_style())
+        self.search_notes_label.setToolTip(
+            "Пояснения к текущей выдаче: учтённые станции без данных о палах, "
+            "реальный охват поиска, скрытые внутрисистемные маршруты и "
+            "ограничение закупки вашей станцией.")
+        self.search_notes_label.setVisible(False)
+        root.addWidget(self.search_notes_label, 0)
+
         root.addWidget(self.states, 1)
 
         # U7: постоянная подсказка, как открыть детали расчёта
@@ -2852,6 +2957,9 @@ class MainWindow(QMainWindow):
             # N-12 (§1.7): честное пустое состояние + мост к ручному синку
             self._region_running = False
             self.region_search_btn.setEnabled(True)  # инвариант 6: ВСЕГДА
+            self._region_offers = []
+            self.region_table.setRowCount(0)
+            self._set_search_notes([])
             self._empty_mode = "region_thin"
             if self._region_cache_corrupt(anchor, radius, only_anchor):
                 # F-JT-8: битый кэш — статус о повреждении, НЕ «не
@@ -3113,6 +3221,15 @@ class MainWindow(QMainWindow):
                     "секунд)").strip()
         self.region_note_label.setText(note)
         self.region_note_label.setVisible(bool(note))
+        cfg_scope = self._v2_cfg_from_form(float(self.region_radius_spin.value()))
+        if cfg_scope is not None:
+            self._set_search_notes(self._region_scope_note_lines(
+                result.get("cache") or (self._last_region or {}).get("cache")
+                or {}, self._region_area_mode,
+                bool(self.region_only_anchor_chk.isChecked()),
+                int(result.get("intra_hidden") or 0), cfg_scope))
+        else:
+            self._set_search_notes([])
         self.states.setCurrentWidget(self._region_results_page)
         log.info("Быстрый поиск (без сети) «%s» r=%g: %d контрактов",
                  anchor, radius, len(rows))
@@ -3638,6 +3755,7 @@ class MainWindow(QMainWindow):
             self._pending_chain = None
         if not rows:
             self._last_stale_hint = result.get("stale_hint", 0)
+            self._set_search_notes([])
             self._show_region_empty(result)
             if pending is not None:
                 self._start_chain_build(pending)
@@ -3668,6 +3786,14 @@ class MainWindow(QMainWindow):
         else:
             self.region_note_label.setVisible(False)
             self.region_note_label.setText("")
+        cfg_scope = self._v2_cfg_from_form(float(self.region_radius_spin.value()))
+        if cfg_scope is not None and not result.get("intra_fallback"):
+            self._set_search_notes(self._region_scope_note_lines(
+                result.get("cache") or {}, self._region_area_mode,
+                bool(result.get("only_anchor")),
+                int(result.get("intra_hidden") or 0), cfg_scope))
+        else:
+            self._set_search_notes([])
         self.states.setCurrentWidget(self._region_results_page)
         log.info("Межзвёздный поиск «%s» r=%g: %d контрактов (ранжир CR/час)",
                  anchor, radius, len(rows))
@@ -4518,13 +4644,96 @@ class MainWindow(QMainWindow):
         if page is not None and page.layout() is not None:
             page.layout().activate()
 
+    def _set_search_notes(self, lines):
+        """Показать (или скрыть при пустом списке) строку пояснений над таблицей."""
+        lbl = getattr(self, "search_notes_label", None)
+        if lbl is None:
+            return
+        clean = [str(x) for x in (lines or []) if x]
+        if clean:
+            lbl.setText("\n".join(clean))
+            lbl.setVisible(True)
+        else:
+            lbl.setText("")
+            lbl.setVisible(False)
+
+    def _region_scope_note_lines(self, cache, amode, only_a, intra_hidden,
+                                 cfg) -> list[str]:
+        anchor = str((cache.get("anchor") or {}).get("name")
+                     or self.region_anchor_combo.currentText().strip())
+        home_name = (_anchor_home_station_name(cache, cfg.home_station_id)
+                     if amode == "anchor" else None)
+        return _region_scope_notes(
+            anchor, amode, only_a,
+            float(self.region_radius_spin.value()),
+            int(self.area_jumps_spin.value()),
+            intra_hidden=intra_hidden, home_station_name=home_name)
+
+    def _recalc_region_view(self, amode: str | None = None) -> bool:
+        """Локальный пересчёт видимой выдачи региона по уже загруженному кэшу
+        (без сети и диска) под текущий выбор охвата и галочку «Только система
+        якоря». Используется при смене охвата и автопересчёте фильтров."""
+        cache = (self._last_region or {}).get("cache")
+        anchor = (self._last_region or {}).get("anchor")
+        if not cache or not anchor:
+            return False
+        amode = amode or self.area_mode_combo.currentData() or "anchor"
+        cfg = self._v2_cfg_from_form(float(self.region_radius_spin.value()))
+        if cfg is None:
+            return False
+        only_a = self.region_only_anchor_chk.isChecked()
+        area_jumps = int(self.area_jumps_spin.value())
+        offers, intra_hidden = _compute_region_offers(
+            cache, cfg, area_mode=amode, only_anchor=only_a,
+            area_jumps=area_jumps)
+        ranked = rank_interstellar_offers(offers)
+        idx = _price_index(cache)
+        rows = [_RegionRow(o, *_prices_of(idx, o)) for o in ranked]
+        self._region_area_mode = amode
+        self._region_offers = rows
+        self._region_sort_col = None
+        self._region_sort_order = Qt.DescendingOrder
+        if rows:
+            self._populate_region_results(rows)
+            self.states.setCurrentWidget(self._region_results_page)
+        else:
+            self._show_region_empty({
+                "anchor": anchor,
+                "radius_ly": float(self.region_radius_spin.value()),
+                "only_anchor": only_a, "area_mode": amode,
+                "area_jumps": area_jumps})
+        scope_lines = self._region_scope_note_lines(
+            cache, amode, only_a, intra_hidden, cfg)
+        self._set_search_notes(scope_lines)
+        if hasattr(self, "region_note_label"):
+            if amode != "anchor" and scope_lines:
+                self.region_note_label.setText(scope_lines[0])
+                self.region_note_label.setVisible(True)
+            else:
+                # Текст не затираем (метка возраста читается пересчётом), но
+                # старое описание чужого охвата прячем, чтобы не путать игрока.
+                self.region_note_label.setVisible(False)
+        return True
+
     def _on_area_mode_changed(self, _idx):
+        if not hasattr(self, "area_hint_label"):
+            return
         mode = self.area_mode_combo.currentData() or "anchor"
-        self.area_jumps_spin.setEnabled(mode == "jumps")
+        if hasattr(self, "area_jumps_spin"):
+            self.area_jumps_spin.setEnabled(mode == "jumps")
+        chk = getattr(self, "region_only_anchor_chk", None)
+        only_a = bool(chk.isChecked()) if chk is not None else False
+        anchor_hint = (
+            "Режим «Покупка в системе-якоре» вместе с «Только система якоря»: "
+            "покупка на станциях системы-якоря, продажа — на других станциях "
+            "ЭТОЙ ЖЕ системы (без прыжков). Время — модель петли [ОЦЕНКА]."
+            if only_a else
+            "Режим «Покупка в системе-якоре»: покупаем товары в системе-якоре, "
+            "везём продавать ТОЛЬКО в соседние системы (продажа внутри самого "
+            "якоря скрыта — включите «Только система якоря» для сделок внутри "
+            "системы). Время — модель петли [ОЦЕНКА].")
         hints = {
-            "anchor": "Режим «от текущей точки»: покупаем товары, которые продаются "
-                      "в системе-якоре, и везём продавать в системы области. "
-                      "Время — модель петли [ОЦЕНКА].",
+            "anchor": anchor_hint,
             "system": "Не опирается на товары якоря: сделки «купить на одной "
                       "станции системы → продать на другой» внутри системы "
                       "якоря. Прыжков 0, рейс в одну сторону (время — модель "
@@ -4539,6 +4748,19 @@ class MainWindow(QMainWindow):
                      "радиуса R ly; рейс в одну сторону [ОЦЕНКА].",
         }
         self.area_hint_label.setText(hints.get(mode, ""))
+        # При смене охвата сразу пересчитываем уже показанную выдачу по
+        # локальному кэшу — пользователь не остаётся со старым набором строк.
+        page = (self.states.currentWidget() if hasattr(self, "states")
+                else None)
+        empty_region = (page is getattr(self, "_empty_page", None)
+                        and getattr(self, "_empty_mode", "") == "region")
+        if (mode != getattr(self, "_region_area_mode", None)
+                and hasattr(self, "states")
+                and not getattr(self, "_region_running", False)
+                and not getattr(self, "_loading_filters", False)
+                and (page is getattr(self, "_region_results_page", None)
+                     or empty_region)):
+            self._recalc_region_view(amode=mode)
 
     @Slot()
     def run_search(self):
@@ -4600,10 +4822,13 @@ class MainWindow(QMainWindow):
             return
         self._search_running = True
         self._cargo_detail_map = {}
+        self._v1_unknown_pad_names = []
+        self._set_search_notes([])
         self.search_btn.setEnabled(False)
         self._busy_label.setText("Читаем ed.db…")
         self.states.setCurrentWidget(self._busy_page)
         worker = SearchWorker(rows, cfg, stations, self.pad_combo.currentData())
+        self._v1_unknown_pad_names = list(worker.unknown_pad_names)
         worker.finished.connect(self._on_search_finished)
         # Ссылка держит воркер живым до завершения (иначе GC удалит QObject
         # и сигнал исчезнет — PySide6 ownership).
@@ -4627,6 +4852,18 @@ class MainWindow(QMainWindow):
                             reverse=(self._sort_order == Qt.DescendingOrder))
         self._offers = ranked
         self._last_stale_hint = stale_hint
+        unknown_pads = list(getattr(self, "_v1_unknown_pad_names", []) or [])
+        if unknown_pads:
+            shown = ", ".join(unknown_pads[:4])
+            more = ("" if len(unknown_pads) <= 4
+                    else " и ещё %d" % (len(unknown_pads) - 4))
+            self._set_search_notes([
+                "Учтены станции без данных о посадочных палах (%d): %s%s — они "
+                "НЕ исключались из поиска; возможность посадки вашего корабля "
+                "проверьте на месте в игре."
+                % (len(unknown_pads), shown, more)])
+        else:
+            self._set_search_notes([])
         self._populate_results(ranked)
         self.new_offers_found.emit(ranked)
         log.info("Поиск: %d контрактов (ранжирование по CR/час)", len(ranked))
@@ -5980,6 +6217,19 @@ class MainWindow(QMainWindow):
             self.sync_region_only_anchor_chk.setChecked(checked)
         finally:
             self._anchor_mirroring = False
+        if hasattr(self, "area_hint_label"):
+            amode = self.area_mode_combo.currentData() or "anchor"
+            self._on_area_mode_changed(self.area_mode_combo.currentIndex())
+            page = (self.states.currentWidget() if hasattr(self, "states")
+                    else None)
+            empty_region = (page is getattr(self, "_empty_page", None)
+                            and getattr(self, "_empty_mode", "") == "region")
+            if (amode == getattr(self, "_region_area_mode", None)
+                    and not getattr(self, "_region_running", False)
+                    and not getattr(self, "_loading_filters", False)
+                    and (page is getattr(self, "_region_results_page", None)
+                         or empty_region)):
+                self._recalc_region_view(amode=amode)
 
     @Slot(bool)
     def _on_sync_only_anchor_toggled(self, checked: bool):
@@ -11092,39 +11342,19 @@ class MainWindow(QMainWindow):
             # честная («по устаревшему кэшу») и ДОПИСЫВАЕТСЯ к метке возраста
             # из поиска, а не заменяет её
             stale_cache = not _region_cache_fresh(cache)
-            cfg = self._v2_cfg_from_form(float(self.region_radius_spin.value()))
-            if cfg is None:
+            # Берём ТЕКУЩИЙ охват из комбобокса, а не режим прошлого запуска:
+            # иначе при смене охвата автопересчёт возвращал чужие строки.
+            amode = self.area_mode_combo.currentData() or "anchor"
+            if not self._recalc_region_view(amode=amode):
                 return
-            warnings = []
-            amode = getattr(self, "_region_area_mode", "anchor") or "anchor"
-            if amode != "anchor":
-                offers = find_area_offers(
-                    cache, cfg, area_mode=amode,
-                    area_jumps=int(self.area_jumps_spin.value()),
-                    on_warning=warnings.append)
-            else:
-                offers = find_interstellar_offers(
-                    cache, cfg, on_warning=warnings.append,
-                    include_intra=self.region_only_anchor_chk.isChecked())
-            ranked = rank_interstellar_offers(offers)
-            idx = _price_index(cache)
-            rows = [_RegionRow(o, *_prices_of(idx, o)) for o in ranked]
-            self._region_offers = rows
-            self._region_sort_col = None
-            self._populate_region_results(rows)
-            if not rows:
-                self._show_region_empty({"anchor": anchor,
-                                         "radius_ly": float(self.region_radius_spin.value()),
-                                         "only_anchor": self.region_only_anchor_chk.isChecked(),
-                                         "area_mode": amode,
-                                         "area_jumps": int(self.area_jumps_spin.value())})
             if stale_cache:
                 # F-TR-2 (06B волна 1): возраст ДОПИСЫВАЕТСЯ, не заменяется
                 self._append_region_note(
                     "Фильтры пересчитаны по устаревшему кэшу региона; возраст "
                     "данных — в колонке «Возраст данных».")
             log.info("Офлайн-пересчёт региона после правки фильтров: %d строк "
-                     "(устаревший кэш: %s)", len(rows), stale_cache)
+                     "(охват: %s, устаревший кэш: %s)",
+                     len(self._region_offers), amode, stale_cache)
 
     def _recalc_chains_from_form(self):
         """§1.8 п.3 (арбитраж E): автопересчёт цепочек при смене

@@ -315,9 +315,17 @@ def main() -> int:
        f"петля profit 186 300 (обратная нога пустая) ({o.profit_cr})")
     ok(abs(o.cr_per_h - 745_200) <= 1, f"петля CR/ч 745 200 ({o.cr_per_h:.1f})")
 
-    # Rescue Ship (pads=NULL) не участвует нигде
-    ok(all(o.buy_station_id != RESCUE and o.sell_station_id != RESCUE
-           for o in offers_lp), "Rescue Ship исключена из offers")
+    # Rescue Ship (pads=NULL): решение 2026-12-28 — допускается в пулы v1
+    # без проверки палы (с on_warning), но как станция только с sell_price
+    # не может быть станцией покупки.
+    warns_lp: list[str] = []
+    offers_lp_w = find_trades(rows_sol, cfg_lp, stations_sol, now=NOW,
+                              on_warning=warns_lp.append)
+    ok(any("Rescue Ship" in w and "допущена без проверки палы" in w
+           for w in warns_lp),
+       "Rescue Ship (pads=NULL) допущена с warning о непроверенных палах")
+    ok(all(o.buy_station_id != RESCUE for o in offers_lp_w),
+       "Rescue Ship без buy_price>0 не является станцией покупки")
 
     # Burnell (pads_large=0) не принимает L-корабль
     cfg_l = _base_cfg(mode="loops", pad_size="L")
@@ -366,13 +374,25 @@ def main() -> int:
     now_fresh = DATA_DATE_TS + timedelta(hours=1)
     offers_fresh = find_trades(rows_sol, _base_cfg(mode="loops"),
                                stations_sol, now=now_fresh)
-    ok(offers_fresh and all(o.age_flag == "fresh" for o in offers_fresh),
-       "now = data_date + 1 ч -> age_flag 'fresh'")
+    # У Rescue Ship (допущена с 2026-12-28 без проверки палы) в БД метка
+    # market_update_time = 2021-03-25 при свежем data_date дампа — _age_flag
+    # по CR-7 понижает fresh->aged по market_update_time. Проверяем fresh
+    # для станций со свежим market_update_time и отсутствие отсева по data_date.
+    fresh_clean = [o for o in offers_fresh
+                   if o.buy_station_id != RESCUE and o.sell_station_id != RESCUE]
+    ok(fresh_clean and all(o.age_flag == "fresh" for o in fresh_clean),
+       "now = data_date + 1 ч -> age_flag 'fresh' (станции со свежим market_update_time)")
+    ok(all(o.data_age_h <= 1.1 for o in offers_fresh),
+       "допущенные станции не отсекаются жёстким max_price_age_h при свежем data_date")
     offers_stale = find_trades(rows_sol,
                                _base_cfg(mode="loops", max_price_age_h=None),
                                stations_sol, now=DATA_DATE_TS + timedelta(hours=30))
-    ok(offers_stale and all(o.age_flag == "stale" for o in offers_stale),
-       "now = data_date + 30 ч -> age_flag 'stale'")
+    stale_clean = [o for o in offers_stale
+                   if o.buy_station_id != RESCUE and o.sell_station_id != RESCUE]
+    ok(stale_clean and all(o.age_flag == "stale" for o in stale_clean),
+       "now = data_date + 30 ч -> age_flag 'stale' (станции со свежим market_update_time)")
+    ok(all(o.data_age_h >= 29.9 for o in offers_stale),
+       "возраст пары CR-7 считается от data_date и для станции с unknown-флагом")
     if AGE_AT_NOW_H > 6.0:
         offers_aged_filt = find_trades(rows_sol,
                                        _base_cfg(mode="loops", max_price_age_h=6.0),
