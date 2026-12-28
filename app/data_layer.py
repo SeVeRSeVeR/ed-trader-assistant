@@ -64,6 +64,27 @@ class ShipInfo:
 
 
 @dataclass(frozen=True)
+class BulkheadInfo:
+    """Броня корпуса корабля (ed.db ship_bulkheads; вердикт этапа 01
+    instructions/2026-12-29/reports/01-hull-db-consensus.md §4.1/§7.4).
+
+    Значения СЫРЫЕ (зеркало источника EDCD/coriolis-data): масса и hullboost
+    применяются потребителями (app/hull_armor.py) с указанием источника в
+    UI-метках (вердикт §5) — формулы в БД не зашиваем. `name` — EN-имя из
+    источника (name_ru в ed.db не вводится — решение ГЧ OI-5; переводы —
+    презентационный слой, db-rules правило 4). Provenance построчный
+    (source, verified_at)."""
+    ship_id: str
+    id: str                # coriolis bulkhead id ('bO'..'bS', 'ba'-'be', '6R'-'6W')
+    name: str              # EN-имя (зеркало источника)
+    mass: float            # тонны; Lightweight = 0 (реальные данные, НОЛЬ, не NULL)
+    hullboost: float       # сырая прибавка к единице: итоговая броня = base_armour × (1 + hullboost)
+    cost_cr: int           # у Lightweight Alloy = 0 (реальные данные, НОЛЬ, не NULL)
+    source: str            # 'data/coriolis/ships/<key>.json' (относительный путь проекта)
+    verified_at: str       # дата синка coriolis-датасета (не дата запуска)
+
+
+@dataclass(frozen=True)
 class StationInfo:
     station_id: int
     system_id64: int          # система станции (CR-5: пары только внутри одной)
@@ -335,6 +356,49 @@ class DataLayer:
         r = rows[0]
         return ShipInfo(name=r[0], pad_size=r[1], cargo_max_t=r[2],
                         retail_cost_cr=r[3], source=r[4], verified_at=r[5])
+
+    def get_ship_bulkheads(self, ship_id: str) -> list[BulkheadInfo]:
+        """Каталог бронь корпуса корабля из ed.db (ship_bulkheads; вердикт
+        этапа 01 §4.1/§7.4 — helper для UI «Тип брони корпуса»).
+
+        Read-only; порядок — по PK `id` (конвенция coriolis bO..bS). Все 247
+        строк кэшируются одним запросом _query, выборка по ship_id — в Python
+        (короткий список кораблей). Старая ed.db БЕЗ таблицы ship_bulkheads
+        (до пересборки 2026-12-29) — пустой список: UI деградирует до
+        стокового поведения (голый корпус), фит не падает."""
+        try:
+            rows = self._query(
+                "SELECT ship_id, id, name, mass, hullboost, cost_cr, source, "
+                "verified_at FROM ship_bulkheads ORDER BY ship_id, id")
+        except DataLayerError:
+            return []
+        key = str(ship_id or "").strip().lower()
+        return [
+            BulkheadInfo(ship_id=r[0], id=r[1], name=r[2],
+                         mass=float(r[3] or 0.0), hullboost=float(r[4] or 0.0),
+                         cost_cr=int(r[5] or 0), source=r[6], verified_at=r[7])
+            for r in rows if str(r[0] or "").strip().lower() == key
+        ]
+
+    def get_heat_capacity(self, ship_id: str) -> float | None:
+        """ships.heat_capacity корабля (coriolis properties.heatCapacity;
+        вердикт этапа 01 §4.2/§7.3, решение ГЧ OI-6).
+
+        СЫРОЕ значение: условная единица — физические единицы и модель нагрева
+        НЕ подтверждены; потребитель показывает число дословным текстом §7.3.
+        Field-level provenance: значение — из coriolis, строка — из
+        EDCommons-канона (ships.source); отдельной source-колонки нет
+        (обоснование — DDL-комментарий + decision-log, вердикт §4.2).
+        None — корабль не найден или старая ed.db без колонки heat_capacity."""
+        try:
+            rows = self._query("SELECT id, heat_capacity FROM ships")
+        except DataLayerError:
+            return None
+        key = str(ship_id or "").strip().lower()
+        for r in rows:
+            if str(r[0] or "").strip().lower() == key:
+                return float(r[1]) if r[1] is not None else None
+        return None
 
     def commodity_symbol_for_name(self, name: str) -> str | None:
         """FDEV symbol по ТОЧНОМУ английскому названию товара (fdev_commodity.name).

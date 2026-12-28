@@ -35,7 +35,7 @@ from PySide6.QtWidgets import (
 )
 
 from app import (age_scale, autostart, cache_db, equipment_engine, fit_engine,
-                 game_session, i18n, journal_tracker, jump_range,
+                 game_session, hull_armor, i18n, journal_tracker, jump_range,
                  loadout_fit, market_import, mining_trade_bridge, quick_check,
                  refresh_service, ship_guide, sync_service)
 from app.version_info import APP_VERSION, RELEASE_NOTES
@@ -52,6 +52,36 @@ from app.trade_engine import (CONTRABAND_PROHIBITED, CONTRABAND_UNKNOWN,
                               find_area_offers, find_interstellar_offers, find_trades,
                               is_anomalous_margin,
                               rank_interstellar_offers, rank_offers)
+
+
+# Волна 2 (вердикт 2026-12-29 §7.2-7.3): обязательные метки брони/теплоёмкости.
+# Источник формулы — EDCD/coriolis Calculations.js (fetch 2026-12-29); игровая
+# сверка не выполнена (CLIENT_CHECKS), поэтому слово «точно» в метках брони
+# ДО игровой сверки ЗАПРЕЩЕНО (вердикт N-14).
+_ARMOR_SOURCE_LABEL = ("формула EDCD/coriolis Calculations.js, сверка 2026-12-29; "
+                       "игровая сверка не выполнена")
+
+
+def _heat_capacity_lines(value) -> list[str] | None:
+    """Текст показа теплоёмкости дословно по вердикту §7.3 (решение ГЧ OI-6):
+    «Теплоёмкость (параметр корпуса): N — условная единица из данных Coriolis;
+    физические единицы и модель нагрева не подтверждены» + отдельная строка
+    источника. «Время до перегрева» НЕ показывается и НЕ рассчитывается
+    (формула теплового баланса первоисточником не подтверждена).
+    None — значения нет (корабль не найден / нет колонки в ed.db)."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    return ["Теплоёмкость (параметр корпуса): %g — условная единица из данных "
+            "Coriolis; физические единицы и модель нагрева не подтверждены" % value,
+            "данные: EDCD/coriolis-data (локальный каталог)"]
+
+
+def _bulkhead_armor_total(base_armour, bh_sel: dict) -> float:
+    """Итоговая броня при выбранной броне — app/hull_armor.total_armor
+    (HRP-параметр по умолчанию 0 — слой HRP в базовую модель не входит,
+    вердикт §5.2). Формула: baseArmour × (1 + hullboost), hullboost — сырая
+    прибавка к единице из ed.db ship_bulkheads."""
+    return hull_armor.total_armor(base_armour, float(bh_sel.get("hullboost") or 0.0), 0.0)
 
 
 def _is_dark_ui() -> bool:
@@ -8288,6 +8318,100 @@ class MainWindow(QMainWindow):
                 return s
         return None
 
+    # --- Волна 2 (вердикт 2026-12-29 §7.1-7.4, §8): броня корпуса (bulkheads) ---
+
+    def _ft_refresh_bulkhead_combo(self, ship: dict | None) -> None:
+        """Заполнить комбо «Тип брони корпуса» каталогом выбранного корабля
+        (EN-имена из ed.db ship_bulkheads; самодельные переводы запрещены —
+        решение ГЧ OI-5, вердикт §8). Сигнеры заблокированы: выбор восстанавливается
+        по id брони, если она есть у нового корабля, иначе сбрасывается на
+        «не выбрана» (стоковое поведение — вердикт §7.4). Пересборка фита
+        вызывается отдельным сигналом пользователя, рекурсии нет."""
+        combo = getattr(self, "ft_bulkhead_combo", None)
+        if combo is None:
+            return
+        prev_data = combo.currentData() if combo.currentIndex() > 0 else None
+        prev_id = str(prev_data.get("id") or "") if isinstance(prev_data, dict) else ""
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem("не выбрана (голый корпус)", None)
+        ship_id = str((ship or {}).get("id") or "")
+        if ship_id and self._data is not None:
+            try:
+                for bh in self._data.get_ship_bulkheads(ship_id) or []:
+                    combo.addItem(str(bh.name),
+                                  {"ship_id": bh.ship_id, "id": bh.id,
+                                   "name": bh.name, "mass": float(bh.mass),
+                                   "hullboost": float(bh.hullboost)})
+            except Exception:  # noqa: BLE001 — старая ed.db без ship_bulkheads: не роняем фит
+                pass
+        target = 0
+        if prev_id:
+            for i in range(1, combo.count()):
+                d = combo.itemData(i)
+                if isinstance(d, dict) and d.get("id") == prev_id:
+                    target = i
+                    break
+        combo.setCurrentIndex(target)
+        combo.blockSignals(False)
+
+    def _ft_selected_bulkhead(self) -> dict | None:
+        """Выбранная в комбо броня для корабля текущего фита; None — «не
+        выбрана» (стоковое поведение: голый корпус, прибавка массы 0.0 —
+        решение ГЧ, вердикт §7.4)."""
+        combo = getattr(self, "ft_bulkhead_combo", None)
+        if combo is None:
+            return None
+        data = combo.currentData() if combo.currentIndex() > 0 else None
+        return data if isinstance(data, dict) else None
+
+    def _ft_bulkhead_for_ship(self, ship_id) -> dict | None:
+        """Выбранная броня ТОЛЬКО если она совпадает с кораблём: комбо
+        заполняется под корабль комбо «Корабль», поэтому для другого корабля
+        (например, «Карточка корабля» показывает другой борт) броня не
+        применяется — стоковое поведение (голый корпус)."""
+        sel = self._ft_selected_bulkhead()
+        if sel is None:
+            return None
+        return sel if str(sel.get("ship_id") or "").strip().lower() \
+            == str(ship_id or "").strip().lower() else None
+
+    def _ft_heat_capacity(self, ship_id) -> float | None:
+        """ships.heat_capacity корабля из ed.db (вердикт §7.3, решение ГЧ OI-6);
+        None — нет данных (старая ed.db без колонки / корабль не найден)."""
+        if not ship_id or self._data is None:
+            return None
+        try:
+            return self._data.get_heat_capacity(str(ship_id))
+        except Exception:  # noqa: BLE001 — старая ed.db без колонки heat_capacity
+            return None
+
+    def _ft_update_bulkhead_info_label(self) -> None:
+        """Плашка под комбо «Тип брони корпуса»: итоговая броня (при выборе) +
+        теплоёмкость корабля (всегда, если есть данные). Метки — вердикт
+        §7.2-7.3: источник формулы + «игровая сверка не выполнена»; слово
+        «точно» запрещено до CLIENT_CHECKS (N-14)."""
+        lbl = getattr(self, "ft_bulkhead_info_label", None)
+        if lbl is None:
+            return
+        ship = self._ft_selected_ship() or {}
+        bh = self._ft_selected_bulkhead()
+        lines: list[str] = []
+        if bh is not None:
+            armor = _bulkhead_armor_total(ship.get("base_armour"), bh)
+            lines.append("Броня: %s — итоговая броня: %g (%s). Масса брони: +%g т "
+                         "(добавлена к массе фита)."
+                         % (bh.get("name"), armor, _ARMOR_SOURCE_LABEL,
+                            float(bh.get("mass") or 0.0)))
+        else:
+            lines.append("Голый корпус (стоковое поведение): броня = ships.base_armour "
+                         "(ed.db), масса брони +0 т. Выберите тип брони, чтобы учесть её "
+                         "в массе и броне фита.")
+        heat_lines = _heat_capacity_lines(self._ft_heat_capacity(ship.get("id")))
+        if heat_lines:
+            lines.extend(heat_lines)
+        lbl.setText("\n".join(lines))
+
     def _on_ft_preset_ui_changed(self, *_args):
         pk = self.ft_preset_combo.currentData() or "laser_mining"
         spec = fit_engine.PRESETS.get(pk, fit_engine.PRESETS["laser_mining"])
@@ -8385,6 +8509,33 @@ class MainWindow(QMainWindow):
         r1.addWidget(self.ft_fill_cargo_chk)
         g.addLayout(r1)
 
+        # Волна 2 (вердикт 2026-12-29 §7.4/§8): выбор брони корпуса — МИНИМАЛЬНО
+        # инвазивно (отдельный ряд под «Механика/Корабль»): значения — EN-имена
+        # из ed.db ship_bulkheads + русская подпись поля; самодельные переводы
+        # запрещены (решение ГЧ OI-5). Дефолт «не выбрана» — стоковое поведение:
+        # голый корпус (броня = base_armour, прибавка массы 0.0).
+        bh_row = QHBoxLayout()
+        bh_row.addWidget(QLabel("Тип брони корпуса:"))
+        self.ft_bulkhead_combo = QComboBox()
+        self.ft_bulkhead_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.ft_bulkhead_combo.setMinimumContentsLength(20)
+        self.ft_bulkhead_combo.setToolTip(
+            "Броня корпуса (bulkhead) выбранного корабля: EN-названия из локального "
+            "каталога ed.db (таблица ship_bulkheads; данные EDCD/coriolis-data). "
+            "«Не выбрана» — стоковое поведение: голый корпус (броня = базовое значение "
+            "корпуса, прибавка массы 0 т). При выбранной броне её масса добавляется к "
+            "массе фита (единая точка прибавки), итоговая броня считается по формуле "
+            "EDCD/coriolis Calculations.js, сверка 2026-12-29; игровая сверка не "
+            "выполнена.")
+        self.ft_bulkhead_combo.currentIndexChanged.connect(lambda *_a: self.ft_rebuild_fit())
+        bh_row.addWidget(self.ft_bulkhead_combo, 1)
+        bh_row.addStretch(1)
+        g.addLayout(bh_row)
+        self.ft_bulkhead_info_label = QLabel("")
+        self.ft_bulkhead_info_label.setWordWrap(True)
+        self.ft_bulkhead_info_label.setStyleSheet(_muted_style())
+        g.addWidget(self.ft_bulkhead_info_label)
+
         self.ft_basis_label = QLabel("")
         self.ft_basis_label.setWordWrap(True)
         self.ft_basis_label.setStyleSheet(_muted_style())
@@ -8450,7 +8601,9 @@ class MainWindow(QMainWindow):
         self.ft_surv_btn = QPushButton("Живучесть: оценка")
         self.ft_surv_btn.setToolTip(
             "Оценочная карточка живучести фита [ОЦЕНКА] (GAP-2 вердикта 2026-12-28): "
-            "броня (база корпуса + усиления корпуса, аддитивно), щит (реген/резисты/бустер из "
+            "броня (база корпуса + усиления корпуса, аддитивно; при выбранной броне "
+            "корпуса — итоговая по формуле EDCD/coriolis Calculations.js с пометкой "
+            "«игровая сверка не выполнена»), щит (реген/резисты/бустер из "
             "ed.db; ёмкость — только оценка), вооружение (DPS с нормализацией по fireint и ролью "
             "типа урона). Только данные каталога — без синтетических коэффициентов.")
         self.ft_surv_btn.clicked.connect(self.show_fit_survivability)
@@ -8797,7 +8950,12 @@ class MainWindow(QMainWindow):
             self.ft_table.setRowCount(0)
             self.ft_summary_label.setText("Каталог кораблей ed.db недоступен — фит построить нельзя.")
             self._update_fit_cost_line(None)
+            self._ft_refresh_bulkhead_combo(None)
+            self._ft_update_bulkhead_info_label()
             return None
+        # Волна 2 (вердикт §7.4): каталог бронь для выбранного корабля — до
+        # чтения выбора; сигналы комбо заблокированы внутри (рекурсии нет).
+        self._ft_refresh_bulkhead_combo(ship)
         pk = self.ft_preset_combo.currentData() or "laser_mining"
         include_keys = {k for k, cb in self.ft_item_checks.items() if cb.isChecked()}
         ld = None
@@ -8821,6 +8979,22 @@ class MainWindow(QMainWindow):
             pp_rating=((pp_combo.currentData() or "A") if pp_combo is not None else "A"),
             core_modules=self._equip_catalog().get("core_modules"),
             core_by_symbol=self._equip_catalog().get("core_by_symbol"))
+        # Волна 2 (вердикт §7.1): масса выбранной брони корпуса — ЕДИНАЯ точка
+        # прибавки fit_engine.compute_power_stats(bulkhead_mass_t=...); сырое
+        # значение из ed.db ship_bulkheads. «Не выбрана» (None) — стоковое
+        # поведение без изменений: голый корпус, прибавка массы 0.0. Дальше всё
+        # работает через существующую цепочку: mass_total_t → _fit_jump_info →
+        # compute_jump_range(mass_override_t=...) (правками jump_range.py не нужно).
+        bh_sel = self._ft_selected_bulkhead()
+        if bh_sel is not None and res.get("power_stats") is not None:
+            res["power_stats"] = fit_engine.compute_power_stats(
+                ship, res["positions"],
+                self._equip_catalog().get("core_modules"),
+                self._equip_catalog().get("core_by_symbol"),
+                pp_rating=((pp_combo.currentData() or "A") if pp_combo is not None else "A"),
+                installed_items=(ld.get("item_list") if ld else None),
+                comparison_active=res["comparison_active"],
+                bulkhead_mass_t=float(bh_sel.get("mass") or 0.0))
         # FIX-15 (D20 вердикта, арбитраж №1): рейтинг энергоблока, УСТАНОВЛЕННОГО
         # на корабле (из symbol Loadout) — расчёт при этом остаётся по выбранному
         # в комбо рейтингу (дефолт «A» сохранён намеренно).
@@ -8889,6 +9063,7 @@ class MainWindow(QMainWindow):
         self._update_fit_cost_line(res)
         self.ft_comp_label.setText(res["comparison_note"])
         self._render_fit_power_label(res)
+        self._ft_update_bulkhead_info_label()
         self._ft_populate_pad_tooltip()
         return res
 
@@ -8960,9 +9135,11 @@ class MainWindow(QMainWindow):
         anchor_xyz = (self._equip_catalog().get("systems_xyz") or {}).get(anchor_name.lower())
         ship_id = str((getattr(self, "_fit_result", None) or {}).get("ship_id") or "")
         jr = None
+        jr_calc = False  # Волна 2 (вердикт §7.1): расчёт по голому корпусу или fallback настроек
         if ship_id:
             try:
                 jr = route_order.compute_ship_jump_range(ship_id)
+                jr_calc = True
             except Exception:  # noqa: BLE001 — корабль не распознан — настройки
                 jr = None
         if not jr or jr <= 0:
@@ -8974,13 +9151,21 @@ class MainWindow(QMainWindow):
             return
         self._ft_route = order
         self._populate_ft_order_column(order)
+        # Волна 2 (вердикт §7.1): дальность в расчёте плеч — ЧИСТАЯ оценка по
+        # голому корпусу (route_order.compute_ship_jump_range → jump_range без
+        # mass_override_t): оговорка обязательна; код route_order.py не правится.
+        bare_note = " — оценка по голому корпусу, броня не учтена" if jr_calc else ""
         self.ft_plan_status_label.setText(
             "Маршрут поездок: порядок объезда %d остановок посчитан (якорь «%s» — %s; "
-            "дальность прыжка %.1f ly). Порядок — эвристика «ближайший сосед», НЕ "
+            "дальность прыжка %.1f ly%s). Порядок — эвристика «ближайший сосед», НЕ "
             "оптимум; полные строки плеч открыты в окне."
-            % (len(order.order), anchor_name, anchor_src, jr))
-        _show_text_dialog(self, "Маршрут поездок (план закупки)",
-                          route_order.route_text(order))
+            % (len(order.order), anchor_name, anchor_src, jr, bare_note))
+        route_txt = route_order.route_text(order)
+        if jr_calc:
+            route_txt += ("\n\nДальность прыжка в расчёте плеч — оценка по голому "
+                          "корпусу, броня не учтена (масса брони из комбо «Тип брони "
+                          "корпуса» в этот расчёт не входит).")
+        _show_text_dialog(self, "Маршрут поездок (план закупки)", route_txt)
 
     def _populate_ft_order_column(self, order):
         """Пункт 7 (волна 4): заполнить колонку «Порядок» таблицы плана
@@ -9203,9 +9388,13 @@ class MainWindow(QMainWindow):
                 status.setText("Сравнение: ошибка расчёта — %s" % exc)
                 return
             result.setPlainText(fit_compare.format_comparison_text(cmp_))
+            # Волна 2 (вердикт §7.1): fit_compare строит фиты стоковым расчётом
+            # (без массы брони) — оговорка честная; fit_compare.py — вне правок
+            # исполнителя волны 2 (матрица файлов вердикта §11).
             status.setText("Готово: дельта B − A; расчётные величины — [ОЦЕНКА]; "
                            "прыжок — оценка от базового FSD пресета; цены "
-                           "каталожные (не станционные).")
+                           "каталожные (не станционные); массы — по голому корпусу "
+                           "(броня из комбо «Тип брони корпуса» в сравнение не входит).")
 
         btn = QPushButton("Сравнить")
         btn.setToolTip("Посчитать дельта-таблицу двух выбранных сборок "
@@ -9742,7 +9931,19 @@ class MainWindow(QMainWindow):
             dry = float(ps["mass_total_t"])
             line2_parts.append("Масса с модулями — СУХАЯ (без топлива): %.1f т. С грузом раскладки: %.1f + %g = %.1f т."
                                % (dry, dry, cargo, dry + cargo))
-        lines = [line1, " ".join(line2_parts)]
+        lines = [line1]
+        # Волна 2 (вердикт §7.2): итоговая броня при выбранной броне — через
+        # app/hull_armor.py + ОБЯЗАТЕЛЬНАЯ метка источника; слово «точно»
+        # запрещено до игровой сверки (CLIENT_CHECKS, вердикт N-14).
+        bh_sel = self._ft_selected_bulkhead()
+        if bh_sel is not None:
+            ship_bh = self._ft_selected_ship() or {}
+            armor = _bulkhead_armor_total(ship_bh.get("base_armour"), bh_sel)
+            lines.append("Броня: %s — итоговая броня: %g (%s). Масса брони: +%g т — "
+                         "входит в сухую массу и дальность прыжка."
+                         % (bh_sel.get("name"), armor, _ARMOR_SOURCE_LABEL,
+                            float(bh_sel.get("mass") or 0.0)))
+        lines.append(" ".join(line2_parts))
         jump_txt = self._fit_jump_info(res)
         if jump_txt:
             lines.append(jump_txt)
@@ -9814,11 +10015,23 @@ class MainWindow(QMainWindow):
         else:
             lines.append("  Нет данных о распределителе в каталоге.")
 
+        # Волна 2 (вердикт §7.1): выбранная броня корпуса — масса добавлена
+        # РОВНО один раз (compute_power_stats bulkhead_mass_t); «не выбрана» —
+        # стоковый расчёт по голому корпусу.
+        bh_sel = self._ft_selected_bulkhead()
         lines += ["", "3. МАССА И ДВИГАТЕЛИ:",
-                  "  • Сухая масса корпуса (hull_mass_t): %.1f т" % ps["mass_hull_t"],
-                  "  • Базовые модули (масса выбранного PP учтена по его рейтингу): %.1f т" % ps["mass_core_t"],
+                  "  • Сухая масса корпуса (hull_mass_t): %.1f т" % ps["mass_hull_t"]]
+        if bh_sel is not None:
+            lines.append("  • Броня корпуса (bulkhead): +%g т (%s; сырое значение "
+                         "ship_bulkheads.mass в ed.db)"
+                         % (float(bh_sel.get("mass") or 0.0), bh_sel.get("name")))
+        lines += ["  • Базовые модули (масса выбранного PP учтена по его рейтингу): %.1f т" % ps["mass_core_t"],
                   "  • Модули фита: %.1f т" % ps["mass_fit_t"],
                   "  • Итого без топлива в баках и лимпетов: %.2f т" % ps["mass_total_t"]]
+        if bh_sel is not None:
+            ship_bh = self._ft_selected_ship() or {}
+            armor = _bulkhead_armor_total(ship_bh.get("base_armour"), bh_sel)
+            lines.append("  • Итоговая броня: %g — %s" % (armor, _ARMOR_SOURCE_LABEL))
         if ps.get("engines_opt_mass_t") is not None:
             lines.append("  • Оптимальная масса двигателей (optmass каталога): %g т — сравнение: %s (%+.1f т)"
                          % (ps["engines_opt_mass_t"], "в пределах оптимума" if (ps["mass_above_opt_t"] or 0) <= 0 else "выше оптимума",
@@ -9829,27 +10042,48 @@ class MainWindow(QMainWindow):
         lines.append("  • С грузом раскладки: %.1f + %g = %.1f т — вердикт optmass выше считается по СУХОЙ "
                      "массе; с полным трюмом он может измениться (загрузку игрока программа не выдумывает)."
                      % (dry, cargo, dry + cargo))
+        # Волна 2 (вердикт §7.3, решение ГЧ OI-6): теплоёмкость — дословный текст
+        # показа + строка источника; «время до перегрева» НЕ показывается и НЕ
+        # рассчитывается (формула теплового баланса первоисточником не подтверждена).
+        section_no = 4
+        heat_lines = _heat_capacity_lines(self._ft_heat_capacity(fit.get("ship_id")))
+        if heat_lines:
+            lines += ["", "%d. ТЕПЛОЁМКОСТЬ КОРАБЛЯ (ed.db ships.heat_capacity):" % section_no]
+            lines += ["  • " + h for h in heat_lines]
+            section_no += 1
         # GAP-4/GAP-8 (арбитраж №5): дальность прыжка и серия — тем же расчётом
         jump_txt = self._fit_jump_info(fit)
         if jump_txt:
-            lines += ["", "5. ДАЛЬНОСТЬ ПРЫЖКА И ТОПЛИВО [ОЦЕНКА] (app/jump_range.py, формула EDCD/coriolis):",
-                      "  • " + jump_txt, "",
-                      "6. ДОПУЩЕНИЯ И ЧТО НЕ МОДЕЛИРУЕТСЯ:"]
-        else:
-            lines += ["", "4. ДОПУЩЕНИЯ И ЧТО НЕ МОДЕЛИРУЕТСЯ:"]
+            lines += ["", "%d. ДАЛЬНОСТЬ ПРЫЖКА И ТОПЛИВО [ОЦЕНКА] (app/jump_range.py, формула EDCD/coriolis):" % section_no,
+                      "  • " + jump_txt]
+            section_no += 1
+        lines += ["", "%d. ДОПУЩЕНИЯ И ЧТО НЕ МОДЕЛИРУЕТСЯ:" % section_no]
         lines += ["  - " + a for a in ps["assumptions"]]
-        # GAP-1 (D5 вердикта, арбитраж №8): оговорка про массу бронепластин
-        lines.append("  - Масса сменных бронепластин (bulkheads) НЕ учитывается: данные есть локально "
-                     "(data/coriolis/ships/*.json), в ed.db не импортированы; для тяжёлых кораблей замена "
-                     "брони заметно меняет массу и вердикт optmass (пример из вердикта: Python "
-                     "Lightweight→Military +53 т). Полная модель — после импорта (§5 P1).")
+        # Волна 2 (вердикт §7.1): оговорка про массу бронепластин — данные есть в
+        # ed.db (ship_bulkheads); выбор — комбо «Тип брони корпуса» вкладки фита
+        # (bh_sel уже прочитан в разделе «3. МАССА И ДВИГАТЕЛИ» выше).
+        if bh_sel is not None:
+            lines.append("  - Масса сменных бронепластин (bulkheads) учтена: +%g т (%s) — "
+                         "добавлена РОВНО один раз в итоговую массу расчёта; итоговая броня — "
+                         "по формуле EDCD/coriolis Calculations.js, сверка 2026-12-29; "
+                         "игровая сверка не выполнена."
+                         % (float(bh_sel.get("mass") or 0.0), bh_sel.get("name")))
+        else:
+            lines.append("  - Масса сменных бронепластин (bulkheads) НЕ учитывается: выбран "
+                         "голый корпус (комбо «Тип брони корпуса» — «не выбрана»). Данные "
+                         "брони есть в ed.db (таблица ship_bulkheads); для тяжёлых кораблей "
+                         "замена брони заметно меняет массу и вердикт optmass (пример: Python "
+                         "Lightweight→Military +53 т).")
         _show_text_dialog(self, "Расчёт энергии и массы — %s" % (fit.get("ship_name") or ""), "\n".join(lines))
 
     def show_fit_survivability(self):
         """GAP-2 (D7 вердикта, арбитраж №7): карточка живучести «ОЦЕНКА» — только
         данные каталога ed.db, БЕЗ синтетических коэффициентов:
-        - броня: base_armour + Σ hullreinforcement (аддитивно, вики-подтверждено);
-          bulkhead-множитель НЕ включается (данные в ed.db отсутствуют);
+        - броня: при выбранной броне корпуса (комбо «Тип брони корпуса»,
+          ed.db ship_bulkheads) — итоговая броня по формуле EDCD/coriolis
+          (app/hull_armor.py) с обязательными метками (вердикт §7.2);
+          «не выбрана» — стоковая аддитивная модель base_armour + Σ
+          hullreinforcement (голый корпус, волна 2 вердикта §7.4);
         - щит: regen/резисты из extra_json генератора + shieldboost бустера;
           MJ-ёмкость — только RANGE-оценка с явной пометкой (формула модификатора
           массы [спорно] — вердикт §6.3);
@@ -9881,20 +10115,41 @@ class MainWindow(QMainWindow):
         fitted = [p for p in res["positions"] if p.get("fitted") and p.get("module")]
 
         # 1. Броня
+        # Волна 2 (вердикт §7.2/§7.4): при выбранной броне корпуса итоговая
+        # броня — по формуле EDCD/coriolis (app/hull_armor.py, ОБЯЗАТЕЛЬНЫЕ
+        # метки; слово «точно» запрещено до игровой сверки — N-14); «не
+        # выбрана» — стоковая аддитивная модель без брони (голый корпус).
         base_arm = float(ship.get("base_armour") or 0)
         hr_rows = []
         for p in fitted:
             hr = (p["module"].get("extra") or {}).get("hullreinforcement")
             if isinstance(hr, (int, float)) and hr > 0:
                 hr_rows.append((p, float(hr)))
-        armor_total = base_arm + sum(h for _p, h in hr_rows)
-        lines += ["1. БРОНЯ (аддитивно «база + Σ усиления корпуса» — вики-подтверждено, HRP «add hull points»):",
-                  "  • База корпуса (ships.base_armour): %g" % base_arm]
-        for p, h in hr_rows:
-            lines.append("  • + %s [%s %s]: +%g" % (p["label"], p["cls"], p["rating"], h))
-        lines.append("  • ИТОГО: %g очков корпуса. Множитель бронепластин (bulkheads) НЕ включён — "
-                     "данные в ed.db отсутствуют (GAP-1: масса бронепластин тоже не учитывается)."
-                     % armor_total)
+        bh_sel = self._ft_bulkhead_for_ship(res.get("ship_id"))
+        if bh_sel is not None:
+            armor = _bulkhead_armor_total(base_arm, bh_sel)
+            lines += ["1. БРОНЯ:",
+                      "  • База корпуса (ships.base_armour): %g" % base_arm,
+                      "  • Броня корпуса: %s (hullboost +%g — сырое значение ship_bulkheads ed.db)"
+                      % (bh_sel.get("name"), float(bh_sel.get("hullboost") or 0.0)),
+                      "  • ИТОГО: %g очков корпуса — формула EDCD/coriolis Calculations.js, "
+                      "сверка 2026-12-29; игровая сверка не выполнена." % armor]
+            if hr_rows:
+                # Слой HRP в базовую модель не входит (вердикт §5.2): параметр
+                # по умолчанию 0 — значения показаны справочно.
+                lines.append("  • Справочно: усиление корпуса модулей фита +%g (аддитивно, "
+                             "вики-модель GAP-2; в формулу брони не входит — слой HRP, вердикт §5.2)."
+                             % sum(h for _p, h in hr_rows))
+        else:
+            armor_total = base_arm + sum(h for _p, h in hr_rows)
+            lines += ["1. БРОНЯ (аддитивно «база + Σ усиления корпуса» — вики-подтверждено, HRP «add hull points»):",
+                      "  • База корпуса (ships.base_armour): %g" % base_arm]
+            for p, h in hr_rows:
+                lines.append("  • + %s [%s %s]: +%g" % (p["label"], p["cls"], p["rating"], h))
+            lines.append("  • ИТОГО: %g очков корпуса. Множитель бронепластин (bulkheads) НЕ "
+                         "включён — в комбо «Тип брони корпуса» не выбрана броня (голый корпус); "
+                         "данные брони есть в ed.db (таблица ship_bulkheads) — выберите тип "
+                         "брони, чтобы учесть её в карточке." % armor_total)
 
         # 2. Щит
         lines += ["", "2. ЩИТ:"]
@@ -10054,6 +10309,12 @@ class MainWindow(QMainWindow):
             else:
                 missing_mass.append("%s ×%d" % (sym, n))
         hull = ship.get("hull_mass_t")
+        # Волна 2 (вердикт §7.1): масса выбранной брони корпуса прибавляется
+        # РОВНО ОДИН РАЗ здесь (mass_kw ниже). Комбо «Тип брони корпуса»
+        # заполнено под корабль фита — для другого корабля броня не
+        # применяется (стоковое поведение: голый корпус, прибавка 0.0).
+        bh_sel = self._ft_bulkhead_for_ship(ship.get("id"))
+        bh_mass = float(bh_sel.get("mass") or 0.0) if bh_sel is not None else 0.0
         inv = None
         try:
             inv = game_session.read_cargo_inventory()
@@ -10064,9 +10325,15 @@ class MainWindow(QMainWindow):
                 inv.get("count_t"), (int, float)) and inv["count_t"] > 0:
             cargo_t = float(inv["count_t"])
         if isinstance(hull, (int, float)) and hull > 0:
-            total = hull + inst_mass
-            lines.append("Масса без груза [ОЦЕНКА]: корпус %g т + установленные модули "
-                         "%g т = %.1f т." % (hull, inst_mass, total))
+            total = hull + inst_mass + bh_mass
+            if bh_sel is not None:
+                lines.append("Масса без груза [ОЦЕНКА]: корпус %g т + установленные модули "
+                             "%g т + броня %g т (%s) = %.1f т."
+                             % (hull, inst_mass, bh_mass, bh_sel.get("name"), total))
+            else:
+                lines.append("Масса без груза [ОЦЕНКА]: корпус %g т + установленные модули "
+                             "%g т = %.1f т (броня не учтена — голый корпус)."
+                             % (hull, inst_mass, total))
             if cargo_t is not None:
                 lines.append("Масса с грузом [ОЦЕНКА]: %.1f т + груз %g т (Cargo.json от %s) "
                              "= %.1f т." % (total, cargo_t, inv.get("timestamp") or "—",
@@ -10082,7 +10349,11 @@ class MainWindow(QMainWindow):
                             if len(missing_mass) > 6 else ""))
         lines.append("")
         # Дальность прыжка без/с грузом [ОЦЕНКА] (терминология EDSY ru)
-        mass_kw = (hull + inst_mass) if isinstance(hull, (int, float)) and hull > 0 else None
+        # Волна 2 (вердикт §7.1): масса брони учтена РОВНО один раз — в
+        # hull+inst_mass+bh_mass выше и здесь же; существующая цепочка
+        # compute_jump_range(mass_override_t=...) не правится.
+        mass_kw = (hull + inst_mass + bh_mass) \
+            if isinstance(hull, (int, float)) and hull > 0 else None
         sco_note = ""
         try:
             edb = jump_range.ship_edb_info(str(ship.get("id") or ""))
@@ -10130,6 +10401,13 @@ class MainWindow(QMainWindow):
         lines.append(hold_s)
         if isinstance(fuel, (int, float)) and fuel > 0:
             lines.append("Топливный бак (ed.db): %g т." % fuel)
+        # Волна 2 (вердикт §7.3, решение ГЧ OI-6): теплоёмкость корабля —
+        # дословный текст показа + строка источника; «время до перегрева» не
+        # показывается и не рассчитывается.
+        heat_lines = _heat_capacity_lines(self._ft_heat_capacity(ship.get("id")))
+        if heat_lines:
+            lines.append("")
+            lines.extend(heat_lines)
         lines.append("")
         # Живучесть [ОЦЕНКА] — по фиту ЭТОГО корабля (если он построен)
         res = self._fit_result
@@ -10767,12 +11045,16 @@ class MainWindow(QMainWindow):
             "(либо сообщает, что не хватает даже рейтинга A). Дефицит показан с оговоркой «худший случай»: в реальном "
             "полёте отключение нагрузки идёт по приоритету. В карточке также строка «энергоблок на корабле установлен: "
             "например 2E» — фактический рейтинг PP из вашего Loadout (расчёт при этом ведётся по выбранному в комбо "
-            "рейтингу: дефолт «A» оставлен намеренно — это моделирование цели апгрейда). Также считается СУХАЯ масса "
+            "рейтингу: дефолт «A» оставлен намеренно — это моделирование цели апгрейда. Также считается СУХАЯ масса "
             "корабля с модулями (корпус из hull_mass_t + базовые модули с учётом выбранного рейтинга PP + модули фита, "
             "БЕЗ массы топлива и лимпетов) и сравнивается с оптимальной массой двигателей (optmass каталога — выше неё "
             "управляемость и тяга хуже идеальных); рядом строка «с грузом раскладки: X + cargo = Y т» с оговоркой, что "
-            "с полным трюмом вердикт optmass может измениться (загрузка игрока не выдумывается). В расчёте массы "
-            "бронепластины (bulkheads) НЕ учитываются — об этом прямо сказано в допущениях. Кнопка «Энергия и масса: "
+            "с полным трюмом вердикт optmass может измениться (загрузка игрока не выдумывается). Бронепластины "
+            "(bulkheads) в расчёте массы НЕ учитываются, пока в комбо «Тип брони корпуса» (вкладка «Оснащение "
+            "(фит)») не выбран тип брони: «не выбрана» — голый корпус (стоковое поведение). Данные брони есть в "
+            "ed.db (таблица ship_bulkheads); при выборе брони её масса добавляется к массе фита РОВНО один раз, а "
+            "итоговая броня показывается с меткой источника формулы. Об этом прямо сказано в допущениях. "
+            "Кнопка «Энергия и масса: "
             "расчёт» открывает полную расшифровку: какие именно базовые модули взяты в расчёт, главные потребители "
             "среди модулей фита, характеристики распределителя энергии из каталога (перезарядка и ёмкость WEP/ENG/SYS; "
             "в игре запас отображается как «MW», физически ≈ МВт·с / МДж), массу по слагаемым, ориентировочную дальность "
@@ -10780,7 +11062,9 @@ class MainWindow(QMainWindow):
             "Расчёт предполагает ВСЕ модули включёнными одновременно (пиковый спокойный случай); нагрев/тепло, циклы "
             "стрельбы и энергетические приоритеты в бою не моделируются.\n\n"
             "5а) КНОПКА «ЖИВУЧЕСТЬ: ОЦЕНКА» — карточка живучести фита [ОЦЕНКА] (только данные ed.db, без выдуманных "
-            "коэффициентов): броня (база корпуса + усиления корпуса, аддитивно), щит (реген/резисты из каталога, "
+            "коэффициентов): броня (если в комбо «Тип брони корпуса» выбрана броня — итоговая по формуле "
+            "EDCD/coriolis Calculations.js с пометкой «игровая сверка не выполнена»; иначе база корпуса + усиления "
+            "корпуса, аддитивно), щит (реген/резисты из каталога, "
             "бустеры; ёмкость — только оценка с пометкой, что модификатор массы неизвестен точно) и вооружение (DPS с "
             "нормализацией по скорострельности и ролью типа урона T/K/E; значения между типами урона несопоставимы).\n\n"
             "6) ПОДВКЛАДКА «3. Корабли под метод» — справка, какие корабли подходят под выбранный сверху метод "
