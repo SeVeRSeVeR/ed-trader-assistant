@@ -1000,3 +1000,12 @@
   `dist/installer/EDTraderAssistant-Setup-1.0.0.exe` (BUILD1_CODE_COMMIT=c9ab2f7,
   SHA-256 d9957d6e03ddb85e197a7d2cf7d619162e758707b1f91cd1cb521fca345b87bc).
   Сводка: `instructions/2026-12-29/reports/04-summary.md`.
+## 2026-12-29 — Этап 05 закрыт (ночная сессия)
+  Надёжность синка/честность экономики: RESULT_JSON-контракт (битый/отсутствующий маркер → error,
+  6 исходов), статус = худшее из (state, rc_floor), offline «Только сохранённые данные» = 0 сети
+  ВСЕГДА (сетевые кнопки DISABLED), возраст цен P1-P6 + SOURCE_DUMP_DATE + тултипы/баннер,
+  fast-кнопка «Быстро обновить цены (у якоря)», .bak настроек (битый не затирает хороший,
+  warns дословно), «Собрать диагностику…» (воркер, zip ровно 5 имён, build_info), P2-инвентарь.
+  QA: 2 круга до «НЕТ»×2 + кросс-чеки×2 (K-1/K-2 исправлены `b6e6499`; личный прогон ГЧ
+  RC=0/90). Консенсус: `reports/05-sync-economy-trust-consensus.md` (5 подписей).
+  Сводка: `instructions/2026-12-29/reports/05-summary.md`.
