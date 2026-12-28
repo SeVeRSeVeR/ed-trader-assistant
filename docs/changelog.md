@@ -961,3 +961,22 @@
   `age_hidden` с панелью этапа 05; маркер сборки `BUILD_INFO.json` с генерацией в
   `make_dist.py`, функцией `read_build_info` в `version_info.py`, выводом в теме №32 и в
   логе при старте и сверкой хешей на всех сборках и в тихой установке. Цель не запускалась.
+
+- 2026-12-29: этап 02 ночной сессии — броня корпуса (bulkheads) и теплоёмкость в фит-расчётах
+  (по вердикту консенсуса `reports/01-hull-db-consensus.md`). В `tools/knowledge/build_db.py`
+  добавлены таблицы `ship_bulkheads` (247 строк: 47 кораблей × 5 классов + anaconda2/explorer_nx
+  × 6) и колонка `heat_capacity` в `ships`; порог Sol commodities >= 500 НЕ снижался. Новый
+  `app/hull_armor.py`: формула брони `baseArmour × (1 + hullboost)` (источник Calculations.js:616),
+  масса `hullMass + bulkhead.mass` (Ship.js:1551-1557), HRP /10000 (:628-631). `app/fit_engine.py`
+  — параметр `bulkhead_mass_t` (дефолт 0.0 = стоковое поведение). `app/data_layer.py` — helpers
+  `BulkheadInfo`, `get_ship_bulkheads`, `get_heat_capacity` с graceful-деградацией. `app/window.py`
+  — комбо «Тип брони корпуса» в панели фита, масса/теплоёмкость в расчётах, оговорка в маршруте,
+  пункты help. `app/version_info.py` — RELEASE_NOTES (APP_VERSION="1.0.0" не менялся). Новые тесты:
+  `test_ship_bulkheads_db.py`, `test_hull_armor_fit.py`, `test_bulkhead_mass_jump.py`,
+  `test_rebuild_isolation.py`, `test_ui_hull_armor.py` (+ guard в `test_build_db_acceptance_robust.py`).
+  Пересборка `knowledge/ed.db` выполнена ГЧ (`2c34791`, 1.2 с, `--skip-fetch`): ships=49,
+  bulkheads=247, heat_capacity NOT NULL=49, rf/fs mass NULL=0; DBX Mirrored mass=26 импортирован
+  как есть (GAPS ED-28). Исправлена потерянная скобка window.py:11048 (`f712d27`). Полный
+  `run_all.py` под pipefail: RC=0, 68 файлов. Документация: `docs/sources.md` №4/№6, `knowledge/GAPS.md`
+  ED-28…ED-31, `CLIENT_CHECKS.md` C-10…C-13 (игровой spot-check — игрок у ПК отсутствует).
+  Сводка: `instructions/2026-12-29/reports/02-summary.md`.
