@@ -56,6 +56,16 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
+# Инцидент 28.12.2026 (packaged): подпроцесс запускается sync_service'ом
+# с декодированием stdout/stderr как UTF-8; консольная кодировка Windows
+# (cp866/cp1251) ломала печать «≥»/«→» (UnicodeEncodeError → rc=1).
+# Модуль самодостаточен (sync_common не импортирует), поэтому guard дублируется.
+for _stdio in (sys.stdout, sys.stderr):
+    try:
+        _stdio.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 ROOT = Path(__file__).resolve().parents[2]
 
 SPANSH_API = "https://spansh.co.uk/api"

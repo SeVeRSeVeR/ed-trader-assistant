@@ -7,7 +7,7 @@ import json
 import os
 import sys
 import tempfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -130,8 +130,14 @@ def run():
     ok(stats_db["stations"] == 1 and stats_db["module_rows"] == 1 and stats_db["ship_rows"] == 1,
        "equip_stats возвращает точные счётчики БД")
 
-    cache_db.upsert_equipment_scan(db, "Alpha", {"x": 0, "y": 0, "z": 0}, 30.0, False, "2026-12-27T11:00:00Z")
-    cache_db.upsert_equipment_scan(db, "Alpha", {"x": 0, "y": 0, "z": 0}, 0.0, True, "2026-12-27T11:30:00Z")
+    # Относительные метки (инцидент 28.12.2026): жёстко зашитые даты устаревали
+    # через ttl_s — проверка падала «по часам», а не по логике радиуса/TTL.
+    # Сферный скан — свежий (30 мин); only_system-скан — старше малого TTL
+    # (2 ч > 1 ч) но младше большого (2 ч < 24 ч): обе ветки TTL проверяются.
+    _t_scan1 = (datetime.now(timezone.utc) - timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    _t_scan2 = (datetime.now(timezone.utc) - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    cache_db.upsert_equipment_scan(db, "Alpha", {"x": 0, "y": 0, "z": 0}, 30.0, False, _t_scan1)
+    cache_db.upsert_equipment_scan(db, "Alpha", {"x": 0, "y": 0, "z": 0}, 0.0, True, _t_scan2)
     ok(cache_db.find_fresh_equipment_scan(db, "alpha", 20.0, False, ttl_s=86400) is not None
        and cache_db.find_fresh_equipment_scan(db, "alpha", 40.0, False, ttl_s=86400) is None
        and cache_db.find_fresh_equipment_scan(db, "alpha", 20.0, True, ttl_s=86400) is not None

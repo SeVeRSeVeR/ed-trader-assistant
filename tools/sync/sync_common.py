@@ -2,11 +2,23 @@
 import json
 import os
 import shutil
+import sys
 import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
+
+# Инцидент 28.12.2026 (packaged-сборка): sync_service запускает скрипты
+# подпроцессом с перехватом stdout/stderr и декодированием как UTF-8, а
+# консольная кодировка Windows (cp866/cp1251) ломала печать сообщений
+# с «≥», «→» и т.п. (UnicodeEncodeError → rc=1 → «регион не загружен»).
+# Фиксируем stdio подпроцесса в UTF-8 до любых print().
+for _stdio in (sys.stdout, sys.stderr):
+    try:
+        _stdio.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
 ROOT = Path(__file__).resolve().parents[2]
 DATA = ROOT / "data"
