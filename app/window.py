@@ -19,12 +19,14 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 
 from PySide6.QtCore import QEvent, QObject, QRunnable, Qt, QTimer, Signal, Slot
-from PySide6.QtGui import QColor, QFont, QGuiApplication, QIntValidator, QPalette
+from PySide6.QtGui import (QColor, QFont, QGuiApplication, QIntValidator,
+                           QKeySequence, QPalette, QShortcut)
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFormLayout, QFrame, QGridLayout,
     QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
@@ -43,6 +45,7 @@ from app.chain_engine import ChainConfig, build_chains
 from app.data_layer import DataLayerError
 from app.mining_engine import (MiningConfig, evaluate_res_sites, evaluate_sites,
                                mining_offer_details_text)
+from app.route_tracker import resolve_buy_station
 from app.settings import (AppSettings, effective_jump_range_ly, save_settings,
                           to_trade_config)
 # CR-13/ж: пороги свежести — ЕДИНЫЙ источник (trade_engine); хардкод 6 ч в UI
@@ -372,6 +375,13 @@ AGE_TIP_REGION = age_scale.age_tooltip(age_scale.SOURCE_REGION_SYNC)
 AGE_TIP_FAST = age_scale.age_tooltip(age_scale.SOURCE_FAST_TTL)
 AGE_THRESHOLD_NOTE = ("Пороги: свежий <6 ч, возможно устарело 6–24 ч, "
                       "устарело >24 ч.")
+# Вердикт 03 §8.3 Б (дословно, простым русским — без внутренних кодов):
+# честная метка неподтверждённого времени обновления рынка станции.
+AGE_UNKNOWN_TIP = (
+    "Возраст неизвестен: цена взята из свежего снимка данных, но источник не "
+    "подтвердил, когда рынок этой станции обновлялся в последний раз (метка "
+    "времени рынка у станции старая или недостоверная). Сама цена может быть "
+    "актуальной — проверьте её в игре.")
 
 # Тултипы заголовков колонок (U11/U2/U3).
 HEADER_HINTS = {
@@ -847,11 +857,13 @@ def _region_scope_notes(anchor: str, area_mode: str, only_anchor: bool,
                     "выберите «В текущей системе (любые станции, не от якоря)»."
                     % intra_hidden)
         if home_station_name:
+            # Вердикт 03 §8.2 Г: при точке закупки «любая станция охвата»
+            # молчаливого сужения НЕТ — строка честная (информационная),
+            # без утверждения об ограничении выдачи.
             notes.append(
-                "Покупка ограничена вашей станцией «%s» (станция игрока в "
-                "настройках) — все строки выдачи начинаются с неё. Для закупки "
-                "на любой станции выберите «В текущей системе (любые станции…)»."
-                % home_station_name)
+                "Ваша станция из настроек — «%s»: точка закупки «любая "
+                "станция охвата», сужения нет — расчёт по всем допущенным "
+                "станциям охвата." % home_station_name)
     else:
         am_titles = {
             "system": "в текущей системе «%s» (любые станции)" % anchor,
@@ -868,6 +880,176 @@ def _region_scope_notes(anchor: str, area_mode: str, only_anchor: bool,
     return notes
 
 
+# ------------------------------------------------- д3 (вердикт 03 §8): хелперы
+
+def _cache_only_anchor_systems(cache, anchor: str) -> bool:
+    """В кэше НЕТ систем кроме якоря (клетки 6/8 матрицы охвата — честная
+    подпись вместо «любые станции области»). Пустой/чужой кэш — False."""
+    if not isinstance(cache, dict):
+        return False
+    systems = [s for s in (cache.get("systems") or []) if isinstance(s, dict)]
+    if not systems:
+        return False
+    anchor_l = str(anchor or "").strip().lower()
+    return all(str(s.get("name") or "").strip().lower() == anchor_l
+               for s in systems)
+
+
+# Клетки 6/8 матрицы охвата (вердикт 03 §8.1 В, дословно): в кэше НЕТ систем
+# кроме якоря — честная подпись вместо неинформативной «любые станции области».
+ONLY_ANCHOR_PLATE = (
+    "В загруженном кэше есть только система якоря — показаны сделки между её "
+    "станциями. Для маршрутов между системами снимите галочку «Только "
+    "система якоря», увеличьте радиус и синхронизируйте регион.")
+
+
+def _cache_station_list(cache) -> list[dict]:
+    """Станции источника в схеме, понятной resolve_buy_station:
+    {"name", "system", "id"} — региональный кэш и fast-кэш (нормализатор
+    quick_check.load_fast_region_cache) имеют одну схему systems/stations."""
+    out: list[dict] = []
+    for sysrec in (cache or {}).get("systems") or []:
+        if not isinstance(sysrec, dict):
+            continue
+        s_name = sysrec.get("name")
+        for st in sysrec.get("stations") or []:
+            if isinstance(st, dict) and st.get("name"):
+                out.append({"name": st.get("name"), "system": s_name,
+                            "id": st.get("id")})
+    return out
+
+
+def _buy_point_resolve_in_cache(cache, anchor: str) -> dict:
+    """Резолв точки закупки по кэшу ИСТОЧНИКА (вердикт 03 §8.2 В):
+    ключ (имя станции, система) strip/lower; id — ЭТОГО источника (не журнала);
+    MarketID журнала — только доп. сверка (возвращается в info).
+    Вызывается ТОЛЬКО в воркерах/пересчёте (журнал — локальный файл, сети 0).
+    {"status", "station", "system", "n", "home_station_id"}."""
+    loc = None
+    try:
+        loc = journal_tracker.read_current_location()
+    except Exception as exc:  # noqa: BLE001 — журнал недоступен -> no_docked
+        log.warning("Точка закупки: журнал не прочитан: %s", exc)
+    sid, status, info = resolve_buy_station(
+        loc, _cache_station_list(cache), anchor)
+    return {
+        "status": status,
+        "station": str(info.get("station") or ""),
+        "system": str(info.get("system") or ""),
+        "n": len(info.get("matches") or []) if status == "ambiguous" else 0,
+        "home_station_id": sid if status == "ok" else None,
+    }
+
+
+def _buy_point_note_and_log(status: str, station: str, system: str,
+                            n_matches: int = 0) -> tuple:
+    """(плашка search_notes_label, строка log.warning) по статусу резолва
+    точки закупки — дословные тексты вердикта 03 §8.2 Д. Статус "any"
+    (резолва не было) Плашка и лог не создаются вызывающей стороной."""
+    if status == "ok":
+        return ("Закупка только на: «%s» (%s)." % (station, system), None)
+    if status == "not_found":
+        note = ("Точка закупки «моя текущая станция (по журналу)»: станция "
+                "«%s» (%s) не найдена в источнике цен — расчёт выполнен по "
+                "всем станциям охвата. Станции может не быть в данных (дамп "
+                "источника её не содержит) — обновите данные или выберите "
+                "«любая станция охвата»." % (station, system))
+        lw = ("Точка закупки «%s» (%s): не найдена в источнике — закупка по "
+              "всем станциям охвата" % (station, system))
+        return note, lw
+    if status == "ambiguous":
+        note = ("Точка закупки: станция «%s» (%s) найдена в источнике %d раз "
+                "— точка закупки не применена, расчёт выполнен по всем "
+                "станциям охвата." % (station, system, n_matches))
+        lw = ("Точка закупки «%s» (%s): найдена %d раз (коллизия имён) — "
+              "закупка по всем станциям охвата" % (station, system, n_matches))
+        return note, lw
+    # no_docked (и любой неизвестный статус — честный фолбэк без имён)
+    note = ("Точка закупки «моя текущая станция (по журналу)»: актуальной "
+            "пришвартовки в журнале нет (игрок вне станции или журнал не "
+            "найден) — расчёт выполнен по всем станциям охвата.")
+    lw = ("Точка закупки: пришвартовки в журнале нет — закупка по всем "
+          "станциям охвата")
+    return note, lw
+
+
+def _age_hidden_note(age_val: float, hidden: int) -> str:
+    """Строка «скрыто фильтром возраста» (вердикт 03 §8.3 А, дословный текст;
+    {M} — точное число со склонением через plural())."""
+    return ("Фильтром возраста (до %g ч) скрыто %s. Они есть в данных, но "
+            "старше порога. Снимите галочку «фильтровать по возрасту», чтобы "
+            "увидеть их с пометкой возраста."
+            % (age_val, plural(hidden, "маршрут", "маршрута", "маршрутов")))
+
+
+# Жадный диапазон кавычек: имена станций могут содержать апостроф
+# («Chamberlain's Rest») — нежавный '[^']*' обрезал бы имя и РАЗБИЛ бы
+# один шаблон на разные группы ключа.
+_WARN_NAME_RE = re.compile(r"'.*'", re.DOTALL)
+_WARN_NUM_RE = re.compile(r"\b\d+\b")
+
+
+def _grouped_warning_lines(warnings) -> list[str]:
+    """Группировка предупреждений движка по шаблону сообщения (имена в кавычках
+    и числа заменены плейсхолдерами): счётчик + до 5 примеров имён + «…и ещё
+    N»; максимум 5 групп (вердикт 03 §8.2 Е — предупреждения не теряются и не
+    превращаются в простыню повторов)."""
+    if not warnings:
+        return []
+
+    def _key(msg: str) -> str:
+        k = _WARN_NAME_RE.sub("«…»", msg)
+        return _WARN_NUM_RE.sub("…", k)
+
+    groups: dict = {}
+    order: list = []
+    for w in warnings:
+        k = _key(str(w))
+        if k not in groups:
+            groups[k] = []
+            order.append(k)
+        groups[k].append(str(w))
+    lines: list[str] = []
+    for k in order[:5]:
+        msgs = groups[k]
+        names: list = []
+        for m in msgs:
+            for seg in _WARN_NAME_RE.findall(m):
+                # «Маршрут 'A' → 'B'»: жадный диапазон захватил оба имени —
+                # разбираем по « → », кавычки снимаем с краёв.
+                for part in seg.split(" → "):
+                    nm = part.strip().strip("'")
+                    if nm and nm not in names:
+                        names.append(nm)
+        shown = ", ".join("«%s»" % x for x in names[:5])
+        more = "" if len(names) <= 5 else "…и ещё %d" % (len(names) - 5)
+        if names:
+            lines.append("%s — %d: %s%s" % (k, len(msgs), shown, more))
+        else:
+            lines.append("%s — %d" % (k, len(msgs)))
+    if len(order) > 5:
+        lines.append("…и ещё %d групп предупреждений (подробности — в "
+                     "logs/app.log)" % (len(order) - 5))
+    return lines
+
+
+def search_done_line(mode: str, source: str, anchor: str, radius: float,
+                     area_mode: str, only_anchor: bool, age_filter: str,
+                     min_profit: int, min_margin: float, buy_point: str,
+                     n: int, reason: str | None = None) -> str:
+    """Структурированная строка завершения поиска (вердикт 03 §8.5 — шаблон
+    дословно; одна строка log.info на КАЖДЫЙ завершённый поиск, включая N=0
+    и ранние return)."""
+    line = ("SEARCH_DONE: mode=%s source=%s anchor=%s radius=%g "
+            "area_mode=%s only_anchor=%d age_filter=%s min_profit=%d "
+            "min_margin=%g buy_point=%s N=%d"
+            % (mode, source, anchor, radius, area_mode, int(bool(only_anchor)),
+               age_filter, min_profit, min_margin, buy_point, n))
+    if reason:
+        line += " reason=%s" % reason
+    return line
+
+
 class SearchWorker(QRunnable, QObject):
     """Поиск контрактов в пуле потоков (UI не блокируется).
 
@@ -878,9 +1060,14 @@ class SearchWorker(QRunnable, QObject):
     Третий элемент сигнала — stale_hint (U8): сколько контрактов нашлось бы
     при ВЫКЛЮЧЕННОМ фильтре возраста (0 — если фильтр уже выключен или всё
     равно пусто); нужно, чтобы пустое состояние явно называло причину.
+    Четвёртый элемент — age_hidden (вердикт 03 §8.3 А): точный счётчик
+    маршрутов, скрытых ЖЁСТКИМ фильтром возраста при НЕпустой выдаче (второй
+    проход движка здесь, в воркере — никогда в UI-потоке, без сети); None —
+    фильтр выключен, выдача пуста или второй проход не удался (строка не
+    показывается).
     """
 
-    finished = Signal(list, str, int)  # (offers, error_message, stale_hint)
+    finished = Signal(list, str, int, object)  # (offers, error, stale_hint, age_hidden)
 
     def __init__(self, rows, cfg: TradeConfig, stations, pad_filter: str | None):
         super().__init__()
@@ -912,17 +1099,26 @@ class SearchWorker(QRunnable, QObject):
             for w in self.warnings:
                 log.warning("Обычный поиск: %s", w)
             stale_hint = 0
-            if not offers and self._cfg.max_price_age_h is not None:
+            age_hidden = None
+            if self._cfg.max_price_age_h is not None:
                 try:
                     from dataclasses import replace
                     alt = replace(self._cfg, max_price_age_h=None)
-                    stale_hint = len(self._find(alt))
+                    alt_offers = self._find(alt)
+                    if not offers:
+                        stale_hint = len(alt_offers)
+                    else:
+                        # вердикт 03 §8.3 А: ТОЧНЫЙ счётчик скрытых фильтром
+                        # возраста маршрутов при НЕпустой выдаче (второй
+                        # проход — здесь, в воркере; сеть/подпроцессы 0)
+                        age_hidden = max(0, len(alt_offers) - len(offers))
                 except Exception:  # noqa: BLE001 — подсказка не критична
                     stale_hint = 0
-            self.finished.emit(offers, "", stale_hint)
+                    age_hidden = None
+            self.finished.emit(offers, "", stale_hint, age_hidden)
         except Exception as exc:  # noqa: BLE001 — любая ошибка -> состояние error
             log.exception("SearchWorker: ошибка поиска")
-            self.finished.emit([], str(exc), 0)
+            self.finished.emit([], str(exc), 0, None)
 
 
 # ------------------------------------------------------------------ v2 / цепи
@@ -1033,13 +1229,18 @@ class RegionWorker(QRunnable, QObject):
 
     Сигнал — dict {"status", "offers": list[_RegionRow], "error", "stale_hint",
     "warnings", "cache", "anchor", "radius_ly"}. Ошибки/пусто — как у v1
-    (состояния loading/error/empty на стороне окна)."""
+    (состояния loading/error/empty на стороне окна).
+    Вердикт 03 §8.2/§8.3 (этап 04): buy_point_mode — контракт точки закупки
+    (резолв ПОСЛЕ загрузки кэша по ключу имя+система, сужение только при
+    "my_station" и точном совпадении); age_hidden — точный счётчик скрытых
+    фильтром возраста маршрутов при непустой выдаче (второй проход ЗДЕСЬ,
+    в воркере — никогда в UI-потоке, сеть/подпроцессы 0)."""
 
     finished = Signal(object)
 
     def __init__(self, anchor: str, radius_ly: float, cfg: TradeConfig,
                  only_anchor: bool = False, area_mode: str = "anchor",
-                 area_jumps: int = 3):
+                 area_jumps: int = 3, buy_point_mode: str = "any"):
         super().__init__()
         QObject.__init__(self)  # PySide6 6.12: база QObject инициализировать явно
         self.anchor = anchor
@@ -1048,15 +1249,20 @@ class RegionWorker(QRunnable, QObject):
         self.only_anchor = only_anchor
         self.area_mode = area_mode or "anchor"
         self.area_jumps = int(area_jumps or 3)
+        self.buy_point_mode = str(buy_point_mode or "any")
 
     def _emit(self, **kw):
         base = {"status": "error", "offers": [], "error": "", "stale_hint": 0,
                 "warnings": [], "cache": None, "anchor": self.anchor,
                 "radius_ly": self.radius_ly, "only_anchor": self.only_anchor,
                 "area_mode": self.area_mode, "area_jumps": self.area_jumps,
-                "intra_fallback": False}
+                "intra_fallback": False, "age_hidden": None,
+                "buy_point": None}
         base.update(kw)
         self.finished.emit(base)
+
+    def _buy_point_resolve(self, cache: dict):
+        return _buy_point_resolve_in_cache(cache, self.anchor)
 
     def run(self):
         try:
@@ -1068,24 +1274,43 @@ class RegionWorker(QRunnable, QObject):
                            error=res.get("detail") or "регион не загружен")
                 return
             cache = res["cache"]
+            # Контракт точки закупки (вердикт 03 §8.2): сужение ТОЛЬКО при
+            # "my_station" и резолве по ключу (имя+система) в кэше-ИСТОЧНИКЕ;
+            # "any" — home_station_id=None (побочный эффект to_trade_config
+            # снят на стороне окна).
+            cfg = self._cfg
+            bp = None
+            if self.buy_point_mode == "my_station":
+                bp = self._buy_point_resolve(cache)
+                if bp.get("home_station_id") is not None:
+                    cfg = replace(cfg, home_station_id=bp["home_station_id"])
             warnings: list = []
             offers, intra_hidden = _compute_region_offers(
-                cache, self._cfg, area_mode=self.area_mode,
+                cache, cfg, area_mode=self.area_mode,
                 only_anchor=self.only_anchor, area_jumps=self.area_jumps,
                 on_warning=warnings.append)
             stale_hint = 0
-            if not offers and self._cfg.max_price_age_h is not None:
+            age_hidden = None
+            if self._cfg.max_price_age_h is not None:
                 try:
-                    alt = replace(self._cfg, max_price_age_h=None)
+                    alt = replace(cfg, max_price_age_h=None)
                     if self.area_mode != "anchor":
-                        stale_hint = len(find_area_offers(
+                        alt_offers = find_area_offers(
                             cache, alt, area_mode=self.area_mode,
-                            area_jumps=self.area_jumps))
+                            area_jumps=self.area_jumps)
                     else:
-                        stale_hint = len(find_interstellar_offers(
-                            cache, alt, include_intra=self.only_anchor))
+                        alt_offers = find_interstellar_offers(
+                            cache, alt, include_intra=self.only_anchor)
+                    if not offers:
+                        stale_hint = len(alt_offers)
+                    else:
+                        # вердикт 03 §8.3 А: точный счётчик скрытых фильтром
+                        # возраста маршрутов при НЕпустой выдаче (второй
+                        # проход в воркере; сеть/подпроцессы 0)
+                        age_hidden = max(0, len(alt_offers) - len(offers))
                 except Exception:  # noqa: BLE001 — подсказка не критична
                     stale_hint = 0
+                    age_hidden = None
             ranked = rank_interstellar_offers(offers)
             idx = _price_index(cache)
             rows = []
@@ -1103,7 +1328,7 @@ class RegionWorker(QRunnable, QObject):
                           and str(s.get("name")) != str(self.anchor)]
                 if not others:
                     intra = find_interstellar_offers(
-                        cache, self._cfg, on_warning=warnings.append,
+                        cache, cfg, on_warning=warnings.append,
                         include_intra=True)
                     if intra:
                         offers = rank_interstellar_offers(intra)
@@ -1117,7 +1342,8 @@ class RegionWorker(QRunnable, QObject):
             self._emit(status=res["status"], offers=rows,
                        stale_hint=stale_hint, warnings=warnings, cache=cache,
                        intra_fallback=intra_fallback,
-                       intra_hidden=intra_hidden)
+                       intra_hidden=intra_hidden, age_hidden=age_hidden,
+                       buy_point=bp)
         except Exception as exc:  # noqa: BLE001 — любая ошибка -> состояние error
             log.exception("RegionWorker: ошибка межзвёздного поиска")
             self._emit(error=str(exc))
@@ -1135,7 +1361,7 @@ class FastLocalWorker(QRunnable, QObject):
     def __init__(self, cache: dict, anchor: str, radius_ly: float,
                  cfg: TradeConfig, only_anchor: bool = False,
                  area_mode: str = "anchor", area_jumps: int = 3,
-                 seq: int = 0):
+                 seq: int = 0, buy_point_mode: str = "any"):
         super().__init__()
         QObject.__init__(self)  # PySide6 6.12: база QObject инициализировать явно
         self.cache = cache
@@ -1146,6 +1372,7 @@ class FastLocalWorker(QRunnable, QObject):
         self.area_mode = area_mode or "anchor"
         self.area_jumps = int(area_jumps or 3)
         self.seq = int(seq)
+        self.buy_point_mode = str(buy_point_mode or "any")
 
     def _emit(self, **kw):
         base = {"status": "ok", "offers": [], "error": "", "stale_hint": 0,
@@ -1153,18 +1380,40 @@ class FastLocalWorker(QRunnable, QObject):
                 "radius_ly": self.radius_ly, "only_anchor": self.only_anchor,
                 "area_mode": self.area_mode, "area_jumps": self.area_jumps,
                 "intra_fallback": False, "seq": self.seq,
-                "fast_local": True}
+                "fast_local": True, "age_hidden": None, "buy_point": None}
         base.update(kw)
         self.finished.emit(base)
 
     def run(self):
         try:
             cache = self.cache
+            # Контракт точки закупки (вердикт 03 §8.2): резолв по кэшу-
+            # ИСТОЧНИКУ (регион/offline или fast-кэш — одна схема systems).
+            cfg = self._cfg
+            bp = None
+            if self.buy_point_mode == "my_station":
+                bp = _buy_point_resolve_in_cache(cache, self.anchor)
+                if bp.get("home_station_id") is not None:
+                    cfg = replace(cfg, home_station_id=bp["home_station_id"])
             warnings: list = []
             offers, intra_hidden = _compute_region_offers(
-                cache, self._cfg, area_mode=self.area_mode,
+                cache, cfg, area_mode=self.area_mode,
                 only_anchor=self.only_anchor, area_jumps=self.area_jumps,
                 on_warning=warnings.append)
+            age_hidden = None
+            if self._cfg.max_price_age_h is not None and offers:
+                try:
+                    alt = replace(cfg, max_price_age_h=None)
+                    if self.area_mode != "anchor":
+                        alt_offers = find_area_offers(
+                            cache, alt, area_mode=self.area_mode,
+                            area_jumps=self.area_jumps)
+                    else:
+                        alt_offers = find_interstellar_offers(
+                            cache, alt, include_intra=self.only_anchor)
+                    age_hidden = max(0, len(alt_offers) - len(offers))
+                except Exception:  # noqa: BLE001 — подсказка не критична
+                    age_hidden = None
             ranked = rank_interstellar_offers(offers)
             idx = _price_index(cache)
             rows = []
@@ -1172,7 +1421,8 @@ class FastLocalWorker(QRunnable, QObject):
                 buy_p, sell_p = _prices_of(idx, o)
                 rows.append(_RegionRow(o, buy_p, sell_p))
             self._emit(status="ok", offers=rows, warnings=warnings,
-                       intra_hidden=intra_hidden)
+                       intra_hidden=intra_hidden, age_hidden=age_hidden,
+                       buy_point=bp)
         except Exception as exc:  # noqa: BLE001 — любая ошибка -> состояние error
             log.exception("FastLocalWorker: ошибка расчёта по сохранённым данным")
             self._emit(status="error", error=str(exc))
@@ -1326,7 +1576,7 @@ class RegionSyncWorker(QRunnable, QObject):
 
     def __init__(self, anchor: str, radius_ly: float,
                  only_anchor: bool = False, refresh: bool = False,
-                 force: bool = False):
+                 force: bool = False, auto: bool = False):
         super().__init__()
         QObject.__init__(self)  # PySide6 6.12: база QObject инициализировать явно
         self.anchor = anchor
@@ -1334,6 +1584,9 @@ class RegionSyncWorker(QRunnable, QObject):
         self.only_anchor = only_anchor
         self.refresh = refresh
         self.force = force
+        # auto=True — запуск по планировщику (вердикт 03 §3.4): без стартового
+        # баллуна, без модальной ошибки; итог — ровно один баллун трея.
+        self.auto = auto
 
     def run(self):
         try:
@@ -1356,6 +1609,7 @@ class RegionSyncWorker(QRunnable, QObject):
         res.setdefault("anchor", self.anchor)
         res.setdefault("radius_ly", self.radius_ly)
         res.setdefault("only_anchor", self.only_anchor)
+        res.setdefault("auto", self.auto)
         self.finished.emit(res)
 
 
@@ -1782,7 +2036,21 @@ class MainWindow(QMainWindow):
         self._quick_last: dict | None = None   # {"loops_items","prohibited_map","anchor_coords"}
         self._quick_running = False
         self._quick_seq = 0            # sequence-guard: устаревший seq -> отброс (R2)
+        # Токен-фикс гонки уведомления о долгом поиске (вердикт 03 §5.2):
+        # каждый запуск поиска фиксирует токен; финал СТАРОГО поиска (token
+        # не совпал с текущим) молчит и НЕ трогает маркер нового поиска.
+        self._search_token = 0
+        self._region_search_token = 0
+        self._quick_token = 0
+        self._search_t0 = None         # маркер долгого поиска (time.monotonic)
         self._quick_mode_snapshot = ""  # режим на момент запуска (check-and-discard R2)
+        # Быстрый фильтр товара Ctrl+F (вердикт 03 §2): только видимость строк
+        self._commodity_filter_text = ""
+        self._commodity_filters = []    # [(edit, indicator_label, table)]
+        # Контексты последнего поиска: SEARCH_DONE-лог и плашки д3
+        self._v1_search_ctx = None
+        self._v2_search_ctx = None
+        self._buy_point_ctx = None      # резолв точки закупки последнего поиска
         self._quick_age_note = ""      # серая метка «Сохранённые данные, возраст до X ч»
         self._quick_anchor_coords: dict | None = None  # координаты якоря (ed.db)
         self._chain_recalc = False     # §1.8 п.3: метка после автопересчёта цепочек
@@ -1859,6 +2127,10 @@ class MainWindow(QMainWindow):
         self._load_filters()
         self._load_settings_tab()
         self._update_economy_mode_label()
+        # Контекст планировщика авто-синка региона (вердикт 03 §3.3): окно
+        # пушит его в bridge.region_planner из UI-событий; начальный пуш —
+        # здесь (после восстановления вкладок).
+        self._push_region_planner_context()
         self._last_journal_key = None
         self._journal_timer = QTimer(self)
         self._journal_timer.setInterval(15_000)
@@ -1991,6 +2263,12 @@ class MainWindow(QMainWindow):
         self.pad_combo.addItem("Small (S)", "S")
         self.pad_combo.addItem("Medium (M)", "M")
         self.pad_combo.addItem("Large (L)", "L")
+        # Вердикт 03 §5.3 (дословно; тултипа у комбо не было — добавлен по §4а)
+        self.pad_combo.setToolTip(
+            "Фильтр по размеру посадочной площадки станции (S/M/L). "
+            "«любая» — без фильтра: станции с неизвестными размерами площадок "
+            "допускаются с предупреждением. При выборе S/M/L станции с "
+            "неизвестными палами в выдачу не попадают.")
         self.search_btn = QPushButton("Найти контракты")
         # Этап 08 (U5-5): primary-кнопка экрана поиска (v1 и v2 — один
         # objectName, видны попарно в разных режимах)
@@ -2002,7 +2280,10 @@ class MainWindow(QMainWindow):
             "станциями системы; режим «от станции» — рейсы покупки именно с "
             "указанной «Станции игрока». Все расчёты объёма и прибыли — от "
             "вашего трюма и капитала.")
-        self.search_btn.clicked.connect(self.run_search)
+        # Вердикт 03 §2.5: НОВЫЙ поиск по команде пользователя сбрасывает
+        # фильтр товара (сброс — В КНОПКАХ-обёртках, не внутри run_search:
+        # тихий автопересчёт _auto_rerun_filtered фильтр сохраняет)
+        self.search_btn.clicked.connect(self._on_search_btn_clicked)
         # U9: настройки — дефолты; кнопка возвращает поля фильтров к ним
         self.reset_btn = QPushButton("Сбросить к настройкам")
         self.reset_btn.setToolTip(
@@ -2041,7 +2322,7 @@ class MainWindow(QMainWindow):
             "MarketBuy) — если она найдена, считается чистая прибыль партии; если "
             "нет — честно считается только выручка с подписью. Охват поиска сбыта "
             "берёт радиус (ly) и лимит прыжков из панели «От текущей точки».")
-        self.cargo_sell_btn.clicked.connect(self.run_cargo_sell)
+        self.cargo_sell_btn.clicked.connect(self._on_cargo_sell_btn_clicked)
         self.capital_edit.textChanged.connect(self._schedule_recalc_if_ready)
 
         common_grp = QGroupBox("Ваш корабль и общие фильтры (действуют в любом режиме)")
@@ -2180,7 +2461,8 @@ class MainWindow(QMainWindow):
             "«Только сохранённые данные» — без сети; «Сначала полная "
             "синхронизация региона» — загрузить все системы радиуса перед "
             "поиском (долго).")
-        self.region_search_btn.clicked.connect(lambda: self.run_region_search())
+        self.region_search_btn.clicked.connect(
+            self._on_region_search_btn_clicked)
         self.region_use_player_btn = QPushButton("Система игрока")
         self.region_use_player_btn.setToolTip(
             "Подставить в якорь «Систему игрока» из вкладки «Настройки» "
@@ -2309,13 +2591,31 @@ class MainWindow(QMainWindow):
         reg.addWidget(QLabel("Охват контрактов"), 4, 0)
         reg.addWidget(self.area_mode_combo, 4, 1, 1, 2)
         reg.addWidget(self.area_jumps_spin, 4, 3)
+        # Контракт точки закупки (вердикт 03 §8.2 Б, ГЧ п.3): ЕДИНСТВЕННЫЙ
+        # QComboBox «Точка закупки:» в новом ряду под «Охват контрактов»;
+        # дубль в «Настройках» НЕ делаем (требование единственности)
+        self.buy_point_combo = QComboBox()
+        self.buy_point_combo.addItem("Любая станция охвата", "any")
+        self.buy_point_combo.addItem("Моя текущая станция (из журнала)",
+                                     "my_station")
+        # Тултип — финальная строка S3-r2 OI-3a (дословно)
+        self.buy_point_combo.setToolTip(
+            "Где закупаться: «любая станция охвата» — расчёт по всем "
+            "допущенным станциям охвата; «моя текущая станция (по журналу)» "
+            "— закупка только там, где вы сейчас пришвартованы по данным "
+            "журнала игры. Если станция не найдена в данных — программа "
+            "честно предупредит и посчитает по всем станциям охвата.")
+        self.buy_point_combo.currentIndexChanged.connect(
+            self._on_buy_point_changed)
+        reg.addWidget(QLabel("Точка закупки:"), 5, 0)
+        reg.addWidget(self.buy_point_combo, 5, 1, 1, 2)
         self.area_hint_label = QLabel("")
         self.area_hint_label.setWordWrap(True)
         self.area_hint_label.setStyleSheet(_muted_style())
-        reg.addWidget(self.area_hint_label, 5, 0, 1, 6)
+        reg.addWidget(self.area_hint_label, 6, 0, 1, 6)
         # Пункт 14 (волна 4): «Куда продать товар» — сбыт выбранного товара
         # в охвате панели (общая machinery с «Продать груз из трюма»)
-        reg.addWidget(QLabel("Продать товар"), 6, 0)
+        reg.addWidget(QLabel("Продать товар"), 7, 0)
         self.sell_commodity_combo = QComboBox()
         self.sell_commodity_combo.setToolTip(
             "Товар для сбыта: груз из трюма (Cargo.json — реальные тонны), "
@@ -2323,7 +2623,7 @@ class MainWindow(QMainWindow):
             "(кэш региона), минералы из вкладки «Добыча». Список "
             "обновляется при построении вкладки, после поиска добычи и "
             "импорта «Рынок из игры».")
-        reg.addWidget(self.sell_commodity_combo, 6, 1, 1, 2)
+        reg.addWidget(self.sell_commodity_combo, 7, 1, 1, 2)
         self.sell_volume_spin = QSpinBox()
         self.sell_volume_spin.setRange(1, 100000)
         self.sell_volume_spin.setValue(1)
@@ -2332,7 +2632,7 @@ class MainWindow(QMainWindow):
             "Объём товара для сбыта, т. Для груза из Cargo.json подставляется "
             "реальная тонна этого товара; для товара, которого нет в трюме — "
             "оценка «где продать N тонн» (спрос рынка ограничивает строки).")
-        reg.addWidget(self.sell_volume_spin, 6, 3)
+        reg.addWidget(self.sell_volume_spin, 7, 3)
         self.sell_go_btn = QPushButton("Куда продать товар")
         self.sell_go_btn.setToolTip(
             "Таблица станций сбыта выбранного товара в охвате панели "
@@ -2340,8 +2640,8 @@ class MainWindow(QMainWindow):
             "от точки, возраст данных. Точка отсчёта — позиция журнала или "
             "якорь поиска. Результат — на странице результатов (как сбыт "
             "груза из трюма). Офлайн-режим: по сохранённым данным, без сети.")
-        self.sell_go_btn.clicked.connect(self._sell_commodity_clicked)
-        reg.addWidget(self.sell_go_btn, 6, 4, 1, 2,
+        self.sell_go_btn.clicked.connect(self._on_sell_go_btn_clicked)
+        reg.addWidget(self.sell_go_btn, 7, 4, 1, 2,
                      Qt.AlignmentFlag.AlignLeft)
         self.sell_commodity_combo.currentIndexChanged.connect(
             self._on_sell_commodity_changed)
@@ -2462,7 +2762,15 @@ class MainWindow(QMainWindow):
         hdr.setSortIndicatorShown(False)
         self._refresh_sort_headers()
         hdr.sectionClicked.connect(self._on_header_clicked)
-        self._results_page = self.results_table
+        # Вердикт 03 §2.6: страница v1 — обёртка QWidget с рядом быстрого
+        # фильтра (постоянная высота ~28-30 px); сравнения
+        # `page is self._results_page` продолжают работать
+        v1_page = QWidget()
+        v1_l = QVBoxLayout(v1_page)
+        v1_l.setContentsMargins(0, 0, 0, 0)
+        v1_l.addWidget(self._build_commodity_filter_row(self.results_table))
+        v1_l.addWidget(self.results_table)
+        self._results_page = v1_page
 
         # Страница результатов v2 «От текущей точки» (межзвёздные контракты;
         # колонки — REGION_COLUMNS; сортировка/детали/контекст — по образцу v1).
@@ -2485,6 +2793,8 @@ class MainWindow(QMainWindow):
             Qt.ContextMenuPolicy.CustomContextMenu)
         self.region_table.customContextMenuRequested.connect(
             self._on_region_results_context_menu)
+        # ГЧ п.10 (вердикт 03 §8.4 В): Enter в region_table — как двойной клик
+        self.region_table.installEventFilter(self)
         rhdr.sectionClicked.connect(self._on_region_header_clicked)
         # Страница результатов v2 — обёртка с поясняющей плашкой (фолбэк на
         # внутрисистемные сделки, если в кэше нет систем, кроме якоря)
@@ -2519,6 +2829,9 @@ class MainWindow(QMainWindow):
         self.region_coverage_label.setStyleSheet(_muted_style())
         self.region_coverage_label.setVisible(False)
         _rp_l.addWidget(self.region_coverage_label)
+        # Вердикт 03 §2.6: новый QHBoxLayout с фильтром товара между
+        # region_coverage_label и region_table (строка видна ВСЕГДА)
+        _rp_l.addWidget(self._build_commodity_filter_row(self.region_table))
         _rp_l.addWidget(self.region_table)
         self._region_results_page = _rp
 
@@ -2540,8 +2853,11 @@ class MainWindow(QMainWindow):
         root.addWidget(self.states, 1)
 
         # U7: постоянная подсказка, как открыть детали расчёта
+        # (вердикт 03 §2.6: дописана фраза про быстрый фильтр — основной
+        # канал описания — «Помощь», тема 6)
         hint = QLabel("Двойной клик или Enter по строке — формула расчёта; "
-                      "правый клик — контекстное меню.")
+                      "правый клик — контекстное меню; Ctrl+F — быстрый "
+                      "фильтр по товару.")
         hint.setStyleSheet(_muted_style())
         root.addWidget(hint)
         self.disclaimer = QLabel("")
@@ -2550,6 +2866,14 @@ class MainWindow(QMainWindow):
         root.addWidget(self.disclaimer)
         self._update_disclaimer()
         self.search_tab = page
+        # Ctrl+F — фокус+выделение в поле быстрого фильтра (вердикт 03 §2.3):
+        # WidgetWithChildrenShortcut с родителем = вкладка «Поиск контрактов»
+        # — работает при фокусе в любом месте вкладки и НЕ перехватывается
+        # на других вкладках (WindowShortcut/ApplicationShortcut отклонены)
+        self._filter_shortcut = QShortcut(QKeySequence.StandardKey.Find, page)
+        self._filter_shortcut.setContext(
+            Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._filter_shortcut.activated.connect(self._focus_commodity_filter)
         self.tabs.addTab(page, "Поиск контрактов")
 
     @Slot()
@@ -2557,6 +2881,30 @@ class MainWindow(QMainWindow):
         """U9: поля фильтров вкладки поиска — к значениям из настроек."""
         self.pad_combo.setCurrentIndex(0)
         self._load_filters()
+
+    # ------- Вердикт 03 §2.5: сброс быстрого фильтра товара по КОМАНДЕ
+    # нового поиска (точки — кнопки-обёртки; тихий автопересчёт
+    # _auto_rerun_filtered вызывает run_search напрямую и фильтр сохраняет)
+
+    @Slot()
+    def _on_search_btn_clicked(self):
+        self._reset_commodity_filter()
+        self.run_search()
+
+    @Slot()
+    def _on_region_search_btn_clicked(self):
+        self._reset_commodity_filter()
+        self.run_region_search()
+
+    @Slot()
+    def _on_cargo_sell_btn_clicked(self):
+        self._reset_commodity_filter()
+        self.run_cargo_sell()
+
+    @Slot()
+    def _on_sell_go_btn_clicked(self):
+        self._reset_commodity_filter()
+        self._sell_commodity_clicked()
 
     @Slot()
     def _clear_age_filter_and_search(self):
@@ -2645,6 +2993,8 @@ class MainWindow(QMainWindow):
             save_settings(self._settings)
         except OSError as exc:
             log.warning("region_radius_ly: настройки не сохранены: %s", exc)
+        # Контекст авто-синка: радиус входит в отсчёт возраста кэша якоря
+        self._push_region_planner_context()
 
     def _effective_cargo_for_current_ship(self) -> int:
         s = self._settings
@@ -2825,10 +3175,19 @@ class MainWindow(QMainWindow):
             ), ship), strict_demand=self.strict_demand_chk.isChecked(),
             strict_stock=self.strict_stock_chk.isChecked(),
             cargo_max_t=int(self.search_cargo_spin.value()))
+            # Контракт точки закупки (вердикт 03 §8.2 Г): побочный эффект
+            # to_trade_config (home_station_id=player_station_id) СНЯТ;
+            # "my_station" сужает только в воркере — после резолва по
+            # кэшу-ИСТОЧНИКУ (имя+система), "any" — без сужения в любом режиме.
+            cfg = replace(cfg, home_station_id=None)
         except Exception as exc:  # noqa: BLE001
             self._set_error("Настройки поиска некорректны: %s" % exc)
             return
         self._region_running = True
+        # Токен-фикс гонки уведомления (вердикт 03 §5.2 п.2): запуск фиксирует
+        # токен; финалы старого поиска с чужим токеном молчат.
+        self._search_token += 1
+        self._region_search_token = self._search_token
         self._search_t0 = time.monotonic()  # для трей-уведомления о долгом поиске
         self.region_search_btn.setEnabled(False)
         self._busy_label.setText(
@@ -2836,11 +3195,21 @@ class MainWindow(QMainWindow):
             % (anchor, radius))
         self.states.setCurrentWidget(self._busy_page)
         area_mode = (self.area_mode_combo.currentData() or "anchor")
+        only_anchor = self.region_only_anchor_chk.isChecked()
+        self._buy_point_ctx = None
+        self._v2_search_ctx = {
+            "source": "region_cache", "anchor": anchor, "radius": radius,
+            "area_mode": area_mode, "only_anchor": only_anchor,
+            "age_on": age_on, "age_val": age_val,
+            "min_profit": self.min_profit_edit.value(),
+            "min_margin": self.min_margin_edit.value(),
+            "mode": self._economy_mode()}
         worker = RegionWorker(
             anchor, radius, cfg,
-            only_anchor=self.region_only_anchor_chk.isChecked(),
+            only_anchor=only_anchor,
             area_mode=area_mode,
-            area_jumps=int(self.area_jumps_spin.value()))
+            area_jumps=int(self.area_jumps_spin.value()),
+            buy_point_mode=self._buy_point_mode_value())
         worker.finished.connect(self._on_region_search_finished)
         self._active_workers.append(worker)
         worker.finished.connect(lambda *a: self._active_workers.remove(worker))
@@ -2961,8 +3330,26 @@ class MainWindow(QMainWindow):
         # заблокирована сразу, восстановление — в обработчиках (инвариант 6)
         self._region_running = True
         self.region_search_btn.setEnabled(False)  # восстановление ВСЕГДА в обработчике (инвариант 6)
+        # Токен-фикс гонки уведомления (вердикт 03 §5.2 п.4): токен фиксируется
+        # при запуске; финалы старого поиска с чужим токеном молчат.
+        self._search_token += 1
+        self._quick_token = self._search_token
+        self._search_t0 = time.monotonic()  # для трей-уведомления о долгом поиске
+        area_mode = self.area_mode_combo.currentData() or "anchor"
+        area_jumps = int(self.area_jumps_spin.value())
+        self._buy_point_ctx = None
+        self._v2_search_ctx = {
+            "source": "region_cache", "anchor": anchor, "radius": radius,
+            "area_mode": area_mode, "only_anchor": only_anchor,
+            "age_on": self.age_check.isChecked(),
+            "age_val": float(self.age_edit.value()),
+            "min_profit": self.min_profit_edit.value(),
+            "min_margin": self.min_margin_edit.value(),
+            "mode": self._economy_mode()}
         self._offline_read_ctx = {"anchor": anchor, "radius": radius,
-                                  "only_anchor": only_anchor, "cfg": cfg}
+                                  "only_anchor": only_anchor, "cfg": cfg,
+                                  "area_mode": area_mode,
+                                  "area_jumps": area_jumps}
         worker = RegionCacheReadWorker("offline", anchor, radius,
                                        only_anchor=only_anchor, seq=seq)
         worker.finished.connect(self._on_offline_cache_read)
@@ -3010,6 +3397,13 @@ class MainWindow(QMainWindow):
             self._empty_bridge_btn.setVisible(False)
             self._empty_sync_btn.setText("Синхронизировать регион «%s»" % anchor)
             self.states.setCurrentWidget(self._empty_page)
+            # SEARCH_DONE при N=0 (вердикт 03 §8.5): ранний return до
+            # логирования — строка пишется здесь; reason=no_cache.
+            self._log_search_done(self._v2_search_ctx, 0, reason="no_cache")
+            # Офлайн-уведомление ВКЛ (вердикт 03 §5.2 п.8): та же цена строки,
+            # что у региона/гибрида — окно могло быть свёрнуто в трей.
+            self._notify_long_search_finished("сохранённых данных нет",
+                                              token=self._quick_token)
             return
         # F-TR-2 (06B волна 1): offline-поиск сохраняет прочитанный кэш в
         # _last_region — дебаунс-пересчёт фильтров работает по нему (раньше
@@ -3021,10 +3415,10 @@ class MainWindow(QMainWindow):
                                                       only_anchor)
         worker = FastLocalWorker(cache, anchor, radius, cfg,
                                  only_anchor=only_anchor,
-                                 area_mode=self.area_mode_combo.currentData()
-                                 or "anchor",
-                                 area_jumps=int(self.area_jumps_spin.value()),
-                                 seq=self._quick_seq)
+                                 area_mode=ctx.get("area_mode") or "anchor",
+                                 area_jumps=int(ctx.get("area_jumps") or 3),
+                                 seq=self._quick_seq,
+                                 buy_point_mode=self._buy_point_mode_value())
         worker.finished.connect(self._on_fast_local_finished)
         self._active_workers.append(worker)
         worker.finished.connect(lambda *a: self._active_workers.remove(worker))
@@ -3050,11 +3444,17 @@ class MainWindow(QMainWindow):
     # поиски (< SEARCH_NOTIFY_MIN_S) уведомление не дают.
     SEARCH_NOTIFY_MIN_S = 5.0
 
-    def _notify_long_search_finished(self, summary: str):
+    def _notify_long_search_finished(self, summary: str,
+                                     token: int | None = None):
         """Баллун в трей по завершении поиска: _search_t0 ставится в начале
-        _proceed_region_search/_proceed_hybrid_search; уведомление только
-        если прошло не меньше SEARCH_NOTIFY_MIN_S секунд. Маркер сбрасывается
-        (повторный вызов в том же поиске молчит)."""
+        _proceed_region_search/_proceed_hybrid_search/_proceed_offline_search;
+        уведомление только если прошло не меньше SEARCH_NOTIFY_MIN_S секунд.
+        Маркер сбрасывается (повторный вызов в том же поиске молчит).
+        Токен-фикс гонки (вердикт 03 §5.2 п.5): при несовпадении токена с
+        ТЕКУЩИМ поиском — молча выход ДО чтения/сброса маркера нового поиска
+        (старый финал не гасит маркер и не шлёт чужой баллун)."""
+        if token is not None and int(token) != int(self._search_token):
+            return
         t0 = getattr(self, "_search_t0", None)
         self._search_t0 = None
         if t0 is None:
@@ -3096,11 +3496,24 @@ class MainWindow(QMainWindow):
         self._quick_anchor_coords = self._anchor_coords(anchor)
         self._region_running = True
         self._search_t0 = time.monotonic()  # для трей-уведомления о долгом поиске
+        # Токен-фикс гонки уведомления (вердикт 03 §5.2 п.3): токен фиксируется
+        # при запуске; финалы старого поиска с чужим токеном молчат.
+        self._search_token += 1
+        self._quick_token = self._search_token
         self.region_search_btn.setEnabled(False)  # восстановление ВСЕГДА в обработчиках (инвариант 6)
         self._hide_quick_plate()
         self._quick_last = None
         area_mode = self.area_mode_combo.currentData() or "anchor"
         area_jumps = int(self.area_jumps_spin.value())
+        self._buy_point_ctx = None
+        self._v2_search_ctx = {
+            "source": "fast_cache", "anchor": anchor, "radius": radius,
+            "area_mode": area_mode, "only_anchor": only_anchor,
+            "age_on": self.age_check.isChecked(),
+            "age_val": float(self.age_edit.value()),
+            "min_profit": self.min_profit_edit.value(),
+            "min_margin": self.min_margin_edit.value(),
+            "mode": self._economy_mode()}
         # Фаза 0 — нормализатор fast_* (чтение диска, без сети); R1-P2-1:
         # чтение — в RegionCacheReadWorker, обработчик — _on_hybrid_cache_read
         max_age_h = (float(self.age_edit.value())
@@ -3109,7 +3522,8 @@ class MainWindow(QMainWindow):
         self._hybrid_read_ctx = {"anchor": anchor, "radius": radius,
                                  "only_anchor": only_anchor, "cfg": cfg,
                                  "area_mode": area_mode,
-                                 "area_jumps": area_jumps, "ttl_s": ttl_s}
+                                 "area_jumps": area_jumps, "ttl_s": ttl_s,
+                                 "token": self._quick_token}
         worker = RegionCacheReadWorker("fast", anchor, radius,
                                        only_anchor=only_anchor,
                                        max_age_h=max_age_h, ttl_s=ttl_s,
@@ -3163,7 +3577,8 @@ class MainWindow(QMainWindow):
                                      only_anchor=only_anchor,
                                      area_mode=area_mode,
                                      area_jumps=area_jumps,
-                                     seq=self._quick_seq)
+                                     seq=self._quick_seq,
+                                     buy_point_mode=self._buy_point_mode_value())
             worker.finished.connect(self._on_fast_local_finished)
             self._active_workers.append(worker)
             worker.finished.connect(
@@ -3192,7 +3607,9 @@ class MainWindow(QMainWindow):
             self._quick_running = False
             log.info("Hybrid «%s»: TTL-шлюз — онлайн-пропуск (данные свежи "
                      "<= %g c), поиск по сохранённым данным", anchor, ttl_s)
-            self._notify_long_search_finished("Поиск завершён (сохранённые данные)")
+            self._notify_long_search_finished(
+                "Поиск завершён (сохранённые данные)",
+                token=ctx.get("token"))
             return
         self._quick_running = True
         self._activity_start("quick",
@@ -3218,13 +3635,27 @@ class MainWindow(QMainWindow):
             # в hybrid фаза 1 (онлайн) ещё идёт — кнопка остаётся заблокированной (§1.7)
             self.region_search_btn.setEnabled(True)
         self._busy_label.setText("Читаем ed.db…")
+        # Контракт точки закупки (вердикт 03 §8.2): резолв выполнен в воркере
+        # по кэшу-ИСТОЧНИКУ — окно только применяет плашку и логирует.
+        self._buy_point_ctx = self._apply_buy_point_result(
+            result.get("buy_point"))
+        anchor = result.get("anchor", "")
+        radius = float(result.get("radius_ly") or 0.0)
         if result.get("error"):
+            # SEARCH_DONE до раннего return (вердикт 03 §8.5) + log.warning
+            log.warning("Быстрый поиск «%s» завершился ошибкой: %s",
+                        anchor, result["error"])
+            self._log_search_done(self._v2_search_ctx, 0, reason="error")
+            if self._quick_mode_snapshot == "offline":
+                # Офлайн-уведомление ВКЛ (вердикт 03 §5.2 п.8): в гибриде
+                # фаза 0 не финал — условие снимка режима защищает.
+                self._notify_long_search_finished(
+                    "Поиск завершился ошибкой: %s" % result["error"],
+                    token=self._quick_token)
             if not self._quick_running:
                 self._set_error("Поиск по сохранённым данным завершился "
                                 "ошибкой: %s" % result["error"])
             return
-        anchor = result.get("anchor", "")
-        radius = float(result.get("radius_ly") or 0.0)
         self._last_region_params = (anchor, radius)
         self._region_area_mode = result.get("area_mode") or "anchor"
         # F-TR-3 (06B волна 1): offline/фаза-0 regional-поиск завершён —
@@ -3235,6 +3666,23 @@ class MainWindow(QMainWindow):
         # в начале proceed и в фазах 1/2 обработчика quick-check
         rows = result["offers"]
         self._region_offers = rows
+        # Предупреждения движка не теряются (вердикт 03 §8.2 Е): агрегация по
+        # шаблону + log.warning на группу; плашка — в search_notes_label ниже.
+        warnings = result.get("warnings") or []
+        for g in _grouped_warning_lines(warnings):
+            log.warning("Быстрый поиск «%s»: %s", anchor, g)
+        # SEARCH_DONE (вердикт 03 §8.5): одна строка на поиск, ДО раннего
+        # return при N=0; в гибриде единственный SEARCH_DONE — от фазы 0.
+        if not rows:
+            self._log_search_done(self._v2_search_ctx, 0, reason="no_data")
+        else:
+            self._log_search_done(self._v2_search_ctx, len(rows))
+        if self._quick_mode_snapshot == "offline":
+            # Офлайн-уведомление ВКЛ (вердикт 03 §5.2 п.8): по образцу региона
+            # — ДО раннего возврата по пустым строкам.
+            self._notify_long_search_finished(
+                "Контрактов найдено: %d" % len(rows),
+                token=self._quick_token)
         if not rows:
             self._show_region_empty({
                 "anchor": anchor, "radius_ly": radius,
@@ -3253,11 +3701,20 @@ class MainWindow(QMainWindow):
         self.region_note_label.setVisible(bool(note))
         cfg_scope = self._v2_cfg_from_form(float(self.region_radius_spin.value()))
         if cfg_scope is not None:
-            self._set_search_notes(self._region_scope_note_lines(
-                result.get("cache") or (self._last_region or {}).get("cache")
-                or {}, self._region_area_mode,
-                bool(self.region_only_anchor_chk.isChecked()),
-                int(result.get("intra_hidden") or 0), cfg_scope))
+            cache_src = (result.get("cache")
+                         or (self._last_region or {}).get("cache") or {})
+            ctx = self._v2_search_ctx or {}
+            # Единая сборка плашек (вердикт 03 §8): «Источник:» + охват +
+            # точка закупки + сгруппированные предупреждения + age_hidden.
+            self._set_search_notes(self._search_notes_lines(
+                cache_src, self._region_area_mode,
+                bool(result.get("only_anchor")),
+                int(result.get("intra_hidden") or 0), cfg_scope,
+                source_note=self._source_note_for_cache(cache_src),
+                bp=self._buy_point_ctx, warnings=warnings,
+                age_hidden=result.get("age_hidden"),
+                age_val=(float(ctx.get("age_val") or 0.0)
+                         if ctx.get("age_on") else None)))
         else:
             self._set_search_notes([])
         self.states.setCurrentWidget(self._region_results_page)
@@ -3269,12 +3726,14 @@ class MainWindow(QMainWindow):
         """§1.7: финальные плашки + фаза 2 таблицы из loops. Sequence-guard
         и check-and-discard по снимку режима (R2). Разблокировка кнопки —
         ВСЕГДА (инвариант 6); голых traceback в UI нет."""
+        if int(summary.get("seq", 0)) != self._quick_seq:
+            return  # устаревший результат — отброс (R2)
+        # Токен-фикс (вердикт 03 §5.2 п.7): побочные эффекты ПОСЛЕ seq-guard —
+        # устаревший quick-check чужого поиска не трогает состояние НОВОГО.
         self._activity_finish("quick")
         self._quick_running = False
         self._region_running = False
         self.region_search_btn.setEnabled(True)   # инвариант 6: ВСЕГДА
-        if int(summary.get("seq", 0)) != self._quick_seq:
-            return  # устаревший результат — отброс (R2)
         if self._economy_mode() != self._quick_mode_snapshot:
             # R2: режим сменился во время прогона — результат не применяется
             self.region_note_label.setText(
@@ -3290,11 +3749,12 @@ class MainWindow(QMainWindow):
         # статусов — окно могло быть свёрнуто в трей.
         if status in ("error", "offline"):
             self._notify_long_search_finished(
-                "Онлайн-проверка не удалась: %s" % _quick_fail_reason(detail))
+                "Онлайн-проверка не удалась: %s" % _quick_fail_reason(detail),
+                token=self._quick_token)
         else:
             self._notify_long_search_finished(
                 "Онлайн-поиск завершён, петель от сервера: %d"
-                % len(loops_items))
+                % len(loops_items), token=self._quick_token)
         radius = float(self.region_radius_spin.value())
         overall_age_h, unknown_n = quick_check.fast_overall_age_h()
         age_txt = _fmt_age_hours(overall_age_h)
@@ -3565,6 +4025,8 @@ class MainWindow(QMainWindow):
         # F-JT-9(б) (волна 3): строка возраста региона на вкладке «Синхронизация»
         # зависит от якоря — обновляем сразу, не дожидаясь перезахода на вкладку
         self._update_sync_region_age_line()
+        # Контекст авто-синка: отсчёт интервала — от кэша ТЕКУЩЕГО якоря
+        self._push_region_planner_context()
         self._coverage_debounce.start()
 
     def _on_coverage_debounce(self):
@@ -3758,24 +4220,45 @@ class MainWindow(QMainWindow):
         if result.get("cache") is not None:
             self._last_region = {"anchor": anchor, "radius": radius,
                                  "cache": result["cache"]}
+        # Контракт точки закупки (вердикт 03 §8.2): резолв выполнен в воркере
+        # по кэшу-ИСТОЧНИКУ — окно только применяет плашку и логирует.
+        self._buy_point_ctx = self._apply_buy_point_result(
+            result.get("buy_point"))
         # F-TR-3 (06B волна 1): после regional-поиска метка кэша актуальна
         # (поиск мог догрузить кэш региона с диска/сети)
         self._update_region_cache_label()
         if result["error"]:
+            # SEARCH_DONE до раннего return (вердикт 03 §8.5) + log.warning
+            log.warning("Межзвёздный поиск «%s» завершился ошибкой: %s",
+                        anchor, result["error"])
+            self._log_search_done(self._v2_search_ctx, 0, reason="error")
             # Трей-уведомление о долгом поиске (запрос 2026-12-28)
             self._notify_long_search_finished(
-                "Поиск завершился ошибкой: %s" % result["error"])
+                "Поиск завершился ошибкой: %s" % result["error"],
+                token=self._region_search_token)
             self._set_error("Межзвёздный поиск завершился ошибкой: %s"
                             % result["error"])
             return
         if result.get("status") not in (None, "cache_hit"):
             self._schedule_db_rebuild("region_search")
-        for warning in result.get("warnings") or []:
+        warnings = result.get("warnings") or []
+        for warning in warnings:
             log.warning("Регион «%s»: %s", anchor, warning)
         rows = result["offers"]
         self._region_offers = rows
+        # SEARCH_DONE (вердикт 03 §8.5): одна строка на поиск, ДО раннего
+        # return при N=0 (включая пустую выдачу с stale_hint/no_data).
+        if not rows:
+            hint = int(result.get("stale_hint") or 0)
+            self._log_search_done(
+                self._v2_search_ctx, 0,
+                reason=("stale_hint=%d" % hint) if hint else "no_data")
+        else:
+            self._log_search_done(self._v2_search_ctx, len(rows))
         # Трей-уведомление о долгом поиске (запрос 2026-12-28)
-        self._notify_long_search_finished("Контрактов найдено: %d" % len(rows))
+        self._notify_long_search_finished(
+            "Контрактов найдено: %d" % len(rows),
+            token=self._region_search_token)
         # BD-1 (ревью night-16): цепочки, ждущие синка региона (D3), строятся
         # на свежем кэше ВКЛЮЧАЯ случай пустого результата одиночного поиска —
         # критерии цепочки ≠ критерии одиночного поиска, кэш для цепочек
@@ -3801,27 +4284,46 @@ class MainWindow(QMainWindow):
                 "синхронизируйте регион большего радиуса." % result.get("anchor", ""))
             self.region_note_label.setVisible(True)
         elif self._region_area_mode != "anchor":
-            am_titles = {
-                "system": "в текущей системе «%s» (любые станции)" % anchor,
-                "radius": "в радиусе %g ly от «%s» (любые станции области)" % (radius, anchor),
-                "jumps": "в пределах %d прыжков от «%s» (внутри загруженного радиуса %g ly)"
-                         % (result.get("area_jumps", 3), anchor, radius),
-            }
-            self.region_note_label.setText(
-                "Показаны сделки «купить в A → продать в B» %s — не привязаны к "
-                "товарам якоря и не возвращаются в него. Колонка хопов — прыжки "
-                "между точкой покупки и продажей; время — односторонний рейс без "
-                "обратного плеча [ОЦЕНКА]." % am_titles.get(self._region_area_mode, ""))
-            self.region_note_label.setVisible(True)
+            cache_chk = (result.get("cache")
+                         or (self._last_region or {}).get("cache") or {})
+            if (self._region_area_mode in ("radius", "jumps")
+                    and bool(result.get("only_anchor"))
+                    and _cache_only_anchor_systems(cache_chk, anchor)):
+                # Клетки 6/8 (вердикт 03 §8.1 В): в кэше НЕТ систем кроме
+                # якоря — честная подпись вместо «любые станции области».
+                self.region_note_label.setText(ONLY_ANCHOR_PLATE)
+                self.region_note_label.setVisible(True)
+            else:
+                am_titles = {
+                    "system": "в текущей системе «%s» (любые станции)" % anchor,
+                    "radius": "в радиусе %g ly от «%s» (любые станции области)" % (radius, anchor),
+                    "jumps": "в пределах %d прыжков от «%s» (внутри загруженного радиуса %g ly)"
+                             % (result.get("area_jumps", 3), anchor, radius),
+                }
+                self.region_note_label.setText(
+                    "Показаны сделки «купить в A → продать в B» %s — не привязаны к "
+                    "товарам якоря и не возвращаются в него. Колонка хопов — прыжки "
+                    "между точкой покупки и продажей; время — односторонний рейс без "
+                    "обратного плеча [ОЦЕНКА]." % am_titles.get(self._region_area_mode, ""))
+                self.region_note_label.setVisible(True)
         else:
             self.region_note_label.setVisible(False)
             self.region_note_label.setText("")
         cfg_scope = self._v2_cfg_from_form(float(self.region_radius_spin.value()))
         if cfg_scope is not None and not result.get("intra_fallback"):
-            self._set_search_notes(self._region_scope_note_lines(
-                result.get("cache") or {}, self._region_area_mode,
+            cache_src = result.get("cache") or {}
+            ctx = self._v2_search_ctx or {}
+            # Единая сборка плашек (вердикт 03 §8): «Источник:» + охват +
+            # точка закупки + сгруппированные предупреждения + age_hidden.
+            self._set_search_notes(self._search_notes_lines(
+                cache_src, self._region_area_mode,
                 bool(result.get("only_anchor")),
-                int(result.get("intra_hidden") or 0), cfg_scope))
+                int(result.get("intra_hidden") or 0), cfg_scope,
+                source_note=self._source_note_for_cache(cache_src),
+                bp=self._buy_point_ctx, warnings=warnings,
+                age_hidden=result.get("age_hidden"),
+                age_val=(float(ctx.get("age_val") or 0.0)
+                         if ctx.get("age_on") else None)))
         else:
             self._set_search_notes([])
         self.states.setCurrentWidget(self._region_results_page)
@@ -3938,11 +4440,42 @@ class MainWindow(QMainWindow):
             refresh=force_refresh and not only_anchor,
             force=force_refresh and only_anchor)
 
+    def _auto_sync_region(self) -> bool:
+        """Запуск синка региона ПЛАНИРОВЩИКОМ (вердикт 03 §3.3-3.4): вызывается
+        из SyncBridge.check_background (launch_fn). Busy-проверка + offline —
+        0 сетевых подпроцессов; якорь/радиус/галочка — из блока «От текущей
+        точки». show()/raise_()/activateWindow() НЕ вызываются (окно может
+        быть свёрнуто в трей); итог — ровно один баллун в _on_region_sync_finished."""
+        if self._region_sync_running or self._region_running:
+            log.info("Авто-синк региона: пропуск — синк или поиск уже идёт")
+            return False
+        bridge = getattr(self, "_bridge", None)
+        if bridge is not None and getattr(bridge, "is_busy", False):
+            log.info("Авто-синк региона: пропуск — идёт другая синхронизация")
+            return False
+        if self._economy_mode() == "offline":
+            # Режим обещает 0 сети — авто-синк не выполняется (инвариант 0)
+            log.info("Авто-синк региона: пропуск — режим «Только сохранённые "
+                     "данные» (без сети)")
+            return False
+        anchor = (self.region_anchor_combo.currentText() or "").strip()
+        if not anchor:
+            anchor = (self._settings.player_system or "").strip() or "Sol"
+        radius = float(self.region_radius_spin.value())
+        only_anchor = self.region_only_anchor_chk.isChecked()
+        log.info("Авто-синк региона: запуск «%s» r=%g ly (only_anchor=%s)",
+                 anchor, radius, only_anchor)
+        return self._start_region_sync_worker(
+            anchor, radius, only_anchor=only_anchor,
+            refresh=False, force=False, auto=True)
+
     def _start_region_sync_worker(self, anchor: str, radius: float,
                                   only_anchor: bool = False,
                                   refresh: bool = False,
-                                  force: bool = False) -> bool:
-        """Общий запуск RegionSyncWorker (единый трекинг busy/кнопок/pending)."""
+                                  force: bool = False,
+                                  auto: bool = False) -> bool:
+        """Общий запуск RegionSyncWorker (единый трекинг busy/кнопок/pending).
+        auto=True — запуск планировщиком (итог — один баллун, без модалок)."""
         if self._region_sync_running or self._region_running:
             return False
         self._region_sync_running = True
@@ -3956,7 +4489,7 @@ class MainWindow(QMainWindow):
             "Синхронизация региона «%s» (r=%g ly)… оценка %s"
             % (anchor, radius, _region_sync_estimate(radius, only_anchor)))
         worker = RegionSyncWorker(anchor, radius, only_anchor=only_anchor,
-                                  refresh=refresh, force=force)
+                                  refresh=refresh, force=force, auto=auto)
         worker.finished.connect(self._on_region_sync_finished)
         self._active_workers.append(worker)
         worker.finished.connect(lambda *a: self._active_workers.remove(worker))
@@ -3992,14 +4525,31 @@ class MainWindow(QMainWindow):
         self._update_region_cache_label()
         anchor = result.get("anchor") or ""
         radius = float(result.get("radius_ly") or 0.0)
+        auto = bool(result.get("auto"))
         if status == "error":
             msg = "Регион «%s» (r=%g ly) не загружен: %s" % (
                 anchor, radius, (result.get("detail") or "неизвестная ошибка")[:300])
+            if auto:
+                # Авто-путь (вердикт 03 §3.4): Warning-баллун + log.warning,
+                # БЕЗ модалки — окно могло быть свёрнуто в трей (QMessageBox
+                # висел бы невидимо и блокировал бы поток событий диалога).
+                log.warning("Авто-синк региона: %s", msg)
+                self.region_tray_message.emit(
+                    "Авто-синхронизация региона", msg)
+                return
             self.region_tray_message.emit("Ошибка синхронизации региона", msg)
             QMessageBox.warning(self, "Синхронизация региона", msg)
             return
         self._schedule_db_rebuild("sync_region")
-        if status == "cache_hit":
+        if auto:
+            # Авто-запуск — ровно ОДИН баллун на событие (вердикт 03 §3.4):
+            # обычные cache_hit/ok баллуны пропускаются (дублей нет).
+            n_sys = len((result.get("cache") or {}).get("systems") or [])
+            self.region_tray_message.emit(
+                "Авто-синхронизация региона",
+                "Регион обновлён автоматически: регион «%s» r=%g: систем в "
+                "кэше — %d." % (anchor, radius, n_sys))
+        elif status == "cache_hit":
             cache = result.get("cache") or {}
             gen = _parse_iso((cache.get("meta") or {}).get("generated_at"))
             age_txt = ""
@@ -4158,9 +4708,16 @@ class MainWindow(QMainWindow):
                       # F-TR-1: станция покупки видна в строке — дубли
                       # выдачи различимы (0–12 индексы не сдвинуты)
                       "%s — %s" % (o.buy_system_name, o.buy_station_name))
+            # Тултип «Покупка: система — станция» (вердикт 03 §8.4 Г п.4):
+            # станции purchases видны на ЛЮБОЙ видимой колонке строки — при
+            # узком окне (1366×768) колонки 0-2 режутся, маршрут не теряется.
+            buy_tip = "Покупка: %s — %s" % (o.buy_system_name,
+                                            o.buy_station_name)
             for col, text in enumerate(values):
                 item = QTableWidgetItem(text)
-                if col in (0, 1, 13):
+                if col in (0, 1):
+                    item.setToolTip("%s\n%s" % (text, buy_tip))
+                elif col == 13:
                     item.setToolTip(text)
                 elif col == 2:
                     tip = _commodity_tooltip(o.commodity_name, o.symbol,
@@ -4168,6 +4725,7 @@ class MainWindow(QMainWindow):
                     cb_note = _contraband_note(getattr(o, "contraband", ""))
                     if cb_note:
                         tip += "\n%s" % cb_note
+                    tip += "\n%s" % buy_tip
                     item.setToolTip(tip)
                 elif col == 12:
                     # C-фикс (волна 3): AGE_COLORS красил колонку 11 (CR/час);
@@ -4176,7 +4734,12 @@ class MainWindow(QMainWindow):
                     # (был #000000 — dark 1.37).
                     item.setForeground(QColor(
                         AGE_COLORS.get(o.age_flag, AGE_COLORS["unknown"])))
-                    item.setToolTip("%s\n%s" % (text, AGE_TIP_MARKET))
+                    tip = "%s\n%s" % (text, AGE_TIP_MARKET)
+                    if getattr(o, "age_flag", "") == "unknown":
+                        # §8.3 Б: age_flag="unknown" — время рынка неизвестно,
+                        # пояснение дословно (AGE_UNKNOWN_TIP).
+                        tip += "\n%s" % AGE_UNKNOWN_TIP
+                    item.setToolTip(tip)
                 self.region_table.setItem(row, col, item)
         # N4-3 (волна 3): покрытие выдачи — уникальные системы продажи строк,
         # свежие системы (<= FRESH_LIMIT_H) против устаревших.
@@ -4208,6 +4771,11 @@ class MainWindow(QMainWindow):
                 cov.setVisible(False)
         if sort_headers:
             self._refresh_region_sort_headers()
+        # Вердикт 03 §8.4: после каждой перестройки (поиск/сортировка/
+        # пересчёт) — снятие устаревшего выделения + ПЕРЕПРИМЕНЕНИЕ фильтра
+        # Ctrl+F (setRowHidden синхронно с новой выдачей, §2.5).
+        self.region_table.clearSelection()
+        self._apply_commodity_filter()
 
     def _refresh_region_sort_headers(self):
         """Стрелка сортировки таблицы v2 (текстовая, по образцу D16)."""
@@ -4490,6 +5058,13 @@ class MainWindow(QMainWindow):
             bool(getattr(self._settings, "strict_stock", True)))
         self.strict_demand_chk.setChecked(
             bool(getattr(self._settings, "strict_demand", False)))
+        # Контракт точки закупки (вердикт 03 §8.2 Б): восстановление из
+        # настроек — программная установка под _loading_filters (handler
+        # не срабатывает: ни сохранения, ни пересчёта). До раннего return
+        # при отсутствии данных — комбо существует всегда.
+        bp_idx = self.buy_point_combo.findData(
+            str(getattr(self._settings, "buy_point_mode", "any") or "any"))
+        self.buy_point_combo.setCurrentIndex(bp_idx if bp_idx >= 0 else 0)
         if self._data is None:
             self._loading_filters = False
             self._sync_cargo_spins_from_settings()
@@ -4674,6 +5249,148 @@ class MainWindow(QMainWindow):
         if page is not None and page.layout() is not None:
             page.layout().activate()
 
+    # ------------------------- быстрый фильтр товара Ctrl+F (вердикт 03 §2)
+
+    def _build_commodity_filter_row(self, table) -> QWidget:
+        """Ряд «поле фильтра + индикатор «Показано X из Y»» (строго над
+        таблицей; строка ВИДНА ВСЕГДА — постоянная высота, скрытие дало бы
+        «прыжок» таблицы, S4-r1 §3.2). Кнопка «Очистить фильтр» НЕ вводится
+        (минимализм): очистка = Esc или стирание текста (§2.6)."""
+        row = QWidget()
+        hbox = QHBoxLayout(row)
+        hbox.setContentsMargins(0, 0, 0, 0)
+        edit = QLineEdit()
+        edit.setPlaceholderText("Фильтр по товару (EN, символ, RU)…")
+        edit.setToolTip(
+            "Быстрый фильтр видимых строк по названию товара (EN или RU) и "
+            "символу товара. Фильтр скрывает только показ строк — расчёт "
+            "прибыли, сортировка и выбор маршрута не меняются. Горячие "
+            "клавиши: Ctrl+F — фокус в поле, Esc — очистить.")
+        edit.textChanged.connect(self._on_commodity_filter_changed)
+        # Esc В поле фильтра: очистить текст (фильтр снят — видны все строки)
+        # и вернуть фокус на таблицу; Esc вне поля — без действия
+        # (WidgetShortcut — срабатывает только в самом поле)
+        esc = QShortcut(QKeySequence(Qt.Key.Key_Escape), edit)
+        esc.setContext(Qt.ShortcutContext.WidgetShortcut)
+        esc.activated.connect(
+            lambda e=edit, t=table: self._on_commodity_filter_esc(e, t))
+        ind = QLabel("")
+        ind.setVisible(False)
+        ind.setToolTip(
+            "Сколько строк таблицы показано с учётом быстрого фильтра. "
+            "Полная выдача поиска — всегда выше или равна.")
+        hbox.addWidget(edit, 1)
+        hbox.addWidget(ind)
+        self._commodity_filters.append((edit, ind, table))
+        return row
+
+    def _commodity_match(self, o, text: str) -> bool:
+        """Предикат фильтра (вердикт 03 §2.4): подстрока регистронезависимо
+        по 4 полям — EN-имя, символ, RU-имя (если есть в словаре i18n),
+        категория. Пометка контрабанды — НЕ поле товара, не сопоставляется."""
+        if not text:
+            return True
+        fields = [str(getattr(o, "commodity_name", "") or ""),
+                  str(getattr(o, "symbol", "") or ""),
+                  str(getattr(o, "category", "") or "")]
+        try:
+            hit = i18n.lookup(symbol=str(getattr(o, "symbol", "") or ""),
+                              name=str(getattr(o, "commodity_name", "") or ""))
+        except Exception:  # noqa: BLE001 — словарь недоступен: EN/символ/категория
+            hit = None
+        if hit and hit.get("ru"):
+            fields.append(str(hit["ru"]))
+        return any(text in f.lower() for f in fields if f)
+
+    def _on_commodity_filter_changed(self, _text: str):
+        """Живая фильтрация textChanged (без дебаунса — predicate дёшев:
+        таблицы — сотни строк). Текст фильтра ОБЩИЙ для обеих таблиц:
+        второе поле синхронизируется (состояние одно)."""
+        sender = self.sender()
+        text = sender.text() if isinstance(sender, QLineEdit) else ""
+        self._commodity_filter_text = text
+        for edit, _ind, _table in self._commodity_filters:
+            if edit is not sender and edit.text() != text:
+                edit.blockSignals(True)
+                edit.setText(text)
+                edit.blockSignals(False)
+        self._apply_commodity_filter()
+
+    def _on_commodity_filter_esc(self, edit: QLineEdit, table):
+        """Esc в поле фильтра: очистить текст (фильтр снят — видны все
+        строки) и вернуть фокус на таблицу; если поле уже пусто — только
+        фокус (вердикт 03 §2.3)."""
+        if edit.text():
+            edit.setText("")  # textChanged -> фильтр снят + синхронизация
+        else:
+            self._apply_commodity_filter()
+        table.setFocus()
+
+    def _apply_commodity_filter(self):
+        """setRowHidden по предикату — ТОЛЬКО видимость строк (§2.2):
+        индексы _offers/_region_offers сохраняются, детали/меню/Enter не
+        ломаются. Пустой текст — все строки принудительно видимы (страховка
+        от протечки состояния). Скрытая выделенная строка — clearSelection."""
+        text = (self._commodity_filter_text or "").strip().lower()
+        for _edit, ind, table in self._commodity_filters:
+            offers = (self._offers if table is self.results_table
+                      else self._region_offers)
+            rows = table.rowCount()
+            if not text:
+                for row in range(rows):
+                    table.setRowHidden(row, False)
+                ind.setText("")
+                ind.setVisible(False)
+                continue
+            visible = 0
+            for row in range(rows):
+                o = offers[row] if row < len(offers) else None
+                if o is not None and table is self.region_table:
+                    # _region_offers хранит _RegionRow (offer + цены) —
+                    # предикату нужен сам offer
+                    o = getattr(o, "offer", o)
+                match = self._commodity_match(o, text) if o is not None \
+                    else False
+                table.setRowHidden(row, not match)
+                if match:
+                    visible += 1
+            ind.setText("Показано %d из %d" % (visible, len(offers)))
+            ind.setVisible(True)
+            cur = table.currentRow()
+            if 0 <= cur < rows and table.isRowHidden(cur):
+                table.clearSelection()
+
+    def _reset_commodity_filter(self):
+        """СБРОС фильтра (пустое поле + индикатор скрыт + все строки видимы)
+        — при КОМАНДЕ пользователя запустить новый поиск (§2.5)."""
+        self._commodity_filter_text = ""
+        for edit, ind, table in self._commodity_filters:
+            if edit.text():
+                edit.blockSignals(True)
+                edit.setText("")
+                edit.blockSignals(False)
+            ind.setText("")
+            ind.setVisible(False)
+            for row in range(table.rowCount()):
+                table.setRowHidden(row, False)
+
+    def _focus_commodity_filter(self):
+        """Ctrl+F: видимая страница результатов -> фокус+выделение в её поле
+        фильтра. Повторный Ctrl+F идемпотентен (только повторно выделяет)."""
+        page = self.states.currentWidget() if hasattr(self, "states") else None
+        table = None
+        if page is self._results_page:
+            table = self.results_table
+        elif page is self._region_results_page:
+            table = self.region_table
+        if table is None:
+            return
+        for edit, _ind, t in self._commodity_filters:
+            if t is table:
+                edit.setFocus()
+                edit.selectAll()
+                return
+
     def _set_search_notes(self, lines):
         """Показать (или скрыть при пустом списке) строку пояснений над таблицей."""
         lbl = getattr(self, "search_notes_label", None)
@@ -4691,18 +5408,140 @@ class MainWindow(QMainWindow):
                                  cfg) -> list[str]:
         anchor = str((cache.get("anchor") or {}).get("name")
                      or self.region_anchor_combo.currentText().strip())
-        home_name = (_anchor_home_station_name(cache, cfg.home_station_id)
-                     if amode == "anchor" else None)
+        # Вердикт 03 §8.2 Г: при "my_station" ограничением занимается плашка
+        # точки закупки («Закупка только на: …» / fallback); при "any" —
+        # информационная строка о станции из НАСТРОЕК (сужения нет).
+        home_name = None
+        if amode == "anchor" and self._buy_point_mode_value() != "my_station":
+            home_name = _anchor_home_station_name(
+                cache, self._settings.player_station_id)
         return _region_scope_notes(
             anchor, amode, only_a,
             float(self.region_radius_spin.value()),
             int(self.area_jumps_spin.value()),
             intra_hidden=intra_hidden, home_station_name=home_name)
 
+    def _buy_point_mode_value(self) -> str:
+        """buy_point_mode из настроек (валидация — слой settings; здесь
+        оборонительно: мусор -> "any")."""
+        mode = str(getattr(self._settings, "buy_point_mode", "any")
+                   or "any").lower()
+        return mode if mode in ("any", "my_station") else "any"
+
+    def _buy_point_resolve(self, cache, anchor: str):
+        """Резолв точки закупки (вердикт 03 §8.2 В-Г): "any" -> None (без
+        резолва, home_station_id=None); "my_station" -> _buy_point_resolve_in_cache
+        по станциям источника. Сужение только при status=="ok"."""
+        if self._buy_point_mode_value() != "my_station":
+            return None
+        bp = _buy_point_resolve_in_cache(cache, anchor)
+        note, lw = _buy_point_note_and_log(
+            bp.get("status", "no_docked"), bp.get("station", ""),
+            bp.get("system", ""), bp.get("n", 0))
+        bp = dict(bp)
+        bp["note"] = note
+        bp["log_warning"] = lw
+        return bp
+
+    def _apply_buy_point_result(self, bp):
+        """Обогащение резолва точки закупки из РЕЗУЛЬТАТА воркера плашкой и
+        логом (вердикт 03 §8.2 Д-Е): ОДИН log.warning на поиск; плашка — в
+        search_notes_label через _search_notes_lines. None при "any"."""
+        if not bp:
+            return None
+        bp = dict(bp)
+        note, lw = _buy_point_note_and_log(
+            bp.get("status", "no_docked"), bp.get("station", ""),
+            bp.get("system", ""), bp.get("n", 0))
+        bp["note"] = note
+        bp["log_warning"] = lw
+        if lw:
+            log.warning("%s", lw)
+        return bp
+
+    def _search_notes_lines(self, cache, amode, only_a, intra_hidden, cfg,
+                            source_note: str | None = None, bp=None,
+                            warnings=None, age_hidden=None,
+                            age_val: float | None = None) -> list[str]:
+        """Единая сборка строк search_notes_label (вердикт 03 §8): 1-я строка
+        — «Источник:» (§8.1 Д), затем охват, точка закупки, сгруппированные
+        предупреждения движка, age_hidden (§8.3 А)."""
+        lines: list[str] = []
+        if source_note:
+            lines.append(source_note)
+        lines.extend(self._region_scope_note_lines(cache, amode, only_a,
+                                                   intra_hidden, cfg))
+        if bp and bp.get("note"):
+            lines.append(bp["note"])
+        grouped = _grouped_warning_lines(warnings)
+        lines.extend(grouped)
+        if age_hidden is not None and age_val and age_hidden > 0:
+            lines.append(_age_hidden_note(age_val, age_hidden))
+        return lines
+
+    def _source_note_for_cache(self, cache) -> str | None:
+        """Честная строка «Источник:» первой строкой search_notes_label
+        (вердикт 03 §8.1 Д) — данные ЛОКАЛЬНЫЕ (meta уже загруженного кэша,
+        без сети и тяжёлого парсинга). None — кэш неизвестен."""
+        if not isinstance(cache, dict):
+            return None
+        meta = cache.get("meta") or {}
+        systems = [s for s in (cache.get("systems") or [])
+                   if isinstance(s, dict)]
+        n_st = sum(len([st for st in (s.get("stations") or [])
+                        if isinstance(st, dict)]) for s in systems)
+        n_word = plural(n_st, "станция", "станции", "станций")
+        if str(meta.get("source") or "") == "fast":
+            return ("Источник: быстрый кэш рынков — %d %s (время рынка станции "
+                    "— в колонке «Возраст данных»; id станций — игровой "
+                    "MarketID)." % (n_st, n_word))
+        gen_raw = str(meta.get("generated_at") or "")
+        if gen_raw:
+            return ("Источник: сохранённый региональный кэш от %s — %d %s."
+                    % (fmt_data_date(gen_raw), n_st, n_word))
+        return ("Источник: сохранённый региональный кэш (возраст неизвестен) "
+                "— %d %s." % (n_st, n_word))
+
+    def _buy_point_log_value(self) -> str:
+        """Значение поля buy_point строки SEARCH_DONE (вердикт 03 §8.5):
+        "any" либо "my_station[:станция]" (имя — из резолва последнего поиска)."""
+        if self._buy_point_mode_value() != "my_station":
+            return "any"
+        bp = self._buy_point_ctx or {}
+        if bp.get("station"):
+            return "my_station:%s" % bp["station"]
+        return "my_station"
+
+    def _log_search_done(self, ctx: dict | None, n: int,
+                         reason: str | None = None, source: str | None = None,
+                         buy_point: str | None = None,
+                         anchor: str | None = None,
+                         radius: float | None = None) -> None:
+        """Одна строка log.info SEARCH_DONE на завершённый поиск (вердикт
+        03 §8.5): поля из ctx, записанного при ЗАПУСКЕ поиска — без сети и
+        без тяжёлого парсинга в UI-потоке. Вызывается ДО ранних return."""
+        ctx = ctx or {}
+        mode = str(ctx.get("mode") or self._economy_mode())
+        log.info("%s", search_done_line(
+            mode,
+            source or str(ctx.get("source") or "region_cache"),
+            anchor if anchor is not None else str(ctx.get("anchor") or ""),
+            radius if radius is not None else float(ctx.get("radius") or 0.0),
+            str(ctx.get("area_mode") or "-"),
+            bool(ctx.get("only_anchor")),
+            ("%g h" % float(ctx.get("age_val") or 0.0))
+            if ctx.get("age_on") else "off",
+            int(ctx.get("min_profit") or 0),
+            float(ctx.get("min_margin") or 0.0),
+            buy_point if buy_point is not None else self._buy_point_log_value(),
+            n, reason))
+
     def _recalc_region_view(self, amode: str | None = None) -> bool:
         """Локальный пересчёт видимой выдачи региона по уже загруженному кэшу
         (без сети и диска) под текущий выбор охвата и галочку «Только система
-        якоря». Используется при смене охвата и автопересчёте фильтров."""
+        якоря». Используется при смене охвата и автопересчёте фильтров.
+        Вердикт 03 §8: точка закупки резолвится по кэшу-ИСТОЧНИКУ, предупреждения
+        движка не теряются (агрегация по типу + лог + плашка)."""
         cache = (self._last_region or {}).get("cache")
         anchor = (self._last_region or {}).get("anchor")
         if not cache or not anchor:
@@ -4713,9 +5552,23 @@ class MainWindow(QMainWindow):
             return False
         only_a = self.region_only_anchor_chk.isChecked()
         area_jumps = int(self.area_jumps_spin.value())
+        # Контракт точки закупки (§8.2 Г): сужение только при "my_station"
+        # и успешном резолве по ключу (имя+система) в этом кэше.
+        bp = self._buy_point_resolve(cache, anchor)
+        if bp is not None:
+            if bp.get("home_station_id") is not None:
+                cfg = replace(cfg, home_station_id=bp["home_station_id"])
+            if bp.get("log_warning"):
+                log.warning("%s", bp["log_warning"])
+            self._buy_point_ctx = bp
+        warnings: list = []
         offers, intra_hidden = _compute_region_offers(
             cache, cfg, area_mode=amode, only_anchor=only_a,
-            area_jumps=area_jumps)
+            area_jumps=area_jumps, on_warning=warnings.append)
+        # Предупреждения движка при тихом пересчёте НЕ теряются
+        # (вердикт 03 §8.2 Е): агрегация по типу + log.warning на группу.
+        for g in _grouped_warning_lines(warnings):
+            log.warning("Пересчёт региона «%s»: %s", anchor, g)
         ranked = rank_interstellar_offers(offers)
         idx = _price_index(cache)
         rows = [_RegionRow(o, *_prices_of(idx, o)) for o in ranked]
@@ -4734,9 +5587,17 @@ class MainWindow(QMainWindow):
                 "area_jumps": area_jumps})
         scope_lines = self._region_scope_note_lines(
             cache, amode, only_a, intra_hidden, cfg)
-        self._set_search_notes(scope_lines)
+        self._set_search_notes(self._search_notes_lines(
+            cache, amode, only_a, intra_hidden, cfg,
+            source_note=self._source_note_for_cache(cache), bp=bp,
+            warnings=warnings))
         if hasattr(self, "region_note_label"):
-            if amode != "anchor" and scope_lines:
+            if (amode in ("radius", "jumps") and only_a
+                    and _cache_only_anchor_systems(cache, anchor)):
+                # Клетки 6/8 (§8.1 В): честная подпись intra-only-кэша
+                self.region_note_label.setText(ONLY_ANCHOR_PLATE)
+                self.region_note_label.setVisible(True)
+            elif amode != "anchor" and scope_lines:
                 self.region_note_label.setText(scope_lines[0])
                 self.region_note_label.setVisible(True)
             else:
@@ -4777,7 +5638,19 @@ class MainWindow(QMainWindow):
                      "спин рядом). Учитываются системы внутри загруженного кэша "
                      "радиуса R ly; рейс в одну сторону [ОЦЕНКА].",
         }
-        self.area_hint_label.setText(hints.get(mode, ""))
+        hint = hints.get(mode, "")
+        # Вердикт 03 §8.1 В (ГЧ п.5 — «пояснять, не сужать»): клетки 3/4
+        # (system при любой галочке) и 6/8 (radius/jumps при only_anchor).
+        # Дословные фразы S5-r2 OI-5; клетки 1-5/7 не менять.
+        if mode == "system":
+            hint += (" В этом охвате галочка «Только система якоря» на выдачу "
+                     "не влияет — охват и есть система якоря.")
+        elif mode in ("radius", "jumps") and only_a:
+            hint += (" Галочка «Только система якоря» в этом охвате не сужает "
+                     "выдачу: охват задаёт радиус (или число прыжков). Галочка "
+                     "определяет, какой кэш будет загружен при следующем поиске "
+                     "или синхронизации.")
+        self.area_hint_label.setText(hint)
         # При смене охвата сразу пересчитываем уже показанную выдачу по
         # локальному кэшу — пользователь не остаётся со старым набором строк.
         page = (self.states.currentWidget() if hasattr(self, "states")
@@ -4791,6 +5664,35 @@ class MainWindow(QMainWindow):
                 and (page is getattr(self, "_region_results_page", None)
                      or empty_region)):
             self._recalc_region_view(amode=mode)
+
+    def _on_buy_point_changed(self, _idx):
+        """Контракт точки закупки (вердикт 03 §8.2 Б): сохранение настройки +
+        пересчёт уже показанной выдачи по образцу `_on_area_mode_changed`.
+        Программная установка в _load_filters заблокирована _loading_filters;
+        дубля контрола в «Настройках» НЕТ (требование единственности)."""
+        if getattr(self, "_loading_filters", False):
+            return
+        mode = str(self.buy_point_combo.currentData() or "any")
+        if mode not in ("any", "my_station"):
+            mode = "any"
+        self._settings.buy_point_mode = mode
+        try:
+            save_settings(self._settings)
+        except OSError as exc:
+            log.warning("buy_point_mode: настройки не сохранены: %s", exc)
+        log.info("Точка закупки: режим '%s'", mode)
+        # Пересчёт показанной выдачи: "my_station" сужает закупку, "any"
+        # снимает сужение — пользователь не остаётся со старыми строками
+        # и устаревшей плашкой.
+        page = (self.states.currentWidget() if hasattr(self, "states")
+                else None)
+        empty_region = (page is getattr(self, "_empty_page", None)
+                        and getattr(self, "_empty_mode", "") == "region")
+        if (hasattr(self, "states")
+                and not getattr(self, "_region_running", False)
+                and (page is getattr(self, "_region_results_page", None)
+                     or empty_region)):
+            self._recalc_region_view()
 
     @Slot()
     def run_search(self):
@@ -4853,6 +5755,24 @@ class MainWindow(QMainWindow):
         self._search_running = True
         self._cargo_detail_map = {}
         self._v1_unknown_pad_names = []
+        # Контекст SEARCH_DONE (вердикт 03 §8.5) + строка «Источник:» (§8.1 Д):
+        # все поля ЛОКАЛЬНЫЕ — из формы и уже прочитанного списка станций.
+        self._v1_search_ctx = {
+            "source": "eddb",
+            "anchor": self.system_combo.currentText().strip(),
+            "radius": 0.0,
+            "area_mode": "-",
+            "only_anchor": False,
+            "age_on": age_on,
+            "age_val": age_val,
+            "min_profit": self.min_profit_edit.value(),
+            "min_margin": self.min_margin_edit.value(),
+            "mode": self._economy_mode(),
+            "source_note": ("Источник: база программы (ed.db) — %d %s"
+                            % (len(stations),
+                               plural(len(stations), "станция", "станции",
+                                      "станций"))),
+        }
         self._set_search_notes([])
         self.search_btn.setEnabled(False)
         self._busy_label.setText("Читаем ed.db…")
@@ -4867,11 +5787,17 @@ class MainWindow(QMainWindow):
         from PySide6.QtCore import QThreadPool
         QThreadPool.globalInstance().start(worker)
 
-    @Slot(list, str, int)
-    def _on_search_finished(self, offers, error: str, stale_hint: int):
+    @Slot(list, str, int, object)
+    def _on_search_finished(self, offers, error: str, stale_hint: int,
+                            age_hidden=None):
         self._search_running = False
         self.search_btn.setEnabled(True)
+        ctx = self._v1_search_ctx or {}
         if error:
+            # SEARCH_DONE до раннего return (вердикт 03 §8.5) + log.warning
+            log.warning("Поиск «%s» завершился ошибкой: %s",
+                        ctx.get("anchor", ""), error)
+            self._log_search_done(ctx, 0, reason="error", buy_point="any")
             self._set_error("Поиск завершился ошибкой: %s" % error)
             return
         ranked = rank_offers(offers)
@@ -4882,18 +5808,53 @@ class MainWindow(QMainWindow):
                             reverse=(self._sort_order == Qt.DescendingOrder))
         self._offers = ranked
         self._last_stale_hint = stale_hint
+        # SEARCH_DONE (вердикт 03 §8.5): одна строка на поиск, ДО раннего
+        # возврата; v1 — source=eddb, buy_point="any" (контракт точки
+        # закупки покрывает только v2-поиски, §8.2 В).
+        if not ranked:
+            hint = int(stale_hint or 0)
+            self._log_search_done(
+                ctx, 0,
+                reason=("stale_hint=%d" % hint) if hint else "no_data",
+                buy_point="any")
+        else:
+            self._log_search_done(ctx, len(ranked), buy_point="any")
         unknown_pads = list(getattr(self, "_v1_unknown_pad_names", []) or [])
+        lines: list = []
+        if ctx.get("source_note"):
+            lines.append(ctx["source_note"])
         if unknown_pads:
             shown = ", ".join(unknown_pads[:4])
             more = ("" if len(unknown_pads) <= 4
                     else " и ещё %d" % (len(unknown_pads) - 4))
-            self._set_search_notes([
-                "Учтены станции без данных о посадочных палах (%d): %s%s — они "
-                "НЕ исключались из поиска; возможность посадки вашего корабля "
-                "проверьте на месте в игре."
-                % (len(unknown_pads), shown, more)])
-        else:
-            self._set_search_notes([])
+            pad_data = self.pad_combo.currentData()
+            if pad_data is None:
+                # Ветка «любая» (вердикт 03 §5.3, дословно): допуск с
+                # предупреждением — станции НЕ исключались.
+                lines.append(
+                    "Учтены станции без данных о посадочных палах (%d): %s%s — "
+                    "они не исключались из поиска (допуск без проверки палы); "
+                    "возможность посадки вашего корабля проверьте на месте в "
+                    "игре." % (len(unknown_pads), shown, more))
+            else:
+                # Ветка S/M/L (вердикт 03 §5.3, дословно): пост-фильтр пал
+                # выбивает станции с неизвестными палами — ЧЕСТНЫЙ текст
+                # (прежний «НЕ исключались» при S/M/L был ложью).
+                lines.append(
+                    "Станции без данных о посадочных палах (%d): %s%s — при "
+                    "выбранном классе палы (%s) их соответствие классу "
+                    "проверить нельзя, поэтому в выдачу они не попали. "
+                    "Выберите «любая», чтобы допускать такие станции с "
+                    "предупреждением о проверке палы в игре."
+                    % (len(unknown_pads), shown, more,
+                       self.pad_combo.currentText()))
+        if (age_hidden is not None and ctx.get("age_on")
+                and int(age_hidden) > 0):
+            # age_hidden (вердикт 03 §8.3 А): счётчик из воркера (второй
+            # проход там же), строка — только при включённом фильтре.
+            lines.append(_age_hidden_note(float(ctx.get("age_val") or 0.0),
+                                          int(age_hidden)))
+        self._set_search_notes(lines)
         self._populate_results(ranked)
         self.new_offers_found.emit(ranked)
         log.info("Поиск: %d контрактов (ранжирование по CR/час)", len(ranked))
@@ -4975,13 +5936,21 @@ class MainWindow(QMainWindow):
                     # Этап 08 (U2-10): fallback — unknown-роль (был #000000)
                     item.setForeground(QColor(
                         AGE_COLORS.get(o.age_flag, AGE_COLORS["unknown"])))
-                    item.setToolTip(text)
+                    if getattr(o, "age_flag", "") == "unknown":
+                        # §8.3 Б: age_flag="unknown" — пояснение дословно.
+                        item.setToolTip("%s\n%s" % (text, AGE_UNKNOWN_TIP))
+                    else:
+                        item.setToolTip(text)
                 self.results_table.setItem(row, col, item)
         if offers:
             self._refresh_sort_headers()
             self.states.setCurrentWidget(self._results_page)
         else:
             self._show_empty_state()
+        # Вердикт 03 §8.4/§2.5: после перестройки — снятие устаревшего
+        # выделения + переприменение фильтра Ctrl+F.
+        self.results_table.clearSelection()
+        self._apply_commodity_filter()
 
     def _show_empty_state(self):
         """U8: пустой результат — сколько систем синхронизировано, явная
@@ -5062,12 +6031,25 @@ class MainWindow(QMainWindow):
         return None
 
     def eventFilter(self, obj, event):
-        """U7: Enter на выбранной строке — то же, что двойной клик."""
-        if obj is self.results_table and event.type() == QEvent.Type.KeyPress \
-                and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-            row = self.results_table.currentRow()
+        """U7: Enter на выбранной строке — то же, что двойной клик.
+        getattr-оборона: фильтр навешивается в ходе построения вкладок —
+        событие может прийти ДО создания второй таблицы."""
+        if event.type() != QEvent.Type.KeyPress or event.key() not in (
+                Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            return super().eventFilter(obj, event)
+        table = getattr(self, "results_table", None)
+        if obj is table:
+            row = table.currentRow()
             if 0 <= row < len(self._offers):
                 self._open_details(row)
+                return True
+        # ГЧ п.10 (этап 04): Enter в region_table — детали видимой строки
+        # (тот же механизм, что у v1: currentRow + список _region_offers).
+        rtable = getattr(self, "region_table", None)
+        if obj is rtable:
+            row = rtable.currentRow()
+            if 0 <= row < len(self._region_offers):
+                self._open_region_details(row)
                 return True
         return super().eventFilter(obj, event)
 
@@ -6260,6 +7242,9 @@ class MainWindow(QMainWindow):
                     and (page is getattr(self, "_region_results_page", None)
                          or empty_region)):
                 self._recalc_region_view(amode=amode)
+        # Контекст авто-синка: only_anchor определяет ТИП кэша и путь отсчёта
+        self._push_region_planner_context()
+        self._update_region_auto_sync_label()
 
     @Slot(bool)
     def _on_sync_only_anchor_toggled(self, checked: bool):
@@ -6753,6 +7738,9 @@ class MainWindow(QMainWindow):
         месте (контракт 06a §1.3: планировщик — sync_service, потоки — UI)."""
         self._update_bg_status()
         self._update_age_banner()
+        # Индикация авто-синка региона (вердикт 03 §3.5): тот же минутный
+        # такт; только setText — работает при свёрнутом окне.
+        self._update_region_auto_sync_label()
 
     # -------------------------------------------------------------- settings
 
@@ -6916,6 +7904,33 @@ class MainWindow(QMainWindow):
             "сохранённым данным без сети.")
         form_economy.addRow("Повторная онлайн-проверка не раньше",
                             self.set_quick_ttl_combo)
+        # Авто-синхронизация региона (вердикт 03 §3.5): ЕДИНСТВенный контрол
+        # интервала; тик — SyncBridge.check_background, запуск — окно
+        # (_auto_sync_region). Дефолт «Выключено» (0).
+        self.set_region_auto_sync_combo = QComboBox()
+        self.set_region_auto_sync_combo.addItem("Выключено", 0)
+        for _h in (2, 4, 6, 12):
+            self.set_region_auto_sync_combo.addItem("Каждые %d ч" % _h, _h)
+        self.set_region_auto_sync_combo.setToolTip(
+            "Программа сама будет обновлять данные региона каждые N часов — "
+            "вокруг системы-якоря и с радиусом из блока «От текущей точки». "
+            "Если кэш новее срока его жизни (6 ч), синк пропускается. В "
+            "режиме «Только сохранённые данные» авто-синк не выполняется. "
+            "Компьютерная задача планировщика Windows не используется — "
+            "работает, пока программа запущена (в том числе свёрнутой в "
+            "трей).")
+        self.set_region_auto_sync_combo.currentIndexChanged.connect(
+            self._on_region_auto_sync_changed)
+        form_economy.addRow("Авто-синхронизация региона",
+                            self.set_region_auto_sync_combo)
+        self.region_auto_sync_next_label = QLabel("")
+        self.region_auto_sync_next_label.setWordWrap(True)
+        self.region_auto_sync_next_label.setStyleSheet(_muted_style())
+        self.region_auto_sync_next_label.setToolTip(
+            "Когда программа сможет обновить регион автоматически (интервал "
+            "отсчитывается от даты сборки кэша текущего якоря). Обновляется "
+            "каждую минуту вместе с фоновой индикацией.")
+        form_economy.addRow(self.region_auto_sync_next_label)
         self.player_market_label = QLabel("")
         self.player_market_label.setWordWrap(True)
         self.player_market_label.setStyleSheet(_muted_style())
@@ -7108,6 +8123,97 @@ class MainWindow(QMainWindow):
         self.settings_status.setText(
             "Режим экономики сохранён: %s." % self._economy_mode_title())
         log.info("Режим экономики: %s", s.economy_mode)
+        # Контекст авто-синка региона: offline запрещает авто-синк (0 сети)
+        self._push_region_planner_context()
+        self._update_region_auto_sync_label()
+
+    def _push_region_planner_context(self):
+        """Пуш контекста в планировщик авто-синка региона (вердикт 03 §3.3):
+        якорь/радиус/only_anchor из блока «От текущей точки», economy_mode из
+        настроек. Планировщик живёт в SyncBridge (main.py) — в тестах bridge
+        может отсутствовать: getattr-оборона, пуш без побочных эффектов."""
+        planner = getattr(getattr(self, "_bridge", None), "region_planner",
+                          None)
+        if planner is None or not hasattr(planner, "configure"):
+            return
+        anchor = ""
+        if hasattr(self, "region_anchor_combo"):
+            anchor = (self.region_anchor_combo.currentText() or "").strip()
+        if not anchor:
+            anchor = (self._settings.player_system or "").strip() or "Sol"
+        radius = 0.0
+        if hasattr(self, "region_radius_spin"):
+            radius = float(self.region_radius_spin.value())
+        only_a = (self.region_only_anchor_chk.isChecked()
+                  if hasattr(self, "region_only_anchor_chk") else False)
+        planner.configure(
+            interval_h=int(getattr(self._settings,
+                                   "region_auto_sync_interval_h", 0) or 0),
+            anchor=anchor, radius_ly=radius, only_anchor=only_a,
+            economy_mode=self._economy_mode())
+
+    def _update_region_auto_sync_label(self):
+        """Индикация авто-синка (вердикт 03 §3.5): выключено / пропущено
+        (занято) / после первой синхронизации / «примерно через N ч».
+        Вызывается из _bg_tick (раз в минуту) и при смене настроек."""
+        lbl = getattr(self, "region_auto_sync_next_label", None)
+        if lbl is None:
+            return
+        planner = getattr(getattr(self, "_bridge", None), "region_planner",
+                          None)
+        interval = int(getattr(self._settings,
+                               "region_auto_sync_interval_h", 0) or 0)
+        if planner is None or interval <= 0:
+            lbl.setText("Авто-синхронизация региона: выключено.")
+            lbl.setVisible(True)
+            return
+        if self._economy_mode() == "offline":
+            lbl.setText("Авто-синхронизация региона: выключено "
+                        "(режим «Только сохранённые данные» — без сети).")
+            lbl.setVisible(True)
+            return
+        busy = bool(getattr(self, "_region_running", False)
+                    or getattr(self, "_region_sync_running", False)
+                    or getattr(getattr(self, "_bridge", None), "is_busy",
+                               False))
+        if busy:
+            lbl.setText("Авто-синхронизация региона: срок наступил, но идёт "
+                        "другая операция — пропущено, ждём следующего тика.")
+            lbl.setVisible(True)
+            return
+        try:
+            eta = planner.next_eta_h()
+        except Exception:  # noqa: BLE001 — индикатор не критичен
+            eta = None
+        if eta is None:
+            lbl.setText("Авто-синхронизация региона: первый запуск — после "
+                        "первой синхронизации региона (кэша ещё нет).")
+        else:
+            lbl.setText("Следующий возможный запуск авто-синхронизации: "
+                        "примерно через %g ч." % eta)
+        lbl.setVisible(True)
+
+    def _on_region_auto_sync_changed(self, _index: int = -1):
+        """Смена интервала авто-синка региона (вердикт 03 §3.5): запись в
+        настройки + сохранение + пуш контекста планировщику. Программная
+        установка в _load_settings_tab заблокирована blockSignals."""
+        if getattr(self, "_loading_filters", False):
+            return
+        interval = int(self.set_region_auto_sync_combo.currentData() or 0)
+        self._settings.region_auto_sync_interval_h = interval
+        try:
+            save_settings(self._settings)
+        except OSError as exc:
+            self.settings_status.setText(
+                "Не удалось сохранить интервал авто-синка: %s" % exc)
+            log.warning("region_auto_sync_interval_h: не сохранён: %s", exc)
+            return
+        self.settings_status.setText(
+            "Авто-синхронизация региона: %s"
+            % ("выключена" if interval <= 0 else "каждые %d ч" % interval))
+        log.info("Авто-синхронизация региона: интервал %d ч", interval)
+        self._push_region_planner_context()
+        self._update_region_auto_sync_label()
 
     def _update_economy_combo_tooltip(self, _index: int = -1):
         """Тултип комбо режима = описание ТЕКУЩЕГО пункта (PySide6 6.12 не
@@ -10605,7 +11711,11 @@ class MainWindow(QMainWindow):
                 "стандартно означает «не ограничено»).\n"
                 "• Возраст данных — галочка «фильтровать по возрасту» скрывает сделки старше указанного порога в часах. "
                 "Когда галочка снята, старые цены НЕ скрываются, а помечаются в колонке «Возраст данных».\n"
-                "• «Сбросить к настройкам» возвращает фильтры к сохранённым в Настройках значениям (сам поиск не запускает)."
+                "• «Сбросить к настройкам» возвращает фильтры к сохранённым в Настройках значениям (сам поиск не запускает).\n\n"
+                "Если у станции нет данных о посадочных палах, при классе «любая» она не исключается из поиска: "
+                "такие станции допускаются без проверки палы, о них есть серая строка-примечание, а возможность "
+                "посадки вашего корабля проверьте на месте в игре. При явно выбранном классе палы (S/M/L) станции "
+                "с неизвестными палами в выдачу не попадают — соответствие классу проверить нельзя."
             )),
             ("4. «От текущей точки»: охваты и прыжки", (
                 "РЕЖИМ «ОТ ТЕКУЩЕЙ ТОЧКИ (ПО РЕГИОНУ)» — МЕЖЗВЁЗДНЫЙ ПОИСК (включается переключателем «Режим поиска»)\n\n"
@@ -10633,7 +11743,12 @@ class MainWindow(QMainWindow):
                 "«Только система якоря» — сужает кэш и поиск строго до одной системы без соседей (синхронизируется "
                 "быстро — одна система вместо сферы).\n"
                 "Радиус — это дистанция по прямой, а не прыжки: сфера 20 ly при дальности прыжка 8 ly содержит "
-                "системы и в 1 прыжке (8 ly), и в 3 прыжках (20 ly). Поэтому фильтр прыжков полезен дополнительно к радиусу."
+                "системы и в 1 прыжке (8 ly), и в 3 прыжках (20 ly). Поэтому фильтр прыжков полезен дополнительно к радиусу.\n\n"
+                "«Точка закупки» — где закупаться: «любая станция охвата» (по умолчанию) — расчёт по всем допущенным "
+                "станциям охвата; «моя текущая станция (из журнала)» — закупка только там, где вы сейчас пришвартованы "
+                "по данным журнала игры. Если станция не найдена в данных — программа честно предупредит и посчитает "
+                "по всем станциям охвата. Станции и система покупки видны также в подсказке ячеек колонок таблицы "
+                "результатов («Покупка: система — станция»)."
             )),
             ("5. Трюм с модулями, капитал и корабль", (
                 "ТРЮМ (вместимость грузового отсека) И КАПИТАЛ — ГЛАВНЫЕ ПАРАМЕТРЫ ПРИБЫЛИ\n\n"
@@ -10674,7 +11789,13 @@ class MainWindow(QMainWindow):
                 "• Двойной клик / Enter — подробный расчёт с планетой/телом покупки и продажи (планета берётся из "
                 "данных EDSM кэша региона; для старых кэшей без планеты будет подпись «обновите регион»).\n"
                 "• Правый клик по строке — меню: «Детали расчёта…», «Копировать маршрут (текстом)» (удобно вставить "
-                "в чат/блокнот) и «Построить сложный маршрут…»."
+                "в чат/блокнот) и «Построить сложный маршрут…».\n"
+                "• Поле «Фильтр по товару (EN, символ, RU)…» над таблицей — быстрый фильтр видимых строк: скрывает "
+                "строки, чей товар не совпал с текстом (название товара на английском или русском, символ товара или "
+                "категория). Ctrl+F — перейти в это поле, Esc — очистить фильтр. Пока фильтр включён, рядом видно "
+                "«Показано X из Y». Фильтр меняет ТОЛЬКО показ строк — расчёт прибыли, сортировка и выбор маршрута "
+                "не меняются, поиск при этом НЕ перезапускается. Если русское название товара не найдено в словаре "
+                "программы, фильтр сработает по английскому названию, символу или категории товара."
             )),
             ("7. Кнопка «Рынок из игры» (Market.json)", (
                 "ТОЧНЫЕ ЦЕНЫ И ОСТАТКИ ВАШЕЙ СТАНЦИИ БЕЗ ИНТЕРНЕТА\n\n"
@@ -10791,7 +11912,15 @@ class MainWindow(QMainWindow):
                 "где вы реально находитесь в игре, без скачивания Sol.\n"
                 "   • При смене системы-якоря программа оценивает покрытие радиуса (какие системы есть в БД и кэше и "
                 "какого они возраста) и предлагает догрузить только недостающее — не качает заново свежие системы.\n"
-                "   • Кнопка «Обновить статусы» просто перечитывает файл статусов с диска, без сети."
+                "   • Кнопка «Обновить статусы» просто перечитывает файл статусов с диска, без сети.\n\n"
+                "Авто-синхронизация региона («Настройки» → «Поиск маршрутов» → «Авто-синхронизация региона»): "
+                "программа сама обновляет данные региона вокруг системы-якоря и с радиусом из блока «От текущей "
+                "точки» каждые N часов. По умолчанию ВЫКЛЮЧЕНО («Выключено»). Отсчёт N часов идёт от даты сборки "
+                "кэша текущего якоря (перезапуск приложения отсчёт не сбрасывает); если кэш новее срока его жизни "
+                "(6 ч), синк пропускается — свежие данные уже на диске. В режиме «Только сохранённые данные (без "
+                "сети)» авто-синк не выполняется: ноль сетевых вызовов при любом возрасте кэша. Компьютерная задача "
+                "планировщика Windows не используется — авто-синк работает, пока программа запущена (в том числе "
+                "свёрнутой в трей), и завершение приходит ровно одним баллуном трея."
             )),
             ("11. Трей, уведомления и гайд", (
                 "ИКОНКА В СИСТЕМНОМ ТРЕЕ И ВСПОМОГАТЕЛЬНЫЕ ДЕЙСТВИЯ\n\n"
@@ -10809,6 +11938,10 @@ class MainWindow(QMainWindow):
                 "   • «Выход» — полностью закрыть приложение и убрать иконку из трея.\n\n"
                 "Уведомления CR/час (порог в Настройках): если задан порог «Порог уведомления, CR/час», программа "
                 "может сообщать через трей о сделках, превышающих этот порог доходности.\n\n"
+                "Завершение долгого поиска (от текущей точки / быстрый режим, 5 секунд и дольше) тоже приходит "
+                "баллуном в трее — даже когда окно свёрнуто в трей. Это работает и в офлайн-режиме «Только "
+                "сохранённые данные»: чтение и пересчёт сохранённых данных могут занять несколько секунд, "
+                "по завершении уведомление придёт.\n\n"
                 "ВСЕ кнопки приложения имеют всплывающую подсказку: задержите курсор мыши на кнопке на ~1 секунду — "
                 "появится пояснение, что именно сделает кнопка и какие данные она использует."
             )),
@@ -11214,7 +12347,11 @@ class MainWindow(QMainWindow):
             "Пороги одинаковые везде: свежий <6 ч (зелёный), возможно "
             "устарело 6–24 ч (жёлтый), устарело >24 ч (красный). Старая дата "
             "означает прежде всего «данные давно не обновлялись», а не "
-            "«цены изменились»."
+            "«цены изменились». Есть также метка «возраст неизвестен»: цена "
+            "взята из свежего снимка данных, но источник не подтвердил, когда "
+            "рынок этой станции обновлялся в последний раз (метка времени рынка "
+            "у станции старая или недостоверная). Сама цена может быть "
+            "актуальной — проверьте её в игре."
         ))
         self._help_topics.append((
             "22. Дальности прыжка: пустой корабль и полный трюм",
@@ -12245,6 +13382,17 @@ class MainWindow(QMainWindow):
                 ttl_idx if ttl_idx >= 0 else 1)
             self._update_economy_combo_tooltip()
             self._update_player_market_label()
+        # Авто-синхронизация региона (вердикт 03 §3.5): восстановление —
+        # программная установка под blockSignals (handler не срабатывает);
+        # не найден в пунктах -> индекс 0 «Выключено».
+        if hasattr(self, "set_region_auto_sync_combo"):
+            self.set_region_auto_sync_combo.blockSignals(True)
+            auto_idx = self.set_region_auto_sync_combo.findData(
+                int(getattr(s, "region_auto_sync_interval_h", 0) or 0))
+            self.set_region_auto_sync_combo.setCurrentIndex(
+                auto_idx if auto_idx >= 0 else 0)
+            self.set_region_auto_sync_combo.blockSignals(False)
+            self._update_region_auto_sync_label()
         self._refresh_station_combo(s.player_station_id)
 
     @Slot()
