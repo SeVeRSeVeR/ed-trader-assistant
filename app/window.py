@@ -51,8 +51,13 @@ from app.paths import user_data_root
 from app.route_tracker import (RouteTracker, begin_route, resolve_buy_station,
                                restore_state, save_route_state,
                                take_from_offer)
-from app.settings import (AppSettings, effective_jump_range_ly, load_settings,
+from app.settings import (AppSettings, apply_overlay_clean_start,
+                          effective_jump_range_ly, load_settings,
                           save_settings, to_trade_config)
+# Оверлей поверх игры (вердикт 06-overlay-consensus §16): СТАТИЧЕСКИЙ
+# module-level импорт — видимость в графе модулей PyInstaller (hiddenimports
+# не требуются); модуль оверлея НЕ импортирует app/window (цикла нет).
+from app.overlay_window import OverlaySnapshot, OverlayWindow
 # CR-13/ж: пороги свежести — ЕДИНЫЙ источник (trade_engine); хардкод 6 ч в UI
 # рассинхронизировался бы при изменении порогов движка.
 from app.trade_engine import (CONTRABAND_PROHIBITED, CONTRABAND_UNKNOWN,
@@ -2245,6 +2250,15 @@ class SyncDialog(QDialog):
         return [m for m, cb in self._checks.items() if cb.isChecked()]
 
 
+def _overlay_clamped_pct(value, lo: int, hi: int, default: int) -> int:
+    """Целое percent-значения настройки оверлея в диапазон [lo, hi] (виджет
+    SpinBox не должен падать на битом settings.json — валидация диапазонов
+    уже была в load_settings, это страховка для рантайм-копии)."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return default
+    return max(lo, min(hi, value))
+
+
 class MainWindow(QMainWindow):
     """Главное окно: вкладки «Поиск контрактов», «Синхронизация», «Настройки».
 
@@ -2262,6 +2276,12 @@ class MainWindow(QMainWindow):
         super().__init__()
         self._data = data
         self._settings = settings
+        # «Чистый старт» оверлея (вердикт 06 §5.1, binding): persisted
+        # overlay_enabled может быть true в settings.json, но при старте
+        # рантайм-копия сбрасывается в False ДО первого показа (лог — внутри
+        # хука); settings.json НЕ перезаписывается. Вызов в конструкторе
+        # покрывает все пути создания окна (main.py и тесты).
+        apply_overlay_clean_start(self._settings)
         self._bridge = bridge
         self._offers: list = []
         self._initial_done = False
@@ -2314,6 +2334,15 @@ class MainWindow(QMainWindow):
         # без явного действия пользователя («Взять маршрут в работу») трекер
         # не создаётся и в таблице ничего не меняет.
         self._route_tracker = None
+        # Q5-захват (вердикт 06 §7.2): economics-поля оффера, из которого взят
+        # маршрут — для блока B3 оверлея. НЕ персистится: после перезапуска
+        # приложения B3 честно молчит о марже (страховка: трекер-факты
+        # bought_t/spent_cr/sold_t/revenue_cr в снимке есть всегда).
+        self._route_offer_econ: dict | None = None
+        # Оверлей поверх игры (вердикт 06 §1): ЕДИНСТВЕННЫЙ экземпляр,
+        # создаётся лениво при первом включении (_ensure_overlay); имя
+        # атрибута — контракт моста трея (tray.py _toggle_overlay).
+        self._overlay = None
         # Перенос настроек и кэша (вердикт 03 §6): флаг идущей операции —
         # кнопки блокируются на время воркера, разблокировка в обоих финалах.
         self._profile_transfer_running = False
@@ -2402,6 +2431,10 @@ class MainWindow(QMainWindow):
         # здесь (после восстановления вкладок).
         self._push_region_planner_context()
         self._last_journal_key = None
+        # Кэш позиции из журнала для среза оверлея (вердикт 06 §7 B6):
+        # обновляется ТОЛЬКО существующим тиком _poll_journal_location —
+        # билдер снимка нового файлового I/O не делает.
+        self._journal_loc = None
         self._journal_timer = QTimer(self)
         self._journal_timer.setInterval(15_000)
         self._journal_timer.timeout.connect(self._poll_journal_location)
@@ -8732,6 +8765,124 @@ class MainWindow(QMainWindow):
         form_app.addWidget(self.set_autostart_chk)
         root.addWidget(grp_app)
 
+        # Оверлей поверх игры (вердикт 06 §15.3): группа СРАЗУ после
+        # «Программы» и перед «Переносом настроек и кэша». Вкладка внутри
+        # QScrollArea (setWidgetResizable) — минимальная высота окна не
+        # раздувается. Образец чекбокса — set_close_to_tray_chk выше.
+        grp_overlay = QGroupBox("Оверлей поверх игры")
+        form_overlay = QVBoxLayout(grp_overlay)
+        self.set_overlay_enabled_chk = QCheckBox(
+            "Показывать оверлей поверх игры")
+        self.set_overlay_enabled_chk.setChecked(
+            bool(getattr(self._settings, "overlay_enabled", False)))
+        self.set_overlay_enabled_chk.setToolTip(
+            "Оверлей отображается поверх оконных режимов игры (Windowed — "
+            "«оконный», Borderless — «оконный режим без рамок»). Если игра "
+            "запущена в полноэкранном монопольном режиме (Fullscreen), окно "
+            "оверлея может не отображаться поверх игры. Для гарантированной "
+            "видимости переключите режим отображения игры на Borderless или "
+            "Windowed: в Elite Dangerous это Options → Graphics → Display.")
+        self.set_overlay_enabled_chk.toggled.connect(
+            self._toggle_overlay_enabled)
+        form_overlay.addWidget(self.set_overlay_enabled_chk)
+        self.set_overlay_click_through_chk = QCheckBox(
+            "Пропускать клики мыши сквозь оверлей")
+        self.set_overlay_click_through_chk.setChecked(
+            bool(getattr(self._settings, "overlay_click_through", False)))
+        self.set_overlay_click_through_chk.setToolTip(
+            "При включении мышь проходит сквозь окно: двигать и закрывать "
+            "оверлей мышью нельзя — вернуть можно пунктом в меню значка в "
+            "трее или снятием галочки здесь")
+        # Disabled, пока оверлей выключен (вердикт 06 §5/§12.1).
+        self.set_overlay_click_through_chk.setEnabled(
+            bool(getattr(self._settings, "overlay_enabled", False)))
+        self.set_overlay_click_through_chk.toggled.connect(
+            self._toggle_overlay_click_through)
+        form_overlay.addWidget(self.set_overlay_click_through_chk)
+        # Переключатели блоков данных B0–B7 (вердикт 06 §7; дефолты cargo/age —
+        # ВЫКЛ, binding ГЧ 1).
+        self.set_overlay_show_route_chk = QCheckBox(
+            "Показывать на оверлее маршрут и план")
+        self.set_overlay_show_route_chk.setChecked(
+            bool(getattr(self._settings, "overlay_show_route", True)))
+        self.set_overlay_show_route_chk.setToolTip(
+            "Заголовок, текущий шаг, товар и станции покупки/продажи, плановая "
+            "маржа или фактический прогресс маршрута.")
+        self.set_overlay_show_route_chk.toggled.connect(
+            self._overlay_block_toggled)
+        form_overlay.addWidget(self.set_overlay_show_route_chk)
+        self.set_overlay_show_status_chk = QCheckBox(
+            "Показывать на оверлее статус игры и позицию")
+        self.set_overlay_show_status_chk.setChecked(
+            bool(getattr(self._settings, "overlay_show_status", True)))
+        self.set_overlay_show_status_chk.setToolTip(
+            "Баланс и топливо из Status.json (со снимком времени) и позиция "
+            "из журнала игры с возрастом последнего события.")
+        self.set_overlay_show_status_chk.toggled.connect(
+            self._overlay_block_toggled)
+        form_overlay.addWidget(self.set_overlay_show_status_chk)
+        self.set_overlay_show_cargo_chk = QCheckBox(
+            "Показывать на оверлее трюм")
+        self.set_overlay_show_cargo_chk.setChecked(
+            bool(getattr(self._settings, "overlay_show_cargo", False)))
+        self.set_overlay_show_cargo_chk.setToolTip(
+            "Строка «Трюм: занято X из Y т». По умолчанию выключено: данные "
+            "Cargo.json у игры бывают отсутствовать.")
+        self.set_overlay_show_cargo_chk.toggled.connect(
+            self._overlay_block_toggled)
+        form_overlay.addWidget(self.set_overlay_show_cargo_chk)
+        self.set_overlay_show_age_chk = QCheckBox(
+            "Показывать на оверлее возраст цен")
+        self.set_overlay_show_age_chk.setChecked(
+            bool(getattr(self._settings, "overlay_show_age", False)))
+        self.set_overlay_show_age_chk.setToolTip(
+            "Отдельная строка «Цены: <уровень> — снимок цен от …». По "
+            "умолчанию выключено: возраст цен уже показан внутри строк "
+            "оверлея.")
+        self.set_overlay_show_age_chk.toggled.connect(
+            self._overlay_block_toggled)
+        form_overlay.addWidget(self.set_overlay_show_age_chk)
+        # Прозрачность (вердикт 06 §9.1): жёсткий диапазон 0–25 %, шаг UI 5 %,
+        # суффикс « %». Значение, не кратное 5, допустимо (контраст ≥ 4.5 при
+        # любом целом 0–25).
+        transp_row = QHBoxLayout()
+        transp_row.addWidget(QLabel("Прозрачность оверлея"))
+        self.set_overlay_transparency_spin = QSpinBox()
+        self.set_overlay_transparency_spin.setRange(0, 25)
+        self.set_overlay_transparency_spin.setSingleStep(5)
+        self.set_overlay_transparency_spin.setSuffix(" %")
+        self.set_overlay_transparency_spin.setValue(
+            _overlay_clamped_pct(
+                getattr(self._settings, "overlay_transparency_pct", 0),
+                0, 25, 0))
+        self.set_overlay_transparency_spin.setToolTip(
+            "Прозрачность подложки оверлея: 0 % — максимальный контраст "
+            "(рекомендуется), максимум 25 % — текст остаётся читаемым.")
+        self.set_overlay_transparency_spin.valueChanged.connect(
+            self._overlay_spin_changed)
+        transp_row.addWidget(self.set_overlay_transparency_spin)
+        transp_row.addStretch(1)
+        form_overlay.addLayout(transp_row)
+        # Масштаб шрифта (вердикт 06 §10.2): 80–150 %; тултип обязателен.
+        font_row = QHBoxLayout()
+        font_row.addWidget(QLabel("Шрифт оверлея"))
+        self.set_overlay_font_spin = QSpinBox()
+        self.set_overlay_font_spin.setRange(80, 150)
+        self.set_overlay_font_spin.setSingleStep(5)
+        self.set_overlay_font_spin.setSuffix(" %")
+        self.set_overlay_font_spin.setValue(
+            _overlay_clamped_pct(
+                getattr(self._settings, "overlay_font_scale_pct", 100),
+                80, 150, 100))
+        self.set_overlay_font_spin.setToolTip(
+            "80–99 % уменьшает только отступы; шрифт не меньше основного окна.")
+        self.set_overlay_font_spin.valueChanged.connect(
+            self._overlay_spin_changed)
+        font_row.addWidget(self.set_overlay_font_spin)
+        font_row.addStretch(1)
+        form_overlay.addLayout(font_row)
+        root.addWidget(grp_overlay)
+
         # Перенос настроек и кэша (вердикт 03 §6.6): новая группа СРАЗУ после
         # «Программы» и ПЕРЕД кнопкой «Сохранить». Вкладка внутри QScrollArea
         # (setWidgetResizable) — минимальная высота окна не раздувается.
@@ -9241,6 +9392,9 @@ class MainWindow(QMainWindow):
         if getattr(self._settings, "journal_auto_follow", True):
             loc = journal_tracker.read_current_location()
             if loc:
+                # Кэш позиции для среза оверлея (вердикт 06 §7 B6): билдер
+                # снимка нового файлового I/O не делает.
+                self._journal_loc = loc
                 key = (loc.get("system"), loc.get("station"))
                 if key != self._last_journal_key:
                     self._last_journal_key = key
@@ -9256,6 +9410,9 @@ class MainWindow(QMainWindow):
         # Тик трекера (вердикт 03 §4.6): тот же существующий таймер 15 с,
         # только НОВЫЕ байты журнала; без активного маршрута — no-op.
         self._route_tracker_tick()
+        # Срез оверлея (вердикт 06 §7.4): ТОЛЬКО если оверлей включён и видим
+        # (внутри _push_overlay_snapshot); новый таймер НЕ заводится.
+        self._push_overlay_snapshot()
 
     def _toggle_journal_auto(self, checked: bool):
         self._settings.journal_auto_follow = bool(checked)
@@ -9353,6 +9510,20 @@ class MainWindow(QMainWindow):
             return
         self._route_tracker = RouteTracker(state)
         self._route_tracker.seed()  # позиция — ОДНИМ полным вызовом (§4.6)
+        # Q5-захват (вердикт 06 §7.2, addition-only): economics-поля оффера
+        # для блока B3 оверлея; НЕ персистится (после перезапуска B3 честно
+        # молчит о марже). Поля читаются оборончиво: duck-typed офферы в
+        # тестах их могут не нести.
+        self._route_offer_econ = {
+            "unit_margin_cr": getattr(offer, "unit_margin_cr", None),
+            "margin_pct": getattr(offer, "margin_pct", None),
+            "profit_cr": getattr(offer, "profit_cr", None),
+            "time_min": getattr(offer, "time_min", None),
+            "cr_per_h": getattr(offer, "cr_per_h", None),
+            "data_date": getattr(offer, "data_date", None),
+            "source": getattr(offer, "source", None),
+            "age_flag": getattr(offer, "age_flag", None),
+        }
         if confirmed:
             log.info("Трекер маршрута: активный маршрут заменён — купить «%s» "
                      "на «%s» (%s) → продать на «%s» (%s), план %g т",
@@ -9420,6 +9591,9 @@ class MainWindow(QMainWindow):
         Кнопка работает и для строки «маршрут не подтверждён журналом»."""
         tr = self._route_tracker
         self._route_tracker = None
+        # Очистка Q5-захвата при сбросе маршрута (вердикт 06 §7.2): после
+        # сброса B3 оверлея снова молчит о марже (страховка — трекер-факты).
+        self._route_offer_econ = None
         if tr is not None:
             tr.reset()
         if getattr(self._settings, "active_route", None) is not None:
@@ -9429,6 +9603,8 @@ class MainWindow(QMainWindow):
             except OSError as exc:
                 log.warning("Трекер маршрута: сброс не сохранён: %s", exc)
         self._update_route_panel()
+        # Срез оверлея (вердикт 06 §7.4): только если оверлей видим.
+        self._push_overlay_snapshot()
 
     def _ensure_journal_timer_for_tracker(self):
         """Трекер переиспользует СУЩЕСТВУЮЩИЙ _journal_timer (15 с, §4.6) —
@@ -9458,6 +9634,235 @@ class MainWindow(QMainWindow):
             self.route_status_label.setText(note)
             self.route_reset_btn.setText("Сбросить маршрут")
             self.route_panel.setVisible(True)
+
+    # ------------------------------- оверлей поверх игры (вердикт 06, OX-3)
+
+    def _ensure_overlay(self):
+        """Единственный экземпляр оверлея (вердикт 06 §1): создаётся лениво
+        при первом включении; повторные вызовы (включении/выключения, трей,
+        чекбокс) возвращают ТОТ ЖЕ объект. Имя атрибута _overlay — контракт
+        моста трея (tray.py _toggle_overlay)."""
+        if self._overlay is None:
+            overlay = OverlayWindow()
+            overlay.apply_settings(self._settings)
+            # visibility_changed — ЕДИНЫЙ источник истины о видимости
+            # (вердикт 06 §6): чекбокс синхронизируется только этим сигналом.
+            overlay.visibility_changed.connect(self._sync_overlay_checkbox)
+            self._overlay = overlay
+        return self._overlay
+
+    def show_overlay(self):
+        """Публичная обёртка показа — пункт меню трея и чекбокс «Настройки»
+        (контракт OX-2): ЕДИНЫЙ путь видимости. apply_settings применяет
+        актуальные настройки (позиция/прозрачность/блок-переключатели);
+        show_overlay оверлея НЕ активирует окно (вердикт 06 §3); после показа
+        — свежий срез данных (§7.4)."""
+        overlay = self._ensure_overlay()
+        overlay.apply_settings(self._settings)
+        overlay.show_overlay()
+        self._push_overlay_snapshot()
+
+    def hide_overlay(self):
+        """Публичная обёртка скрытия (контракт OX-2): оверлей НИКОГДА не
+        close'ится — только hide_overlay (вердикт 06 §4.1). Оверлей ещё не
+        создавался — скрывать нечего (no-op)."""
+        overlay = self._overlay
+        if overlay is None:
+            return
+        overlay.hide_overlay()
+
+    def _sync_overlay_checkbox(self, visible: bool):
+        """Программная синхронизация чекбокса БЕЗ повторного toggled-сигнала
+        (вердикт 06 §6; образец blockSignals-отката _toggle_autostart).
+        НЕ вызывается из обработчиков-инициаторов (они и есть источник)."""
+        checkbox = getattr(self, "set_overlay_enabled_chk", None)
+        if checkbox is None:
+            return
+        checkbox.blockSignals(True)
+        try:
+            checkbox.setChecked(bool(visible))
+        finally:
+            checkbox.blockSignals(False)
+
+    def _toggle_overlay_enabled(self, checked: bool):
+        """Обработчик-инициатор чекбокса «Показывать оверлей поверх игры»
+        (вердикт 06 §6): зовут ТЕ ЖЕ show_overlay()/hide_overlay(), что трей
+        и кнопка оверлея; их emit visibility_changed гасит чекбокс через
+        blockSignals — петли нет по построению."""
+        self._settings.overlay_enabled = bool(checked)
+        try:
+            save_settings(self._settings)
+        except OSError as exc:
+            self.settings_status.setText("Не удалось сохранить: %s" % exc)
+            return
+        # Чекбокс click-through disabled, пока оверлей выключен (§5/§12.1).
+        self.set_overlay_click_through_chk.setEnabled(bool(checked))
+        if checked:
+            self.show_overlay()
+        else:
+            self.hide_overlay()
+        self.settings_status.setText("Настройки сохранены.")
+
+    def _toggle_overlay_click_through(self, checked: bool):
+        """«Пропускать клики мыши сквозь оверлей» (вердикт 06 §12): только
+        атрибут WA_TransparentForMouseEvents — без пересоздания окна."""
+        self._settings.overlay_click_through = bool(checked)
+        try:
+            save_settings(self._settings)
+        except OSError as exc:
+            self.settings_status.setText("Не удалось сохранить: %s" % exc)
+            return
+        overlay = self._overlay
+        if overlay is not None:
+            overlay.set_click_through(bool(checked))
+        self.settings_status.setText("Настройки сохранены.")
+
+    def _overlay_block_toggled(self, _checked: bool):
+        """Переключатели блоков B0–B7 (§7): запись в настройки + применение
+        к созданному оверлею (скрытому — тихое обновление, без show)."""
+        s = self._settings
+        s.overlay_show_route = self.set_overlay_show_route_chk.isChecked()
+        s.overlay_show_status = self.set_overlay_show_status_chk.isChecked()
+        s.overlay_show_cargo = self.set_overlay_show_cargo_chk.isChecked()
+        s.overlay_show_age = self.set_overlay_show_age_chk.isChecked()
+        self._save_overlay_view()
+
+    def _overlay_spin_changed(self, _value: int):
+        """Прозрачность (0–25 %, §9) и масштаб шрифта (80–150 %, §10.2):
+        запись в настройки + применение к оверлею."""
+        s = self._settings
+        s.overlay_transparency_pct = self.set_overlay_transparency_spin.value()
+        s.overlay_font_scale_pct = self.set_overlay_font_spin.value()
+        self._save_overlay_view()
+
+    def _save_overlay_view(self):
+        try:
+            save_settings(self._settings)
+        except OSError as exc:
+            self.settings_status.setText("Не удалось сохранить: %s" % exc)
+            return
+        overlay = self._overlay
+        if overlay is not None:
+            overlay.apply_settings(self._settings)
+
+    def _build_overlay_snapshot(self, now=None) -> OverlaySnapshot:
+        """ЧИСТЫЙ билдер среза данных оверлея (вердикт 06 §7.3–7.4): читает
+        только уже посчитанные атрибуты окна (_route_tracker,
+        _route_offer_econ, _status_extras, кэш _journal_loc существующего
+        тика, _settings). Сети НЕТ; файлового I/O сверх существующего тика
+        только чтение Cargo.json для блока B4 (дефолт ВЫКЛ) — через
+        разрешённый read-only слой game_session, и лишь когда пуш реально
+        вызван (оверлей видим). now — для тестов."""
+        def _num(value):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return None
+            return float(value)
+
+        def _int(value):
+            v = _num(value)
+            return int(v) if v is not None else None
+
+        def _str(value):
+            return value if isinstance(value, str) and value.strip() else None
+
+        now = now if isinstance(now, datetime) else datetime.now(timezone.utc)
+        tr = self._route_tracker
+        state = tr.to_dict() if tr is not None else None
+        econ = self._route_offer_econ \
+            if isinstance(self._route_offer_econ, dict) else {}
+
+        # Позиция и последнее событие журнала (B6): приоритет — трекер
+        # (источник панели окна), затем кэш _journal_loc существующего тика.
+        position = tr.position if tr is not None else None
+        if not isinstance(position, dict):
+            position = None
+        last_event = tr.last_event if tr is not None else None
+        if not isinstance(last_event, dict):
+            last_event = None
+        loc = getattr(self, "_journal_loc", None)
+        if not isinstance(loc, dict):
+            loc = None
+        if position is None and loc is not None:
+            position = loc
+        if last_event is None and loc is not None:
+            last_event = loc
+
+        extras = getattr(self, "_status_extras", None)
+        if not isinstance(extras, dict):
+            extras = {}
+
+        route_lines = ()
+        if tr is not None and state:
+            text = tr.status_text()
+            if text:
+                route_lines = tuple(text.splitlines())
+
+        # B4: занято — Cargo.json Count (вердикт 06 §7); честно None при
+        # отсутствии файла/поля (found=False).
+        cargo_used_t = None
+        try:
+            inv = game_session.read_cargo_inventory()
+            if isinstance(inv, dict) and inv.get("found"):
+                cargo_used_t = _num(inv.get("count_t"))
+        except Exception as exc:  # noqa: BLE001 — деградация честная
+            log.debug("Оверлей: Cargo.json не прочитан: %s", exc)
+
+        return OverlaySnapshot(
+            built_at=now,
+            route_active=bool(tr is not None and state),
+            route_step=_int(state.get("step")) if state else None,
+            route_status=_str(state.get("status")) if state else None,
+            route_lines=route_lines,
+            commodity_name=(_str(state.get("commodity_name"))
+                            or _str(state.get("symbol"))) if state else None,
+            buy_station=_str(state.get("buy_station")) if state else None,
+            buy_system=_str(state.get("buy_system")) if state else None,
+            sell_station=_str(state.get("sell_station")) if state else None,
+            sell_system=_str(state.get("sell_system")) if state else None,
+            planned_t=_num(state.get("planned_t")) if state else None,
+            # B3 плановая экономика — Q5-захват (§7.2); None — блок честно
+            # молчит о марже (страховка: трекер-факты ниже есть всегда).
+            plan_profit_cr=_int(econ.get("profit_cr")),
+            plan_margin_pct=_num(econ.get("margin_pct")),
+            plan_time_min=_num(econ.get("time_min")),
+            econ_source=_str(econ.get("source")),
+            econ_data_date=_str(econ.get("data_date")),
+            # B3 факт (RouteTracker.state — доступен ВСЕГДА при route_active).
+            bought_t=_num(state.get("bought_t")) if state else None,
+            spent_cr=_int(state.get("spent_cr")) if state else None,
+            sold_t=_num(state.get("sold_t")) if state else None,
+            revenue_cr=_int(state.get("revenue_cr")) if state else None,
+            # B4 трюм: вместимость — _effective_cargo_for_current_ship (§7).
+            cargo_capacity_t=_num(self._effective_cargo_for_current_ship()),
+            cargo_used_t=cargo_used_t,
+            # B5 статус — уже прочитанный тиком Status.json срез.
+            balance_cr=_int(extras.get("balance_cr")),
+            fuel_main_t=_num(extras.get("fuel_main_t")),
+            fuel_reserve_t=_num(extras.get("fuel_reserve_t")),
+            status_ts=_str(extras.get("timestamp")),
+            # B6 позиция из журнала.
+            position_system=_str(position.get("system")) if position else None,
+            position_station=_str(position.get("station")) if position else None,
+            last_event=_str(last_event.get("event")) if last_event else None,
+            last_event_ts=_str(last_event.get("timestamp")) if last_event else None,
+        )
+
+    def _push_overlay_snapshot(self):
+        """Пуш среза данных в ВИДИМЫЙ оверлей (вердикт 06 §7.4). Точки
+        вызова: конец _poll_journal_location, успех _tracker_take_from_row,
+        _tracker_reset_clicked, show_overlay. Условие: оверлей создан и
+        isVisible() (иначе no-op — скрытый оверлей не тратит CPU). Обновление
+        НЕ вызывает show/activateWindow/raise_ (контракт refresh_from_snapshot,
+        §3). Никогда не бросает (образец _route_tracker_tick)."""
+        overlay = getattr(self, "_overlay", None)
+        if overlay is None:
+            return
+        try:
+            if not overlay.isVisible():
+                return
+            overlay.refresh_from_snapshot(self._build_overlay_snapshot())
+        except Exception as exc:  # noqa: BLE001 — оверлей не роняет окно
+            log.warning("Оверлей: сбой пуша снимка данных: %s", exc)
 
     def _toggle_close_to_tray(self, checked: bool):
         """Запрос пользователя 2026-12-28: сворачивание в трей при закрытии."""
@@ -13748,6 +14153,86 @@ class MainWindow(QMainWindow):
                 "иначе программа честно предупреждает, что маршрут не подтверждён журналом, и "
                 "предлагает начать заново."
             )))
+        # Оверлей поверх игры (вердикт 06 §13/§15.3): тема в КОНЕЦ списка —
+        # номера 1-34 не сдвинуты. Все названия кнопок/пунктов идентичны
+        # реальным строкам UI: чекбоксы «Показывать оверлей поверх игры» /
+        # «Пропускать клики мыши сквозь оверлей» (вкладка «Настройки», группа
+        # «Оверлей поверх игры»), пункты трея «Показать оверлей» /
+        # «Скрыть оверлей» / «Выход», кнопка «×» в полосе заголовка оверлея
+        # (тултип «Скрыть оверлей — вернуть можно из трея или «Настроек»»).
+        self._help_topics.append((
+            "35. Оверлей поверх игры — окно данных поверх игрового окна",
+            "Оверлей — небольшое окно программы поверх окон игры: маршрут и план, "
+            "фактический прогресс, баланс и топливо, позиция из журнала. "
+            "Отдельного окна поиска или сети оверлей не касается.\n\n"
+            "КАК ВКЛЮЧИТЬ (при запуске программы оверлей ВСЕГДА выключен — "
+            "«чистый старт»: даже если он был включён в прошлый раз, включать "
+            "нужно заново):\n"
+            "1. Вкладка «Настройки» → группа «Оверлей поверх игры» → галочка "
+            "«Показывать оверлей поверх игры».\n"
+            "2. Или в меню значка программы в трее — пункт «Показать оверлей».\n\n"
+            "КАК ВЫКЛЮЧИТЬ (все способы):\n"
+            "1. Пункт «Скрыть оверлей» в меню значка в трее — работает всегда, "
+            "не зависит от мыши над оверлеем и от видимости главного окна.\n"
+            "2. Кнопка «×» в полосе заголовка оверлея (подсказка кнопки: "
+            "«Скрыть оверлей — вернуть можно из трея или «Настроек»») — работает, "
+            "когда выключен режим «Пропускать клики мыши сквозь оверлей».\n"
+            "3. Снять галочку «Показывать оверлей поверх игры» на вкладке "
+            "«Настройки».\n"
+            "4. «Выход» в меню трея или закрытие главного окна — программа "
+            "завершается, оверлей гаснет вместе с ней.\n"
+            "Если системный трей недоступен (политика/RDP-сессия), способы 1 и 4 "
+            "недоступны — используйте галочку в «Настройках» или кнопку «×» "
+            "на оверлее.\n\n"
+            "НАСТРОЙКИ ОВЕРЛЕЯ (вкладка «Настройки», группа «Оверлей поверх игры»):\n"
+            "• «Прозрачность оверлея» — 0–25 % (шаг 5 %): прозрачность подложки; "
+            "0 % — максимальный контраст текста (рекомендуется).\n"
+            "• «Шрифт оверлея» — 80–150 %: 80–99 % уменьшает только отступы, "
+            "шрифт не меньше основного окна.\n"
+            "• Позиция: перетащите оверлей за полосу заголовка (верхняя полоса "
+            "окна); позиция запоминается и сохраняется после скрытия (окно "
+            "всегда остаётся на экране).\n"
+            "• «Пропускать клики мыши сквозь оверлей» — при включении мышь "
+            "проходит сквозь окно: двигать и закрывать оверлей мышью нельзя, "
+            "в полосе заголовка появляется подпись «клик сквозь — скрыть: меню "
+            "трея»; вернуть управление можно пунктом в меню значка в трее или "
+            "снятием галочки здесь.\n"
+            "• Галочки «Показывать на оверлее маршрут и план», «Показывать на "
+            "оверлее статус игры и позицию», «Показывать на оверлее трюм», "
+            "«Показывать на оверлее возраст цен» — какие строки видны (по "
+            "умолчанию трюм и возраст цен выключены).\n\n"
+            "ДАННЫЕ — ЛОКАЛЬНЫЕ, С ЧЕСТНЫМ ВОЗРАСТОМ: оверлей показывает только "
+            "то, что программа уже прочитала локально (журнал игры, Status.json, "
+            "Cargo.json, взятый маршрут, рассчитанные результаты поиска) — сети "
+            "он не касается. Возраст каждой строки виден сразу: баланс и топливо "
+            "— «снимок Status.json <время>»; позиция — «событие <имя> (N назад)», "
+            "если событию 15 минут и больше — «данные могут быть устарели»; "
+            "план маржи — с датой снимка цен. Обновление — на существующих "
+            "тиках программы (примерно раз в 15 секунд), оверлей сам ничего не "
+            "запрашивает.\n\n"
+            "Почему оверлей может быть не виден поверх игры.\n"
+            "Оверлей — обычное окно программы-помощника; Windows отображает его "
+            "поверх других окон средствами своего композитора (Desktop Window "
+            "Manager). В оконных режимах игры (Windowed — «оконный»; Borderless — "
+            "«оконный режим без рамок») Windows композитит все окна, и оверлей "
+            "гарантированно видим поверх игрового окна.\n"
+            "В полноэкранном монопольном режиме (Fullscreen / exclusive "
+            "fullscreen) игра захватывает экран напрямую: поверх неё окно "
+            "оверлея может быть скрыт.\n"
+            "Штатных средств показать обычное окно поверх такого режима Windows "
+            "не даёт, а обходные приёмы (перехват кадра, системные хуки, "
+            "внедрение в процесс игры) программой НЕ используются намеренно — "
+            "это запрещено правилами игры и чревато конфликтами с античитом и "
+            "нестабильностью.\n"
+            "Что делать: если игра запущена в полноэкранном монопольном режиме — "
+            "переключите её в режим Borderless («оконный режим без рамок») или "
+            "Windowed: в Elite Dangerous это Options → Graphics → Display. "
+            "Визуально игра останется на весь экран, а оверлей сможет "
+            "отображаться поверх неё.\n"
+            "Примечание: названия пунктов меню игры приведены на английском "
+            "(EN) — русское написание пунктов в интерфейсе игры может "
+            "отличаться."
+        ))
         self.help_list.currentRowChanged.connect(self._show_help_row)
         self.help_tab = page
         self.tabs.addTab(page, "Помощь")
@@ -13765,7 +14250,8 @@ class MainWindow(QMainWindow):
         ("Оснащение и закупка", (15, 16, 18, 22, 23, 24, 25, 26, 30, 31)),
         # Темы №33/№34 дописаны в конец (вердикт 03 §8.8) — номера 1-32 не
         # сдвинуты; тема №32 «О программе» остаётся в прежней секции.
-        ("Сессии и разное", (14, 28, 29, 32, 33, 34)),
+        # Тема №35 «Оверлей поверх игры» (вердикт 06 §15.3) — в конец списка.
+        ("Сессии и разное", (14, 28, 29, 32, 33, 34, 35)),
     )
 
     def _filter_help_topics(self, query: str):
@@ -13965,6 +14451,16 @@ class MainWindow(QMainWindow):
                     # Вердикт 05 §6.1 место 4: безопасное закрытие — log.debug.
                     log.debug("Таймер %s не остановлен при закрытии: %s",
                               timer_name, exc)
+        # Оверлей (вердикт 06 §4.1/§15.3): при выходе останавливаются ТОЛЬКО
+        # таймеры перерисовки — оверлей НЕ close'ится и НЕ скрывается (процесс
+        # уничтожит окна сам). OverlayWindow сам подписан на aboutToQuit —
+        # stop идемпотентен, дубль безопасен.
+        overlay = getattr(self, "_overlay", None)
+        if overlay is not None:
+            try:
+                overlay._stop_timers()
+            except RuntimeError:
+                pass
 
     def _schedule_recalc_if_ready(self, *_args):
         if getattr(self, "_loading_filters", False) or getattr(self, "_loading_cargo", False):
@@ -15519,6 +16015,17 @@ class MainWindow(QMainWindow):
                 "«Поиск контрактов» в меню вернут окно. Выход — «Выход» в "
                 "меню трея.")
             return
+        # Страховка U1 (вердикт 06 §4.3): в ветке ОБЫЧНОГО закрытия оверлей
+        # скрыт ДО очистки и super() — видимый Tool-оверлей считается
+        # «последним видимым окном» и удержал бы процесс живым после закрытия
+        # главного окна без трея. Ветка сворачивания в трей (выше) оверлей
+        # НЕ трогает.
+        overlay = getattr(self, "_overlay", None)
+        if overlay is not None:
+            try:
+                overlay.hide_overlay()
+            except RuntimeError:
+                pass
         self._bg_timer.stop()
         if hasattr(self, "_journal_timer"):
             self._journal_timer.stop()

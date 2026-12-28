@@ -1,0 +1,608 @@
+"""Интеграционные тесты оверлея в главное окно и main.py (ночная сессия
+2026-12-29, исполнитель OX-3).
+
+Запуск из корня проекта:
+    QT_QPA_PLATFORM=offscreen python app/tests/test_overlay_integration.py
+(тест сам выставляет QT_QPA_PLATFORM=offscreen и изолированные
+ED_TRADER_USER_DATA/ED_JOURNAL_DIR до импорта PySide6/app — образец
+test_tracker_ui.py:37-46).
+
+Контракт — вердикт instructions/2026-12-29/reports/06-overlay-consensus.md
+(CONSENSUS_REACHED), тест-спека §20 (OX-3):
+  1. единственный экземпляр оверлея (повторные включения/выключения не
+     плодят второй объект; имена _overlay/_ensure_overlay/show_overlay/
+     hide_overlay — контракт моста трея tray.py);
+  2. «чистый старт» (§5.1): persisted overlay_enabled=True -> рантайм-копия
+     False при создании окна; settings.json НЕ перезаписывается;
+  3. синхронизация 0/1/0 (§6): программный _sync_overlay_checkbox -> 0
+     вызовов обработчика-инициатора; явный клик -> ровно 1; повторная
+     синхронизация тем же значением -> 0;
+  4. пуш снимка только при видимом оверлее (§7.4, мок isVisible);
+  5. обновление НЕ активирует окно (§3: счётчики show/activateWindow/raise_);
+  6. Q5-захват _route_offer_econ (§7.2): 2 ассерта по образцу
+     test_tracker_ui.py — захват при взятии маршрута, очистка при сбросе;
+  7. U1 (§4.3): обычное закрытие главного окна скрывает оверлей; ветка
+     сворачивания в трей оверлей НЕ трогает;
+  8. тема «Помощи» об оверлее содержит РЕАЛЬНЫЕ строки UI (сверка с
+     исходниками tray.py/window.py/overlay_window.py);
+  9. виджеты группы «Оверлей поверх игры»: диапазоны/шаг/суффикс спинбоксов,
+     disabled click-through при выключенном оверлее, дефолты блоков,
+     группа ВНУТРИ прокручиваемой страницы (высота окна не раздувается).
+
+Сеть не используется; реальные журналы/настройки игрока не трогаются.
+"""
+import os
+import sys
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+_ROOT_TMP = tempfile.mkdtemp(prefix="ed_overlay_int_")
+os.environ.setdefault("ED_TRADER_USER_DATA",
+                      str(Path(_ROOT_TMP) / "userdata"))
+os.environ.setdefault("ED_JOURNAL_DIR",
+                      str(Path(_ROOT_TMP) / "journal_empty"))
+Path(os.environ["ED_JOURNAL_DIR"]).mkdir(parents=True, exist_ok=True)
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from PySide6.QtCore import Qt  # noqa: E402
+from PySide6.QtGui import QCloseEvent  # noqa: E402
+from PySide6.QtWidgets import QApplication, QScrollArea  # noqa: E402
+
+QAPP = QApplication.instance() or QApplication([])
+
+CHECKS = 0
+
+
+def check(cond, msg):
+    global CHECKS
+    assert cond, "FAIL: %s" % msg
+    CHECKS += 1
+
+
+def _fresh_journal_dir():
+    d = Path(tempfile.mkdtemp(prefix="journal_", dir=_ROOT_TMP))
+    os.environ["ED_JOURNAL_DIR"] = str(d)
+    return d
+
+
+class _Ctx:
+    """Контекст теста: окно + рекордеры save_settings/модалок (образец
+    test_tracker_ui._Ctx)."""
+
+    def __enter__(self):
+        import app.window as wm
+        self.wm = wm
+        self.saved = []
+        self._p_save = mock.patch.object(
+            wm, "save_settings", lambda s, path=None: self.saved.append(s))
+        self._p_warn = mock.patch.object(wm.QMessageBox, "warning",
+                                         lambda *a, **k: None)
+        self._p_info = mock.patch.object(wm.QMessageBox, "information",
+                                         lambda *a, **k: None)
+        self._p_question = mock.patch.object(
+            wm.QMessageBox, "question",
+            lambda *a, **k: wm.QMessageBox.StandardButton.Yes)
+        for p in (self._p_save, self._p_warn, self._p_info, self._p_question):
+            p.start()
+        self.win = self._make_window()
+        return self
+
+    def _make_window(self, settings=None):
+        from app.settings import default_settings
+        from test_ui_smoke import FakeDataLayer
+        return self.wm.MainWindow(FakeDataLayer(),
+                                  settings or default_settings(), None)
+
+    def __exit__(self, *exc):
+        self.win.close()
+        for p in (self._p_question, self._p_info, self._p_warn, self._p_save):
+            p.stop()
+        return False
+
+
+def _eco_offer():
+    """Duck-typed оффер с economics-полями Q5-захвата (образец
+    test_tracker_ui._fake_offer + поля TradeOffer, app/trade_engine.py:140-165)."""
+    return SimpleNamespace(
+        symbol="Lepidolite", commodity_name="Лепидолит",
+        buy_station_name="Hausdorff Holdings", buy_system_name="HIP 97950",
+        buy_station_id=111, sell_station_name="X Station",
+        sell_system_name="Alpha Centauri", sell_station_id=222,
+        unit_margin_cr=1000, margin_pct=12.5, profit_cr=12000,
+        time_min=7.0, cr_per_h=1714.0,
+        data_date="2026-12-28T00:00:00Z", source="dump", age_flag="fresh")
+
+
+# =========================================================================
+# 1. Единственный экземпляр + контракт имён моста трея
+# =========================================================================
+
+def test_single_instance_repeated_show_hide():
+    with _Ctx() as c:
+        win = c.win
+        # Контракт OX-2/tray.py: имена обязаны существовать на MainWindow.
+        check(callable(getattr(win, "_ensure_overlay", None)),
+              "MainWindow._ensure_overlay существует")
+        check(callable(getattr(win, "show_overlay", None))
+              and callable(getattr(win, "hide_overlay", None)),
+              "обёртки show_overlay()/hide_overlay() существуют")
+        check(hasattr(win, "_overlay"), "атрибут MainWindow._overlay существует")
+        check(win._overlay is None, "до первого включения оверлей не создан")
+
+        ov1 = win._ensure_overlay()
+        ov2 = win._ensure_overlay()
+        check(ov1 is ov2, "повторный _ensure_overlay — ТОТ ЖЕ объект")
+        check(win._overlay is ov1, "атрибут _overlay хранит экземпляр")
+
+        # Повторные включения/выключения не плодят второй объект.
+        for _ in range(3):
+            win.show_overlay()
+            check(ov1.isVisible(), "оверлей видим после show_overlay")
+            check(win._overlay is ov1, "экземпляр тот же после показа")
+            win.hide_overlay()
+            check(not ov1.isVisible(), "оверлей скрыт после hide_overlay")
+        check(win._overlay is ov1, "цикл show/hide x3 — экземпляр единственный")
+        # hide до создания — no-op (не роняет).
+        win2_hidden = c._make_window()
+        try:
+            win2_hidden.hide_overlay()
+            check(win2_hidden._overlay is None,
+                  "hide_overlay без оверлея — no-op, экземпляр не создан")
+        finally:
+            win2_hidden.close()
+        ov1.deleteLater()
+
+
+# =========================================================================
+# 2. «Чистый старт» (§5.1): persisted true -> рантайм False
+# =========================================================================
+
+def test_clean_start_persisted_true_runtime_false():
+    from app.settings import default_settings
+    s = default_settings()
+    s.overlay_enabled = True
+    with _Ctx() as c:
+        win = c._make_window(settings=s)
+        try:
+            check(s.overlay_enabled is False,
+                  "«чистый старт»: рантайм-копия overlay_enabled сброшена "
+                  "в False при создании окна")
+            check(c.saved == [],
+                  "settings.json при старте НЕ перезаписан (save_settings "
+                  "не вызывался)")
+            check(not win.set_overlay_enabled_chk.isChecked(),
+                  "чекбокс «Показывать оверлей поверх игры» при старте "
+                  "выключен")
+            check(win._overlay is None,
+                  "оверлей при старте не создан (ленивое включение)")
+        finally:
+            win.close()
+
+
+# =========================================================================
+# 3. Синхронизация 0/1/0 (§6): blockSignals + visibility_changed
+# =========================================================================
+
+def test_sync_anti_recursion_0_1_0():
+    with _Ctx() as c:
+        win = c.win
+        chk = win.set_overlay_enabled_chk
+        toggles = {"n": 0}
+        chk.toggled.connect(
+            lambda _c: toggles.__setitem__("n", toggles["n"] + 1))
+
+        # Программная синхронизация — 0 вызовов обработчика-инициатора.
+        win._sync_overlay_checkbox(True)
+        check(chk.isChecked(), "программная синхронизация(True) — чекбокс "
+                               "отмечен")
+        check(toggles["n"] == 0,
+              "программная синхронизация -> 0 вызовов toggled (антирекурсия)")
+        # Повторная синхронизация тем же значением — 0 новых вызовов.
+        win._sync_overlay_checkbox(True)
+        check(toggles["n"] == 0,
+              "повторная синхронизация тем же значением -> 0 вызовов")
+        # Программная синхронизация в False — тоже 0 (дальше явный клик
+        # из ВЫКЛЮЧЕНного состояния: setChecked(True) реально меняет значение).
+        win._sync_overlay_checkbox(False)
+        check(toggles["n"] == 0 and not chk.isChecked(),
+              "программная синхронизация(False) -> 0 вызовов toggled")
+
+        # Явный клик — ровно 1 вызов; обработчик показал оверлей.
+        chk.setChecked(True)
+        check(toggles["n"] == 1, "явный клик -> ровно 1 вызов toggled")
+        check(win._settings.overlay_enabled is True,
+              "обработчик-инициатор записал overlay_enabled=True")
+        check(win._overlay is not None and win._overlay.isVisible(),
+              "обработчик показал единственный оверлей")
+        # Синхронизация из emit visibility_changed(True) чекбокс НЕ дёрнула
+        # повторно (counter == 1 после show).
+
+        # Скрытие через оверлей (кнопка/трей зовут hide_overlay): emit
+        # visibility_changed(False) гасит чекбокс программно — toggled 0.
+        win._overlay.hide_overlay()
+        check(not chk.isChecked(),
+              "скрытие оверлея -> чекбокс синхронизирован в False")
+        check(toggles["n"] == 1,
+              "скрытие оверлея НЕ вызывает обработчик-инициатор (петли нет)")
+
+        # Чекбокс уже False (синхронизация скрытия) — явные клики ВКЛ/ОТКЛ:
+        # по одному вызову на клик.
+        chk.setChecked(True)
+        check(toggles["n"] == 2, "явный клик (включение) -> 2-й вызов toggled")
+        chk.setChecked(False)
+        check(toggles["n"] == 3, "явный клик (снятие) -> 3-й вызов toggled")
+        check(win._settings.overlay_enabled is False,
+              "обработчик записал overlay_enabled=False")
+        check(not win._overlay.isVisible(), "оверлей скрыт")
+
+
+# =========================================================================
+# 4-5. Пуш снимка: только видимому; обновление не активирует окно
+# =========================================================================
+
+def test_push_only_when_overlay_visible():
+    from app.overlay_window import OverlaySnapshot
+    with _Ctx() as c:
+        win = c.win
+        ov = win._ensure_overlay()
+        pushed = []
+        ov.refresh_from_snapshot = lambda snap: pushed.append(snap)
+
+        # Скрытый оверлей (мок isVisible=False) — пуш НЕ происходит.
+        ov.isVisible = lambda: False
+        win._push_overlay_snapshot()
+        check(pushed == [], "скрытый оверлей: пуш снимка — no-op")
+        win._poll_journal_location()
+        check(pushed == [], "тик журнала при скрытом оверлее: пуша нет")
+
+        # Видимый оверлей (мок isVisible=True) — пуш на каждый вызов.
+        ov.isVisible = lambda: True
+        win._push_overlay_snapshot()
+        check(len(pushed) == 1 and isinstance(pushed[0], OverlaySnapshot),
+              "видимый оверлей: пуш — OverlaySnapshot")
+        win._poll_journal_location()
+        check(len(pushed) == 2,
+              "конец _poll_journal_location пушит снимок (видимый оверлей)")
+
+        # Без оверлея вообще — no-op, не роняет.
+        win3 = c._make_window()
+        try:
+            win3._overlay = None
+            win3._push_overlay_snapshot()
+            win3._poll_journal_location()
+            check(True, "пуш/тик без оверлея — no-op без исключения")
+        finally:
+            win3.close()
+        ov.deleteLater()
+
+
+def test_update_does_not_activate_window():
+    with _Ctx() as c:
+        win = c.win
+        win.show_overlay()          # реальный показ (offscreen)
+        ov = win._overlay
+        check(ov.isVisible(), "оверлей видим после show_overlay")
+        # Спай-счётчики Python-вызовов show/activateWindow/raise_ (§3:
+        # обновление НЕ вызывает show/activateWindow/raise_).
+        counts = {"show": 0, "activateWindow": 0, "raise_": 0}
+        orig = {name: getattr(ov, name) for name in counts}
+
+        def _make_spy(name):
+            def spy(*a, **k):
+                counts[name] += 1
+                return orig[name](*a, **k)
+            return spy
+
+        for name in counts:
+            setattr(ov, name, _make_spy(name))
+        for _ in range(3):
+            win._push_overlay_snapshot()
+            win._poll_journal_location()
+        check(counts == {"show": 0, "activateWindow": 0, "raise_": 0},
+              "обновление снимка не активирует окно: %s" % counts)
+        check(ov.isVisible(), "видимость не менялась обновлениями")
+        win.hide_overlay()
+        ov.deleteLater()
+
+
+# =========================================================================
+# 6. Q5-захват _route_offer_econ (§7.2): 2 ассерта по образцу test_tracker_ui
+# =========================================================================
+
+def test_q5_capture_on_take_and_clear_on_reset():
+    _fresh_journal_dir()
+    with _Ctx() as c:
+        win = c.win
+        win.search_cargo_spin.setValue(12)
+        win._region_offers = [SimpleNamespace(offer=_eco_offer())]
+        check(win._route_offer_econ is None,
+              "до взятия маршрута _route_offer_econ — None")
+
+        win._tracker_take_from_row("region", 0)
+        # АССЕРТ 1: захват при взятии маршрута.
+        check(win._route_offer_econ is not None,
+              "Q5: _route_offer_econ заполнен при взятии маршрута")
+        check(win._route_offer_econ.get("profit_cr") == 12000
+              and win._route_offer_econ.get("margin_pct") == 12.5
+              and win._route_offer_econ.get("data_date") == "2026-12-28T00:00:00Z"
+              and win._route_offer_econ.get("source") == "dump",
+              "Q5: economics-поля оффера захвачены дословно")
+        snap = win._build_overlay_snapshot()
+        check(snap.plan_profit_cr == 12000 and snap.plan_margin_pct == 12.5
+              and snap.route_active,
+              "снимок: B3-план из захвата + route_active")
+
+        win._tracker_reset_clicked()
+        # АССЕРТ 2: очистка при сбросе маршрута.
+        check(win._route_offer_econ is None,
+              "Q5: _route_offer_econ очищен при сбросе маршрута")
+        snap2 = win._build_overlay_snapshot()
+        check(snap2.plan_profit_cr is None and not snap2.route_active,
+              "снимок после сброса: B3 молчит о марже, маршрут не активен")
+        # Персист формата этапа 03 не тронут: active_route сброшен штатно.
+        check(getattr(win._settings, "active_route", None) is None,
+              "сброс маршрута сохранил контракт active_route (этап 03)")
+
+
+def test_q5_capture_defensive_without_econ_fields():
+    """Duck-typed оффер БЕЗ economics-полей (образец test_tracker_ui):
+    getattr-дефолты — взятие не падает, B3 молчит о марже."""
+    _fresh_journal_dir()
+    with _Ctx() as c:
+        win = c.win
+        offer = SimpleNamespace(
+            symbol="Lepidolite", commodity_name="Лепидолит",
+            buy_station_name="Hausdorff Holdings", buy_system_name="HIP 97950",
+            buy_station_id=111, sell_station_name="X Station",
+            sell_system_name="Alpha Centauri", sell_station_id=222)
+        win.search_cargo_spin.setValue(12)
+        win._region_offers = [SimpleNamespace(offer=offer)]
+        win._tracker_take_from_row("region", 0)
+        check(win._route_tracker is not None,
+              "маршрут взят и без economics-полей оффера")
+        snap = win._build_overlay_snapshot()
+        check(snap.plan_profit_cr is None,
+              "B3 без захвата: плановая маржа — None (честное молчание)")
+        check(snap.route_active and snap.bought_t == 0.0,
+              "страховка B3: трекер-факты в снимке есть всегда")
+
+
+# =========================================================================
+# 7. U1 (§4.3): обычное закрытие скрывает оверлей; трей-ветка не трогает
+# =========================================================================
+
+def test_u1_normal_close_hides_overlay_tray_branch_does_not():
+    with _Ctx() as c:
+        win = c.win
+        ov = win._ensure_overlay()
+        win.show_overlay()
+        check(ov.isVisible(), "оверлей видим до закрытия")
+        calls = []
+        orig_hide = ov.hide_overlay
+
+        def spy_hide():
+            calls.append(1)
+            orig_hide()
+
+        ov.hide_overlay = spy_hide
+        wm = c.wm
+        orig_tray = wm.QSystemTrayIcon.isSystemTrayAvailable
+        try:
+            # Ветка ОБЫЧНОГО закрытия (close_to_tray=False): оверлей скрыт.
+            win._settings.close_to_tray = False
+            ev = QCloseEvent()
+            win.closeEvent(ev)
+            check(ev.isAccepted(), "обычное закрытие: событие принято")
+            check(calls == [1], "U1: hide_overlay оверлея вызван при закрытии")
+            check(not ov.isVisible(), "U1: оверлей скрыт после закрытия окна")
+
+            # Ветка сворачивания в трей: оверлей НЕ трогается (§4.3).
+            win.show()
+            win.show_overlay()
+            check(ov.isVisible(), "оверлей снова видим")
+            calls.clear()
+            wm.QSystemTrayIcon.isSystemTrayAvailable = \
+                staticmethod(lambda: True)
+            win._settings.close_to_tray = True
+            ev2 = QCloseEvent()
+            win.closeEvent(ev2)
+            check(not ev2.isAccepted(), "трей-ветка: событие проигнорировано")
+            check(calls == [], "трей-ветка: оверлей НЕ тронут")
+            check(ov.isVisible(), "трей-ветка: оверлей остаётся видимым")
+            win.hide()
+        finally:
+            wm.QSystemTrayIcon.isSystemTrayAvailable = orig_tray
+        ov.deleteLater()
+
+
+def test_about_to_quit_stops_overlay_timers():
+    """aboutToQuit — остановка таймера оверлея БЕЗ close/hide (§4.1/§15.3):
+    окно не скрывается и не закрывается, repaint-таймер остановлен."""
+    with _Ctx() as c:
+        win = c.win
+        win.show_overlay()
+        ov = win._overlay
+        check(ov._repaint_timer.isActive(), "repaint-таймер запущен при показе")
+        win._stop_timers_on_quit()
+        check(not ov._repaint_timer.isActive(),
+              "aboutToQuit: repaint-таймер оверлея остановлен")
+        check(ov.isVisible(), "aboutToQuit: оверлей НЕ скрывается и не "
+                              "закрывается (процесс уничтожит окна сам)")
+        win.hide_overlay()
+        ov.deleteLater()
+
+
+# =========================================================================
+# 8. Тема «Помощи»: реальные строки UI (§13/§15.3)
+# =========================================================================
+
+def test_help_topic_contains_real_ui_strings():
+    with _Ctx() as c:
+        win = c.win
+        topic = next((t for t in win._help_topics
+                      if t[0].startswith("35.")), None)
+        check(topic is not None, "тема «35. Оверлей поверх игры …» есть")
+        title, text = topic
+
+        tray_src = (ROOT / "app" / "tray.py").read_text(encoding="utf-8")
+        window_src = (ROOT / "app" / "window.py").read_text(encoding="utf-8")
+        from app.overlay_window import CLOSE_BTN_TOOLTIP, HINT_CLICK_THROUGH
+
+        # Пункты трея — строки идентичны реальным tray.py.
+        check('"Показать оверлей"' in tray_src
+              and '"Скрыть оверлей"' in tray_src,
+              "трей: реальные строки пунктов «Показать/Скрыть оверлей»")
+        check("Показать оверлей" in text and "Скрыть оверлей" in text,
+              "«Помощь»: пункты трея названы идентично tray.py")
+        check('"Выход"' in tray_src and "«Выход»" in text,
+              "«Помощь»: пункт трея «Выход» идентичен tray.py")
+
+        # Чекбоксы/группа «Настроек» — идентичны реальному UI окна.
+        chk_label = win.set_overlay_enabled_chk.text()
+        ct_label = win.set_overlay_click_through_chk.text()
+        check(chk_label == "Показывать оверлей поверх игры"
+              and chk_label in text,
+              "«Помощь»: чекбокс «%s» назван идентично UI" % chk_label)
+        check(ct_label == "Пропускать клики мыши сквозь оверлей"
+              and ct_label in text,
+              "«Помощь»: чекбокс «%s» назван идентично UI" % ct_label)
+        check('QGroupBox("Оверлей поверх игры")' in window_src
+              and "Оверлей поверх игры" in text,
+              "«Помощь»: группа «Оверлей поверх игры» идентична UI")
+
+        # Кнопка оверлея и подпись click-through — строки модуля оверлея.
+        check(CLOSE_BTN_TOOLTIP in text,
+              "«Помощь»: тултип кнопки «×» идентичен CLOSE_BTN_TOOLTIP")
+        check(HINT_CLICK_THROUGH in text,
+              "«Помощь»: подпись «%s» идентична HINT_CLICK_THROUGH"
+              % HINT_CLICK_THROUGH)
+
+        # Честное ограничение режима окна игры (§13.2 дословно — ключевые
+        # формулировки вердикта).
+        for frag in ("Почему оверлей может быть не виден поверх игры",
+                     "Options → Graphics → Display",
+                     "Borderless", "Windowed", "Fullscreen",
+                     "Desktop Window Manager",
+                     "запрещено правилами игры"):
+            check(frag in text, "«Помощь» §13.2: содержит «%s»" % frag)
+
+        # Как включить/выключить — все способы по факту реализации; честный
+        # возраст локальных данных.
+        for frag in ("КАК ВКЛЮЧИТЬ", "КАК ВЫКЛЮЧИТЬ", "чистый старт",
+                     "ЛОКАЛЬНЫЕ", "данные могут быть устарели",
+                     "снимок Status.json"):
+            check(frag in text, "«Помощь»: содержит «%s»" % frag)
+
+        # Тема доступна в оглавлении через фильтр (не вне карты).
+        win.help_filter_edit.setText("оверлей")
+        titles = [win.help_list.item(i).text()
+                  for i in range(win.help_list.count())]
+        check(any(t.startswith("35.") for t in titles),
+              "тема 35 видна в оглавлении «Помощи» (фильтр «оверлей»): %s"
+              % titles)
+        win.help_filter_edit.setText("")
+
+
+# =========================================================================
+# 9. Виджеты группы «Оверлей поверх игры» и прокручиваемая страница
+# =========================================================================
+
+def test_overlay_settings_widgets():
+    with _Ctx() as c:
+        win = c.win
+        # Прозрачность: QSpinBox 0-25, singleStep 5, суффикс « %» (§9.1).
+        spin = win.set_overlay_transparency_spin
+        check(spin.minimum() == 0 and spin.maximum() == 25
+              and spin.singleStep() == 5 and spin.suffix() == " %",
+              "прозрачность: диапазон 0-25, шаг 5, суффикс « %%»")
+        check(spin.value() == 0, "прозрачность: дефолт 0")
+        # Шрифт: 80-150 (§10.2), тултип обязателен.
+        fs = win.set_overlay_font_spin
+        check(fs.minimum() == 80 and fs.maximum() == 150,
+              "шрифт оверлея: диапазон 80-150")
+        check("80–99 %" in fs.toolTip() and "отступы" in fs.toolTip(),
+              "шрифт оверлея: тултип про 80–99 % (только отступы)")
+        check(fs.value() == 100, "шрифт оверлея: дефолт 100")
+        # Блоки B0-B7: дефолты (§5, binding ГЧ 1).
+        check(win.set_overlay_show_route_chk.isChecked(),
+              "блок «маршрут и план» — по умолчанию ВКЛ")
+        check(win.set_overlay_show_status_chk.isChecked(),
+              "блок «статус и позиция» — по умолчанию ВКЛ")
+        check(not win.set_overlay_show_cargo_chk.isChecked(),
+              "блок «трюм» — по умолчанию ВЫКЛ (ГЧ 1)")
+        check(not win.set_overlay_show_age_chk.isChecked(),
+              "блок «возраст цен» — по умолчанию ВЫКЛ (ГЧ 1)")
+        # Click-through disabled при выключенном оверлее (§5/§12.1).
+        check(not win.set_overlay_click_through_chk.isEnabled(),
+              "click-through: disabled при overlay_enabled=False")
+        check("трее" in win.set_overlay_click_through_chk.toolTip(),
+              "click-through: тултип §12.2 (путь возврата — трей/галочка)")
+        # Тултип чекбокса оверлея — текст §13.1 (режимы экрана игры).
+        tip = win.set_overlay_enabled_chk.toolTip()
+        check("Borderless" in tip and "Windowed" in tip
+              and "Options → Graphics → Display" in tip,
+              "тултип чекбокса оверлея — режимы экрана (§13.1)")
+
+        # Группа ВНУТРИ прокручиваемой страницы: высота окна не раздувается
+        # (структурная гарантия — QScrollArea в цепочке родителей).
+        w = win.set_overlay_enabled_chk
+        scroll_found = False
+        while w is not None:
+            if isinstance(w, QScrollArea):
+                scroll_found = True
+                break
+            w = w.parentWidget()
+        check(scroll_found,
+              "группа «Оверлей поверх игры» внутри QScrollArea вкладки "
+              "«Настройки» (высота окна не раздувается)")
+
+
+def test_overlay_view_controls_apply_and_save():
+    """Переключатели блоков/спинбоксы: запись в настройки + применение к
+    созданному оверлею (скрытому — тихое обновление, без show)."""
+    with _Ctx() as c:
+        win = c.win
+        ov = win._ensure_overlay()
+        win.set_overlay_show_cargo_chk.setChecked(True)
+        check(win._settings.overlay_show_cargo is True,
+              "блок «трюм»: запись в настройки")
+        check(ov._show_cargo is True,
+              "блок «трюм»: применён к оверлею (apply_settings)")
+        check(not ov.isVisible(), "применение настроек НЕ показывает оверлей")
+        win.set_overlay_transparency_spin.setValue(15)
+        check(win._settings.overlay_transparency_pct == 15,
+              "прозрачность: запись в настройки")
+        check(ov._transp_pct == 15, "прозрачность: применена к оверлею")
+        win.set_overlay_font_spin.setValue(120)
+        check(win._settings.overlay_font_scale_pct == 120,
+              "шрифт: запись в настройки")
+        check(len(c.saved) >= 3, "каждое изменение сохраняет настройки")
+        # Click-through: только атрибут, без пересоздания окна.
+        win.set_overlay_click_through_chk.setEnabled(True)
+        win.set_overlay_click_through_chk.setChecked(True)
+        check(win._settings.overlay_click_through is True,
+              "click-through: запись в настройки")
+        check(ov.testAttribute(
+            Qt.WidgetAttribute.WA_TransparentForMouseEvents),
+              "click-through: WA_TransparentForMouseEvents выставлен")
+        ov.deleteLater()
+
+
+def main():
+    tests = [v for k, v in sorted(globals().items())
+             if k.startswith("test_") and callable(v)]
+    for t in tests:
+        t()
+        print("OK: %s" % t.__name__)
+    print("RESULT: PASS — %d проверок в %d тестах" % (CHECKS, len(tests)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

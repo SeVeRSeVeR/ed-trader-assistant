@@ -4,8 +4,8 @@
     QT_QPA_PLATFORM=offscreen python app/tests/test_help_topics_stage04.py
 
 Покрытие (вердикт 03 §8.8, §8.6 Е/Ж; инструкция §1 п.5):
-  1. нумерация: len(_help_topics) == 34; номера 1..34 последовательны и
-     уникальны; объединение _HELP_SECTIONS == {1..34}; каждая секция
+  1. нумерация: len(_help_topics) == 35; номера 1..35 последовательны и
+     уникальны; объединение _HELP_SECTIONS == {1..35}; каждая секция
      непуста; тема №32 «О программе» остаётся в секции «Сессии и разное»
      (нумерация 1-32 НЕ сдвинута);
   2. тема №33 «Перенос настроек и кэша между компьютерами» — обязательные
@@ -70,20 +70,20 @@ def _topic(win, number):
 
 
 def test_numbering_34():
-    """Пункт 1: нумерация 1..34 и карта секций (обобщение §8.8)."""
+    """Пункт 1: нумерация 1..35 и карта секций (обобщение §8.8 + тема 35 вердикта 06)."""
     win = _make_window()
     try:
         topics = win._help_topics
-        check(len(topics) == 34,
-              "len(_help_topics) == 34 (получено %d)" % len(topics))
+        check(len(topics) == 35,
+              "len(_help_topics) == 35 (получено %d)" % len(topics))
         for i, (title, _text) in enumerate(topics):
             head = title.split(".", 1)[0]
             check(head.isdigit() and int(head) == i + 1,
                   "номер темы %d == индекс+1: «%s»" % (i + 1, title[:48]))
         sec_nums = dict(win._HELP_SECTIONS)
         union = {n for nums in sec_nums.values() for n in nums}
-        check(union == set(range(1, 35)),
-              "объединение _HELP_SECTIONS == {1..34}")
+        check(union == set(range(1, 36)),
+              "объединение _HELP_SECTIONS == {1..35}")
         check(all(nums for nums in sec_nums.values()),
               "каждая секция непуста")
         # тема №32 «О программе» — в прежней секции, нумерация не сдвинута
@@ -93,8 +93,9 @@ def test_numbering_34():
               and "О программе" in topics[31][0],
               "тема №32 — «О программе» на месте (индекс 31)")
         check(33 in sec_nums.get("Сессии и разное", ())
-              and 34 in sec_nums.get("Сессии и разное", ()),
-              "темы №33/№34 дописаны в кортеж «Сессии и разное»")
+              and 34 in sec_nums.get("Сессии и разное", ())
+              and 35 in sec_nums.get("Сессии и разное", ()),
+              "темы №33/№34/№35 дописаны в кортеж «Сессии и разное»")
         # темы 28-31 на своих местах
         for n in (28, 29, 30, 31):
             check(n in union, "тема №%d присутствует в карте секций" % n)
