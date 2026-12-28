@@ -245,11 +245,17 @@ def main() -> int:
             cd = win._cargo_detail_map[(o0.sell_station_id, o0.symbol)]
             dtext = win._offer_details_text(o0, {"cargo_detail": cd,
                                                 "status_footer": win._status_footer_text(o0.sell_station_name)})
+            footer = win._status_footer_text("LocalBuy")
             ok("Cargo.json" in dtext and "чёрный" in dtext.lower() and "permits" in dtext
-               and "пермит" in dtext.lower() or ("Cargo.json" in dtext and "EDSM" in dtext),
-               "детали сбыта груза и честный блок статуса/пермитов/чёрного рынка сформированы")
-            ok("EDSM sphere-systems" in win._status_footer_text("LocalBuy"),
-               "в деталях явно указано, что пермиты источник не передаёт и не проверяются")
+               and "в данных программы их нет" in dtext
+               and "community-справочник: https://inara.cz/elite/logbook/78774/" in dtext
+               and "данные сообщества, могут устаревать" in dtext,
+               "детали сбыта груза и честный блок статуса/пермитов/чёрного рынка "
+               "сформированы (атрибуция источника — вердикт 03 §7.2 правка 3)")
+            ok("GAPS ED-26" not in footer and "Community" not in footer
+               and "EDSM sphere-systems" not in footer,
+               "в футере статуса нет старых запрещённых формулировок "
+               "(GAPS ED-26/Community/EDSM sphere-systems)")
             # двойной клик путь (_open_details) не падает (exec подменён)
             win._open_details(0)
 

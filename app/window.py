@@ -23,31 +23,36 @@ import re
 import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from pathlib import Path
 
 from PySide6.QtCore import QEvent, QObject, QRunnable, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import (QColor, QFont, QGuiApplication, QIntValidator,
                            QKeySequence, QPalette, QShortcut)
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFormLayout, QFrame, QGridLayout,
-    QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
-    QListWidget, QListWidgetItem, QMenu, QMessageBox, QProgressBar, QPushButton,
-    QRadioButton,
-    QScrollArea, QSizePolicy, QSpinBox, QStackedWidget, QSystemTrayIcon,
-    QTabWidget, QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFormLayout,
+    QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+    QMainWindow, QListWidget, QListWidgetItem, QMenu, QMessageBox,
+    QProgressBar, QPushButton, QRadioButton, QScrollArea, QSizePolicy, QSpinBox,
+    QStackedWidget, QSystemTrayIcon, QTabWidget, QTableWidget, QTableWidgetItem,
+    QTextEdit, QVBoxLayout, QWidget,
 )
 
 from app import (age_scale, autostart, cache_db, equipment_engine, fit_engine,
                  game_session, hull_armor, i18n, journal_tracker, jump_range,
-                 loadout_fit, market_import, mining_trade_bridge, quick_check,
-                 refresh_service, ship_guide, sync_service)
-from app.version_info import APP_VERSION, RELEASE_NOTES
+                 loadout_fit, market_import, mining_trade_bridge,
+                 profile_transfer, quick_check, refresh_service, ship_guide,
+                 sync_service)
+from app.version_info import (APP_VERSION, RELEASE_NOTES, read_build_info)
 from app.chain_engine import ChainConfig, build_chains
 from app.data_layer import DataLayerError
 from app.mining_engine import (MiningConfig, evaluate_res_sites, evaluate_sites,
                                mining_offer_details_text)
-from app.route_tracker import resolve_buy_station
-from app.settings import (AppSettings, effective_jump_range_ly, save_settings,
-                          to_trade_config)
+from app.paths import user_data_root
+from app.route_tracker import (RouteTracker, begin_route, resolve_buy_station,
+                               restore_state, save_route_state,
+                               take_from_offer)
+from app.settings import (AppSettings, effective_jump_range_ly, load_settings,
+                          save_settings, to_trade_config)
 # CR-13/ж: пороги свежести — ЕДИНЫЙ источник (trade_engine); хардкод 6 ч в UI
 # рассинхронизировался бы при изменении порогов движка.
 from app.trade_engine import (CONTRABAND_PROHIBITED, CONTRABAND_UNKNOWN,
@@ -382,6 +387,29 @@ AGE_UNKNOWN_TIP = (
     "подтвердил, когда рынок этой станции обновлялся в последний раз (метка "
     "времени рынка у станции старая или недостоверная). Сама цена может быть "
     "актуальной — проверьте её в игре.")
+
+# Трекер активного маршрута (вердикт 03 §4.4, тултип пункта контекстного
+# меню дословно S4-r1 §3.4): без внутренних кодов.
+TRACKER_MENU_TIP = (
+    "Вести этот маршрут по журналу игры: программа будет отмечать фактически "
+    "совершённые покупки и продажи и считать шаги маршрута. Чтение журнала — "
+    "без сети. Журнал игры для этого должен вестись и быть доступен.")
+
+# Тултипы кнопки переноса профиля (вердикт 03 §6.6 дословно; опечатка
+# проекта «сама программа» в тултипе экспорта приведена к «Сама программа»
+# по примечанию вердикта §6.6 — смысл не меняется).
+PROFILE_EXPORT_TIP = (
+    "Сохраняет настройки, сохранённые поиски и региональный кэш в выбранные "
+    "вами папку или архив — резервная копия для переноса на другой компьютер. "
+    "Сама программа и базовая база данных в архив не входят; в сеть ничего "
+    "не отправляется.")
+PROFILE_IMPORT_TIP = (
+    "Заменяет настройки и кэш этого компьютера пакетом переноса с другого "
+    "компьютера. Перед заменой программа проверяет пакет и создаёт резервную "
+    "копию текущего профиля. Реестр автозапуска Windows не меняется. Не "
+    "импортируйте во время идущей синхронизации — дождитесь её окончания.")
+PROFILE_IMPORT_TIP_BUSY = (
+    "Сейчас идёт синхронизация — дождитесь её окончания и повторите импорт.")
 
 # Тултипы заголовков колонок (U11/U2/U3).
 HEADER_HINTS = {
@@ -1566,6 +1594,55 @@ class SphereCoverageWorker(QRunnable, QObject):
                                 "radius_ly": self.radius_ly, "error": str(exc)})
 
 
+class ProfileTransferWorker(QRunnable, QObject):
+    """Перенос настроек и кэша (вердикт 03 §6): тяжёлые операции — В
+    QThreadPool, UI-поток не блокируется; сеть 0 (app/profile_transfer
+    работает только с локальными файлами профиля).
+
+    op: "export" | "validate" | "import". Сигнал — dict
+    {"op", "ok", ...}: export → {"zip_path", "manifest"}; validate →
+    {"info": PackageInfo}; import → {"result": ImportResult}. error —
+    текст для пользователя (PackageError — понятное сообщение пакета).
+
+    Подтверждение импорта (§6.3 п.3) живёт в UI-потоке МЕЖДУ validate и
+    import (модальные диалоги вне UI-потока недопустимы): worker "import"
+    стартует только после QMessageBox.question == Yes, поэтому
+    import_profile вызывается с confirm=None (модуль считает вызов
+    подтверждённым — контракт EXEC-04-A п.5)."""
+
+    finished = Signal(object)
+
+    def __init__(self, op: str, **kw):
+        super().__init__()
+        QObject.__init__(self)  # PySide6 6.12: база QObject инициализировать явно
+        self.op = op
+        self.kw = kw
+
+    def run(self):
+        try:
+            if self.op == "export":
+                manifest = profile_transfer.export_profile(
+                    self.kw["profile_root"], self.kw["zip_path"], log_=log)
+                self.finished.emit({"op": self.op, "ok": True,
+                                    "zip_path": str(self.kw["zip_path"]),
+                                    "manifest": manifest})
+            elif self.op == "validate":
+                info = profile_transfer.validate_package(self.kw["zip_path"])
+                self.finished.emit({"op": self.op, "ok": True, "info": info})
+            else:  # "import" — подтверждение уже получено в UI-потоке
+                result = profile_transfer.import_profile(
+                    self.kw["zip_path"], self.kw["profile_root"],
+                    confirm=None, log_=log)
+                self.finished.emit({"op": self.op, "ok": result.status == "ok",
+                                    "result": result})
+        except profile_transfer.PackageError as exc:
+            self.finished.emit({"op": self.op, "ok": False, "error": str(exc)})
+        except Exception as exc:  # noqa: BLE001 — сбой воркера не фатален
+            log.exception("ProfileTransferWorker: сбой операции %s", self.op)
+            self.finished.emit({"op": self.op, "ok": False,
+                                "error": "Ошибка переноса: %s" % exc})
+
+
 class RegionSyncWorker(QRunnable, QObject):
     """Пункт меню трея «Синхронизировать регион…» (решение ГА 2026-12-27):
     sync_service.fetch_region_data в пуле потоков (UI не блокируется, сеть
@@ -2047,6 +2124,13 @@ class MainWindow(QMainWindow):
         # Быстрый фильтр товара Ctrl+F (вердикт 03 §2): только видимость строк
         self._commodity_filter_text = ""
         self._commodity_filters = []    # [(edit, indicator_label, table)]
+        # Трекер активного маршрута (вердикт 03 §4): RouteTracker или None;
+        # без явного действия пользователя («Взять маршрут в работу») трекер
+        # не создаётся и в таблице ничего не меняет.
+        self._route_tracker = None
+        # Перенос настроек и кэша (вердикт 03 §6): флаг идущей операции —
+        # кнопки блокируются на время воркера, разблокировка в обоих финалах.
+        self._profile_transfer_running = False
         # Контексты последнего поиска: SEARCH_DONE-лог и плашки д3
         self._v1_search_ctx = None
         self._v2_search_ctx = None
@@ -2149,6 +2233,10 @@ class MainWindow(QMainWindow):
             # фактическом перелёте/посадке в игре (только локальный файл лога).
             self._poll_journal_location()
             self._journal_timer.start()
+        # Активный маршрут (вердикт 03 §4.8): честное восстановление при
+        # старте — журнал подтверждает → панель; не подтверждает → строка +
+        # кнопка сброса (авто-очистка молча запрещена).
+        self._restore_active_route()
         self._refresh_game_fuel_label()
         self.tabs.currentChanged.connect(self._on_main_tab_changed)
         if data is None:
@@ -2535,6 +2623,27 @@ class MainWindow(QMainWindow):
         # Этап 08 (U2-7): muted из палитры (был инлайн #9aa4ad — light 2.22)
         self.game_fuel_label.setStyleSheet(_muted_style())
         reg_labels.addWidget(self.game_fuel_label)
+        # Панель трекера (вердикт 03 §4.5): строка position-меток —
+        # route_status_label (wordwrap) + компактная кнопка «Сбросить
+        # маршрут». Вся строка скрыта по умолчанию (0 px); видна только при
+        # активном маршруте. Высота таблицы 1366×768 не сдвигается.
+        self.route_status_label = QLabel("")
+        self.route_status_label.setWordWrap(True)
+        self.route_status_label.setStyleSheet(_accent_style())
+        self.route_reset_btn = QPushButton("Сбросить маршрут")
+        self.route_reset_btn.setToolTip(
+            "Завершить отслеживание маршрута. Данные журнала и результаты "
+            "поиска не удаляются.")
+        self.route_reset_btn.clicked.connect(self._tracker_reset_clicked)
+        route_panel = QHBoxLayout()
+        route_panel.setContentsMargins(0, 0, 0, 0)
+        route_panel.setSpacing(6)
+        route_panel.addWidget(self.route_status_label, 1)
+        route_panel.addWidget(self.route_reset_btn, 0)
+        self.route_panel = QWidget()
+        self.route_panel.setLayout(route_panel)
+        self.route_panel.setVisible(False)
+        reg_labels.addWidget(self.route_panel)
         reg.addLayout(reg_labels, 2, 0, 1, 6)
         self.region_max_hops_spin = QSpinBox()
         self.region_max_hops_spin.setRange(0, 100)
@@ -2863,6 +2972,11 @@ class MainWindow(QMainWindow):
         self.disclaimer = QLabel("")
         self.disclaimer.setWordWrap(True)
         self.disclaimer.setStyleSheet(_muted_style())  # читаемый серый на светлом фоне
+        # Permit-ветвь B (вердикт 03 §7.3): одинаковый тултип на обе метки
+        self.disclaimer.setToolTip(
+            "О разрешениях на вход в системы программа не знает: перед рейсом "
+            "сверяйтесь с картой галактики игры. Community-справочник (может "
+            "устаревать): https://inara.cz/elite/logbook/78774/")
         root.addWidget(self.disclaimer)
         self._update_disclaimer()
         self.search_tab = page
@@ -4882,7 +4996,9 @@ class MainWindow(QMainWindow):
 
     def _on_region_results_context_menu(self, pos):
         """Контекстное меню строки v2: «Детали расчёта…» + «Построить сложный
-        маршрут…» (D1 — якорь = станция покупки выбранного контракта)."""
+        маршрут…» (D1 — якорь = станция покупки выбранного контракта) +
+        «Взять маршрут в работу» (вердикт 03 §4.4 — строка берётся ТОЖЕ САМИМ
+        механизмом: index.row() + тот же список _region_offers)."""
         index = self.region_table.indexAt(pos)
         if not index.isValid() or index.row() >= len(self._region_offers):
             return
@@ -4891,6 +5007,12 @@ class MainWindow(QMainWindow):
         act_details = menu.addAction("Детали расчёта…")
         act_copy = menu.addAction("Копировать маршрут (текстом)")
         act_chain = menu.addAction("Построить сложный маршрут…")
+        # Скрытая фильтром строка (только видимость, индексы целы) — пункт
+        # трекера не предлагается (вердикт 03 §4.4 + §2.5).
+        act_tracker = None
+        if not self.region_table.isRowHidden(row):
+            act_tracker = menu.addAction(self._tracker_menu_title())
+            act_tracker.setToolTip(TRACKER_MENU_TIP)
         chosen = menu.exec(self.region_table.viewport().mapToGlobal(pos))
         if chosen is act_details:
             self._open_region_details(row)
@@ -4903,6 +5025,8 @@ class MainWindow(QMainWindow):
             o = self._region_offers[row].offer
             self._open_chain_dialog(o.buy_system_name, o.buy_station_name,
                                     o.buy_station_id)
+        elif act_tracker is not None and chosen is act_tracker:
+            self._tracker_take_from_row("region", row)
 
     @staticmethod
     def _region_offer_details_text(r, extra: dict | None = None) -> str:
@@ -5036,10 +5160,15 @@ class MainWindow(QMainWindow):
             "Данные от %s. Цены в игре могут отличаться от показанных. "
             "«Вся вселенная» = синхронизированные системы (%s). "
             "Расчёт времени — модель [ОЦЕНКА], настраивается в «Настройках». "
-            # M3-пробел: данных о permits/репутации в проекте НЕТ — честно
-            # говорим об этом вместо молчаливого «всё проверено».
-            "Разрешения (permits) и репутация фракций станций не проверяются "
-            "— нет данных в проекте."
+            # M3-пробел + Permit-ветвь B (вердикт 03 §7.2 правка 1): данных о
+            # permits/репутации в проекте НЕТ — честно говорим об этом и
+            # отправляем сверять доступ в карту галактики игры.
+            "Разрешения (permits) и репутация фракций станций не проверяются: "
+            "программа не знает ваши полученные разрешения и не имеет "
+            "проверенного списка закрытых систем. Перед дальним рейсом "
+            "проверяйте доступ в карте галактики игры. Community-справочник: "
+            "https://inara.cz/elite/logbook/78774/ (данные сообщества, могут "
+            "устаревать; у вас разрешение уже могло быть получено)."
             % (date_txt, plural(n_systems, "система", "системы", "систем")))
 
     def _load_filters(self):
@@ -5993,7 +6122,9 @@ class MainWindow(QMainWindow):
 
     def _on_results_context_menu(self, pos):
         """U7/D1: контекстное меню строки — «Детали расчёта…» +
-        «Построить сложный маршрут…» (якорь = станция покупки контракта)."""
+        «Построить сложный маршрут…» (якорь = станция покупки контракта) +
+        «Взять маршрут в работу» (вердикт 03 §4.4 — строка берётся ТОЖЕ САМИМ
+        механизмом: index.row() + тот же список _offers)."""
         index = self.results_table.indexAt(pos)
         if not index.isValid() or index.row() >= len(self._offers):
             return
@@ -6002,6 +6133,11 @@ class MainWindow(QMainWindow):
         act_details = menu.addAction("Детали расчёта…")
         act_copy = menu.addAction("Копировать маршрут (текстом)")
         act_chain = menu.addAction("Построить сложный маршрут…")
+        # Скрытая фильтром строка — пункт трекера не предлагается.
+        act_tracker = None
+        if not self.results_table.isRowHidden(row):
+            act_tracker = menu.addAction(self._tracker_menu_title())
+            act_tracker.setToolTip(TRACKER_MENU_TIP)
         chosen = menu.exec(self.results_table.viewport().mapToGlobal(pos))
         if chosen is act_details:
             self._open_details(row)
@@ -6016,6 +6152,8 @@ class MainWindow(QMainWindow):
                 or self._settings.player_system or "?"
             self._open_chain_dialog(system_name, o.buy_station_name,
                                     o.buy_station_id)
+        elif act_tracker is not None and chosen is act_tracker:
+            self._tracker_take_from_row("v1", row)
 
     def _system_name_by_id64(self, id64) -> str | None:
         """Имя синхронизированной системы по id64 (для якоря цепочки v1)."""
@@ -6365,14 +6503,23 @@ class MainWindow(QMainWindow):
         hint = QLabel("Двойной клик по легу — формула расчёта.")
         hint.setStyleSheet(_muted_style())
         rl.addWidget(hint)
-        # Дисклеймеры (spec §3.5): без ссылок на внутренние документы
+        # Дисклеймеры (spec §3.5): без ссылок на внутренние документы.
+        # Permit-ветвь B (вердикт 03 §7.2 правка 2): фраза про permits —
+        # дословно; тултип — одинаковый с меткой disclaimer (§7.3).
         self.chain_disclaimer = QLabel(
             "«Гарантированной прибыли» нет — оценка по данным на момент "
-            "синхронизации. Разрешения (permits) и репутация фракций "
-            "станций не проверяются — нет данных в проекте. Цепочка "
-            "ограничена синхронизированным регионом (кэш «От текущей "
-            "точки», TTL 6 ч). Время — модель [ОЦЕНКА].")
+            "синхронизации. Разрешения (permits) и репутация фракций станций "
+            "не проверяются: программа не знает ваши разрешения; перед "
+            "дальними цепочками проверяйте доступ в карте галактики игры "
+            "(community-справочник: https://inara.cz/elite/logbook/78774/, "
+            "данные сообщества, могут устаревать; у вас разрешение уже могло "
+            "быть получено). Цепочка ограничена синхронизированным регионом "
+            "(кэш «От текущей точки», TTL 6 ч). Время — модель [ОЦЕНКА].")
         self.chain_disclaimer.setWordWrap(True)
+        self.chain_disclaimer.setToolTip(
+            "О разрешениях на вход в системы программа не знает: перед рейсом "
+            "сверяйтесь с картой галактики игры. Community-справочник (может "
+            "устаревать): https://inara.cz/elite/logbook/78774/")
         self.chain_disclaimer.setStyleSheet(_muted_style())
         rl.addWidget(self.chain_disclaimer)
         self._chain_results_page = res
@@ -7741,6 +7888,9 @@ class MainWindow(QMainWindow):
         # Индикация авто-синка региона (вердикт 03 §3.5): тот же минутный
         # такт; только setText — работает при свёрнутом окне.
         self._update_region_auto_sync_label()
+        # Доступность импорта переноса профиля (вердикт 03 §6.3): тот же
+        # минутный такт; busy-проверка — только чтение состояний окна.
+        self._update_profile_import_enabled()
 
     # -------------------------------------------------------------- settings
 
@@ -8072,6 +8222,39 @@ class MainWindow(QMainWindow):
         self.set_autostart_chk.toggled.connect(self._toggle_autostart)
         form_app.addWidget(self.set_autostart_chk)
         root.addWidget(grp_app)
+
+        # Перенос настроек и кэша (вердикт 03 §6.6): новая группа СРАЗУ после
+        # «Программы» и ПЕРЕД кнопкой «Сохранить». Вкладка внутри QScrollArea
+        # (setWidgetResizable) — минимальная высота окна не раздувается.
+        grp_transfer = QGroupBox("Перенос настроек и кэша (резервная копия)")
+        form_transfer = QVBoxLayout(grp_transfer)
+        transfer_note = QLabel(
+            "Программа никуда сама ничего не отправляет и не грузит из сети: "
+            "папку или файл переноса вы выбираете сами. Перед импортом текущий "
+            "профиль сохраняется в резервную копию.")
+        transfer_note.setWordWrap(True)
+        transfer_note.setStyleSheet(_muted_style())
+        form_transfer.addWidget(transfer_note)
+        transfer_row = QHBoxLayout()
+        self.profile_export_btn = QPushButton("Экспорт настроек и кэша…")
+        self.profile_export_btn.setToolTip(PROFILE_EXPORT_TIP)
+        self.profile_export_btn.clicked.connect(
+            self._on_profile_export_clicked)
+        self.profile_import_btn = QPushButton("Импорт настроек и кэша…")
+        self.profile_import_btn.setToolTip(PROFILE_IMPORT_TIP)
+        self.profile_import_btn.clicked.connect(
+            self._on_profile_import_clicked)
+        transfer_row.addWidget(self.profile_export_btn)
+        transfer_row.addWidget(self.profile_import_btn)
+        transfer_row.addStretch(1)
+        form_transfer.addLayout(transfer_row)
+        # Статус-метка группы (образец settings_status): «Экспорт готов: <путь>»,
+        # «Импорт выполнен. Проверьте позицию и корабль.» и т.п. (§6.6).
+        self.profile_transfer_status = QLabel("")
+        self.profile_transfer_status.setWordWrap(True)
+        self.profile_transfer_status.setStyleSheet(_muted_style())
+        form_transfer.addWidget(self.profile_transfer_status)
+        root.addWidget(grp_transfer)
 
         # U9: «Мин. прибыль» — только на вкладке поиска (здесь дубля нет)
         self.save_btn = QPushButton("Сохранить")
@@ -8535,20 +8718,30 @@ class MainWindow(QMainWindow):
 
     def _poll_journal_location(self):
         """Тик авто-слежения: применяем позицию только при ИЗМЕНЕНИИ системы
-        или станции (не дёргаем поля и не сохраняем на каждом тике)."""
-        loc = journal_tracker.read_current_location()
-        if loc:
-            key = (loc.get("system"), loc.get("station"))
-            if key != self._last_journal_key:
-                self._last_journal_key = key
-                # F-JT-7 (волна 3): авто-путь НЕ пишет файл настроек — шаблон
-                # player_system на диске сохраняется (положение — сессия);
-                # запись на диск — только по явному действию игрока
-                self._apply_game_location(loc)
+        или станции (не дёргаем поля и не сохраняем на каждом тике).
+
+        Позиционная часть — под галочкой «Следить за положением из журнала»
+        (journal_auto_follow): таймер может работать и ради тиков трекера
+        (вердикт 03 §4.6 — ЕДИНЫЙ существующий таймер), но выключенное
+        авто-слежение позиции НЕ включается молча."""
+        if getattr(self._settings, "journal_auto_follow", True):
+            loc = journal_tracker.read_current_location()
+            if loc:
+                key = (loc.get("system"), loc.get("station"))
+                if key != self._last_journal_key:
+                    self._last_journal_key = key
+                    # F-JT-7 (волна 3): авто-путь НЕ пишет файл настроек —
+                    # шаблон player_system на диске сохраняется (положение —
+                    # сессия); запись на диск — только по явному действию
+                    # игрока
+                    self._apply_game_location(loc)
         # Статус игры (топливо, баланс, LegalState, цель навигатора) читаем из
         # крошечного Status.json каждый тик — индикатор всегда актуален.
         self._status_extras = game_session.read_player_status_extras()
         self._refresh_game_fuel_label()
+        # Тик трекера (вердикт 03 §4.6): тот же существующий таймер 15 с,
+        # только НОВЫЕ байты журнала; без активного маршрута — no-op.
+        self._route_tracker_tick()
 
     def _toggle_journal_auto(self, checked: bool):
         self._settings.journal_auto_follow = bool(checked)
@@ -8557,12 +8750,198 @@ class MainWindow(QMainWindow):
             if checked:
                 self._poll_journal_location()
                 timer.start()
-            else:
+            elif self._route_tracker is None:
+                # Снятие галочки останавливает авто-слежение позиции; при
+                # активном маршруте ТОТ ЖЕ таймер продолжает тикать для
+                # трекера (вердикт 03 §4.6 — новый таймер не заводится).
                 timer.stop()
         try:
             save_settings(self._settings)
         except OSError:
             pass
+
+    # ------------------------------------ трекер активного маршрута (вердикт 03 §4)
+
+    def _tracker_menu_title(self) -> str:
+        """Заголовок пункта меню трекера (§4.4): при уже взятом маршруте —
+        «Заменить активный маршрут…» (с подтверждением), иначе —
+        «Взять маршрут в работу»."""
+        if self._route_tracker is not None and self._route_tracker.to_dict():
+            return "Заменить активный маршрут…"
+        return "Взять маршрут в работу"
+
+    def _tracker_take_from_row(self, table_kind: str, row: int):
+        """Взятие/замена маршрута из строки таблицы (§4.4/§8.4 Д): строка
+        берётся ТОЖЕ САМИМ механизмом, что и существующие пункты меню —
+        index.row() + тот же список (_region_offers / _offers); своей
+        индексации метод НЕ вводит. Замена — только через подтверждение
+        QMessageBox.question (в тестах мокается)."""
+        if table_kind == "region":
+            if row < 0 or row >= len(self._region_offers):
+                return
+            offer = self._region_offers[row].offer
+            buy_sys = getattr(offer, "buy_system_name", None)
+            sell_sys = getattr(offer, "sell_system_name", None)
+        else:
+            if row < 0 or row >= len(self._offers):
+                return
+            offer = self._offers[row]
+            # У v1 TradeOffer нет имён систем — передаём систему формы
+            # (app/route_tracker.take_from_offer: без имён — честный отказ).
+            buy_sys = self._system_name_by_id64(
+                getattr(offer, "buy_system_id64", None))
+            sell_sys = self._system_name_by_id64(
+                getattr(offer, "sell_system_id64", None))
+        missing = []
+        if not getattr(offer, "symbol", None):
+            missing.append("символ товара")
+        if not getattr(offer, "buy_station_name", None):
+            missing.append("станция покупки")
+        if not getattr(offer, "sell_station_name", None):
+            missing.append("станция продажи")
+        if not buy_sys:
+            missing.append("система покупки")
+        if not sell_sys:
+            missing.append("система продажи")
+        if missing:
+            QMessageBox.warning(
+                self, "Взять маршрут в работу",
+                "Маршрут не взят: в данных строки нет: %s. Выполните поиск "
+                "заново — таблица результатов должна быть заполнена."
+                % ", ".join(missing))
+            return
+        planned_t = int(self.search_cargo_spin.value())
+        current = (self._route_tracker.to_dict()
+                   if self._route_tracker is not None else None)
+        confirmed = False
+        if isinstance(current, dict):
+            answer = QMessageBox.question(
+                self, "Заменить активный маршрут…",
+                "Уже есть взятый в работу маршрут. Заменить его на выбранный? "
+                "Текущий маршрут будет сброшен; данные журнала и результаты "
+                "поиска не удаляются.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+            confirmed = (answer == QMessageBox.StandardButton.Yes)
+            if not confirmed:
+                return  # «No» в подтверждении — замена НЕ начинается
+        state = begin_route(offer, planned_t, current=current,
+                            confirmed=confirmed, buy_system=buy_sys,
+                            sell_system=sell_sys)
+        if state is None:
+            # Модуль отказал честно (уже залогировано) — сообщение пользователю.
+            QMessageBox.warning(
+                self, "Взять маршрут в работу",
+                "Маршрут не взят: данные контракта неполные или замена не "
+                "подтверждена. Подробности — в логе программы.")
+            return
+        self._route_tracker = RouteTracker(state)
+        self._route_tracker.seed()  # позиция — ОДНИМ полным вызовом (§4.6)
+        if confirmed:
+            log.info("Трекер маршрута: активный маршрут заменён — купить «%s» "
+                     "на «%s» (%s) → продать на «%s» (%s), план %g т",
+                     state["symbol"], state["buy_station"],
+                     state["buy_system"], state["sell_station"],
+                     state["sell_system"], float(state["planned_t"]))
+        else:
+            log.info("Трекер маршрута: маршрут взят в работу — купить «%s» на "
+                     "«%s» (%s) → продать на «%s» (%s), план %g т",
+                     state["symbol"], state["buy_station"],
+                     state["buy_system"], state["sell_station"],
+                     state["sell_system"], float(state["planned_t"]))
+        self._persist_route_state()
+        self._update_route_panel()
+        self._ensure_journal_timer_for_tracker()
+
+    def _persist_route_state(self):
+        """Сохранение состояния маршрута в settings.active_route (§4.8):
+        flush НЕ чаще одного раза на тик (вызывает _route_tracker_tick по
+        dirty-флагу) + по явным действиям + финальный flush при выходе."""
+        tr = self._route_tracker
+        if tr is None:
+            return
+        self._settings.active_route = tr.to_dict()
+        try:
+            save_settings(self._settings)
+        except OSError as exc:
+            log.warning("Трекер маршрута: состояние не сохранено: %s", exc)
+
+    def _route_tracker_tick(self):
+        """Тик существующего _journal_timer для трекера (§4.6/§4.8): poll() —
+        только НОВЫЕ байты журнала; ошибки разбора не роняют окно; flush
+        состояния при dirty — не чаще раза на тик."""
+        tr = self._route_tracker
+        if tr is None:
+            return
+        try:
+            tr.poll()
+        except Exception as exc:  # noqa: BLE001 — битые строки/чтение не роняют окно
+            log.warning("Трекер маршрута: сбой тика журнала: %s", exc)
+            return
+        self._update_route_panel()
+        if tr.dirty:
+            self._persist_route_state()
+            tr.clear_dirty()
+
+    def _update_route_panel(self):
+        """Видимость и текст панели «Активный маршрут» (§4.5): скрыта в покое
+        (0 px), видна только при активном маршруте; при статусе «выполнен»
+        кнопка — «Завершить и сбросить»."""
+        tr = self._route_tracker
+        state = tr.to_dict() if tr is not None else None
+        if not state:
+            self.route_panel.setVisible(False)
+            self.route_status_label.setText("")
+            return
+        done = state.get("status") == "done"
+        self.route_reset_btn.setText(
+            "Завершить и сбросить" if done else "Сбросить маршрут")
+        self.route_status_label.setText(tr.status_text())
+        self.route_panel.setVisible(True)
+
+    def _tracker_reset_clicked(self):
+        """Явный сброс (§4.5): clear + log.info (в модуле); автосбросов нет.
+        Кнопка работает и для строки «маршрут не подтверждён журналом»."""
+        tr = self._route_tracker
+        self._route_tracker = None
+        if tr is not None:
+            tr.reset()
+        if getattr(self._settings, "active_route", None) is not None:
+            self._settings.active_route = None
+            try:
+                save_settings(self._settings)
+            except OSError as exc:
+                log.warning("Трекер маршрута: сброс не сохранён: %s", exc)
+        self._update_route_panel()
+
+    def _ensure_journal_timer_for_tracker(self):
+        """Трекер переиспользует СУЩЕСТВУЮЩИЙ _journal_timer (15 с, §4.6) —
+        новый таймер НЕ заводится; если трекинг журнала выключен галочкой,
+        таймер запускается (позиционная часть _poll_journal_location при
+        этом остаётся под галочкой journal_auto_follow)."""
+        t = getattr(self, "_journal_timer", None)
+        if t is not None and not t.isActive():
+            t.start()
+
+    def _restore_active_route(self):
+        """Восстановление при старте (§4.8): честно — журнал >= started_ts →
+        «маршрут восстановлен»; журнал старше/состояние битое → строка
+        «маршрут не подтверждён журналом» + кнопка сброса (авто-очистка
+        молча ЗАПРЕЩЕНА). Поле читается оборончиво (getattr)."""
+        state = getattr(self._settings, "active_route", None)
+        tracker, note = restore_state(state)
+        if tracker is not None:
+            self._route_tracker = tracker
+            self._update_route_panel()
+            self._ensure_journal_timer_for_tracker()
+            log.info("Трекер маршрута: маршрут восстановлен после "
+                     "перезапуска — событий после перезапуска ещё не было")
+        elif note:
+            # Маршрута нет (битое состояние/журнал старше) — панель с честной
+            # строкой и кнопкой сброса; settings НЕ чистим молча.
+            self.route_status_label.setText(note)
+            self.route_reset_btn.setText("Сбросить маршрут")
+            self.route_panel.setVisible(True)
 
     def _toggle_close_to_tray(self, checked: bool):
         """Запрос пользователя 2026-12-28: сворачивание в трей при закрытии."""
@@ -8600,6 +8979,253 @@ class MainWindow(QMainWindow):
             return
         self.settings_status.setText(
             "Автозапуск %s." % ("включён" if checked else "выключен"))
+
+    # ------------------------------- перенос настроек и кэша (вердикт 03 §6)
+
+    def _profile_busy(self) -> bool:
+        """Идёт ли сейчас синхронизация/пересборка (§6.3 преамбула: импорт
+        недоступен, пока занята любая sync-операция)."""
+        return bool(self._region_running or self._region_sync_running
+                    or self._db_rebuild_running
+                    or getattr(self._bridge, "is_busy", False))
+
+    def _update_profile_import_enabled(self):
+        """Активность кнопки «Импорт настроек и кэша…» + тултип недоступного
+        состояния (§6.3: «Дождитесь окончания синхронизации»)."""
+        if not hasattr(self, "profile_import_btn"):
+            return
+        busy = self._profile_busy()
+        self.profile_import_btn.setEnabled(not busy)
+        self.profile_import_btn.setToolTip(
+            PROFILE_IMPORT_TIP_BUSY if busy else PROFILE_IMPORT_TIP)
+
+    def _on_profile_export_clicked(self):
+        """Экспорт (§6.1): диалог getSaveFileName с фильтром «Архив (*.zip)»
+        и дефолтным именем EDTraderExport_<timestamp>.zip; пустой путь =
+        отмена → no-op (статус-метка группы НЕ меняется). Тяжёлая работа —
+        воркер QThreadPool; индикатор _activity_start/_activity_finish в
+        обоих финалах; 0 вызовов autostart и 0 записей в реестр."""
+        if getattr(self, "_profile_transfer_running", False):
+            return
+        path, _flt = QFileDialog.getSaveFileName(
+            self, "Сохранить настройки и кэш…",
+            str(Path.home() / profile_transfer.default_export_filename()),
+            "Архив (*.zip)")
+        if not path:
+            return  # отмена — no-op
+        self._profile_transfer_running = True
+        self.profile_export_btn.setEnabled(False)
+        self.profile_import_btn.setEnabled(False)
+        self._activity_start("profile_transfer",
+                             "Экспорт настроек и кэша…")
+        self.profile_transfer_status.setText(
+            "Экспортирую настройки и кэш в %s…" % path)
+        from PySide6.QtCore import QThreadPool
+        w = ProfileTransferWorker("export", profile_root=user_data_root(),
+                                  zip_path=Path(path))
+        w.finished.connect(self._on_profile_transfer_finished)
+        self._active_workers.append(w)
+        w.finished.connect(lambda *a: self._active_workers.remove(w))
+        QThreadPool.globalInstance().start(w)
+
+    def _on_profile_import_clicked(self):
+        """Импорт (§6.1/§6.3): busy-проверка → getOpenFileName с фильтром
+        «Архив (*.zip);Все файлы (*)»; пустой путь = отмена → no-op;
+        не-zip → «Выберите архив экспорта». Проверка пакета — воркер
+        QThreadPool; предпросмотр и подтверждение — UI-поток (модалки
+        QMessageBox мокаются в тестах). ЖЕЛЕЗНОЕ правило (§6.5): ни экспорт,
+        ни импорт НЕ вызывают autostart.enable()/disable() и не трогают
+        реестр автозапуска этого ПК — он не меняется."""
+        if getattr(self, "_profile_transfer_running", False):
+            return
+        if self._profile_busy():
+            self.profile_transfer_status.setText(PROFILE_IMPORT_TIP_BUSY)
+            return
+        path, _flt = QFileDialog.getOpenFileName(
+            self, "Выберите файл переноса…", "",
+            "Архив (*.zip);Все файлы (*)")
+        if not path:
+            return  # отмена — no-op
+        if not str(path).lower().endswith(".zip"):
+            self.profile_transfer_status.setText("Выберите архив экспорта.")
+            QMessageBox.warning(
+                self, "Импорт настроек и кэша",
+                "Выберите архив экспорта: выбранный файл не является "
+                "ZIP-архивом.")
+            return
+        self._profile_transfer_running = True
+        self.profile_export_btn.setEnabled(False)
+        self.profile_import_btn.setEnabled(False)
+        self._activity_start("profile_transfer",
+                             "Проверка пакета переноса…")
+        self.profile_transfer_status.setText("Проверяю пакет %s…" % path)
+        from PySide6.QtCore import QThreadPool
+        w = ProfileTransferWorker("validate", zip_path=Path(path))
+        w.finished.connect(self._on_profile_transfer_finished)
+        self._active_workers.append(w)
+        w.finished.connect(lambda *a: self._active_workers.remove(w))
+        QThreadPool.globalInstance().start(w)
+
+    def _on_profile_transfer_finished(self, payload):
+        """Оба финала переноса (успех/ошибка): разблокировка кнопок +
+        _activity_finish — индикатор не висит (инструкция §1а.1)."""
+        op = payload.get("op")
+        self._profile_transfer_running = False
+        self._activity_finish("profile_transfer")
+        self.profile_export_btn.setEnabled(True)
+        self._update_profile_import_enabled()
+        if op == "export":
+            if payload.get("ok"):
+                self.profile_transfer_status.setText(
+                    "Экспорт готов: %s" % payload.get("zip_path"))
+                log.info("Перенос: экспорт готов — %s",
+                         payload.get("zip_path"))
+            else:
+                err = payload.get("error") or "неизвестная ошибка"
+                self.profile_transfer_status.setText(
+                    "Экспорт не выполнен: %s" % err)
+                log.warning("Перенос: экспорт не выполнен — %s", err)
+                QMessageBox.warning(self, "Экспорт настроек и кэша",
+                                    "Экспорт не выполнен: %s" % err)
+        elif op == "validate":
+            if not payload.get("ok"):
+                err = payload.get("error") or "пакет не прошёл проверку"
+                self.profile_transfer_status.setText(
+                    "Импорт отклонён: %s" % err)
+                log.warning("Перенос: импорт отклонён — %s", err)
+                QMessageBox.warning(
+                    self, "Импорт настроек и кэша",
+                    "Пакет не прошёл проверку — профиль этого компьютера не "
+                    "изменён.\n\n%s" % err)
+                return
+            info = payload.get("info")
+            if not self._confirm_transfer_import(info):
+                self.profile_transfer_status.setText(
+                    "Импорт отменён — профиль не изменён.")
+                return
+            self._start_profile_import(info)
+        elif op == "import":
+            result = payload.get("result")
+            if payload.get("ok") and result is not None \
+                    and result.status == "ok":
+                self._apply_profile_import(result)
+            elif result is not None and result.status == "cancelled":
+                self.profile_transfer_status.setText(
+                    "Импорт отменён — профиль не изменён.")
+            else:
+                err = payload.get("error") or (
+                    getattr(result, "error", None) or "неизвестная ошибка")
+                self.profile_transfer_status.setText(
+                    "Импорт не выполнен: %s" % err)
+                log.error("Перенос: импорт не выполнен — %s", err)
+                QMessageBox.warning(
+                    self, "Импорт настроек и кэша",
+                    "Импорт не выполнен — профиль приведён к полностью "
+                    "старому состоянию (откат из резервной копии).\n\n%s"
+                    % err)
+
+    def _confirm_transfer_import(self, info) -> bool:
+        """Предпросмотр (§6.3 п.2) + модальное подтверждение (§6.3 п.3).
+        Возврат: True — импорт начинается; False («No» или закрытие) —
+        импорт НЕ начинается (профиль не тронут). В тестах QMessageBox
+        мокается (инструкция §1а.1)."""
+        lines = [
+            "Пакет: %s" % info.zip_path,
+            "Создан: %s (UTC)" % (info.created_at or "—"),
+            "Версия программы в пакете: %s" % (info.app_version or "—"),
+            "",
+            "Будет перенесено:",
+        ]
+        for f in info.files:
+            lines.append("  • %s (%.1f МБ)" % (
+                f.get("path"), (f.get("size_bytes") or 0) / 1048576.0))
+        lines.append("Суммарный размер: %.1f МБ"
+                     % (info.total_bytes / 1048576.0))
+        lines += [
+            "",
+            "Внимание: импорт заменит систему игрока, станцию, корабль и трюм "
+            "этого компьютера — пакет мог содержать позицию с другого "
+            "компьютера. После импорта проверьте положение корабля и трюм.",
+        ]
+        if info.has_active_route:
+            lines.append("Активный маршрут не переносится: он привязан к "
+                         "игровой сессии исходного компьютера.")
+        QMessageBox.information(
+            self, "Перенос настроек и кэша — предпросмотр", "\n".join(lines))
+        answer = QMessageBox.question(
+            self, "Импорт настроек и кэша",
+            "Заменить настройки и кэш этого компьютера пакетом? Перед "
+            "заменой программа создаст резервную копию текущего профиля.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        return answer == QMessageBox.StandardButton.Yes
+
+    def _start_profile_import(self, info):
+        """Импорт-воркер стартует ТОЛЬКО после подтверждения (§6.3 п.3).
+        confirm=None в модуле: подтверждение уже получено в UI-потоке."""
+        self._profile_transfer_running = True
+        self.profile_export_btn.setEnabled(False)
+        self.profile_import_btn.setEnabled(False)
+        self._activity_start("profile_transfer",
+                             "Импорт настроек и кэша…")
+        self.profile_transfer_status.setText(
+            "Импортирую пакет %s…" % info.zip_path)
+        from PySide6.QtCore import QThreadPool
+        w = ProfileTransferWorker("import", profile_root=user_data_root(),
+                                  zip_path=Path(info.zip_path))
+        w.finished.connect(self._on_profile_transfer_finished)
+        self._active_workers.append(w)
+        w.finished.connect(lambda *a: self._active_workers.remove(w))
+        QThreadPool.globalInstance().start(w)
+
+    def _apply_profile_import(self, result):
+        """После успешного импорта (§6.3 п.6, §6.4, §6.5): перечитать
+        настройки → заменить объект в окне → перезаполнить контролы под
+        _loading_filters; сбросить in-memory кэш региона; привести чекбокс
+        автозапуска к реальному реестру ЭТОГО ПК (autostart.is_enabled() в
+        try/except — 0 ЗАПИСЕЙ в реестр); сбросить трекер (модуль уже сбросил
+        active_route в None — §6.4)."""
+        s, warnings = load_settings()
+        self._settings = s
+        self._loading_filters = True
+        try:
+            self._load_filters()
+            # _load_filters снимает флаг в своём конце — возводим обратно для
+            # перезаполнения вкладки «Настройки» (программная установка не
+            # должна сработать как ручная правка пользователя).
+            self._loading_filters = True
+            self._load_settings_tab()
+        finally:
+            self._loading_filters = False
+        self._last_region = None
+        self._update_region_cache_label()
+        self._update_economy_mode_label()
+        self._refresh_sync_tab()
+        self._update_bg_status()
+        self._push_region_planner_context()
+        # §6.5: чекбокс автозапуска — фактическое состояние реестра этого ПК.
+        # Только ЧТЕНИЕ (is_enabled); запись в реестр запрещена импортом.
+        try:
+            enabled = bool(autostart.is_enabled())
+        except Exception:  # noqa: BLE001 — реестр недоступен: не ломаем окно
+            enabled = None
+        if enabled is not None:
+            self._settings.autostart_with_windows = enabled
+            self.set_autostart_chk.blockSignals(True)
+            self.set_autostart_chk.setChecked(enabled)
+            self.set_autostart_chk.blockSignals(False)
+        # §6.4: активный маршрут сброшен модулем — панель трекера сброса.
+        self._route_tracker = None
+        self._update_route_panel()
+        status = "Импорт выполнен. Проверьте позицию и корабль."
+        if enabled is not None:
+            status += " Автозапуск на этом ПК управляется локально в Настройках."
+        self.profile_transfer_status.setText(status)
+        if warnings:
+            log.warning("Перенос: настройки импортированы с предупреждениями: %s",
+                        warnings)
+        log.info("Перенос: импорт выполнен — резервная копия: %s",
+                 result.backup_dir)
 
     # ------------------------------------ «Где купить» и «Оснащение (фит)»
 
@@ -11610,6 +12236,33 @@ class MainWindow(QMainWindow):
         w.finished.connect(lambda *a: self._active_workers.remove(w))
         QThreadPool.globalInstance().start(w)
 
+    def _build_marker_text(self) -> str:
+        """Блок «Метка сборки» темы №32 (вердикт 03 §8.6 Е, дословно):
+        read_build_info() — один вызов; при present=False — честная фраза
+        «запуск из исходного кода — файл метки отсутствует»."""
+        info = read_build_info()
+        if info.get("present"):
+            built = str(info.get("built_at_utc") or "")
+            try:
+                dt = datetime.strptime(built, "%Y-%m-%dT%H:%M:%SZ")
+                built_txt = dt.strftime("%d.%m.%Y %H:%M UTC")
+            except ValueError:
+                built_txt = built or "—"
+            sha = str(info.get("sources_sha256") or "")
+            return (
+                "Метка сборки: коммит %s, сборка %s, контрольная сумма "
+                "исходников %s.\nЗачем это нужно: чтобы после обновления "
+                "убедиться, что открыта именно свежая версия программы. "
+                "Крестик по окну НЕ завершает программу — он сворачивает её "
+                "в трей, и старая версия продолжает работать. Перед проверкой "
+                "обновления: полный выход через «Выход» в меню трея, затем "
+                "запуск новой сборки.\n\n"
+                % (info.get("git_head") or "—", built_txt, sha[:12]))
+        return (
+            "Метка сборки: запуск из исходного кода — файл метки отсутствует. "
+            "Это нормально для запуска из репозитория; в собранной программе "
+            "метка есть.\n\n")
+
     def _build_help_tab(self):
         """6-я вкладка «Помощь»: оглавление слева (с фильтром поиска по тексту),
         справа подробное описание выбранного раздела. Только реальное поведение
@@ -11744,6 +12397,10 @@ class MainWindow(QMainWindow):
                 "быстро — одна система вместо сферы).\n"
                 "Радиус — это дистанция по прямой, а не прыжки: сфера 20 ly при дальности прыжка 8 ly содержит "
                 "системы и в 1 прыжке (8 ly), и в 3 прыжках (20 ly). Поэтому фильтр прыжков полезен дополнительно к радиусу.\n\n"
+                "Программа не знает ваши полученные разрешения (permits) на вход в системы и не имеет проверенного "
+                "списка закрытых систем — перед дальним рейсом проверяйте доступ в карте галактики игры "
+                "(community-справочник: https://inara.cz/elite/logbook/78774/, данные сообщества, могут "
+                "устаревать; у вас разрешение уже могло быть получено).\n\n"
                 "«Точка закупки» — где закупаться: «любая станция охвата» (по умолчанию) — расчёт по всем допущенным "
                 "станциям охвата; «моя текущая станция (из журнала)» — закупка только там, где вы сейчас пришвартованы "
                 "по данным журнала игры. Если станция не найдена в данных — программа честно предупредит и посчитает "
@@ -11829,7 +12486,10 @@ class MainWindow(QMainWindow):
                 "объём заново ограничивается трюмом, капиталом, остатком и спросом, а цены пересчитываются по модели времени.\n"
                 "   • Сохраняются ТОЛЬКО шаблоны (параметры поиска маршрута: якорь, число ног, тип, критерий), а не "
                 "конкретные цены — при следующем применении шаблона маршрут пересчитывается по свежим ценам. Убыточное "
-                "обратное плечо, если возврат обязателен, показывается честно (прибыль может уменьшиться, а не скрывается)."
+                "обратное плечо, если возврат обязателен, показывается честно (прибыль может уменьшиться, а не скрывается).\n\n"
+                "Разрешения (permits) на вход в системы программа не проверяет — для цепочки через закрытые системы "
+                "проверяйте доступ в карте галактики игры (community-справочник: "
+                "https://inara.cz/elite/logbook/78774/, могут устаревать)."
             )),
             ("9. Вкладка «Добыча» (места майнинга)", (
                 "ПОИСК ВЫГОДНЫХ МЕСТ ДОБЫЧИ\n\n"
@@ -11943,7 +12603,14 @@ class MainWindow(QMainWindow):
                 "сохранённые данные»: чтение и пересчёт сохранённых данных могут занять несколько секунд, "
                 "по завершении уведомление придёт.\n\n"
                 "ВСЕ кнопки приложения имеют всплывающую подсказку: задержите курсор мыши на кнопке на ~1 секунду — "
-                "появится пояснение, что именно сделает кнопка и какие данные она использует."
+                "появится пояснение, что именно сделает кнопка и какие данные она использует.\n\n"
+                "Полный выход перед проверкой обновления: крестик по окну НЕ завершает программу (при включённом "
+                "сворачивании в трей она продолжает работать со старой версией). Чтобы гарантированно запустить "
+                "новую сборку: правый клик по значку в трее → «Выход», затем запустите новый файл программы и "
+                "сверьте метку сборки в «Помощи» → «32. О программе — версия и список изменений» (или строку "
+                "BUILD_INFO: в logs/app.log рядом с программой).\n\n"
+                "Если системный трей недоступен (политика или удалённый рабочий стол), уведомления в трее не "
+                "показываются — программа работает в оконном режиме."
             )),
             ("12. Что ещё можно брать из файлов игры (анализ и планы)", (
                 "КАКИЕ ФАЙЛЫ ИГРЫ СУЩЕСТВУЮТ И ЧТО В НИХ ПОЛЕЗНОГО (проверено на файлах игрока 27.12.2026)\n\n"
@@ -12007,6 +12674,10 @@ class MainWindow(QMainWindow):
                 "   Сторонние базы обновляются, когда другие игроки сливают данные с этой станции. Если туда давно "
                 "никто не летал — цены старые. Встаньте на самой станции, откройте рынок в игре и нажмите «Рынок из игры» — "
                 "цены вашей станции станут точными и свежими.\n\n"
+                "«Можно ли лететь в систему, если для неё нужен permit?»\n"
+                "   Программа не знает ваши разрешения и не имеет проверенного списка закрытых систем: перед рейсом "
+                "проверяйте доступ в карте галактики игры (community-справочник: "
+                "https://inara.cz/elite/logbook/78774/, данные сообщества, могут устаревать).\n\n"
                 "«Куда писать жалобу или смотреть детали ошибки?»\n"
                 "   Журналы работы программы — файлы logs/app.log и logs/sync.log в папке приложения (рядом с exe в "
                 "собранном варианте). Там записаны причины ошибок синхронизации (например, код возврата sync-скрипта)."
@@ -12057,9 +12728,10 @@ class MainWindow(QMainWindow):
                 "ваш юридический статус LegalState (с предупреждением, если он не Clean) и сведение о чёрном "
                 "рынке станции продажи по вашему журналу (признак 'blackmarket' в услугах при посадке Docked). "
                 "Отсутствие записи о чёрном рынке в логе НЕ доказывает его отсутствие — так и написано. "
-                "Также честно указано, что признаки пермитов (разрешений на вход в системы) в нашем источнике "
-                "систем их нет (проверено на живом ответе EDSM и схеме БД 27.12.2026 — GAPS ED-26), поэтому "
-                "нужен ли для маршрута пермит — приложение не проверяет.\n\n"
+                "Также честно указано: признаки пермитов (разрешений на вход в системы) в данных программы "
+                "отсутствуют — нужен ли для маршрута пермит, приложение не проверяет; у вас разрешение уже "
+                "могло быть получено. Проверяйте доступ в карте галактики игры (community-справочник: "
+                "https://inara.cz/elite/logbook/78774/, данные сообщества, могут устаревать).\n\n"
                 "7) АВТОПЕРЕСЧЁТ И ЗАПОМИНАНИЕ ШИРИН:\n"
                 "   • Если изменить вручную трюм, капитал, лимит прыжков на панели или параметры модели на "
                 "вкладке «Добыча», открытая таблица сама пересчитывается через ~0,7 с по УЖЕ загруженным "
@@ -12489,12 +13161,62 @@ class MainWindow(QMainWindow):
             _notes_lines.append("Версия %s от %s:" % (_ver, _date))
             _notes_lines.extend("  • %s" % b for b in _bullets)
             _notes_lines.append("")
+        # Блок «Метка сборки» (вердикт 03 §8.6 Е): ОДИН вызов read_build_info()
+        # при построении темы; тесты подменяют app.window.read_build_info.
         self._help_topics.append((
             "32. О программе — версия и список изменений",
-            "Версия программы: %s.\n\n"
+            "Версия программы: %s.\n\n%s"
             "Список изменений (новая версия — первой):\n\n%s"
-            % (APP_VERSION, "\n".join(_notes_lines).rstrip())
+            % (APP_VERSION, self._build_marker_text(),
+               "\n".join(_notes_lines).rstrip())
         ))
+        # Темы №33/№34 (вердикт 03 §8.8): В КОНЕЦ списка — номера 1-32 и их
+        # привязки не меняются (механика (idx + 1)); номера дописаны в кортеж
+        # секции «Сессии и разное» ниже.
+        self._help_topics.append((
+            "33. Перенос настроек и кэша между компьютерами", (
+                "Программа работает на двух компьютерах? Перенести настройки, сохранённые поиски "
+                "и региональный кэш можно вручную — без сети и без облаков.\n\n"
+                "1. На компьютере-источнике: «Настройки» → «Перенос настроек и кэша (резервная копия)» → "
+                "«Экспорт настроек и кэша…» — выберите имя архива. В пакет входят настройки, сохранённые "
+                "поиски и кэш регионов; сама программа и базовая база данных не нужны — они есть на "
+                "каждом компьютере.\n"
+                "2. Перенесите файл архива на второй компьютер любым способом (флешка, мессенджер — на "
+                "ваш выбор; программа ничего не отправляет сама).\n"
+                "3. На втором компьютере: дождитесь, пока закончится любая синхронизация (в это время "
+                "импорт недоступен), затем «Настройки» → «Импорт настроек и кэша…» — выберите пакет. "
+                "Программа сначала проверит его, создаст резервную копию текущего профиля, покажет "
+                "список того, что заменится, и попросит подтверждение. Не импортируйте во время "
+                "идущей синхронизации.\n"
+                "4. После импорта проверьте «Систему игрока», станцию и корабль: настройки приходят с "
+                "другого компьютера и могут описывать другую позицию.\n"
+                "5. Автозапуск вместе с Windows на втором компьютере НЕ меняется импортом — он "
+                "управляется локально в «Настройках» этого компьютера."
+            )))
+        self._help_topics.append((
+            "34. Активный маршрут", (
+                "Активный маршрут — контракт, взятый в работу из таблицы результатов.\n\n"
+                "Правый клик по строке в блоке «От текущей точки» (или в таблице «В текущей системе») → "
+                "«Взять маршрут в работу». Программа начнёт вести этот маршрут по журналу игры "
+                "(Journal.*.log): отмечать фактически совершённые покупки и продажи и считать шаги "
+                "маршрута. Чтение журнала — без сети; в расчётах используются только фактические "
+                "поля событий журнала. План в тоннах берётся из поля «Трюм с модулями» панели поиска.\n\n"
+                "Панель «Активный маршрут» (под строкой позиции игры) показывает текущий шаг, план "
+                "покупки/продажи и фактический прогресс. Панель никогда не пишет «сейчас на станции» — "
+                "только «последнее событие журнала» с его возрастом; возраст 15 минут и больше честно "
+                "помечается как «данные могут быть устарели».\n\n"
+                "Когда маршрут выполнен, панель показывает строку: «Маршрут выполнен: выручка X CR − "
+                "закупка Y CR = прибыль Z CR. Комиссии рынка в полях события журнала нет — из расчёта "
+                "не вычитались; фактическое зачисление в игре может отличаться.»\n\n"
+                "Частичная покупка, продажа не на целевую станцию и несопоставленный груз показываются "
+                "честно (факт — отдельно от плана). Сброс — только вручную: кнопка «Сбросить маршрут» "
+                "(завершает отслеживание маршрута; данные журнала и результаты поиска не удаляются). "
+                "Если есть уже взятый маршрут, пункт меню становится «Заменить активный маршрут…» и "
+                "спрашивает подтверждение.\n\n"
+                "После перезапуска программы маршрут восстанавливается, если журнал подтверждает его; "
+                "иначе программа честно предупреждает, что маршрут не подтверждён журналом, и "
+                "предлагает начать заново."
+            )))
         self.help_list.currentRowChanged.connect(self._show_help_row)
         self.help_tab = page
         self.tabs.addTab(page, "Помощь")
@@ -12510,7 +13232,9 @@ class MainWindow(QMainWindow):
         ("Маршруты и цепочки", (8, 20)),
         ("Добыча", (9, 19)),
         ("Оснащение и закупка", (15, 16, 18, 22, 23, 24, 25, 26, 30, 31)),
-        ("Сессии и разное", (14, 28, 29, 32)),
+        # Темы №33/№34 дописаны в конец (вердикт 03 §8.8) — номера 1-32 не
+        # сдвинуты; тема №32 «О программе» остаётся в прежней секции.
+        ("Сессии и разное", (14, 28, 29, 32, 33, 34)),
     )
 
     def _filter_help_topics(self, query: str):
@@ -12691,6 +13415,15 @@ class MainWindow(QMainWindow):
         except Exception:  # noqa: BLE001 — контракт: не бросает; страховка
             log.exception("terminate_active: непредвиденная ошибка при "
                           "закрытии окна")
+        # Финальный flush состояния активного маршрута при выходе
+        # (вердикт 03 §4.8: триггер (4) — aboutToQuit).
+        try:
+            tr = getattr(self, "_route_tracker", None)
+            if tr is not None and tr.dirty:
+                self._persist_route_state()
+                tr.clear_dirty()
+        except Exception:  # noqa: BLE001 — выход не должен падать
+            log.exception("Трекер маршрута: финальный flush не удался")
         for timer_name in ("_journal_timer", "_recalc_timer", "_bg_timer",
                            "_coverage_debounce", "_activity_timer"):
             timer = getattr(self, timer_name, None)
@@ -12884,9 +13617,13 @@ class MainWindow(QMainWindow):
         else:
             lines.append("  чёрный рынок на станции сбыта: в вашем журнале посадок не "
                          "зафиксирован (это НЕ доказывает отсутствие чёрного рынка)")
-        lines.append("  разрешения на вход в системы (permits): в используемой выгрузке "
-                     "EDSM sphere-systems их НЕТ (проверено 2026-12-27, GAPS ED-26) — "
-                     "нужен ли для маршрута permit, программа НЕ проверяет")
+        # Permit-ветвь B (вердикт 03 §7.2 правка 3): без внутренних кодов.
+        lines.append("  разрешения на вход в системы (permits): в данных программы их нет — "
+                     "нужен ли для маршрута permit, программа НЕ проверяет; у вас "
+                     "разрешение уже могло быть получено. Проверяйте доступ в карте "
+                     "галактики игры; community-справочник: "
+                     "https://inara.cz/elite/logbook/78774/ (данные сообщества, "
+                     "могут устаревать).")
         return "\n".join(lines)
 
     def _refresh_game_fuel_label(self):

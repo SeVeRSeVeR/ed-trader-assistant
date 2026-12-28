@@ -249,16 +249,42 @@ def test_help_topic_and_version():
 
     win = _make_window()
     try:
-        topic = win._help_topics[-1]
-        check(topic[0].startswith("32."), "тема «О программе» — №32")
-        check("О программе" in topic[0], "заголовок темы")
-        check(APP_VERSION in topic[1], "тема содержит версию")
-        first_bullet = RELEASE_NOTES[0][2][0]
-        check(first_bullet in topic[1], "тема содержит первый пункт изменений")
-        # привязка темы к секции карты «Сессии и разное»
+        # Обобщённая нумерация (вердикт 03 §8.8): темы №33/№34 дописаны В
+        # КОНЕЦ списка в том же коммите — прежняя проверка
+        # «_help_topics[-1] == тема №32» ЗАМЕНЕНА полной проверкой
+        # нумерации без ослабления: номера 1..34 последовательны и уникальны,
+        # объединение _HELP_SECTIONS == {1..34}, тема №32 цела (версия +
+        # список изменений + привязка к секции), темы 28-31 на местах.
+        topics = win._help_topics
+        check(len(topics) == 34,
+              "число тем == 34 (получено %d)" % len(topics))
+        for i, (title, _text) in enumerate(topics):
+            head = title.split(".", 1)[0]
+            check(head.isdigit() and int(head) == i + 1,
+                  "номер темы %d совпадает с индексом списка: «%s»"
+                  % (i + 1, title[:48]))
         sec_nums = dict(win._HELP_SECTIONS)
+        union = {n for nums in sec_nums.values() for n in nums}
+        check(union == set(range(1, 35)),
+              "объединение _HELP_SECTIONS == {1..34}")
+        check(all(nums for nums in sec_nums.values()),
+              "каждая секция непуста")
+        check(28 in sec_nums.get("Сессии и разное", ()),
+              "тема №28 на месте (секция «Сессии и разное»)")
+        # тема №32 «О программе» — цела (вердикт: остаётся №32 в прежней
+        # секции; нумерация существующих тем 1-32 НЕ сдвинута)
+        topic32 = topics[31]
+        check(topic32[0].startswith("32."), "тема «О программе» — №32")
+        check("О программе" in topic32[0], "заголовок темы")
+        check(APP_VERSION in topic32[1], "тема содержит версию")
+        first_bullet = RELEASE_NOTES[0][2][0]
+        check(first_bullet in topic32[1],
+              "тема содержит первый пункт изменений")
         check(32 in sec_nums.get("Сессии и разное", ()),
               "тема №32 в карте секций")
+        check(33 in sec_nums.get("Сессии и разное", ())
+              and 34 in sec_nums.get("Сессии и разное", ()),
+              "темы №33/№34 в карте секций «Сессии и разное»")
     finally:
         win.close()
 
