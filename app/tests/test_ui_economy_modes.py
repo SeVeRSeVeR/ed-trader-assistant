@@ -1930,13 +1930,15 @@ def test_plate3_fits_window(bridge):
 
 def test_text_dialog_text_color():
     """R3-3 (ревью 05): просмотрщик текста задаёт явный цвет текста
-    (#2b2e33 фон без цвета — чёрный текст в светлой палитре не читается)."""
-    import inspect
-
+    (#2b2e33 фон без цвета — чёрный текст в светлой палитре не читается).
+    Этап 08 (U5-4): QSS вынесен в хелпер _styled_text_edit/_DIALOG_TEXT_QSS —
+    проверка следует за переносом (константа модуля)."""
     from app import window as window_module
-    src = inspect.getsource(window_module._show_text_dialog)
-    check("color:" in src, "в стиле QTextEdit есть цвет текста")
-    check("#e8e8e8" in src, "конкретное значение цвета на месте")
+    qss = window_module._DIALOG_TEXT_QSS
+    check("color:" in qss, "в стиле QTextEdit есть цвет текста")
+    check("#e8e8e8" in qss, "конкретное значение цвета на месте")
+    check("#2b2e33" in qss and "#565c63" in qss,
+          "фон и рамка терминального блока на месте")
 
 
 def test_cache_read_off_ui_thread(bridge):

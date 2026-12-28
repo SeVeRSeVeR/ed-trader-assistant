@@ -247,11 +247,16 @@ def test_tr1_purchase_column():
             check(tbl.item(0, 13).toolTip() == tbl.item(0, 13).text(),
                   "тултип колонки покупки = текст ячейки")
             # Ширины: колонки 0–12 (включая «Возраст данных») помещаются в
-            # окно 1100 px целиком; вся таблица — в окно 1366 px
+            # окно 1100 px целиком; вся таблица — в окно 1366 px.
+            # Этап 08 (T10, арбитраж 11): колонка 9 «Дистанция, ly» 64→84 px
+            # (заголовок после переименования не элидируется) — суммарная
+            # пороговая планка 0–12 поднята 1080→1100 синхронно с кодом;
+            # горизонтальный скролл таблицы на 1100 и так существовал
+            # (UX-1 r1: region max=2).
             s012 = sum(tbl.columnWidth(c) for c in range(13))
             s_all = sum(tbl.columnWidth(c) for c in range(14))
-            check(s012 <= 1080,
-                  "колонки 0–12 = %d px <= 1080 (окно 1100)" % s012)
+            check(s012 <= 1100,
+                  "колонки 0–12 = %d px <= 1100 (окно 1100)" % s012)
             check(s_all <= 1340,
                   "вся таблица = %d px <= 1340 (окно 1366)" % s_all)
             check(tbl.columnWidth(12) >= 100,
@@ -441,7 +446,9 @@ def _lum(c) -> float:
 
 def test_jt6_chain_anomalous_margin():
     """F-JT-6 (ФАКТ ГЧ): лега цепочки с маржой ≥100 % — янтарный маркер
-    «⚠» в таблице лег + строка сводки; контраст warn-пары >= 4.5 (WCAG)."""
+    «[!]» в таблице лег + строка сводки; контраст warn-пары >= 4.5 (WCAG).
+    Этап 08 (U5-7): текстовый маркер «[!]» вместо глифа «⚠» (тофу на части
+    систем); (T1/U3-1): в сводке «лега лега» больше не дублируется."""
     from app.window import (_cell_contrast_colors, _is_dark_ui,
                             is_anomalous_margin, MainWindow)
     check(is_anomalous_margin(310.0) and not is_anomalous_margin(25.0),
@@ -478,19 +485,21 @@ def test_jt6_chain_anomalous_margin():
             win._region_offers = []
             win._populate_chains()
             summary = win.chain_summary.text()
-            check("Аномальная маржа" in summary and "лега 1" in summary
+            check("аномальная маржа" in summary.lower() and "лега 1" in summary
                   and "310 %" in summary,
                   "F-JT-6 строка сводки: %s" % summary)
+            check("лега лега" not in summary,
+                  "T1/U3-1: дубль «лега лега» устранён: %s" % summary)
             tbl = win.chain_table
             step1 = tbl.item(1, 0).text()
-            check(step1.startswith("⚠"),
+            check(step1.startswith("[!]"),
                   "F-JT-6 маркер лега 1: %s" % step1)
             tip1 = tbl.item(1, 0).toolTip() or ""
             check("Аномальная маржа лега: 310 %" in tip1,
                   "тултип лега 1: %s" % tip1)
-            check(not tbl.item(2, 0).text().startswith("⚠"),
+            check(not tbl.item(2, 0).text().startswith("[!]"),
                   "обычная лега 2 без маркера: %s" % tbl.item(2, 0).text())
-            check(not tbl.item(3, 0).text().startswith("⚠"),
+            check(not tbl.item(3, 0).text().startswith("[!]"),
                   "убыточная лега возврата без маркера маржи")
             # Цвет ячейки — warn-пара текущей темы
             exp_bg, exp_fg = _cell_contrast_colors("warn",

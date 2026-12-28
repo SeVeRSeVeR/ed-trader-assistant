@@ -56,6 +56,12 @@ class AppSettings:
     max_price_age_h: float | None = None
     min_profit_cr: int = 0
     min_margin_pct: float = 0.0
+    # U4-2 (этап 08, консенсус §5): персист чекбоксов строгого отбора
+    # (window.py:1661-1669). Дефолты = UI-дефолты виджетов. Потребители —
+    # cfg.strict_stock / cfg.strict_demand (trade_engine.TradeConfig,
+    # chain_engine, quick_check); проброс из settings делает интегратор.
+    strict_stock: bool = True
+    strict_demand: bool = False
     forbidden_commodities: list[str] = field(default_factory=list)
     categories: list[str] = field(default_factory=list)   # пусто = все
     horizon_radius_ly: float | None = None

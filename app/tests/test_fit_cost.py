@@ -116,7 +116,9 @@ def test_multiple_rows_max_cost_rule_and_unfitted_excluded():
         # правило каталога DataLayer: среди строк cost>0 побеждает более дорогая
         assert r.modules_cr == 800000
         assert r.modules_n == 1
-        assert any("не установлены" in w for w in r.warnings)
+        # Этап 08 (T9/U3-9): «позиц(ий)» раскрыто + согласование числа —
+        # при n=1 текст «не установлена» (проверяем общий префикс)
+        assert any("не установл" in w for w in r.warnings)
     finally:
         db.unlink(missing_ok=True)
 

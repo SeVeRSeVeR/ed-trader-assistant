@@ -86,9 +86,11 @@ def build_fit_text(fit: dict, db_path=None) -> str:
     if not positions:
         return "Фит пуст — экспортировать нечего (нет ни одной позиции)."
     if not fitted:
-        return ("Фит пуст — экспортировать нечего: все %d позиц(ий) не удалось "
+        # Этап 08 (T9/U3-9): раскрытое «позиц(ий)» (fit_cost.plural_positions)
+        from app.fit_cost import plural_positions
+        return ("Фит пуст — экспортировать нечего: все %s не удалось "
                 "разместить (причины — в вкладке «Оснащение (фит)»)."
-                % len(positions))
+                % plural_positions(len(positions)))
 
     ship_name = str(fit.get("ship_name") or fit.get("ship_id") or "?")
     lines: list[str] = ["Экспорт фита: %s — %s" % (fit.get("preset_title") or "фит",

@@ -152,7 +152,9 @@ def test_offline_stale_region_cache_zero_subprocess(bridge):
                 note = win.region_note_label.text().lower()
                 check("сохранённые данные" in note,
                       "честная метка источника: %s" % note[:140])
-                check("синк" in note,
+                # Этап 08 (T5/U3-5): «синк» → «синхронизация» в пользовательских
+                # строках — проверка синхронно с кодом
+                check("синхронизация" in note,
                       "возраст данных показан честно: %s" % note[:140])
                 check(win.region_search_btn.isEnabled(),
                       "кнопка поиска восстановлена")

@@ -40,6 +40,17 @@ DEFAULT_DB_PATH = project_root() / "knowledge" / "ed.db"
 INSURANCE_LEVELS_PCT: tuple[float, ...] = (95.0, 96.3, 97.5)
 
 
+def plural_positions(n: int) -> str:
+    """«1 позиция / 2 позиции / 5 позиций» — единое склонение (этап 08, T9;
+    используется fit_cost и fit_export одним патчем)."""
+    n = abs(int(n))
+    if n % 10 == 1 and n % 100 != 11:
+        return "%d позиция" % n
+    if n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14):
+        return "%d позиции" % n
+    return "%d позиций" % n
+
+
 def format_cr(value) -> str:
     """Целое CR с разделителями пробелов («12 345 678»); None — «—»."""
     if value is None:
@@ -166,8 +177,13 @@ def compute_fit_cost(ship, positions, db_path=None) -> FitCostResult:
     fitted = [p for p in positions if p.get("fitted", True)]
     unfitted_n = len(positions) - len(fitted)
     if unfitted_n:
-        warnings.append("%d позиц(ий) фита не установлены (fitted=False) — в цену "
-                        "комплекта не включены" % unfitted_n)
+        # Этап 08 (T9/U3-9): раскрытое «позиц(ий)» + согласование числа
+        warnings.append("%s фита %s (fitted=False) — в цену комплекта %s"
+                        % (plural_positions(unfitted_n),
+                           "не установлена" if unfitted_n == 1
+                           else "не установлены",
+                           "не включена" if unfitted_n == 1
+                           else "не включены"))
 
     modules_cr = 0
     modules_n = 0

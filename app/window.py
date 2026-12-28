@@ -28,8 +28,8 @@ from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFormLayout, QFrame, QGridLayout,
     QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
     QListWidget, QListWidgetItem, QMenu, QMessageBox, QPushButton, QRadioButton,
-    QScrollArea, QSpinBox, QStackedWidget, QTabWidget, QTableWidget, QTableWidgetItem,
-    QTextEdit, QVBoxLayout, QWidget,
+    QScrollArea, QSizePolicy, QSpinBox, QStackedWidget, QTabWidget, QTableWidget,
+    QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget,
 )
 
 from app import (age_scale, cache_db, equipment_engine, fit_engine,
@@ -129,6 +129,23 @@ def _accent_style() -> str:
     return "color: #9cc5ff;" if _is_dark_ui() else "color: #1d4ed8;"
 
 
+# Этап 08 (U5-5, арбитраж 7): ровно ОДНА акцентная кнопка действия на экран
+# (список primary — UX5-r2 §2.2; вкладка «Сложные маршруты» исключена —
+# кнопки построения там нет, цепочки строятся из контекстного меню контракта).
+# Поведение не меняется: только objectName + акцентный fg из палитры.
+def _primary_btn_style() -> str:
+    return ("QPushButton { color: %s; font-weight: bold; }"
+            % _role_colors("accent")[0])
+
+
+# Этап 08 (U5-8, консенсус §3): единые константы отступов корневых макетов
+# страниц и групп (UX5-r1 замерил разнобой spacing 6/4/-1 и root-margins
+# 0/9/8; «spacing=-1» в текущем коде не найден — константы применены только
+# к явным вызовам). Вложенные отступы карточек/подстраниц (2/4/6) НЕ тронуты.
+GROUP_MARGIN = 9
+GROUP_SPACING = 6
+
+
 def _region_clipboard_text(o) -> str:
     """Текст маршрута контракта для вставки/напоминания (оба имени системы и
     станции — можно скопировать по частям в карту галактики в игре)."""
@@ -188,8 +205,9 @@ def _commodity_cell(name: str, category: str, margin_pct: float,
                     symbol: str = "") -> str:
     """Подпись товара в таблице: русское (английское), если перевод есть в
     проверенном словаре (RU-локаль игрока), иначе английское (категория).
-    ⚠ — аномальная маржа >=100 %."""
-    mark = "⚠ " if is_anomalous_margin(margin_pct) else ""
+    «[!]» — аномальная маржа >=100 % (этап 08, U5-7: глиф «⚠» заменён на
+    текстовый маркер — часть систем рисует его тофу «□»)."""
+    mark = "[!] " if is_anomalous_margin(margin_pct) else ""
     hit = i18n.lookup(symbol=symbol, name=name)
     if hit:
         return "%s%s (%s)" % (mark, hit["ru"], hit.get("en") or symbol or name)
@@ -294,7 +312,7 @@ SORT_COLUMNS = ("buy_station_name", "commodity_name", "unit_margin_cr",
 # InterstellarOffer их нет — воркер обогащает строку _price_index по кэшу).
 REGION_COLUMNS = ("Система", "Станция", "Товар", "Купил по, CR",
                   "Продал по, CR", "Маржа, %", "Объём, т", "Прибыль, CR",
-                  "Хопов", "Distance, ly", "Время, мин", "CR/час",
+                  "Хопов", "Дистанция, ly", "Время, мин", "CR/час",
                   "Возраст данных", "Покупка: система/станция")
 
 # Ширины пересчитаны под F-TR-1 (волна 1, 06B): добавлена колонка покупки
@@ -302,14 +320,20 @@ REGION_COLUMNS = ("Система", "Станция", "Товар", "Купил 
 # чтобы колонка «Возраст данных» (12) полностью помещалась в окно 1100 px без
 # горизонтального скролла (сумма 0–12 = 1079 px), а вся таблица (1254 px) —
 # в окно 1366 px. Колонки интерактивные: пользователь может двигать границы.
+# Этап 08 (T10/U1-2): колонка 9 «Дистанция, ly» 64→84 — заголовок после
+# переименования с «Distance, ly» не элидируется.
 REGION_COL_WIDTHS = {0: 104, 1: 112, 2: 108, 3: 82, 4: 82, 5: 70, 6: 58,
-                     7: 85, 8: 50, 9: 64, 10: 64, 11: 85, 12: 115, 13: 175}
+                     7: 85, 8: 50, 9: 84, 10: 64, 11: 85, 12: 115, 13: 175}
 
 REGION_HEADER_HINTS = {
+    4: "Цена продажи за 1 т на станции продажи (CR); в узкой колонке полное "
+       "значение — в тултипе ячейки",
     5: "Маржа в процентах: (цена продажи − цена покупки) / цена покупки × 100 %",
     8: "Число прыжков: в режиме «Покупка в системе-якоре» — от якоря; в режиме "
        "охвата области — на плече покупка → продажа (дистанция / дальность прыжка)",
     9: "Дистанция в световых годах (в режиме охвата области — плечо A→B)",
+    10: "Расчётное время перелёта и посадки на станции [ОЦЕНКА], минуты "
+        "(модель времени — «Настройки»)",
     12: "Возраст данных рынка: свежий <6 ч, возможно устарело 6–24 ч, "
         "устарело >24 ч. %s" % AGE_TIP_MARKET,
     13: "F-TR-1: где покупается товар — система и станция покупки. Колонки "
@@ -342,12 +366,16 @@ MINING_HEADER_HINTS = {
 # область окна ~1100 px БЕЗ горизонтальной прокрутки (сумма 0..7 = 885 px).
 # N4-10/N1-4 (волна 3): «Дата сканов / цен» 140->150 (две подстроки читаемы
 # или эллипсис+тултип), «Минерал» — 130; сумма всех = 1280 px (окно 1366).
-MINING_COL_WIDTHS = {0: 100, 1: 175, 2: 80, 3: 80, 4: 85, 5: 100, 6: 190,
+# Этап 08 (U1-1, консенсус §3): колонка 0 «Система» 100→140 — имена систем
+# «Col 285 Sector …» не элидируются без тултипа.
+MINING_COL_WIDTHS = {0: 140, 1: 175, 2: 80, 3: 80, 4: 85, 5: 100, 6: 190,
                      7: 75, 8: 115, 9: 150, 10: 130}
 # Названия минералов хотспотов — проверены в живых ответах сигналов Spansh
 # 2026-12-27 (остальные можно ввести вручную: список редактируемый)
 MINING_MINERALS = (
-    ("Low Temperature Diamonds (ЛТА)", "Low Temperature Diamonds"),
+    # Этап 08 (T8/U3-8): аббревиатура минерала — LTD (как в справке :9461);
+    # «ЛТА» не устоявшаяся транслитерация
+    ("Low Temperature Diamonds (LTD)", "Low Temperature Diamonds"),
     ("Void Opal (войд опалы)", "Void Opal"),
     ("Painite (пейнит)", "Painite"),
     ("Platinum (платина)", "Platinum"),
@@ -362,13 +390,16 @@ CHAIN_COLUMNS = ("Шаг", "Система", "Станция", "Товар", "К
                  "Продал по", "Объём, т", "Прибыль за лег", "Перелёт",
                  "Время, мин", "Возраст")
 
-CHAIN_COL_WIDTHS = {0: 60, 1: 150, 2: 160, 3: 150, 4: 100, 5: 100, 6: 80,
+# Этап 08 (U1-3): колонка 0 «Шаг» 60→80 — подпись «⟲ 2 (возврат)» не
+# элидируется (сумма с горизонтальным скроллом не сравнивается: скролл есть).
+CHAIN_COL_WIDTHS = {0: 80, 1: 150, 2: 160, 3: 150, 4: 100, 5: 100, 6: 80,
                     7: 110, 8: 140, 9: 90, 10: 130}
 
 # Статусы синхронизации — человеческий вид (U10); внутренние значения
-# (ok/partial/error) остаются в коде и логах.
+# (ok/partial/error) остаются в коде и логах. Цвета — theme-aware
+# _sync_status_color() (этап 08, U2-1: был инлайн #2e7d32/#b07d00/#b00020
+# без учёта темы, dark-контраст 2.10-4.23).
 SYNC_STATUS_LABELS = {"ok": "готово", "partial": "частично", "error": "ошибка"}
-SYNC_STATUS_COLORS = {"ok": "#2e7d32", "partial": "#b07d00", "error": "#b00020"}
 
 
 def sync_status_label(status: str) -> str:
@@ -384,6 +415,16 @@ def plural(n: int, one: str, few: str, many: str) -> str:
     if n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14):
         return "%d %s" % (n, few)
     return "%d %s" % (n, many)
+
+
+def stations_prep_phrase(n: int) -> str:
+    """«на N станциЯ/ей» — ПРЕДЛОЖНЫЙ падеж после предлога «на» (этап 08,
+    T2/U3-2): 1 → «1 станции», 2-4 и 5+ → «N станциях». Именительный
+    plural() после «на» был грамматической ошибкой («на 161 станция»)."""
+    n = abs(int(n))
+    if n % 10 == 1 and n % 100 != 11:
+        return "%d станции" % n
+    return "%d станциях" % n
 
 
 def _fmt_cr(value) -> str:
@@ -459,6 +500,47 @@ def _amber_note_style() -> str:
     col = "#d9b36c" if dark else "#4d3800"
     other = "#4d3800" if dark else "#d9b36c"
     return "color: %s; /* другая тема: %s */" % (col, other)
+
+
+# Этап 08 (консенсус §1, UX2/арбитраж 8): ЕДИНАЯ ролевая палитра поверх
+# существующих хелперов (_cell_contrast_colors/_muted_style/_accent_style/
+# AGE_COLORS). AGE_COLORS API и значения accent НЕ меняются (тесты R73-2/
+# test_ui_equipment хардкодят «#9cc5ff»). Cell-пары — прежние значения из
+# _cell_contrast_colors (контраст 8.19-10.94, не пересчитывались).
+def _role_colors(role: str, dark: bool | None = None) -> tuple:
+    """(fg, cell_bg, cell_fg) для роли success/warn/error/accent/muted/unknown;
+    разрешение темы по _is_dark_ui(), если dark=None. fg всех ролей >= 4.5
+    на Window И Base обеих тем (прогон _scratch/night28_ux2_contrast.py)."""
+    if dark is None:
+        dark = _is_dark_ui()
+    fg_map = {
+        "success": ("#4caf50", "#1b5e20"),
+        "warn": ("#d9a400", "#7a5200"),
+        "error": ("#f28b82", "#b00020"),
+        "accent": ("#9cc5ff", "#1d4ed8"),
+        "muted": ("#b9c2cc", "#4b5560"),
+        "unknown": ("#9aa7b1", "#4b5560"),
+    }
+    fg_dark, fg_light = fg_map[role]
+    cell_map = {
+        "success": (("#1f4d2e", "#c8f7d2"), ("#dff3e4", "#123d22")),
+        "warn": (("#4d3d16", "#ffe8a3"), ("#fff3cd", "#4d3800")),
+        "error": (("#5c2428", "#ffe3e6"), ("#fde2e2", "#5c1418")),
+    }
+    cell_dark, cell_light = cell_map.get(role, ((fg_dark, fg_dark),
+                                                (fg_light, fg_light)))
+    fg = fg_dark if dark else fg_light
+    cb, cf = cell_dark if dark else cell_light
+    return fg, cb, cf
+
+
+def _sync_status_color(status: str) -> str:
+    """Цвет статуса синхронизации (этап 08, U2-1/U2-10): роли success/warn/
+    error из _role_colors; неизвестный статус — muted (был #607080, 3.02 dark)."""
+    role = {"ok": "success", "partial": "warn", "error": "error"}.get(status)
+    if role is None:
+        return _role_colors("muted")[0]
+    return _role_colors(role)[0]
 
 
 # R72-1: кап числа файлов журнала для синхронного разбора «Истории рейсов»
@@ -559,19 +641,44 @@ def _region_sort_key(col: int):
     )[col]
 
 
+# Этап 08 (консенсус §2, U5-4/U2-5): единые QSS-хелперы текстовых блоков
+# диалогов. Палитра — существующие hex «терминальных» блоков (#2b2e33/
+# #e8e8e8/#565c63), новых hex не введено. Тёмный стиль оставляем в ОБЕИХ
+# темах осознанно (U2-13 отложен в «Предложения» этапа 08); явный color
+# устраняет провал 1.45:1 в светлой теме (_open_details без color).
+_DIALOG_TEXT_QSS = ("QTextEdit#%s { background-color: #2b2e33; color: #e8e8e8; "
+                    "border: 1px solid #565c63; }")
+_DIALOG_CLOSE_QSS = ("QPushButton { border: 1px solid #565c63; padding: 4px 18px; }"
+                     " QPushButton:focus { border: 1px solid #4caf50; }")
+
+
+def _styled_text_edit(parent, object_name: str) -> QTextEdit:
+    """QTextEdit «код-терминал» с objectName и единым stylesheet
+    (заменяет три копии QSS-блоков :572/:4485/:11607)."""
+    edit = QTextEdit(parent)
+    edit.setObjectName(object_name)
+    edit.setStyleSheet(_DIALOG_TEXT_QSS % object_name)
+    return edit
+
+
+def _dialog_close_btn(parent) -> QPushButton:
+    """Кнопка «Закрыть» диалога с единым stylesheet (две копии :585/:4501)."""
+    btn = QPushButton("Закрыть")
+    btn.setObjectName("dialogCloseBtn")
+    btn.setStyleSheet(_DIALOG_CLOSE_QSS)
+    return btn
+
+
 def _show_text_dialog(parent, title: str, text: str):
     """Модальный просмотрщик текста (образец _open_details: моноширинный
     шрифт, высота по содержимому с учётом переносов, кнопка «Закрыть»)."""
     dlg = QDialog(parent)
     dlg.setWindowTitle(title)
     layout = QVBoxLayout(dlg)
-    text_edit = QTextEdit(dlg)
+    text_edit = _styled_text_edit(dlg, "dialogTextView")
     text_edit.setReadOnly(True)
     text_edit.setFont(QFont("Consolas"))
     text_edit.setPlainText(text)
-    text_edit.setStyleSheet("QTextEdit { background-color: #2b2e33; "
-                            "color: #e8e8e8; "
-                            "border: 1px solid #565c63; }")
     text_edit.setMinimumWidth(640)
     text_edit.document().setDocumentMargin(6)
     fm = text_edit.fontMetrics()
@@ -581,10 +688,7 @@ def _show_text_dialog(parent, title: str, text: str):
         n_visual += max(1, -(-len(ln) // per_line))
     text_edit.setFixedHeight(n_visual * fm.height() + 20)
     layout.addWidget(text_edit)
-    close_btn = QPushButton("Закрыть")
-    close_btn.setStyleSheet(
-        "QPushButton { border: 1px solid #565c63; padding: 4px 18px; }"
-        " QPushButton:focus { border: 1px solid #4caf50; }")
+    close_btn = _dialog_close_btn(dlg)
     close_btn.clicked.connect(dlg.accept)
     layout.addWidget(close_btn, 0, Qt.AlignRight)
     dlg.adjustSize()
@@ -1378,7 +1482,7 @@ class ChainDialog(QDialog):
                     "— больше радиуса региона (%g ly); цепочка ограничена "
                     "синхронизированным регионом.\n" % (n, jr, round(covered),
                                                         radius)) + text
-            self.limit_label.setStyleSheet("color: #b07d00;")
+            self.limit_label.setStyleSheet(_amber_note_style())
         else:
             self.limit_label.setStyleSheet(_muted_style())
         self.limit_label.setText(text)
@@ -1520,6 +1624,11 @@ class MainWindow(QMainWindow):
         self._coverage_running = False       # зонд покрытия радиуса идёт
         self._coverage_for_search = False    # зонд запущен из кнопки поиска
         self._loading_filters = False        # программная установка комбо
+        # Этап 08 (U4-1, арбитраж 1): guard двунаправленного зеркалирования
+        # «только система якоря» между вкладками поиска и синхронизации —
+        # программные установки под флагом, зеркалятся ТОЛЬКО действия
+        # пользователя (образец _loading_filters)
+        self._anchor_mirroring = False
         self._coverage_debounce = QTimer(self)
         self._coverage_debounce.setSingleShot(True)
         self._coverage_debounce.setInterval(800)
@@ -1609,8 +1718,10 @@ class MainWindow(QMainWindow):
         warn_layout.setContentsMargins(0, 0, 0, 0)
         self._econ_warn_label = QLabel("")
         self._econ_warn_label.setWordWrap(True)
+        # Этап 08 (U2-3): error-роль из палитры (был инлайн #b00020 —
+        # dark-контраст 2.02 на Window)
         self._econ_warn_label.setStyleSheet(
-            "color: #b00020; font-weight: bold;")
+            "color: %s; font-weight: bold;" % _role_colors("error")[0])
         warn_layout.addWidget(self._econ_warn_label, 1)
         self._econ_warn_btn = QPushButton("Синхронизировать экономику")
         self._econ_warn_btn.setToolTip(
@@ -1670,8 +1781,13 @@ class MainWindow(QMainWindow):
             "По умолчанию выкл. (demand=0 как «не ограничено» — стандартные "
             "данные ED). Включите, чтобы не считать объём бесконечным при "
             "явном нуле спроса: такие сделки отсекаются, неизвестный спрос "
-            "(None) по-прежнему не ограничивает объём. Символ ⚠ в колонке "
+            "(None) по-прежнему не ограничивает объём. Метка «[!]» в колонке "
             "«Товар» — аномальная маржа ≥100 %, проверьте в игре.")
+        # Этап 08 (U4-2, арбитраж 2): персист строгих галочек — запись в
+        # настройки при ДЕЙСТВИИ пользователя (программная установка в
+        # _load_filters под флагом _loading_filters)
+        self.strict_stock_chk.toggled.connect(self._on_strict_filter_toggled)
+        self.strict_demand_chk.toggled.connect(self._on_strict_filter_toggled)
         self.min_profit_edit = QSpinBox()
         self.min_profit_edit.setRange(0, 2_000_000_000)
         self.min_profit_edit.setSingleStep(10_000)
@@ -1685,6 +1801,10 @@ class MainWindow(QMainWindow):
         self.pad_combo.addItem("Medium (M)", "M")
         self.pad_combo.addItem("Large (L)", "L")
         self.search_btn = QPushButton("Найти контракты")
+        # Этап 08 (U5-5): primary-кнопка экрана поиска (v1 и v2 — один
+        # objectName, видны попарно в разных режимах)
+        self.search_btn.setObjectName("primarySearchBtn")
+        self.search_btn.setStyleSheet(_primary_btn_style())
         self.search_btn.setToolTip(
             "Обычный поиск по локальной БД ed.db ВНУТРИ выбранной «Системы "
             "игрока» (без сети): режим «петли A→B→A» — маршруты между разными "
@@ -1699,6 +1819,15 @@ class MainWindow(QMainWindow):
             "радиус, лимит прыжков, пала станций и др.) к значениям, сохранённым "
             "во вкладке «Настройки». Сам поиск не запускает.")
         self.reset_btn.clicked.connect(self._reset_filters_to_settings)
+        # Этап 08 (U4-2, арбитраж 2): отдельная кнопка сброса СТРОГИХ
+        # фильтров (раньше «Сбросить к настройкам» их не трогал, и состояние
+        # «всегда пусто» было недостижимо из UI)
+        self.reset_filters_btn = QPushButton("Сбросить фильтры")
+        self.reset_filters_btn.setToolTip(
+            "Снять строгие фильтры («Только в наличии», «Строгий спрос») и "
+            "запустить поиск заново в текущем режиме. «Сбросить к настройкам» "
+            "возвращает значения полей к вкладке «Настройки».")
+        self.reset_filters_btn.clicked.connect(self._reset_strict_filters)
 
         # Вариант A (UX-ревизия 2026-12-27): одна общая группа полей, действующих
         # в ОБОИХ режимах, + переключатель режима + ОДНА видимая панель режима.
@@ -1782,6 +1911,7 @@ class MainWindow(QMainWindow):
         mb.addWidget(self.search_mode_region_rb)
         mb.addWidget(self.search_mode_v1_rb)
         mb.addStretch()
+        mb.addWidget(self.reset_filters_btn)
         mb.addWidget(self.reset_btn)
         root.addWidget(mode_bar)
         # F-TR-6 (волна 3): честная метка стартового режима — автопоиск при
@@ -1791,8 +1921,15 @@ class MainWindow(QMainWindow):
         self.mode_note_label.setWordWrap(True)
         self.mode_note_label.setStyleSheet(_muted_style())
         root.addWidget(self.mode_note_label)
+        # Этап 08 (U4-2): строка активных сужающих фильтров над таблицами
+        # (пустая и скрытая, когда обе строгие галочки выключены)
+        self.active_filters_label = QLabel("")
+        self.active_filters_label.setWordWrap(True)
+        self.active_filters_label.setStyleSheet(_amber_note_style())
+        root.addWidget(self.active_filters_label)
         self.search_mode_region_rb.toggled.connect(self._on_search_ui_mode_changed)
         self._update_mode_note()
+        self._update_active_filters_label()
 
         # Панель режима «В текущей системе» — только поля v1 и её кнопка запуска
         filters.setTitle("Фильтры текущей системы (офлайн-поиск в базе ed.db)")
@@ -1841,6 +1978,10 @@ class MainWindow(QMainWindow):
         self.region_radius_hint = QLabel("")
         self.region_radius_hint.setStyleSheet(_muted_style())
         self.region_search_btn = QPushButton("Лучшие контракты отсюда")
+        # Этап 08 (U5-5): primary-кнопка(region-режим) — тот же objectName,
+        # что у «Найти контракты» (попарная видимость режимов)
+        self.region_search_btn.setObjectName("primarySearchBtn")
+        self.region_search_btn.setStyleSheet(_primary_btn_style())
         self.region_search_btn.setToolTip(
             "Межзвёздный поиск от якоря, ранжир CR/час. Поведение зависит от "
             "режима экономики («Настройки» → «Поиск маршрутов»): «Быстрый» — "
@@ -1855,7 +1996,12 @@ class MainWindow(QMainWindow):
             "без ручного ввода")
         self.region_use_player_btn.clicked.connect(
             self._use_player_system_as_anchor)
-        reg.addWidget(QLabel("Система-якорь"), 0, 0)
+        _anchor_lbl = QLabel("Система-якорь")
+        # Этап 08 (T3/U3-3): тултип-пояснение единого термина
+        _anchor_lbl.setToolTip(
+            "Система-якорь — точка отсчёта поиска: система игрока из журнала "
+            "или выбранная вручную")
+        reg.addWidget(_anchor_lbl, 0, 0)
         reg.addWidget(self.region_anchor_combo, 0, 1)
         reg.addWidget(QLabel("Радиус"), 0, 2)
         reg.addWidget(self.region_radius_spin, 0, 3)
@@ -1868,12 +2014,15 @@ class MainWindow(QMainWindow):
         reg.addWidget(self.region_use_player_btn, 0, 4)
         reg.addWidget(self.region_from_journal_btn, 0, 5)
         self.region_only_anchor_chk = QCheckBox("Только система якоря")
+        # Этап 08 (U4-1, арбитраж 1): значение зеркалируется на вкладку
+        # «Синхронизация» (имя контрола поиска сохранено по консенсусу)
         self.region_only_anchor_chk.setToolTip(
             "Синхронизировать и искать строго внутри одной системы-якоря, без "
             "соседних систем (сфера не запрашивается; радиус не используется). "
-            "Кэш хранится отдельно — общий регион не затирается.")
+            "Кэш хранится отдельно — общий регион не затирается. Значение "
+            "зеркалируется на вкладку «Синхронизация».")
         self.region_only_anchor_chk.toggled.connect(
-            lambda checked: self.region_radius_spin.setEnabled(not checked))
+            self._on_search_only_anchor_toggled)
         reg_info = QHBoxLayout()
         reg_info.addWidget(self.region_only_anchor_chk)
         reg_info.addWidget(self.region_radius_hint)
@@ -1889,7 +2038,8 @@ class MainWindow(QMainWindow):
         reg_info.addWidget(self.region_search_btn)
         reg.addLayout(reg_info, 1, 0, 1, 6)
         self.game_pos_label = QLabel(self._initial_game_pos_text())
-        self.game_pos_label.setStyleSheet("color: #8fb8d8;")
+        # Этап 08 (U2-4): accent из палитры (был инлайн #8fb8d8 — light 1.84)
+        self.game_pos_label.setStyleSheet(_accent_style())
         self.game_pos_label.setWordWrap(True)
         # Возраст кэша региона per-system (§6.4 п. «г»): «X из N систем свежи»
         self.region_cache_label = QLabel("")
@@ -1909,7 +2059,8 @@ class MainWindow(QMainWindow):
         reg_labels.addWidget(self.game_pos_label)
         self.game_fuel_label = QLabel("")
         self.game_fuel_label.setWordWrap(True)
-        self.game_fuel_label.setStyleSheet("color: #9aa4ad;")
+        # Этап 08 (U2-7): muted из палитры (был инлайн #9aa4ad — light 2.22)
+        self.game_fuel_label.setStyleSheet(_muted_style())
         reg_labels.addWidget(self.game_fuel_label)
         reg.addLayout(reg_labels, 2, 0, 1, 6)
         self.region_max_hops_spin = QSpinBox()
@@ -2211,6 +2362,53 @@ class MainWindow(QMainWindow):
         """U8: действие из пустого состояния — снять фильтр возраста, найти."""
         self.age_check.setChecked(False)
         self.run_search()
+
+    # ------------------------- U4-2 (этап 08): персист строгих фильтров
+
+    @Slot(bool)
+    def _on_strict_filter_toggled(self, _checked: bool):
+        """Этап 08 (U4-2, арбитраж 2): «Только в наличии»/«Строгий спрос»
+        сохраняются в настройки при ДЕЙСТВИИ пользователя; программная
+        установка в _load_filters идёт под флагом _loading_filters."""
+        if getattr(self, "_loading_filters", False):
+            return
+        s = self._settings
+        s.strict_stock = bool(self.strict_stock_chk.isChecked())
+        s.strict_demand = bool(self.strict_demand_chk.isChecked())
+        try:
+            save_settings(s)
+        except Exception:  # noqa: BLE001
+            log.warning("Не удалось сохранить строгие фильтры", exc_info=True)
+        self._update_active_filters_label()
+
+    @Slot()
+    def _reset_strict_filters(self):
+        """Этап 08 (U4-2): «Сбросить фильтры» — снимает две строгие галочки
+        и перезапускает поиск в текущем режиме."""
+        self.strict_stock_chk.setChecked(False)
+        self.strict_demand_chk.setChecked(False)
+        if self.search_mode_region_rb.isChecked():
+            self.run_region_search()
+        else:
+            self.run_search()
+
+    def _update_active_filters_label(self):
+        """Этап 08 (U4-2): строка активных сужающих фильтров над таблицами;
+        когда обе галочки выключены — строка пуста и скрыта."""
+        lbl = getattr(self, "active_filters_label", None)
+        if lbl is None:
+            return
+        parts = []
+        if self.strict_stock_chk.isChecked():
+            parts.append("только в наличии")
+        if self.strict_demand_chk.isChecked():
+            parts.append("строгий спрос")
+        if parts:
+            lbl.setText("Активные фильтры: %s" % "; ".join(parts))
+            lbl.setVisible(True)
+        else:
+            lbl.setText("")
+            lbl.setVisible(False)
 
     # ------------------------------------------------- v2 «от текущей точки»
 
@@ -2637,7 +2835,10 @@ class MainWindow(QMainWindow):
             age_h = None
         if age_h is None:
             return "Показаны сохранённые данные региона (возраст неизвестен)."
-        return "Показаны сохранённые данные региона, синк %s." % fmt_hours(age_h)
+        # fmt_hours уже содержит «назад» («30.0 дн назад») — второй «назад»
+        # не добавляем (этап 08, T5: «синк» → «синхронизация»)
+        return ("Показаны сохранённые данные региона, синхронизация %s."
+                % fmt_hours(age_h))
 
     def _proceed_hybrid_search(self):
         """§1.7 hybrid: фаза 0 — мгновенный рендер сохранённых данных
@@ -3700,8 +3901,10 @@ class MainWindow(QMainWindow):
                 elif col == 12:
                     # C-фикс (волна 3): AGE_COLORS красил колонку 11 (CR/час);
                     # цвет возраста — колонка 12 «Возраст данных».
-                    item.setForeground(QColor(AGE_COLORS.get(o.age_flag,
-                                                              "#000000")))
+                    # Этап 08 (U2-10): fallback — unknown-роль палитры
+                    # (был #000000 — dark 1.37).
+                    item.setForeground(QColor(
+                        AGE_COLORS.get(o.age_flag, AGE_COLORS["unknown"])))
                     item.setToolTip("%s\n%s" % (text, AGE_TIP_MARKET))
                 self.region_table.setItem(row, col, item)
         # N4-3 (волна 3): покрытие выдачи — уникальные системы продажи строк,
@@ -3853,9 +4056,10 @@ class MainWindow(QMainWindow):
         if chosen is act_details:
             self._open_region_details(row)
         elif chosen is act_copy:
-            from PySide6.QtWidgets import QApplication
             o = self._region_offers[row].offer
-            QApplication.clipboard().setText(_region_clipboard_text(o))
+            # Этап 08 (U4-3): буфер + баллун-подтверждение (раньше — тишина)
+            self._copy_route_text(_region_clipboard_text(o),
+                                  "Маршрут скопирован в буфер обмена.")
         elif chosen is act_chain:
             o = self._region_offers[row].offer
             self._open_chain_dialog(o.buy_system_name, o.buy_station_name,
@@ -3871,11 +4075,11 @@ class MainWindow(QMainWindow):
         lines = []
         if is_anomalous_margin(o.margin_pct):
             lines += [
-                "⚠ Аномально высокая маржа (≥100 %): сверьте цены и спрос на рынке "
-                "в игре перед крупной закупкой.", ""]
+                "Внимание: аномально высокая маржа (≥100 %) — сверьте цены и спрос "
+                "на рынке в игре перед крупной закупкой.", ""]
         if extra.get("buy_stock") == 0:
             lines += [
-                "⚠ ВНИМАНИЕ: в данных указан остаток на складе продавца 0 — в игре "
+                "Внимание: в данных указан остаток на складе продавца 0 — в игре "
                 "этого товара сейчас может не быть в продаже.", ""]
         route_line = ("Маршрут: покупка «%s» (%s) → продажа «%s» (%s)"
                       % (o.buy_station_name, o.buy_system_name,
@@ -3943,8 +4147,10 @@ class MainWindow(QMainWindow):
                     "посадки, без прыжков; [ОЦЕНКА])" % o.time_min)
         else:
             lines.append(
-                "  время       = %.1f\u00A0мин (%d хопов суммарно; [ОЦЕНКА] время "
-                "перелёта и посадки — см. «Настройки»)" % (o.time_min, o.hops))
+                "  время       = %.1f\u00A0мин (%s суммарно; [ОЦЕНКА] время "
+                "перелёта и посадки — см. «Настройки»)"
+                % (o.time_min,
+                   plural(o.hops, "хоп", "хопа", "хопов")))
         lines += [
             "  CR/час      = %d\u00A0CR / %.1f\u00A0мин × 60 = %s\u00A0CR/час" % (
                 o.profit_cr, o.time_min,
@@ -4006,9 +4212,17 @@ class MainWindow(QMainWindow):
         self.region_max_hops_spin.blockSignals(True)
         self.region_max_hops_spin.setValue(int(self._settings.max_hops or 0))
         self.region_max_hops_spin.blockSignals(False)
+        # Этап 08 (U4-2): восстановление строгих фильтров из настроек —
+        # getattr-дефолты (совместимость со settings.py без полей U4-2);
+        # программная установка под _loading_filters — settings не перезапись
+        self.strict_stock_chk.setChecked(
+            bool(getattr(self._settings, "strict_stock", True)))
+        self.strict_demand_chk.setChecked(
+            bool(getattr(self._settings, "strict_demand", False)))
         if self._data is None:
             self._loading_filters = False
             self._sync_cargo_spins_from_settings()
+            self._update_active_filters_label()  # Этап 08 (U4-2)
             return
         try:
             systems = self._data.get_systems()
@@ -4067,9 +4281,17 @@ class MainWindow(QMainWindow):
              for i in range(self.region_anchor_combo.count())])
         self.sync_region_anchor_combo.setCurrentText(
             self.region_anchor_combo.currentText())
-        self.sync_region_radius_spin.setValue(self.region_radius_spin.value())
-        self.sync_region_only_anchor_chk.setChecked(
-            self.region_only_anchor_chk.isChecked())
+        # Этап 08 (U4-1): программная установка дублей — под guard
+        # зеркалирования (valueChanged/toggled не должны переносить значение
+        # обратно и триггерить persist)
+        self._anchor_mirroring = True
+        try:
+            self.sync_region_radius_spin.setValue(
+                self.region_radius_spin.value())
+            self.sync_region_only_anchor_chk.setChecked(
+                self.region_only_anchor_chk.isChecked())
+        finally:
+            self._anchor_mirroring = False
         self.capital_edit.setText(str(s.capital_cr))
         mode_idx = self.mode_combo.findData(s.mode)
         if mode_idx >= 0:
@@ -4087,6 +4309,7 @@ class MainWindow(QMainWindow):
         self.min_profit_edit.setValue(s.min_profit_cr)
         self.min_margin_edit.setValue(s.min_margin_pct)
         self._loading_filters = False
+        self._update_active_filters_label()  # Этап 08 (U4-2)
         self._update_region_cache_label()
 
     def _populate_stations(self, preferred_station_name: str | None = None):
@@ -4367,8 +4590,9 @@ class MainWindow(QMainWindow):
                     item.setToolTip("v1: только петли внутри одной системы "
                                     "(0 переходов)")
                 elif col == 9:
-                    item.setForeground(QColor(AGE_COLORS.get(o.age_flag,
-                                                              "#000000")))
+                    # Этап 08 (U2-10): fallback — unknown-роль (был #000000)
+                    item.setForeground(QColor(
+                        AGE_COLORS.get(o.age_flag, AGE_COLORS["unknown"])))
                     item.setToolTip(text)
                 self.results_table.setItem(row, col, item)
         if offers:
@@ -4431,9 +4655,10 @@ class MainWindow(QMainWindow):
         if chosen is act_details:
             self._open_details(row)
         elif chosen is act_copy:
-            from PySide6.QtWidgets import QApplication
             o = self._offers[row]
-            QApplication.clipboard().setText(_region_clipboard_text(o))
+            # Этап 08 (U4-3): буфер + баллун-подтверждение
+            self._copy_route_text(_region_clipboard_text(o),
+                                  "Маршрут скопирован в буфер обмена.")
         elif chosen is act_chain:
             o = self._offers[row]
             system_name = self._system_name_by_id64(o.buy_system_id64) \
@@ -4471,7 +4696,9 @@ class MainWindow(QMainWindow):
         dlg = QDialog(self)
         dlg.setWindowTitle("Детали контракта")
         layout = QVBoxLayout(dlg)
-        text = QTextEdit(dlg)
+        # D3/этап 08 (U2-5/U5-4): единый хелпер — явный color (раньше блок
+        # без color давал 1.45:1 в светлой теме) + objectName для QSS
+        text = _styled_text_edit(dlg, "offerDetailsEdit")
         text.setReadOnly(True)
         text.setFont(QFont("Consolas"))
         d_extra = self._v1_body_extra(o)
@@ -4480,10 +4707,6 @@ class MainWindow(QMainWindow):
             key = (o.sell_station_id, o.symbol)
             d_extra["cargo_detail"] = (getattr(self, "_cargo_detail_map", None) or {}).get(key)
         text.setPlainText(self._offer_details_text(o, d_extra))
-        # D3: рамка блока и фокус — в палитре приложения (серый + зелёный
-        # акцент), а не системный акцентный цвет
-        text.setStyleSheet("QTextEdit { background-color: #2b2e33; "
-                           "border: 1px solid #565c63; }")
         text.setMinimumWidth(640)
         # D10/D15/U15: высота — по содержимому С учётом переносов строк
         # (детерминированный расчёт по ширине блока; document().size() до
@@ -4496,11 +4719,8 @@ class MainWindow(QMainWindow):
             n_visual += max(1, -(-len(ln) // per_line))
         text.setFixedHeight(n_visual * fm.height() + 20)
         layout.addWidget(text)
-        close_btn = QPushButton("Закрыть")
+        close_btn = _dialog_close_btn(dlg)
         close_btn.setToolTip("Закрыть это окно с подробным расчётом.")
-        close_btn.setStyleSheet(
-            "QPushButton { border: 1px solid #565c63; padding: 4px 18px; }"
-            " QPushButton:focus { border: 1px solid #4caf50; }")
         close_btn.clicked.connect(dlg.accept)
         layout.addWidget(close_btn, 0, Qt.AlignRight)
         dlg.adjustSize()
@@ -4554,10 +4774,10 @@ class MainWindow(QMainWindow):
             if cargo_t is not None:
                 lines.append("  этого товара в вашем трюме сейчас: %g т (точно из Cargo.json)" % cargo_t)
                 if cargo_t > o.volume_t + 1e-6:
-                    lines.append("  ⚠ Остаток в трюме больше спроса этой станции: "
-                                 "сюда выгодно сбытать %g т, останутся ещё %g т — "
-                                 "для остатка ищите следующую точку сбыта."
-                                 % (o.volume_t, cargo_t - o.volume_t))
+                    lines.append("  Внимание: остаток в трюме больше спроса этой "
+                                 "станции — сюда выгодно сбытать %g т, останутся "
+                                 "ещё %g т — для остатка ищите следующую точку "
+                                 "сбыта." % (o.volume_t, cargo_t - o.volume_t))
             lines.append("  объём продажи = минимум(тонны в вашем трюме, спрос рынка) = %g т" % o.volume_t)
             if o.source == "cargo_sell" and buy_paid is not None:
                 lines += [
@@ -4571,7 +4791,8 @@ class MainWindow(QMainWindow):
             else:
                 lines += [
                     "  цена скупки на станции: %s CR/т" % sell_s,
-                    "  ⚠ Цена вашей закупки в прочитанном журнале НЕ найдена — поэтому",
+                    "  Внимание: цена вашей закупки в прочитанном журнале НЕ "
+                    "найдена — поэтому",
                     "  в колонках «Маржа» и «Прибыль» указана ВЫРУЧКА за продажу этих тонн,",
                     "  а НЕ чистая прибыль (потраченные при закупке деньги не вычтены):",
                     "  выручка = %g т × %s CR = %s\u00A0CR" % (
@@ -4595,8 +4816,8 @@ class MainWindow(QMainWindow):
         lines = []
         if is_anomalous_margin(o.margin_pct):
             lines += [
-                "⚠ Аномально высокая маржа (≥100 %): сверьте цены и реальный спрос "
-                "на рынке в игре перед закупкой.", ""]
+                "Внимание: аномально высокая маржа (≥100 %) — сверьте цены и "
+                "реальный спрос на рынке в игре перед закупкой.", ""]
         lines += [
             "Маршрут: %s → %s%s" % (
                 o.buy_station_name, o.sell_station_name,
@@ -4921,8 +5142,17 @@ class MainWindow(QMainWindow):
     def _copy_best_chain(self):
         if not self._chains:
             return
+        # Этап 08 (U4-3): буфер + баллун-подтверждение
+        self._copy_route_text(_chain_clipboard_text(self._chains[0]),
+                              "Маршрут скопирован в буфер обмена.")
+
+    def _copy_route_text(self, text: str, message: str):
+        """Этап 08 (U4-3, арбитраж 10): копирование в буфер + баллун трея
+        через существующий сигнал region_tray_message (tray.py не менялся) —
+        у кнопок/меню копирования была тишина без обратной связи."""
         from PySide6.QtWidgets import QApplication
-        QApplication.clipboard().setText(_chain_clipboard_text(self._chains[0]))
+        QApplication.clipboard().setText(text)
+        self.region_tray_message.emit("Скопировано", message)
 
     # -------------------------------------------------- A4: обновление цен
 
@@ -5089,7 +5319,7 @@ class MainWindow(QMainWindow):
         if is_closed:
             lines.append("Петля: последняя лега возвращает в «%s»%s."
                          % (anchor_station,
-                            " (финиш в якоре)" if best.finished_at_anchor
+                            " (финиш в системе-якоре)" if best.finished_at_anchor
                             else ""))
         else:
             lines.append("Открытая цепочка: конечная остановка выбрана "
@@ -5112,8 +5342,10 @@ class MainWindow(QMainWindow):
                 if is_anomalous_margin(m_pct):
                     anomalous_legs.append((l, m_pct))
         if anomalous_legs:
+            # Этап 08: U5-7 (⚠→текст) СЛИТ с T1/U3-1 (убрано дублирующее
+            # «лега» перед %s — оно уже в join-шаблоне): было «лега лега 2».
             lines.append(
-                "⚠ Аномальная маржа (≥100 %%): лега %s — сверьте цены и "
+                "Внимание: аномальная маржа (≥100 %%): %s — сверьте цены и "
                 "спрос на рынке в игре перед закупкой."
                 % "; ".join("лега %d («%s», %.0f %%)" % (l.step,
                            l.system_name, m) for l, m in anomalous_legs))
@@ -5128,8 +5360,9 @@ class MainWindow(QMainWindow):
             flag = "stale"
         self.chain_age_label.setText("Возраст цепочки: %s"
                                      % age_flag_label(age, flag))
+        # Этап 08 (U2-10): fallback unknown-роли вместо #607080 (dark 3.02)
         self.chain_age_label.setStyleSheet(
-            "color: %s;" % AGE_COLORS.get(flag, "#607080"))
+            "color: %s;" % AGE_COLORS.get(flag, AGE_COLORS["unknown"]))
         # Таблица лег: строка старта + леги
         dash = "—"
         rows = [("Старт", anchor_system, anchor_station, dash, dash, dash,
@@ -5142,8 +5375,9 @@ class MainWindow(QMainWindow):
             if leg.note:
                 step += " ★"
             transfer = ("в системе" if leg.distance_ly is None
-                        else "%d хопов / %.1f ly" % (leg.hops,
-                                                     leg.distance_ly))
+                        else "%s / %.1f ly" % (
+                            plural(leg.hops, "хоп", "хопа", "хопов"),
+                            leg.distance_ly))
             # R2-02: пометка контрабанды в колонке товара (leg.contraband —
             # выставляется chain_engine; «неизвестно» ≠ «чисто»)
             cmark = _contraband_mark(getattr(leg, "contraband", ""))
@@ -5167,7 +5401,8 @@ class MainWindow(QMainWindow):
         self.chain_table.setRowCount(len(rows))
         # F-JT-6 (06B волна 1): янтарная подсветка лега с аномальной маржой
         # (≥100 %) — пара warn из _cell_contrast_colors (контраст WCAG
-        # 6.7–10.9 в обеих темах); маркер «⚠ » в колонке «Шаг»
+        # 6.7–10.9 в обеих темах); маркер «[!] » в колонке «Шаг»
+        # (этап 08, U5-7: был глиф «⚠ » — тофу на части систем)
         warn_bg, warn_fg = _cell_contrast_colors("warn")
         for row, values in enumerate(rows):
             anom_pct = None
@@ -5191,7 +5426,7 @@ class MainWindow(QMainWindow):
                         item.setBackground(warn_bg)
                         item.setForeground(warn_fg)
                         if col == 0:
-                            item.setText("⚠ " + text)
+                            item.setText("[!] " + text)
                             tip = ("Аномальная маржа лега: %.0f %% (≥100 %%) — "
                                    "сверьте цены и спрос на рынке в игре "
                                    "перед закупкой" % anom_pct)
@@ -5209,10 +5444,16 @@ class MainWindow(QMainWindow):
                         item.setForeground(QColor(AGE_COLORS["stale"]))
                     if col == 10:
                         # N4-2 (волна 3): возраст лега — цвет AGE_COLORS +
-                        # тултип источника «цены рынка» (единый язык A2)
-                        item.setForeground(QColor(
-                            AGE_COLORS.get(getattr(leg, "age_flag", ""),
-                                           "#607080")))
+                        # тултип источника «цены рынка» (единый язык A2).
+                        # Этап 08 (U2-11): в warn-строке (аномальная маржа)
+                        # fg НЕ перекрывать — warn_fg на #4d3d16 давал 4.41
+                        # в dark (< 4.5); возраст читаем и текстом ячейки.
+                        # Fallback неизвестного age_flag — unknown-роль
+                        # (был #607080, dark 3.02).
+                        if anom_pct is None:
+                            item.setForeground(QColor(
+                                AGE_COLORS.get(getattr(leg, "age_flag", ""),
+                                               AGE_COLORS["unknown"])))
                         item.setToolTip("%s\n%s" % (text, AGE_TIP_MARKET))
                 self.chain_table.setItem(row, col, item)
         # N4-2 (волна 3): янтарная строка — леги на устаревших ценах;
@@ -5283,8 +5524,9 @@ class MainWindow(QMainWindow):
             % _fmt_cr(leg.profit_cr),
             "  перелёт = %s" % ("в системе (внутри одной системы)"
                                 if leg.distance_ly is None
-                                else "%d хопов, %.1f ly"
-                                % (leg.hops, leg.distance_ly)),
+                                else "%s, %.1f ly"
+                                % (plural(leg.hops, "хоп", "хопа", "хопов"),
+                                   leg.distance_ly)),
             "  время   = %.1f\u00A0мин [ОЦЕНКА] (время перелёта и посадки — "
             "см. «Настройки»)" % leg.time_min,
             "",
@@ -5454,6 +5696,8 @@ class MainWindow(QMainWindow):
         row_reg = QHBoxLayout()
         self.sync_region_anchor_combo = QComboBox()
         self.sync_region_anchor_combo.setEditable(True)
+        # Этап 08 (U5-9): однострочные поля синка — не на всю ширину
+        self.sync_region_anchor_combo.setMaximumWidth(480)
         self.sync_region_anchor_combo.setToolTip(
             "Система-якорь: выберите из списка (первый пункт — «Система "
             "игрока») или впишите вручную")
@@ -5461,9 +5705,13 @@ class MainWindow(QMainWindow):
         self.sync_region_radius_spin.setRange(
             1, sync_service.REGION_MAX_RADIUS_LY)
         self.sync_region_radius_spin.setSuffix(" ly")
+        self.sync_region_radius_spin.setMaximumWidth(240)
         self.sync_region_radius_spin.setToolTip(
             "Радиус области вокруг якоря в световых годах (1–100)")
         self.sync_region_tab_btn = QPushButton("Синхронизировать регион")
+        # Этап 08 (U5-5): primary-кнопка экрана синхронизации
+        self.sync_region_tab_btn.setObjectName("primarySyncBtn")
+        self.sync_region_tab_btn.setStyleSheet(_primary_btn_style())
         self.sync_region_tab_btn.setToolTip(
             "Загрузить станции и цены систем вокруг выбранного якоря (сеть "
             "только в модуле синхронизации; результат — в уведомлениях трея "
@@ -5478,24 +5726,43 @@ class MainWindow(QMainWindow):
             "новые и устаревшие системы (инкрементально, через общий склад рынков).")
         self.sync_region_refresh_btn.clicked.connect(
             self._force_sync_region_from_sync_tab)
-        row_reg.addWidget(QLabel("Система-якорь"))
+        _sync_anchor_lbl = QLabel("Система-якорь")
+        # Этап 08 (T3/U3-3): тултип-пояснение единого термина
+        _sync_anchor_lbl.setToolTip(
+            "Система-якорь — точка отсчёта поиска: система игрока из журнала "
+            "или выбранная вручную")
+        row_reg.addWidget(_sync_anchor_lbl)
         row_reg.addWidget(self.sync_region_anchor_combo, 1)
         row_reg.addWidget(QLabel("Радиус"))
         row_reg.addWidget(self.sync_region_radius_spin)
         row_reg.addWidget(self.sync_region_tab_btn)
         row_reg.addWidget(self.sync_region_refresh_btn)
         form_reg.addRow(row_reg)
-        self.sync_region_only_anchor_chk = QCheckBox("Только система якоря")
+        # Этап 08 (U4-1, арбитраж 1, вариант (a)): имя контрола синка —
+        # «Синхронизировать только система-якорь» (раньше ДВЕ галочки с
+        # одинаковым именем «Только система якоря» на разных вкладках);
+        # значение зеркалируется на вкладку поиска. «Синк:» в имя НЕ введено
+        # (консенсус §4, T5).
+        self.sync_region_only_anchor_chk = QCheckBox(
+            "Синхронизировать только система-якорь")
         self.sync_region_only_anchor_chk.setToolTip(
             "Загрузить станции и цены только выбранной системы-якоря, без "
-            "соседних систем (радиус не влияет; кэш отдельный)")
+            "соседних систем (радиус не влияет; кэш отдельный). Значение "
+            "зеркалируется на вкладку «Поиск контрактов».")
         self.sync_region_only_anchor_chk.toggled.connect(
-            lambda checked: self.sync_region_radius_spin.setEnabled(not checked))
+            self._on_sync_only_anchor_toggled)
+        # Этап 08 (U4-1): зеркалирование радиуса между вкладками (только
+        # пользовательские изменения — программная установка в _load_filters
+        # идёт под blockSignals/флагом _anchor_mirroring)
+        self.region_radius_spin.valueChanged.connect(
+            self._mirror_radius_to_sync)
+        self.sync_region_radius_spin.valueChanged.connect(
+            self._mirror_radius_to_search)
         form_reg.addRow(self.sync_region_only_anchor_chk)
         self.sync_region_tab_hint = QLabel(
             "Загружает станции и цены областей в локальный кэш региона (хранится "
             "в БД local_cache.db — питает поиск «От текущей точки», охваты по "
-            "области и «Сложные маршруты»). После успешного синка регион "
+            "области и «Сложные маршруты»). После успешной синхронизации регион "
             "автоматически пересобирает ed.db и добавляет новые станции в таблицу "
             "выше — поэтому отдельной кнопки «только Sol» здесь больше не нужно.")
         self.sync_region_tab_hint.setWordWrap(True)
@@ -5504,6 +5771,8 @@ class MainWindow(QMainWindow):
         self.econ_from_pos_btn = QPushButton(
             "Экономика от текущей точки (по позиции из игры)")
         self.econ_from_pos_btn.setMinimumWidth(320)
+        # Этап 08 (U5-9/U5-11(б)): кнопка не растягивается на всю строку
+        self.econ_from_pos_btn.setMaximumWidth(520)
         self.econ_from_pos_btn.setToolTip(
             "Синхронизировать цены и станции вокруг ВАШЕГО текущего положения: "
             "система берётся из журнала игры (последняя известная позиция), если "
@@ -5552,10 +5821,65 @@ class MainWindow(QMainWindow):
     def _sync_region_fields_from_sync_tab(self):
         anchor = self.sync_region_anchor_combo.currentText().strip()
         self.region_anchor_combo.setCurrentText(anchor)
-        self.region_radius_spin.setValue(
-            self.sync_region_radius_spin.value())
-        self.region_only_anchor_chk.setChecked(
-            self.sync_region_only_anchor_chk.isChecked())
+        # Этап 08 (U4-1): перенос под guard-флагом — зеркалирование toggled/
+        # valueChanged уже держит значения равными; guard защищает от
+        # рекурсии и от перезаписи настроек при программной синхронизации.
+        self._anchor_mirroring = True
+        try:
+            self.region_radius_spin.setValue(
+                self.sync_region_radius_spin.value())
+            self.region_only_anchor_chk.setChecked(
+                self.sync_region_only_anchor_chk.isChecked())
+        finally:
+            self._anchor_mirroring = False
+
+    @Slot(bool)
+    def _on_search_only_anchor_toggled(self, checked: bool):
+        """Этап 08 (U4-1, арбитраж 1): действие пользователя на вкладке
+        поиска — спинбокс радиуса + зеркало на вкладку «Синхронизация»
+        (программные установки под _anchor_mirroring зеркало НЕ запускают)."""
+        self.region_radius_spin.setEnabled(not checked)
+        if self._anchor_mirroring:
+            return
+        self._anchor_mirroring = True
+        try:
+            self.sync_region_only_anchor_chk.setChecked(checked)
+        finally:
+            self._anchor_mirroring = False
+
+    @Slot(bool)
+    def _on_sync_only_anchor_toggled(self, checked: bool):
+        """Этап 08 (U4-1): симметричный обработчик вкладки «Синхронизация»."""
+        self.sync_region_radius_spin.setEnabled(not checked)
+        if self._anchor_mirroring:
+            return
+        self._anchor_mirroring = True
+        try:
+            self.region_only_anchor_chk.setChecked(checked)
+        finally:
+            self._anchor_mirroring = False
+
+    @Slot(int)
+    def _mirror_radius_to_sync(self, value: int):
+        """Этап 08 (U4-1): радиус поиска → спинбокс радиуса синка."""
+        if self._anchor_mirroring:
+            return
+        self._anchor_mirroring = True
+        try:
+            self.sync_region_radius_spin.setValue(value)
+        finally:
+            self._anchor_mirroring = False
+
+    @Slot(int)
+    def _mirror_radius_to_search(self, value: int):
+        """Этап 08 (U4-1): радиус синка → спинбокс радиуса поиска."""
+        if self._anchor_mirroring:
+            return
+        self._anchor_mirroring = True
+        try:
+            self.region_radius_spin.setValue(value)
+        finally:
+            self._anchor_mirroring = False
 
     def _sync_region_from_sync_tab(self):
         """Кнопка на вкладке «Синхронизация»: переносит якорь/радиус в общий
@@ -5656,9 +5980,12 @@ class MainWindow(QMainWindow):
             reg_age = None
         if reg_age is not None:
             if reg_age < sync_service.REGION_TTL_S / 3600.0:
-                color, note = "#2e7d32", "свежие (хранятся 6 ч)"
+                color = _role_colors("success")[0]
+                note = "свежие (хранятся 6 ч)"
             else:
-                color, note = "#b07d00", "старше 6 ч — нажмите синк региона/«Обновить принудительно»"
+                color = _role_colors("warn")[0]
+                note = ("старше 6 ч — нажмите синхронизацию региона "
+                        "или «Обновить принудительно»")
             # F-JT-9(а) (волна 3): fmt_hours уже содержит «назад» — дубль убран
             lbl.setText(
                 "Возраст данных экономики вашего региона «%s»: снимок обновлён %s — %s."
@@ -5672,9 +5999,14 @@ class MainWindow(QMainWindow):
                 "повреждён — перезапустите синхронизацию." % ra_anchor)
             lbl.setStyleSheet("color: %s;" % AGE_COLORS["stale"])
         else:
+            # Этап 08 (U4-6): развести слова — таблица синка показывает КЭШ
+            # СИСТЕМ («готово» = системы загружены), а эта строка — ЦЕНЫ
+            # РЕГИОНА (возраст кэша цен). Раньше обе строки одновременно
+            # говорили «регион … готово» и «регион … ещё не синхронизирован».
             lbl.setText(
-                "Возраст данных экономики вашего региона: регион «%s» ещё не синхронизирован — "
-                "нажмите «Экономика от текущей точки» (или «Синхронизировать регион»)." % (ra_anchor or "—"))
+                "Возраст данных экономики вашего региона: цены региона «%s» ещё "
+                "не загружались — нажмите «Экономика от текущей точки» (или "
+                "«Синхронизировать регион»)." % (ra_anchor or "—"))
             lbl.setStyleSheet(_muted_style())
 
     def _refresh_sync_tab(self):
@@ -5723,15 +6055,19 @@ class MainWindow(QMainWindow):
                 detail_parts.append(plural(entry["systems_ok"], "система",
                                            "системы", "систем"))
             elif key == "edsm_region":
-                # GA-1 2026-12-27: якорь/радиус последнего прогона fetch_region
+                # GA-1 2026-12-27: якорь/радиус последнего прогона fetch_region.
+                # Этап 08 (U4-6): «кэш систем: N систем (радиус R)» — явное
+                # слово «кэш систем», чтобы не противоречить строке возраста
+                # ЦЕН региона ниже («цены ещё не загружались»).
                 if entry.get("anchor"):
                     detail_parts.append("от «%s»" % entry["anchor"])
-                if entry.get("radius_ly") is not None:
-                    detail_parts.append("радиус %g ly"
-                                        % float(entry["radius_ly"]))
                 if entry.get("systems_ok") is not None:
-                    detail_parts.append(plural(entry["systems_ok"], "система",
-                                               "системы", "систем"))
+                    rad_s = (" (радиус %g ly)" % float(entry["radius_ly"])
+                             if entry.get("radius_ly") is not None else "")
+                    detail_parts.append(
+                        "кэш систем: %s%s"
+                        % (plural(entry["systems_ok"], "система", "системы",
+                                  "систем"), rad_s))
                 if entry.get("systems_fresh_skipped"):
                     detail_parts.append(
                         "пропущено свежих: %d" % entry["systems_fresh_skipped"])
@@ -5766,8 +6102,7 @@ class MainWindow(QMainWindow):
                     "Источник: %s" % MODULE_SOURCES.get(key, key)
                     if col == 0 else text)
                 if col == 1:
-                    item.setForeground(QColor(SYNC_STATUS_COLORS.get(
-                        status, "#607080")))
+                    item.setForeground(QColor(_sync_status_color(status)))
                 if col == 2:
                     # A2 (волна 3): тултип возраста по источнику модуля
                     age_tip = {"edsm_region": AGE_TIP_REGION,
@@ -5908,7 +6243,7 @@ class MainWindow(QMainWindow):
         outer.setContentsMargins(0, 0, 0, 0)
         inner = QWidget()
         root = QVBoxLayout(inner)
-        root.setSpacing(5)
+        root.setSpacing(GROUP_SPACING)  # Этап 08 (U5-8)
         scroll = QScrollArea(page)
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QScrollArea.Shape.NoFrame)
@@ -6031,13 +6366,21 @@ class MainWindow(QMainWindow):
         self.set_economy_combo.currentIndexChanged.connect(
             self._update_economy_combo_tooltip)
         self._update_economy_combo_tooltip()
-        form_economy.addRow("Режим поиска", self.set_economy_combo)
+        # Этап 08 (U4-4, арбитраж 10): «Режим поиска» в настройках означал
+        # ДРУГОЕ, чем на вкладке поиска (v1/v2) — единый термин «режим
+        # экономики» (заголовок группы :5997 и проза по всему приложению).
+        # Сверено с вердиктом этапа 02 (01-economy-modes-consensus, строка
+        # таблицы economy_mode): там термин «Режим экономики поиска» —
+        # переименование не противоречит дословности.
+        form_economy.addRow("Режим экономики", self.set_economy_combo)
         self.set_quick_count_spin = QSpinBox()
         self.set_quick_count_spin.setRange(3, 10)
+        # Этап 08 (T14/U3-14): порядок слов и падеж (было «быстро режима…
+        # во временной бюджет»)
         self.set_quick_count_spin.setToolTip(
-            "Сколько станций быстро режима дополнительно проверяет онлайн на "
-            "свежие цены (3–10). Если проверка не укладывается во временной "
-            "бюджет, берётся минимальное число станций и в результатах "
+            "Сколько станций в быстром режиме дополнительно проверяет онлайн "
+            "на свежие цены (3–10). Если проверка не укладывается в бюджет "
+            "времени, берётся минимальное число станций и в результатах "
             "честно помечается «проверено N из K систем».")
         form_economy.addRow("Станций онлайн-проверки", self.set_quick_count_spin)
         self.set_quick_ttl_combo = QComboBox()
@@ -6176,6 +6519,14 @@ class MainWindow(QMainWindow):
         note.setStyleSheet(_muted_style())
         root.addWidget(note)
         root.addStretch(1)
+        # Этап 08 (U5-9): однострочные поля настроек не растягиваются на
+        # всю ширину вкладки (UX5-r1: чересчур широкие QLineEdit/комбо)
+        for _w in (self.set_system_edit, self.set_station_combo,
+                   self.set_ship_combo, self.set_capital_edit,
+                   self.set_economy_combo, self.set_quick_count_spin,
+                   self.set_quick_ttl_combo, self.set_notify,
+                   self.set_forbidden_edit):
+            _w.setMaximumWidth(560)
         self.settings_tab = page
         self.tabs.addTab(page, "Настройки")
 
@@ -6821,12 +7172,14 @@ class MainWindow(QMainWindow):
 
         page = QWidget()
         root = QVBoxLayout(page)
-        root.setContentsMargins(8, 8, 8, 8)
-        root.setSpacing(6)
+        # Этап 08 (U5-8): единые константы отступов
+        root.setContentsMargins(GROUP_MARGIN, GROUP_MARGIN, GROUP_MARGIN,
+                                GROUP_MARGIN)
+        root.setSpacing(GROUP_SPACING)
 
         grp = QGroupBox("Наличие кораблей (верфь) и модулей (оснащение) — вкладка «Где купить»")
         g = QVBoxLayout(grp)
-        g.setSpacing(5)
+        g.setSpacing(GROUP_SPACING)
 
         r1 = QHBoxLayout()
         r1.addWidget(QLabel("Искать:"))
@@ -6882,12 +7235,19 @@ class MainWindow(QMainWindow):
         g.addLayout(r1)
 
         r2 = QHBoxLayout()
-        r2.addWidget(QLabel("Система-точка:"))
+        # Этап 08 (T3/U3-3): единое имя сущности на всех вкладках —
+        # «Система-якорь» (было «Система-точка:» — третий вариант лейбла)
+        _eq_anchor_lbl = QLabel("Система-якорь:")
+        _eq_anchor_lbl.setToolTip(
+            "Система-якорь — точка отсчёта поиска: система игрока из журнала "
+            "или выбранная вручную")
+        r2.addWidget(_eq_anchor_lbl)
         self.eq_anchor_combo = QComboBox()
         self.eq_anchor_combo.setEditable(True)
         self.eq_anchor_combo.setToolTip(
-            "Система, ОТ которой считаются расстояния до станций. Выберите из списка, нажмите «Из игры» "
-            "для фактической системы или «Из настроек». Координаты системы для сферы берутся из локальной БД.")
+            "Система-якорь — точка отсчёта расстояний до станций. Выберите из "
+            "списка, нажмите «Из игры» для фактической системы или «Из "
+            "настроек». Координаты системы для сферы берутся из локальной БД.")
         r2.addWidget(self.eq_anchor_combo, 1)
         self.eq_from_journal_btn = QPushButton("Из игры")
         self.eq_from_journal_btn.setToolTip("Подставить систему вашего фактического положения из журнала игры (без сети).")
@@ -6899,8 +7259,9 @@ class MainWindow(QMainWindow):
         r2.addWidget(self.eq_from_settings_btn)
         self.eq_only_system_chk = QCheckBox("Только система якоря")
         self.eq_only_system_chk.setToolTip(
-            "Искать станции СТРОГО внутри системы-точки (поле «Радиус» при этом отключается). "
-            "Полезно для быстрой проверки «что продаётся прямо здесь».")
+            "Искать станции СТРОГО внутри системы-якоря (поле «Радиус» при "
+            "этом отключается). Полезно для быстрой проверки «что продаётся "
+            "прямо здесь».")
         r2.addWidget(self.eq_only_system_chk)
         r2.addWidget(QLabel("Радиус:"))
         self.eq_radius_spin = QSpinBox()
@@ -6908,8 +7269,9 @@ class MainWindow(QMainWindow):
         self.eq_radius_spin.setValue(20)
         self.eq_radius_spin.setSuffix(" ly")
         self.eq_radius_spin.setToolTip(
-            "Радиус сферы вокруг системы-точки, световых лет. Синхронизация сохраняет ВСЕ станции с услугами "
-            "этого охвата в local_cache.db, поэтому следующий поиск по уже скачанному региону идёт без сети.")
+            "Радиус сферы вокруг системы-якоря, световых лет. Синхронизация "
+            "сохраняет ВСЕ станции с услугами этого охвата в local_cache.db, "
+            "поэтому следующий поиск по уже скачанному региону идёт без сети.")
         self.eq_only_system_chk.toggled.connect(
             lambda checked: self.eq_radius_spin.setEnabled(not checked))
         r2.addWidget(self.eq_radius_spin)
@@ -6946,6 +7308,9 @@ class MainWindow(QMainWindow):
 
         r4 = QHBoxLayout()
         self.eq_db_btn = QPushButton("Найти в БД (без сети)")
+        # Этап 08 (U5-5): primary-кнопка экрана «Где купить»
+        self.eq_db_btn.setObjectName("primaryEquipBtn")
+        self.eq_db_btn.setStyleSheet(_primary_btn_style())
         self.eq_db_btn.setToolTip(
             "Мгновенный поиск ТОЛЬКО по уже сохранённым в local_cache.db данным — сеть и подпроцессы не вызываются. "
             "Если база региона ещё пуста, кнопка честно предложит выполнить синхронизацию.")
@@ -6958,7 +7323,8 @@ class MainWindow(QMainWindow):
             "shipyard_updated_at источника) и сразу выполняет поиск. Если свежий охват (<24 ч) уже в БД — сеть не вызывается.")
         self.eq_sync_btn.clicked.connect(lambda: self.sync_equipment_and_search(False))
         r4.addWidget(self.eq_sync_btn)
-        self.eq_force_btn = QPushButton("Принудительно с сети")
+        # Этап 08 (T11/U3-11): единое имя действия с вкладкой «Синхронизация»
+        self.eq_force_btn = QPushButton("Обновить принудительно")
         self.eq_force_btn.setToolTip(
             "Обходит свежий охват <24 ч и файловый кэш скрипта: заново запрашивает Spansh прямо сейчас. "
             "Учтите: сами даты обновления магазина зависят от того, когда игроки посещали станцию — свежесть "
@@ -6987,10 +7353,11 @@ class MainWindow(QMainWindow):
         self.eq_status_label.setStyleSheet(_accent_style())
         root.addWidget(self.eq_status_label)
 
+        # Этап 08 (U1-1): колонка 2 «Система» 125→150 (элидирование без тултипа)
         self.eq_table = self._eq_make_table(
             ["Модуль / корабль", "Станция", "Система", "Тело / планета", "ly от точки",
              "Прыжки (оц.)", "LS от звезды", "Цена", "Тип цены", "Пад", "Возраст данных", "Источник"],
-            [260, 165, 125, 120, 85, 85, 90, 115, 95, 55, 125, 95])
+            [260, 165, 150, 120, 85, 85, 90, 115, 95, 55, 125, 95])
         self.eq_table.setToolTip(
             "Двойной клик по строке — полные детали цены, дат и источника. Ширина колонок тянется мышью "
             "и запоминается. Клик по заголовку сортирует таблицу.")
@@ -7083,10 +7450,13 @@ class MainWindow(QMainWindow):
         self._sort_eq_results()
         self._populate_eq_table()
         scope_txt = "только система «%s»" % anchor if only_sys else "радиус %g ly от «%s»" % (radius, anchor)
-        # F-EQ-1 (волна 3): склонение счётных имён (plural — единый хелпер)
-        msg = "«%s» — найдено %s на %s (%s)%s." % (
-            what, plural(meta["count"], "позиция", "позиции", "позиций"),
-            plural(meta["stations_count"], "станция", "станции", "станций"),
+        # F-EQ-1 (волна 3): склонение счётных имён (plural — единый хелпер).
+        # Этап 08 (T2/U3-2): после предлога «на» — ПРЕДЛОЖНЫЙ падеж
+        # (stations_prep_phrase), порядок «найдено на N станциях: M позиций»
+        # — грамматически корректный.
+        msg = "«%s» — найдено на %s: %s (%s)%s." % (
+            what, stations_prep_phrase(meta["stations_count"]),
+            plural(meta["count"], "позиция", "позиции", "позиций"),
             scope_txt, pad_note)
         cut_parts = []
         if meta.get("ls_excluded"):
@@ -7185,6 +7555,10 @@ class MainWindow(QMainWindow):
                     it.setToolTip("Основа возраста: %s\nВремя: %s\nСкачано в нашу БД: %s\n%s"
                                   % (r.get("age_basis"), r.get("source_ts"), r.get("synced_at"),
                                      AGE_TIP_DOWNLOAD))
+                elif c in (1, 2, 3):
+                    # Этап 08 (U1-1): Станция/Система/Тело — полный текст в
+                    # тултипе (в узких колонках элидируются без него)
+                    it.setToolTip(str(val))
                 elif c in (5, 6):
                     it.setToolTip("Прыжки — [ОЦЕНКА] BFS по прямым расстояниям между системами охвата; LS — удаление от точки выхода.")
                 if r.get("stale") and c == 10:
@@ -7384,14 +7758,28 @@ class MainWindow(QMainWindow):
         self._fit_plan = None
         self._ft_plan_text = ""
         self._ft_route = None
+        # Этап 08 (U5-1, P0; арбитраж 3, вариант A): внутренняя прокрутка
+        # страницы фита по прецеденту _build_search_tab — при высоте окна
+        # 720-760 px ряд кнопок sr3 сжимался в полоску 2-3 px и становился
+        # функционально недоступным.
         page = QWidget()
-        root = QVBoxLayout(page)
-        root.setContentsMargins(8, 8, 8, 8)
-        root.setSpacing(6)
+        outer = QVBoxLayout(page)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea(page)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        inner = QWidget()
+        scroll.setWidget(inner)
+        outer.addWidget(scroll)
+        root = QVBoxLayout(inner)
+        # Этап 08 (U5-8): единые константы отступов
+        root.setContentsMargins(GROUP_MARGIN, GROUP_MARGIN, GROUP_MARGIN,
+                                GROUP_MARGIN)
+        root.setSpacing(GROUP_SPACING)
 
         grp = QGroupBox("Подбор оснащения под механику фарма/боя — по реальным слотам корабля из ed.db")
         g = QVBoxLayout(grp)
-        g.setSpacing(4)
+        g.setSpacing(GROUP_SPACING)  # Этап 08 (U5-8)
         r1 = QHBoxLayout()
         r1.addWidget(QLabel("Механика:"))
         self.ft_preset_combo = QComboBox()
@@ -7520,7 +7908,7 @@ class MainWindow(QMainWindow):
 
         sgrp = QGroupBox("Где докупить позиции фита — поиск в local_cache.db и план за минимум остановок")
         s = QVBoxLayout(sgrp)
-        s.setSpacing(4)
+        s.setSpacing(GROUP_SPACING)  # Этап 08 (U5-8)
         sr1 = QHBoxLayout()
         sr1.addWidget(QLabel("От системы:"))
         self.ft_anchor_combo = QComboBox()
@@ -7571,6 +7959,9 @@ class MainWindow(QMainWindow):
 
         sr3 = QHBoxLayout()
         self.ft_db_plan_btn = QPushButton("Найти в БД (без сети)")
+        # Этап 08 (U5-5): primary-кнопка экрана фита (ряд sr3)
+        self.ft_db_plan_btn.setObjectName("primaryFitPlanBtn")
+        self.ft_db_plan_btn.setStyleSheet(_primary_btn_style())
         self.ft_db_plan_btn.setToolTip("Построить план закупки только по уже сохранённым в local_cache.db станциям — без сети.")
         self.ft_db_plan_btn.clicked.connect(self.build_fit_shopping_plan)
         sr3.addWidget(self.ft_db_plan_btn)
@@ -7606,6 +7997,16 @@ class MainWindow(QMainWindow):
         self.ft_export_plan_btn.clicked.connect(self._export_plan_clicked)
         sr3.addWidget(self.ft_export_plan_btn)
         sr3.addStretch(1)
+        # Этап 08 (U5-1, арбитраж 3): страховка ряда кнопок плана закупки —
+        # минимум 24 px и фиксированная вертикальная политика (при скролле
+        # страницы ряд не схлопывается в полоску).
+        for _b in (self.ft_db_plan_btn, self.ft_sync_plan_btn,
+                   self.ft_plan_text_btn, self.ft_copy_plan_btn,
+                   self.ft_route_btn, self.ft_export_plan_btn):
+            _b.setMinimumHeight(24)
+            _sp = _b.sizePolicy()
+            _sp.setVerticalPolicy(QSizePolicy.Policy.Fixed)
+            _b.setSizePolicy(_sp)
         s.addLayout(sr3)
         self.ft_subtabs = QTabWidget()
         p1 = QWidget()
@@ -7663,10 +8064,32 @@ class MainWindow(QMainWindow):
         v1.addWidget(self.ft_loadout_label)
         # F-EQ-3 (волна 3): «Статус» 150→190 — суффиксы «(ВЫКЛЮЧЕН)» /
         # «(повреждён X%)» не обрезаются (тултип ячейки уже полный)
+        # Этап 08 (U1-1): колонка 0 «Позиция шаблона» 230→270 (имена позиций
+        # «Геологоразведчик (1A — …)» элидировались без тултипа).
         self.ft_table = self._eq_make_table(
             ["Позиция шаблона", "Модуль (EN, класс, рейтинг)", "Слот корабля", "Статус",
              "Стоимость", "Масса, т", "Пояснение / причина"],
-            [230, 260, 115, 190, 115, 75, 320])
+            [270, 260, 115, 190, 115, 75, 320])
+        # Этап 08 (U5-6, консенсус §3): тултипы заголовков fit-таблицы
+        # (было 0/7) через _set_left_headers по образцу region/chain-таблиц.
+        _set_left_headers(self.ft_table, (
+            "Позиция шаблона", "Модуль (EN, класс, рейтинг)", "Слот корабля",
+            "Статус", "Стоимость", "Масса, т", "Пояснение / причина"), {
+            0: "Позиция шаблона фита: модуль и слот. Двойной клик — полное "
+               "пояснение позиции и ограничения раскладки",
+            1: "EN-имя модуля из ed.db, класс и рейтинг. Русское имя модуля — "
+               "в деталях позиции (двойной клик)",
+            2: "Слот корабля, в который ставится модуль (ed.db). «Порядок "
+               "Opt N» — сортировка слотов по убыванию размера, не игровые "
+               "номера Slot01",
+            3: "Статус позиции: установлена / ВЫКЛЮЧЕН / повреждён (с %); "
+               "галочка в блоке выше — позиция входит в фит",
+            4: "Каталожная цена из ed.db (без станционных скидок); покупные "
+               "лимпеты в стоимость не входят",
+            5: "Масса модуля, тонны (ed.db)",
+            6: "Почему позиция/слот именно такой: ограничения, restricted-"
+               "слоты, инженерия и питание в бою не моделируются",
+        })
         self.ft_table.setToolTip("Двойной клик — полное пояснение позиции и ограничения раскладки. Ширина колонок тянется мышью.")
         self.ft_table.cellDoubleClicked.connect(lambda row, _c: self._open_ft_position_details(row))
         v1.addWidget(self.ft_table)
@@ -7864,6 +8287,11 @@ class MainWindow(QMainWindow):
                 it = QTableWidgetItem(str(val))
                 if c == 0:
                     it.setData(Qt.ItemDataRole.UserRole, i)
+                    # Этап 08 (U1-1): полный текст позиции в тултипе
+                    it.setToolTip(str(val))
+                elif c in (2, 4, 5):
+                    # Этап 08 (U1-1/U5-6): слот/стоимость/масса — тултип
+                    it.setToolTip(str(val))
                 if not p["fitted"]:
                     bg_c, fg_c = _cell_contrast_colors("bad")
                     it.setBackground(bg_c)
@@ -9268,7 +9696,8 @@ class MainWindow(QMainWindow):
                 "корабль, размер трюма с модулями, дальность прыжка и текущий баланс (капитал).\n\n"
                 "2) Если цены региона ещё не загружены — на вкладке «Синхронизация» нажмите синхронизацию региона "
                 "«от текущей позиции» (или прямо здесь запустите поиск «От текущей точки»: при отсутствии/старости "
-                "кэша региона старше 6 часов программа загрузит его сама через sync-модуль).\n\n"
+                "кэша региона старше 6 часов программа загрузит его сама — "
+                "через вкладку «Синхронизация»).\n\n"
                 "3) Выберите режим переключателем «Режим поиска» (между группой «Ваш корабль и общие фильтры» и панелью "
                 "фильтров). На экране показывается ТОЛЬКО ОДНА панель выбранного режима — вторая скрыта, чтобы отдать "
                 "больше места таблице:\n"
@@ -9281,7 +9710,7 @@ class MainWindow(QMainWindow):
                 "4) Кликните по заголовку любой колонки — таблица отсортируется (повторный клик меняет порядок). "
                 "По умолчанию сделки уже отсортированы по доходности CR/час (денег в час), а не просто по цене товара.\n\n"
                 "5) Двойной клик по строке (или Enter) открывает детальный расчёт: цены покупки и продажи, "
-                "планету/тело станций, остаток товара, точную формулу прибыли и времени, возраст цен и источник."
+                "планету/тело, у которых стоят станции, остаток товара, точную формулу прибыли и времени, возраст цен и источник."
             )),
             ("2. Позиция из игры: кнопка и автозаполнение", (
                 "КАК ПОЛУЧАЕТСЯ ПОЗИЦИЯ И ПОЧЕМУ ПОЛЯ ТЕПЕРЬ СИНХРОНИЗИРОВАНЫ\n\n"
@@ -9387,7 +9816,7 @@ class MainWindow(QMainWindow):
                 "последний столбец автоматически.\n"
                 "• Сортировка — клик по заголовку колонки (первый клик по числовой — по убыванию, по тексту — по алфавиту; "
                 "повторный клик переворачивает порядок; стрелка ▼/▲ в заголовке показывает направление).\n"
-                "• «⚠ » перед названием товара — аномально высокая маржа (≥100 %, товар якобы удваивается в цене). "
+                "• Метка «[!] » перед названием товара — аномально высокая маржа (≥100 %, товар якобы удваивается в цене). "
                 "Это сигнал проверить спрос и наличие в игре: такие спреды часто стоят на фоне нулевого спроса или "
                 "устаревших выгрузок.\n"
                 "• Возраст данных: свежие (<6 ч), «возможно устарело» (6–24 ч), «устарело» (>24 ч). Возраст считается "
@@ -10064,20 +10493,61 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(page, "Помощь")
         self._filter_help_topics("")
 
+    # Этап 08 (U4-5, консенсус §6, арбитраж 10): карта «тема (№) → секция»
+    # для оглавления «Помощи» — черновик по схеме UX4-r2 §6; 7 секций по
+    # вкладкам. Непривязанные темы (безопасность карты) — в «Сессии и разное».
+    _HELP_SECTIONS = (
+        ("Старт", (1, 2, 13)),
+        ("Поиск контрактов", (3, 4, 5, 6, 7, 12, 27)),
+        ("Синхронизация и данные", (10, 11, 17, 21)),
+        ("Маршруты и цепочки", (8, 20)),
+        ("Добыча", (9, 19)),
+        ("Оснащение и закупка", (15, 16, 18, 22, 23, 24, 25, 26, 30, 31)),
+        ("Сессии и разное", (14, 28, 29)),
+    )
+
     def _filter_help_topics(self, query: str):
         q = (query or "").strip().lower()
-        cur_row = self.help_list.currentRow()
         self.help_list.blockSignals(True)
         self.help_list.clear()
         first_idx = None
-        for idx, (title, text) in enumerate(self._help_topics):
-            if q and q not in title.lower() and q not in text.lower():
+        mapped = {n for _t, nums in self._HELP_SECTIONS for n in nums}
+
+        def _matches(title: str, text: str) -> bool:
+            return not q or q in title.lower() or q in text.lower()
+
+        for sec_title, sec_nums in self._HELP_SECTIONS:
+            # Пустые секции при фильтрации скрываются (консенсус §6)
+            rows = [(idx, title, text)
+                    for idx, (title, text) in enumerate(self._help_topics)
+                    if (idx + 1) in sec_nums and _matches(title, text)]
+            if not rows:
                 continue
-            item = QListWidgetItem(title)
-            item.setData(Qt.ItemDataRole.UserRole, idx)
-            self.help_list.addItem(item)
-            if first_idx is None:
-                first_idx = self.help_list.count() - 1
+            sec_item = QListWidgetItem(sec_title)
+            # Невыбираемый заголовок секции (Qt.NoItemFlags) — _show_help_row
+            # и поиск по UserRole его игнорируют
+            sec_item.setFlags(Qt.ItemFlag.NoItemFlags)
+            self.help_list.addItem(sec_item)
+            for idx, title, _text in rows:
+                item = QListWidgetItem(title)
+                item.setData(Qt.ItemDataRole.UserRole, idx)
+                self.help_list.addItem(item)
+                if first_idx is None:
+                    first_idx = self.help_list.count() - 1
+        # Темы вне карты _HELP_SECTIONS (страховка) — в секцию «Сессии и разное»
+        loose = [(idx, title, text)
+                 for idx, (title, text) in enumerate(self._help_topics)
+                 if (idx + 1) not in mapped and _matches(title, text)]
+        if loose:
+            sec_item = QListWidgetItem("Сессии и разное")
+            sec_item.setFlags(Qt.ItemFlag.NoItemFlags)
+            self.help_list.addItem(sec_item)
+            for idx, title, _text in loose:
+                item = QListWidgetItem(title)
+                item.setData(Qt.ItemDataRole.UserRole, idx)
+                self.help_list.addItem(item)
+                if first_idx is None:
+                    first_idx = self.help_list.count() - 1
         self.help_list.blockSignals(False)
         if first_idx is not None:
             self.help_list.setCurrentRow(first_idx)
@@ -10156,6 +10626,17 @@ class MainWindow(QMainWindow):
             tmap = dict(tmap)
             tmap.pop("region_table", None)
             s.layout_version = 3
+        if int(getattr(s, "layout_version", 0) or 0) < 4:
+            # Разовая миграция (этап 08, U1-1/U1-3/T10, консенсус §3): дефолтные
+            # ширины изменены — mining «Система» 100→140, eq «Система»
+            # 125→150, ft «Позиция шаблона» 230→270, chain «Шаг» 60→80,
+            # region кол. 9 64→84. Сохранённые ширины этих таблиц сбрасываются
+            # на новые дефолты; ручные правки ОСТАЛЬНЫХ таблиц сохраняются.
+            tmap = dict(tmap)
+            for _tn in ("mining_table", "eq_table", "ft_table", "chain_table",
+                        "region_table"):
+                tmap.pop(_tn, None)
+            s.layout_version = 4
         for name, cmap in tmap.items():
             tbl = getattr(self, name, None)
             if tbl is None or not isinstance(cmap, dict):
@@ -10398,8 +10879,8 @@ class MainWindow(QMainWindow):
             lines.append("  топливо по Status.json: данных нет (файл не найден)")
         legal = (st or {}).get("legal_state")
         if legal:
-            warn = (" ⚠ Статус НЕ Clean — проверьте доступ к станциям/сбыту и риски штрафов."
-                    if str(legal).lower() != "clean" else "")
+            warn = (" Внимание: статус НЕ Clean — проверьте доступ к станциям/сбыту "
+                    "и риски штрафов." if str(legal).lower() != "clean" else "")
             lines.append("  юридический статус в игре (LegalState, на %s): %s%s" % (
                 st.get("timestamp") or "—", legal, warn))
         bm = getattr(self, "_bm_stations", None)
@@ -11150,6 +11631,9 @@ class MainWindow(QMainWindow):
         fe.addRow(row_scope)
         row_btn = QHBoxLayout()
         self.mining_search_btn = QPushButton("Найти места добычи")
+        # Этап 08 (U5-5): primary-кнопка экрана добычи
+        self.mining_search_btn.setObjectName("primaryMiningBtn")
+        self.mining_search_btn.setStyleSheet(_primary_btn_style())
         # F-JT-5 (06B волна 3): честная маркировка сети — первый поиск при
         # пустом/старом кэше требует сети (Spansh)
         self.mining_search_btn.setToolTip(
@@ -11183,21 +11667,48 @@ class MainWindow(QMainWindow):
         # Сворачиваемая памятка игрока — по фактам механики добычи и форматов данных
         self.mining_memo_box = QFrame()
         self.mining_memo_box.setObjectName("miningMemoBox")
-        self.mining_memo_box.setStyleSheet(
-            "#miningMemoBox { background-color: #f4f7fa; border: 1px solid #c9d3dd;"
-            " border-radius: 4px; }"
-            "#miningMemoBox QLabel { background: transparent; border: none; color: #1f2d3d; }")
+        # Этап 08 (U2-12, консенсус §1): тема-зависимая палитра карточки —
+        # light прежняя (#f4f7fa/#c9d3dd/#1f2d3d), dark — палитра терминальных
+        # блоков (#2b2e33/#565c63/#e8e8e8), новых hex не введено.
+        if _is_dark_ui():
+            self.mining_memo_box.setStyleSheet(
+                "#miningMemoBox { background-color: #2b2e33; border: 1px solid #565c63;"
+                " border-radius: 4px; }"
+                "#miningMemoBox QLabel { background: transparent; border: none;"
+                " color: #e8e8e8; }")
+            _memo_fg = "#e8e8e8"
+        else:
+            self.mining_memo_box.setStyleSheet(
+                "#miningMemoBox { background-color: #f4f7fa; border: 1px solid #c9d3dd;"
+                " border-radius: 4px; }"
+                "#miningMemoBox QLabel { background: transparent; border: none;"
+                " color: #1f2d3d; }")
+            _memo_fg = "#1f2d3d"
         memo_outer = QVBoxLayout(self.mining_memo_box)
         memo_outer.setContentsMargins(8, 4, 8, 5)
         memo_outer.setSpacing(3)
-        self.mining_memo_btn = QPushButton("Памятка добычи: что лететь, модули и колонки (нажмите, чтобы свернуть/развернуть)")
+        # Этап 08 (U5-12): подпись 81→~35 символов (в одну строку w=481 не
+        # влезала); подробности о содержании — в тултипе
+        self.mining_memo_btn = QPushButton(
+            "Памятка добычи (свернуть/развернуть)")
         self.mining_memo_btn.setCheckable(True)
         self.mining_memo_btn.setChecked(True)
         self.mining_memo_btn.setToolTip(
-            "Сворачивает или разворачивает памятку добычи. Свёрнутая памятка "
-            "освобождает больше высоты для таблицы мест добычи.")
-        self.mining_memo_btn.setStyleSheet(
-            "text-align: left; font-weight: bold; color: #16324f; padding: 2px 0;")
+            "Памятка добычи: куда лететь по строкам (кольца и RES), модули на "
+            "корабле и колонки таблицы. Сворачивает или разворачивает памятку; "
+            "свёрнутая освобождает больше высоты для таблицы мест добычи.")
+        # Этап 08 (U2-6+U5-2 — ОДИН фикс): тема-зависимый fg кнопки.
+        # Light — прежний #16324f на фоне карточки #f4f7fa (явно задан);
+        # dark — accent-роль #9cc5ff на фоне Button темы (было: #16324f
+        # без фона, контраст 1.04 — текст невидим).
+        if _is_dark_ui():
+            self.mining_memo_btn.setStyleSheet(
+                "text-align: left; font-weight: bold; color: #9cc5ff;"
+                " padding: 2px 0;")
+        else:
+            self.mining_memo_btn.setStyleSheet(
+                "text-align: left; font-weight: bold; background-color: #f4f7fa;"
+                " color: #16324f; padding: 2px 0;")
         self.mining_memo_btn.toggled.connect(self._toggle_mining_memo)
         memo_outer.addWidget(self.mining_memo_btn, 0, Qt.AlignmentFlag.AlignLeft)
 
@@ -11208,8 +11719,11 @@ class MainWindow(QMainWindow):
         self.mining_memo_label.setReadOnly(True)
         self.mining_memo_label.setFixedHeight(168)
         self.mining_memo_label.setFrameShape(QFrame.Shape.NoFrame)
+        # Этап 08 (U5-4): objectName + палитра карточки из _memo_fg
+        self.mining_memo_label.setObjectName("miningMemoEdit")
         self.mining_memo_label.setStyleSheet(
-            "QTextEdit { background: transparent; border: none; color: #1f2d3d; }")
+            "QTextEdit#miningMemoEdit { background: transparent; border: none;"
+            " color: %s; }" % _memo_fg)
         self.mining_memo_label.setHtml(
             "<b>Куда лететь по строкам (не путайте):</b><br>"
             "• <b>«... A Ring» (Icy/Metal Rich/Rocky)</b> — кольцо планеты: выбирайте в навигации <b>планету-владельца</b> "
@@ -11458,8 +11972,8 @@ class MainWindow(QMainWindow):
                 "По сканам колец Spansh (%s) в источнике не найдено отсканированных колец "
                 "с сигналами (%s, минерал: %s). Если в самой системе вам в игре видны "
                 "«Место добычи ресурсов» — это точки Resource Extraction Site, их ищет "
-                "галочка учёта RES из журнала (сейчас %s). Цен сбыта из БД проверка не "
-                "понадобилась, т.к. 0 кандидатов-объектов.%s"
+                "галочка учёта RES из журнала (сейчас %s). Проверка цен сбыта из БД "
+                "не понадобилась: 0 кандидатов-объектов.%s"
                 % (src_word, only_sys_txt, miner_txt,
                    ("включена, но таких сигналов в журнале для этого охвата не найдено"
                     if self.mining_include_res_chk.isChecked() else "выключена"),
@@ -11579,6 +12093,10 @@ class MainWindow(QMainWindow):
                     else:
                         item.setToolTip("Минерал, под который посчитан сбыт: «%s»"
                                         % (o.target_mineral or "—"))
+                elif col in (0, 2, 3, 4, 7, 8):
+                    # Этап 08 (U1-1): остальные колонки добычи — полный текст
+                    # в тултипе (элидирование в узких колонках)
+                    item.setToolTip(text)
                 self.mining_table.setItem(row, col, item)
         # Пункт 14 (волна 4): минералы добычи — источник комбо «Продать товар»
         self._refresh_sell_commodities()
@@ -11598,13 +12116,11 @@ class MainWindow(QMainWindow):
         dlg = QDialog(self)
         dlg.setWindowTitle("Детали места добычи — %s" % o.ring_name)
         layout = QVBoxLayout(dlg)
-        edit = QTextEdit(dlg)
+        # Этап 08 (U5-4): единый хелпер текстовых блоков диалогов
+        edit = _styled_text_edit(dlg, "miningDetailsEdit")
         edit.setReadOnly(True)
         edit.setFont(QFont("Consolas"))
         edit.setPlainText(text)
-        edit.setStyleSheet("QTextEdit { background-color: #2b2e33; "
-                           "color: #e8e8e8; "
-                           "border: 1px solid #565c63; }")
         edit.setMinimumWidth(640)
         edit.document().setDocumentMargin(6)
         layout.addWidget(edit)
@@ -11618,7 +12134,7 @@ class MainWindow(QMainWindow):
             "таблице добычи. Если сбыта нет — честное сообщение БЕЗ перехода.")
         sell_btn.clicked.connect(lambda: self._mine_sell_bridge(o, dlg))
         btns.addWidget(sell_btn)
-        close_btn = QPushButton("Закрыть")
+        close_btn = _dialog_close_btn(dlg)
         close_btn.setToolTip("Закрыть окно деталей места добычи.")
         close_btn.clicked.connect(dlg.accept)
         btns.addWidget(close_btn)
