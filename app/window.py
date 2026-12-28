@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import math
+import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 
@@ -27,7 +28,8 @@ from PySide6.QtGui import QColor, QFont, QGuiApplication, QIntValidator, QPalett
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFormLayout, QFrame, QGridLayout,
     QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
-    QListWidget, QListWidgetItem, QMenu, QMessageBox, QPushButton, QRadioButton,
+    QListWidget, QListWidgetItem, QMenu, QMessageBox, QProgressBar, QPushButton,
+    QRadioButton,
     QScrollArea, QSizePolicy, QSpinBox, QStackedWidget, QTabWidget, QTableWidget,
     QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget,
 )
@@ -254,6 +256,22 @@ MODULE_LABELS = {
     "fast_economy": "Быстрое обновление цен",
     "ed_db": "База данных",
 }
+
+# Подписи модулей при старте/завершении синка (ключи — аргумент модуля
+# sync()/SyncResult.module, НЕ ключи статусов data/sync_state.json).
+SYNC_MODULE_NAMES = {
+    "ships": "Корабли",
+    "modules": "Модули",
+    "economy": "Экономика",
+    "coords": "Координаты",
+    "all": "Всё",
+}
+
+
+def _sync_module_label(module: str) -> str:
+    """Человеческое имя модуля синка: сначала по ключу запуска (SYNC_MODULE_NAMES),
+    затем по ключу статуса (MODULE_LABELS), иначе — сырой ключ."""
+    return SYNC_MODULE_NAMES.get(module) or MODULE_LABELS.get(module, module)
 
 MODULE_SOURCES = {
     "ed_commons_ships": "EDCommons",
@@ -1658,6 +1676,7 @@ class MainWindow(QMainWindow):
 
         if bridge is not None:
             bridge.sync_finished.connect(self._on_sync_finished)
+            bridge.sync_started.connect(self._on_sync_started)
         self._bg_timer = QTimer(self)
         self._bg_timer.setInterval(60_000)
         self._bg_timer.timeout.connect(self._bg_tick)
@@ -3690,6 +3709,8 @@ class MainWindow(QMainWindow):
             self.sync_region_refresh_btn.setEnabled(False)
         if hasattr(self, "econ_from_pos_btn"):
             self.econ_from_pos_btn.setEnabled(False)
+        self._sync_progress_start("Синхронизация региона «%s» (r=%g ly)…"
+                                  % (anchor, radius))
         worker = RegionSyncWorker(anchor, radius, only_anchor=only_anchor,
                                   refresh=refresh, force=force)
         worker.finished.connect(self._on_region_sync_finished)
@@ -3717,6 +3738,9 @@ class MainWindow(QMainWindow):
         status = result.get("status", "error")
         log.info("Синхронизация региона завершена: статус %s (%.0f с)",
                  status, float(result.get("duration_s") or 0.0))
+        self._sync_progress_finish(
+            "Синхронизация региона «%s» завершена: статус %s"
+            % ((result.get("anchor") or ""), status))
         self._refresh_sync_tab()
         # F-TR-3 (06B волна 1): метка кэша в блоке «От текущей точки»
         # обновляется СРАЗУ после синка — иначе она обещает «догрузку»
@@ -5635,6 +5659,22 @@ class MainWindow(QMainWindow):
     def _build_sync_tab(self):
         page = QWidget()
         root = QVBoxLayout(page)
+        # Прогресс синхронизаций (запрос пользователя 2026-12-28): консольные
+        # окна подпроцессов подавлены (sync_service._spawn_kwargs) — прогресс
+        # и статусы видны только в окне приложения. В покое скрыты.
+        self.sync_progress_bar = QProgressBar(page)
+        self.sync_progress_bar.setObjectName("sync_progress_bar")
+        self.sync_progress_bar.setRange(0, 0)  # индикатор без процентов
+        self.sync_progress_bar.setTextVisible(False)
+        self.sync_progress_bar.setFixedHeight(6)
+        self.sync_progress_bar.setVisible(False)
+        root.addWidget(self.sync_progress_bar)
+        self.sync_status_label = QLabel("", page)
+        self.sync_status_label.setObjectName("sync_status_label")
+        self.sync_status_label.setWordWrap(True)
+        self.sync_status_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.sync_status_label.setVisible(False)
+        root.addWidget(self.sync_status_label)
         self.sync_table = QTableWidget(0, 4)
         _set_left_headers(self.sync_table,
                           ("Модуль", "Статус", "Последняя синхронизация",
@@ -5925,6 +5965,9 @@ class MainWindow(QMainWindow):
     def _on_sync_finished(self, result):
         self._refresh_sync_tab()
         label = MODULE_LABELS.get(result.module, result.module)
+        self._sync_progress_finish(
+            "Синхронизация «%s» завершена: статус %s"
+            % (_sync_module_label(result.module), result.status))
         # CR-9/г: модальный диалог — ТОЛЬКО для ошибок синка, запущенного
         # пользователем. Фоновый эконом-синк (~12 ч) — только лог (уведомление
         # уже даёт трей-баллун, tray.py); успех пользовательского синка — лог.
@@ -5961,6 +6004,56 @@ class MainWindow(QMainWindow):
                      "система якоря)", ps)
             self._start_region_sync_worker(ps, float(
                 self.region_radius_spin.value()), only_anchor=True)
+
+    # --- Прогресс синхронизаций (запрос пользователя 2026-12-28) ---
+    # Консольные окна подпроцессов подавлены в sync_service._spawn_kwargs;
+    # прогресс и статусы — на вкладке «Синхронизация»: индикатор без
+    # процентов + строка статуса с прошедшим временем. Трей-уведомления
+    # (tray.py) не изменены.
+
+    @Slot(str)
+    def _on_sync_started(self, module: str):
+        """bridge.sync_started: показать прогресс — имя модуля + индикатор."""
+        self._sync_progress_start("Синхронизация «%s»…"
+                                  % _sync_module_label(module))
+
+    def _sync_progress_start(self, text: str):
+        """Показать полосу прогресса и строку статуса; запустить таймер
+        прошедшего времени (обновление строки раз в секунду)."""
+        self._sync_t0 = time.monotonic()
+        self._sync_status_text = text
+        if not hasattr(self, "_sync_elapsed_timer"):
+            self._sync_elapsed_timer = QTimer(self)
+            self._sync_elapsed_timer.setInterval(1000)
+            self._sync_elapsed_timer.timeout.connect(self._sync_elapsed_tick)
+        self._sync_elapsed_timer.start()
+        self.sync_progress_bar.setVisible(True)
+        self.sync_status_label.setText(text)
+        self.sync_status_label.setVisible(True)
+
+    def _sync_elapsed_tick(self):
+        """Раз в секунду — дописывать прошедшее время к строке статуса."""
+        base = getattr(self, "_sync_status_text", "")
+        t0 = getattr(self, "_sync_t0", None)
+        if t0 is None:
+            self.sync_status_label.setText(base)
+            return
+        self.sync_status_label.setText(
+            "%s (%d с)" % (base, int(time.monotonic() - t0)))
+
+    def _sync_progress_finish(self, text: str):
+        """Итоговый статус: таймер остановлен, индикатор скрыт, строка
+        заморожена с общим временем. Строка остаётся до следующего синка."""
+        timer = getattr(self, "_sync_elapsed_timer", None)
+        if timer is not None:
+            timer.stop()
+        t0 = getattr(self, "_sync_t0", None)
+        self._sync_t0 = None
+        self.sync_progress_bar.setVisible(False)
+        if t0 is not None:
+            text = "%s (%d с)" % (text, int(time.monotonic() - t0))
+        self.sync_status_label.setText(text)
+        self.sync_status_label.setVisible(True)
 
     def _update_sync_region_age_line(self):
         """Строка возраста региона на вкладке «Синхронизация» (вынесена из
@@ -10689,7 +10782,7 @@ class MainWindow(QMainWindow):
             log.exception("terminate_active: непредвиденная ошибка при "
                           "закрытии окна")
         for timer_name in ("_journal_timer", "_recalc_timer", "_bg_timer",
-                           "_coverage_debounce"):
+                           "_coverage_debounce", "_sync_elapsed_timer"):
             timer = getattr(self, timer_name, None)
             if timer is not None:
                 try:

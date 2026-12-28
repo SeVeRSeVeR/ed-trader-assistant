@@ -287,6 +287,10 @@ def _run_build(timeout_s: int) -> tuple[int, str, str]:
 _ORIG_SUBPROC_RUN = subprocess.run
 _ORIG_SUBPROC_POPEN = subprocess.Popen
 _ORIG_SUBPROC_COMPLETED = subprocess.CompletedProcess
+# CREATE_NO_WINDOW определён только в модуле subprocess на Windows; значение
+# фиксируется при импорте — остаётся валидным и когда ss.subprocess подменён
+# моком в тестах.
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
 _PROC_REGISTRY_LOCK = threading.Lock()
 _ACTIVE_PROCS: list = []
@@ -343,6 +347,17 @@ def live_proc_count() -> int:
         return sum(1 for p in _ACTIVE_PROCS if p.poll() is None)
 
 
+def _spawn_kwargs() -> dict:
+    """Kwargs спавна sync-подпроцессов: на Windows — БЕЗ консольного окна.
+    python.exe и taskkill — консольные приложения: без флага каждый запуск
+    sync-скрипта моргает окном терминала поверх GUI (запрос пользователя
+    2026-12-28); прогресс отображается только в окне приложения. На других
+    платформах — пустой dict."""
+    if sys.platform == "win32":
+        return {"creationflags": _CREATE_NO_WINDOW}
+    return {}
+
+
 def _run_tracked(cmd, timeout_s):
     """Запуск, совместимый с subprocess.run, с трекингом живых подпроцессов.
 
@@ -378,9 +393,10 @@ def _run_tracked(cmd, timeout_s):
     if getattr(sub, "run", None) is not _ORIG_SUBPROC_RUN or popen is None:
         return sub.run(cmd, cwd=str(ROOT), capture_output=True, text=True,
                        encoding="utf-8", errors="replace",
-                       timeout=timeout_s)
+                       timeout=timeout_s, **_spawn_kwargs())
     proc = popen(cmd, cwd=str(ROOT), stdout=sub.PIPE, stderr=sub.PIPE,
-                 text=True, encoding="utf-8", errors="replace")
+                 text=True, encoding="utf-8", errors="replace",
+                 **_spawn_kwargs())
     _track_proc(proc)
     try:
         out, err = proc.communicate(timeout=timeout_s)
@@ -419,7 +435,8 @@ def _force_kill(proc) -> None:
     if sys.platform == "win32" and pid:
         try:
             subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
-                           capture_output=True, timeout=10.0)
+                           capture_output=True, timeout=10.0,
+                           **_spawn_kwargs())
         except Exception as exc:  # noqa: BLE001
             log.warning("terminate: taskkill failed (pid=%s): %s", pid, exc)
 
