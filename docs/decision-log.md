@@ -1539,3 +1539,23 @@ GE-1 K-1 подтверждён reconcile GE-2 эмпирически (window.py
   UX-правки двух экспертов (N4), гайд (N3). Личная проверка ГЧ: run_all
   RC=0/115 файлов, CJK=0 по изменённым файлам, APP_VERSION==RELEASE_NOTES[-1].
   Коммит bump — ДО make_dist (BUILD_INFO git_head==HEAD).
+- 2026-12-29 (ФИНАЛ вечернего batch: сборка и проверки 1.3.0): make_dist.py
+  RC=0 (коммит 2bc9f12), BUILD_INFO-гейт пройден лично: git_head==HEAD,
+  sources_sha256 735bc368… == независимый пересчёт compute_sources_sha256.
+  Живой exe ≥20 с (`_scratch/night29-12-checks/launch_check.py`, изолированные
+  профили ED_TRADER_USER_DATA/ED_JOURNAL_DIR, остановка по PID): BUILD_INFO
+  в логе, LIFECHECK_RESULT: OK (20.2 с), RC=0. make_installer.py →
+  «Successful compile», `dist/installer/EDTraderAssistant-Setup-1.3.0.exe`
+  (43 268 018 байт), SHA-256
+  5db634e1d24d6bb182b5535029c7a914a32fcc84ad7df73c01457cdcd319510c.
+  Тихий прогон Setup (`_scratch/feat-final/silent_install_check_130.py`,
+  адаптация прецедента _120): install rc=0 (4 с), .app.lock до запуска
+  отсутствует, installed exe жив (BUILD_INFO git_head=2bc9f12 в логе, без
+  traceback/critical), uninstall rc=0 (папка удалена, реестр чист), SHA-256
+  Setup до/после равен, реальные настройки не тронуты;
+  engineering_data_in_install=false — ОЖИДАЕМО (dist-ignore `engineering`,
+  вердикт 07 §2.2, тест-ловушка test_engineering_dist_exclusion). Полный
+  CJK-скан app/+tools/+guide/+data/*.json (347 файлов) = 0; run_all RC=0/115.
+  Временные каталоги (_scratch/feat-testinstall-130, night29-12-launch-*)
+  удалены. OneDrive НЕ обновлялся — команды публикации выданы пользователю в
+  финальном сообщении. Вечерний batch N1–N7 ЗАКРЫТ.
