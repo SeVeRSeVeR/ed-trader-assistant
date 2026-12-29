@@ -236,7 +236,29 @@ def _chain_clipboard_text(chain) -> str:
         else:
             lines.append("%s. Вернуться: %s / %s"
                          % (leg.step, leg.system_name, leg.station_name))
+    # N5 (волна C): сводка топлива [ОЦЕНКА]; данных корабля нет — «н/д»
+    total_fuel = getattr(chain, "total_fuel_t", None)
+    if total_fuel is None:
+        lines.append("Топливо всего: н/д (данные корабля недоступны).")
+    else:
+        lines.append("Топливо всего: %.2f т [ОЦЕНКА] (масса internal-модулей "
+                     "не учитывается — расход занижен)." % total_fuel)
     return "\n".join(lines)
+
+
+def _chain_leg_fuel_text(leg) -> str:
+    """N5 (волна C): строка топлива леги для панели деталей (двойной клик).
+    Честно: intra-легa — перелёта нет; данные корабля недоступны — «н/д»
+    (не ноль); иначе [ОЦЕНКА] с оговоркой о массах (GAPS ED-22(б))."""
+    fuel_t = getattr(leg, "fuel_t", None)
+    if getattr(leg, "distance_ly", None) is None \
+            or getattr(leg, "hops", 0) <= 0:
+        return "в системе (внутри одной системы) — перелёта нет"
+    if fuel_t is None:
+        return "н/д (данные корабля недоступны)"
+    return ("%.2f\u00A0т [ОЦЕНКА] — инверсия формулы дальности прыжка "
+            "(coriolis); масса без internal-модулей, расход занижен"
+            % fuel_t)
 
 
 def _contraband_mark(contraband) -> str:
@@ -622,14 +644,29 @@ MINING_MINERALS = (
 
 # N4-2 (волна 3): колонка «Возраст» лега добавлена В КОНЕЦ (индекс 10) —
 # существующие индексы 0–9 не сдвинуты (тесты и сортировка не затрагиваются).
+# N5 (вечерний batch 2026-12-29, волна C): «Топливо, т» — ТАКЖЕ в конец
+# (индекс 11); индексы 0–10 не сдвинуты (тесты и сортировка не затрагиваются).
 CHAIN_COLUMNS = ("Шаг", "Система", "Станция", "Товар", "Купил по",
                  "Продал по", "Объём, т", "Прибыль за лег", "Перелёт",
-                 "Время, мин", "Возраст")
+                 "Время, мин", "Возраст", "Топливо, т")
 
 # Этап 08 (U1-3): колонка 0 «Шаг» 60→80 — подпись «⟲ 2 (возврат)» не
 # элидируется (сумма с горизонтальным скроллом не сравнивается: скролл есть).
 CHAIN_COL_WIDTHS = {0: 80, 1: 150, 2: 160, 3: 150, 4: 100, 5: 100, 6: 80,
-                    7: 110, 8: 140, 9: 90, 10: 130}
+                    7: 110, 8: 140, 9: 90, 10: 130, 11: 90}
+
+# N5 (волна C): тултип колонки «Топливо, т» (стандарт этапа 08: строки ≤85
+# симв., тело ≤450). Честные оговорки: формула ИНВЕРТИРОВАНА из кода игры
+# (дальность coriolis), массы internal-модулей не маппятся (GAPS ED-22(б)) —
+# расход занижен; «н/д» — данных корабля нет (не ноль).
+CHAIN_FUEL_TIP = (
+    "[ОЦЕНКА]: топливо лега — инверсия формулы дальности прыжка "
+    "(данные coriolis): fuelmul*(r*масса/optmass)^fuelpower, "
+    "r = дистанция/хопы.\n"
+    "Масса корабля — оценка: internal-модули не учитываются, "
+    "расход занижен.\n"
+    "Суперкруз и полёт внутри системы топливо не моделируют.\n"
+    "«н/д» — данные корабля недоступны; «—» — лега внутри системы.")
 
 # Статусы синхронизации — человеческий вид (U10); внутренние значения
 # (ok/partial/error) остаются в коде и логах. Цвета — theme-aware
@@ -928,13 +965,32 @@ def _dialog_close_btn(parent) -> QPushButton:
     return btn
 
 
-def _flash_copy_feedback(btn: "QPushButton") -> None:
+def _flash_copy_feedback(btn: "QPushButton", interval_ms: int = 2500) -> None:
     """UX-29 N4 (UX-2 Р-2.1): обратная связь копирования В ОКНЕ — кнопка на
     2.5 с показывает «Скопировано ✓». Без трея region_tray_message остаётся
-    без получателя (main.py: tray=None) и копирование проходило молча."""
-    old = btn.text()
+    без получателя (main.py: tray=None) и копирование проходило молча.
+
+    QA-1B (edge, вечерний batch 2026-12-29): повторное нажатие В ПРЕДЕЛАХ
+    таймера больше не перезаписывает исходный текст (раньше второй клик
+    в пределах 2.5 с сохранял «Скопировано ✓» как «старый» текст — кнопка
+    оставалась в ней навсегда). Исходный текст запоминается один раз,
+    таймер перезапускается (счёт 2.5 с — от последнего нажатия)."""
+    if getattr(btn, "_copy_feedback_old", None) is None:
+        btn._copy_feedback_old = btn.text()
     btn.setText("Скопировано ✓")
-    QTimer.singleShot(2500, lambda: btn.setText(old))
+    timer = getattr(btn, "_copy_feedback_timer", None)
+    if timer is not None:
+        timer.stop()
+    timer = QTimer(btn)
+    timer.setSingleShot(True)
+
+    def _restore():
+        btn.setText(btn._copy_feedback_old)
+        btn._copy_feedback_old = None
+
+    timer.timeout.connect(_restore)
+    timer.start(interval_ms)
+    btn._copy_feedback_timer = timer
 
 
 _MARKET_STORE_MOD = None
@@ -7215,6 +7271,8 @@ class MainWindow(QMainWindow):
                "показан как есть (убыток не скрывается)",
             10: "Возраст данных лег: сколько времени прошло с обновления цен "
                 "рынка лег. %s" % AGE_TIP_MARKET,
+            # N5 (волна C): топливо лега — [ОЦЕНКА], формула инвертирована
+            11: CHAIN_FUEL_TIP,
         })
         chdr = self.chain_table.horizontalHeader()
         chdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
@@ -7315,6 +7373,32 @@ class MainWindow(QMainWindow):
                                    or self._settings.capital_cr)
         self._start_chain_build(params)
 
+    def _chain_ship_identity(self, s) -> tuple:
+        """N5 (волна C): (ship_name, mass_empty_t) для цепочек.
+        ship_name — корабль из комбо поиска (ShipInfo.name) либо из
+        настроек; mass_empty_t — масса фита (fit_engine
+        .power_stats.mass_total_t), ТОЛЬКО если фит на вкладке «Оснащение»
+        построен для того же корабля (иначе — None: движок возьмёт оценку
+        coriolis). Исключений не бросает: нет данных — (имя или None, None)."""
+        ship_name = None
+        try:
+            sh = self.ship_combo.currentData()
+            if sh is not None:
+                ship_name = str(getattr(sh, "name", "") or "").strip() or None
+        except RuntimeError:
+            ship_name = None
+        if not ship_name:
+            ship_name = str(getattr(s, "ship_name", "") or "").strip() or None
+        mass_empty_t = None
+        fit = getattr(self, "_fit_result", None)
+        if ship_name and isinstance(fit, dict) \
+                and str(fit.get("ship_name") or "") == ship_name:
+            mt = (fit.get("power_stats") or {}).get("mass_total_t")
+            if isinstance(mt, (int, float)) and not isinstance(mt, bool) \
+                    and mt > 0:
+                mass_empty_t = float(mt)
+        return ship_name, mass_empty_t
+
     def _start_chain_build(self, params: dict):
         """Воркер ChainWorker (QThreadPool) поверх кэша региона. Кэша нет —
         D3: предложение синка региона; после успешного регионального поиска
@@ -7350,6 +7434,34 @@ class MainWindow(QMainWindow):
             self.chain_states.setCurrentWidget(self._chain_error_page)
             return
         s = self._settings
+        # N5 (волна C): динамическая дальность прыжка по кораблю вместо
+        # константы настроек. Фолбэк — effective_jump_range_ly с честной
+        # пометкой (данные корабля недоступны). Масса фита (fit_engine
+        # .power_stats.mass_total_t) — если фит построен для ТОГО ЖЕ корабля.
+        ship_name, mass_empty_t = self._chain_ship_identity(s)
+        jump_range_ly = effective_jump_range_ly(s)
+        range_note = None
+        if ship_name:
+            try:
+                jr = jump_range.compute_jump_range(
+                    ship_name, mass_override_t=mass_empty_t)
+                jump_range_ly = float(jr.jump_range_ly)
+                if mass_empty_t is not None:
+                    range_note = (
+                        "Дальность прыжка: %.1f ly по кораблю «%s» "
+                        "(масса фита %.1f т)." % (jump_range_ly, ship_name,
+                                                 mass_empty_t))
+                else:
+                    range_note = (
+                        "Дальность прыжка: %.1f ly по кораблю «%s» "
+                        "[ОЦЕНКА — internal-модули не учтены]."
+                        % (jump_range_ly, ship_name))
+            except Exception:  # noqa: BLE001 — честный фолбэк на настройку
+                range_note = (
+                    "Дальность прыжка: %.1f ly по настройке — данные "
+                    "корабля «%s» недоступны [ОЦЕНКА]."
+                    % (jump_range_ly, ship_name))
+        params["range_note"] = range_note
         cfg = ChainConfig(
             anchor_station_id=0,   # плейсхолдер: воркер резолвит id по имени
             n_legs=int(params["n_legs"]),
@@ -7365,7 +7477,9 @@ class MainWindow(QMainWindow):
             min_profit_cr=float(s.min_profit_cr),
             strict_demand=self.strict_demand_chk.isChecked(),
             strict_stock=self.strict_stock_chk.isChecked(),
-            jump_range_ly=effective_jump_range_ly(s),
+            jump_range_ly=jump_range_ly,
+            ship=ship_name,
+            mass_empty_t=mass_empty_t,
             t_jump_min=float(s.t_jump_min),
             t_intra_min=float(s.t_intra_min),
             t_dock_min=float(s.t_dock_min),
@@ -7570,6 +7684,19 @@ class MainWindow(QMainWindow):
             "Всего прыжков: %d; систем: %d"
             % (best.jumps_total, best.systems_count),
         ]
+        # N5 (волна C): пометка источника дальности прыжка (динамическая по
+        # кораблю либо честный фолбэк на настройку) и сводка топлива [ОЦЕНКА]
+        range_note = params.get("range_note")
+        if range_note:
+            lines.append(str(range_note))
+        total_fuel = getattr(best, "total_fuel_t", None)
+        if total_fuel is None:
+            lines.append("Топливо всего: н/д — данные корабля недоступны "
+                         "(оценка топлива невозможна).")
+        else:
+            lines.append("Топливо всего: %.2f т [ОЦЕНКА] — инверсия "
+                         "формулы дальности прыжка; массы internal-модулей "
+                         "не учитываются (расход занижен)." % total_fuel)
         if is_closed:
             lines.append("Петля: последняя лега возвращает в «%s»%s."
                          % (anchor_station,
@@ -7626,7 +7753,7 @@ class MainWindow(QMainWindow):
         # Таблица лег: строка старта + леги
         dash = "—"
         rows = [("Старт", anchor_system, anchor_station, dash, dash, dash,
-                 dash, dash, dash, dash, dash)]
+                 dash, dash, dash, dash, dash, dash)]
         for idx, leg in enumerate(best.legs):
             is_return = (is_closed and idx == len(best.legs) - 1
                          and leg.station_name == anchor_station
@@ -7647,6 +7774,15 @@ class MainWindow(QMainWindow):
             # N4-2 (волна 3): возраст данных лег — колонка «Возраст» (10)
             leg_age = age_flag_label(getattr(leg, "data_age_h", 0.0),
                                      getattr(leg, "age_flag", "unknown"))
+            # N5 (волна C): колонка «Топливо, т» (11) — честно: intra-легa
+            # «—» (перелёта нет), данные корабля недоступны — «н/д» (не ноль)
+            leg_fuel = getattr(leg, "fuel_t", None)
+            if leg.distance_ly is None or leg.hops <= 0:
+                fuel_txt = dash
+            elif leg_fuel is None:
+                fuel_txt = "н/д"
+            else:
+                fuel_txt = "%.2f" % leg_fuel
             rows.append((step, leg.system_name, leg.station_name,
                          commodity_txt,
                          "{:,} CR".format(leg.buy_price).replace(",", " ")
@@ -7657,7 +7793,8 @@ class MainWindow(QMainWindow):
                          _fmt_cr(leg.profit_cr),
                          transfer,
                          "%.1f" % leg.time_min,
-                         leg_age))
+                         leg_age,
+                         fuel_txt))
         self.chain_table.setRowCount(len(rows))
         # F-JT-6 (06B волна 1): янтарная подсветка лега с аномальной маржой
         # (≥100 %) — пара warn из _cell_contrast_colors (контраст WCAG
@@ -7794,6 +7931,8 @@ class MainWindow(QMainWindow):
                                    leg.distance_ly)),
             "  время   = %.1f\u00A0мин [ОЦЕНКА] (время перелёта и посадки — "
             "см. «Настройки»)" % leg.time_min,
+            # N5 (волна C): топливо лега — инверсия формулы дальности
+            "  топливо = %s" % _chain_leg_fuel_text(leg),
             "",
             "Источник данных:",
             "  возраст данных: %.1f ч (%s)"

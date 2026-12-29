@@ -696,6 +696,41 @@ def test_chains_tab(bridge):
               % win.chain_age_label.text())
         check(best.total_profit_cr > 0, "прибыль цепочки > 0")
 
+        # N5 (волна C): колонка «Топливо, т» (в конце, индекс 11), сводка
+        # топлива [ОЦЕНКА] и пометка динамической дальности по кораблю
+        fuel_col = len(CHAIN_COLUMNS) - 1
+        check(CHAIN_COLUMNS[fuel_col] == "Топливо, т",
+              "N5: последняя колонка — «Топливо, т»: %s" % (CHAIN_COLUMNS,))
+        hdr = win.chain_table.horizontalHeaderItem(fuel_col)
+        check(hdr is not None and "ОЦЕНКА" in (hdr.toolTip() or ""),
+              "N5: тултип колонки — [ОЦЕНКА] с оговорками: %s"
+              % (hdr.toolTip() if hdr else None)[:80])
+        check(win.chain_table.item(0, fuel_col).text() == "—",
+              "N5: строка старта — «—» (сделки нет)")
+        for r in range(1, win.chain_table.rowCount()):
+            cell = win.chain_table.item(r, fuel_col).text()
+            try:
+                fuel_val = float(cell)
+            except ValueError:
+                fuel_val = -1.0
+            leg_r = best.legs[r - 1]
+            if leg_r.distance_ly is None or leg_r.hops <= 0:
+                check(cell == "—",
+                      "N5: intra-лега — «—»: %s" % cell)
+            else:
+                check(fuel_val > 0,
+                      "N5: межсистемная лега — топливо > 0 (ряд %d): %s"
+                      % (r, cell))
+        check("Топливо всего" in summary and "[ОЦЕНКА]" in summary,
+              "N5: сводка — топливо всего [ОЦЕНКА]: %s"
+              % summary[summary.find("Топливо"):][:120])
+        check("Дальность прыжка" in summary and "Adder" in summary,
+              "N5: пометка динамической дальности по кораблю: %s"
+              % summary[:200])
+        check(win._last_chain_cfg.ship == "Adder"
+              and win._last_chain_cfg.mass_empty_t is None,
+              "N5: cfg.nesёт корабль (масса — оценка coriolis, фита нет)")
+
         # D5: шаблон — сохранение в settings.saved_searches + round-trip
         import app.window as window_module
         saved = {}
@@ -753,6 +788,62 @@ def test_chains_tab(bridge):
               "шаблон передан в диалог")
     finally:
         sync_service.fetch_region_data = orig_fetch
+    win.close()
+
+
+def test_chains_fuel_fallback_no_ship_data(bridge):
+    """N5 (волна C): данные корабля недоступны (в комбо корабль не выбран,
+    в настройках пусто) — честный фолбэк: дальность из настроек без пометки,
+    топливо «н/д» (НЕ ноль), cfg.ship=None."""
+    from app import sync_service
+    from app.settings import default_settings
+    from app.window import MainWindow
+    import app.window as window_module
+    from test_ui_smoke import FakeDataLayer
+
+    settings = default_settings()
+    settings.economy_mode = "sync_first"
+    settings.ship_name = ""
+    win = MainWindow(FakeDataLayer(), settings, bridge)
+    win.show()
+    check(wait_until(lambda: not win._search_running), "поиск v1 завершился")
+    orig_save = window_module.save_settings
+    orig_fetch = sync_service.fetch_region_data
+    window_module.save_settings = lambda s, path=None: None
+    sync_service.fetch_region_data = \
+        lambda anchor, radius_ly, timeout_s=sync_service.REGION_TIMEOUT_S: {
+            "status": "ok", "cache": synth_cache(), "detail": "",
+            "duration_s": 0.0}
+    try:
+        win.ship_combo.setCurrentIndex(-1)   # корабль не выбран
+        params = _chain_params()
+        win._last_region = {"anchor": "Sol", "radius": 30.0,
+                            "cache": synth_cache(age_h=1.0)}
+        win._last_region_params = ("Sol", 30.0)
+        win._start_chain_build(dict(params))
+        check(wait_until(lambda: not win._chain_running),
+              "построение цепочек завершилось")
+        check(win.chain_states.currentWidget() is win._chain_results_page,
+              "страница результатов цепочек")
+        summary = win.chain_summary.text()
+        check("Топливо всего: н/д" in summary,
+              "N5: топливо «н/д» (данные корабля недоступны), не ноль: %s"
+              % summary)
+        check("Дальность прыжка" not in summary,
+              "N5: пометки дальности по кораблю нет (тихий фолбэк на настройку)")
+        fuel_col = win.chain_table.columnCount() - 1
+        for r in range(1, win.chain_table.rowCount()):
+            cell = win.chain_table.item(r, fuel_col).text()
+            leg_r = win._chains[0].legs[r - 1]
+            expect = "—" if (leg_r.distance_ly is None or leg_r.hops <= 0) \
+                else "н/д"
+            check(cell == expect,
+                  "N5: ячейка леги %d — %s (ожидалось %s)" % (r, cell, expect))
+        check(win._last_chain_cfg.ship is None,
+              "N5: cfg.ship = None (топливо не оценивается)")
+    finally:
+        sync_service.fetch_region_data = orig_fetch
+        window_module.save_settings = orig_save
     win.close()
 
 
@@ -1837,6 +1928,8 @@ def main():
     test_chain_dialog()
     test_chain_worker()
     test_chains_tab(bridge)
+    # N5 (волна C 2026-12-29): топливо лега + фолбэк без данных корабля
+    test_chains_fuel_fallback_no_ship_data(bridge)
     # Правки после ревью night-16 (BD-1/BD-3/BD-5/BD-6 + решения ГА)
     test_pending_chain_after_empty_region(bridge)
     test_stale_memory_cache_not_used(bridge)

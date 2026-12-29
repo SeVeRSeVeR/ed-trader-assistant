@@ -49,6 +49,20 @@ ChainConfig, ChainLeg, ChainOffer, build_chains(region, cfg, now).
   continue_with_best=True -> достраивание лучшим доступным (рёбра margin == 0,
   «near-zero»; отрицательные маржи в best-available НЕ входят); лега помечена
   note «продолжено с лучшим доступным»;
+- N5 (вечерний batch 2026-12-29, волна C): топливо лега и динамическая
+  дальность по кораблю. Топливо — алгебраическая инверЦИЯ СУЩЕСТВУЮЩЕЙ
+  формулы дальности (app/jump_range.py:296-297, EDCD/coriolis
+  Calculations.js): fuel(range) = fuelmul*(range*mass/optmass)^fuelpower,
+  r = dist/hops (leg_fuel_t); ChainLeg.fuel_t / ChainOffer.total_fuel_t —
+  [ОЦЕНКА] (масса без internal-модулей, GAPS ED-22(б) — расход занижен).
+  При ChainConfig.ship движок резолвит FSD/массу/топливо через публичные
+  функции app.jump_range (чтение data/ НЕ дублируется) и для гружёных лег
+  проверяет laden-дальность одного прыжка (масса пустого + объём лега,
+  r = dist/hops): превышение — лега не строится, лега возврата — обрыв
+  «возврат в якорь невозможен». Данных корабля нет — честный фолбэк:
+  fuel_t=None (UI показывает «н/д», не ноль), дальность — константа
+  jump_range_ly. Суперкруз/внутрисистемный полёт топливо НЕ моделируют
+  (формулы расхода в проекте нет — GAPS); SCO-дозаправка не моделируется.
 - поиск: beam search по графу станций (ширина BEAM_WIDTH=64, отбор по
   частичному счёту критерия); жадный — частный случай ширины 1;
 - time_budget: цепочки с total_time_min > бюджета исключаются из выдачи
@@ -103,6 +117,14 @@ class ChainConfig:
     top_n: int = 10                  # сколько лучших цепочек вернуть
     strict_stock: bool = False       # True: лег покупки только при stock/supply>0
     strict_demand: bool = False      # True: явный demand=0 лег не допускается
+    # N5 (волна C): корабль для топлива и laden-дальности лег. Имя резолвится
+    # через app.jump_range.resolve_ship (ключ coriolis / имя ed_commons / id);
+    # None — топливо не оценивается (fuel_t=None), дальность только
+    # константа jump_range_ly. Расширение контракта (имена не меняются).
+    ship: str | None = None
+    mass_empty_t: float | None = None  # масса пустого корабля (т): фит
+    # (fit_engine.power_stats.mass_total_t); None — оценка coriolis
+    # (hullMass + 7 стандартных модулей, internal-модули НЕ учтены)
 
 
 @dataclass(frozen=True)
@@ -130,6 +152,11 @@ class ChainLeg:
     # allow_prohibited=True; при False такие пары отсеиваются в _make_leg/
     # _return_leg) | 'unknown' (список запрещёнок станции продажи отсутствует)
     contraband: str = CONTRABAND_OK
+    # N5: топливо леги (т) — [ОЦЕНКА]: алгебраическая инверсия формулы
+    # дальности прыжка (leg_fuel_t, источник — app/jump_range.py:296-297).
+    # None — intra-системная лега (перелёта нет) либо данные корабля
+    # недоступны (UI честно показывает «н/д», не ноль)
+    fuel_t: float | None = None
 
 
 @dataclass(frozen=True)
@@ -144,6 +171,9 @@ class ChainOffer:
     finished_at_anchor: bool             # True при closed
     truncated: bool                      # цепочка оборвана (недостижим n_legs)
     truncation_note: str | None          # «продолжений нет» / «продолжено с лучшим доступным»
+    # N5: суммарное топливо всех лег (т) — сумма ChainLeg.fuel_t (intra-леги
+    # дают 0); None — данные корабля недоступны (топливо не оценивается)
+    total_fuel_t: float | None = None
 
 
 # ------------------------------------------------------------------ граф
@@ -226,15 +256,20 @@ class _Graph:
 
 
 class _Context:
-    __slots__ = ("graph", "anchor", "cfg", "now", "adapter", "source_tag")
+    __slots__ = ("graph", "anchor", "cfg", "now", "adapter", "source_tag",
+                 "fuel")
 
-    def __init__(self, graph, anchor, cfg, now, adapter, source_tag):
+    def __init__(self, graph, anchor, cfg, now, adapter, source_tag,
+                 fuel=None):
         self.graph = graph
         self.anchor = anchor
         self.cfg = cfg
         self.now = now
         self.adapter = adapter
         self.source_tag = source_tag
+        # N5: (fsd_entry, mass_empty_t, fuel_available_t) или None — данные
+        # корабля для топлива/laden-дальности (_resolve_fuel_data)
+        self.fuel = fuel
 
 
 class _State:
@@ -380,6 +415,82 @@ def _volume(capital: float, cargo: float, buy_price: int,
     return v
 
 
+def leg_fuel_t(dist_ly, hops, mass_t, fsd_params) -> float | None:
+    """Топливо лега (т) — алгебраическая инверЦИЯ формулы дальности прыжка
+    (app/jump_range.py:296-297, EDCD/coriolis Calculations.js):
+
+        range = (fuel / fuelmul) ** (1 / fuelpower) * optmass / mass
+        =>    fuel  = fuelmul * (range * mass / optmass) ** fuelpower
+
+    Для лега с `hops` прыжками длина одного прыжка r = dist_ly / hops;
+    результат — СУММАРНОЕ топливо всех прыжков лега (hops * fuel(r)).
+    None (честно, не ноль): intra-системная лега (dist_ly=None или hops<=0 —
+    перелёта нет); невалидные входные данные (dist_ly<=0, mass_t<=0,
+    fuelmul/fuelpower/optmass <= 0, отсутствующие ключи fsd_params).
+    [ОЦЕНКА]: масса лега — оценка (internal-модули не учитываются,
+    GAPS ED-22(б)) -> расход занижен (оптимистичное смещение); суперкруз
+    и внутрисистемный полёт топливо НЕ моделируют.
+    fsd_params — запись FSD с полями fuelmul/fuelpower/optmass
+    (app.jump_range.resolve_fsd)."""
+    try:
+        dist = float(dist_ly)
+        n = int(hops)
+        mass = float(mass_t)
+        fm = float(fsd_params["fuelmul"])
+        fp = float(fsd_params["fuelpower"])
+        om = float(fsd_params["optmass"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if dist <= 0 or n <= 0 or mass <= 0 or fm <= 0 or fp <= 0 or om <= 0:
+        return None
+    r = dist / n
+    return n * fm * (r * mass / om) ** fp
+
+
+def _resolve_fuel_data(cfg: ChainConfig):
+    """N5: данные корабля для топлива и laden-дальности лег —
+    (fsd_entry, mass_empty_t, fuel_available_t) или None (корабль не задан /
+    данные coriolis недоступны — честный фолбэк: топливо «н/д», дальность
+    только константа jump_range_ly). Источники — ТОЛЬКО публичные функции
+    app.jump_range (resolve_ship / resolve_fsd / compute_jump_range);
+    чтение data/ здесь НЕ дублируется."""
+    if not cfg.ship:
+        return None
+    try:
+        from app import jump_range as _jr
+        _key, ship_data, _display = _jr.resolve_ship(cfg.ship)
+        defaults = (ship_data.get("defaults") or {}).get("standard")
+        if not isinstance(defaults, list) \
+                or len(defaults) != len(_jr.SLOT_GROUPS):
+            return None
+        fsd_entry = _jr.resolve_fsd(defaults[_jr.FSD_GROUP_INDEX])
+        res = _jr.compute_jump_range(cfg.ship,
+                                     mass_override_t=cfg.mass_empty_t)
+        mass = (float(cfg.mass_empty_t)
+                if cfg.mass_empty_t is not None else float(res.mass_t))
+        if mass <= 0:
+            return None
+        return fsd_entry, mass, float(res.fuel_available_t)
+    except Exception:  # noqa: BLE001 — нет данных корабля -> фолбэк без топлива
+        return None
+
+
+def _laden_range_ly(fuel_data, mass_t) -> float | None:
+    """N5: дальность ОДНОГО прыжка при массе mass_t — та же методика laden
+    (jump_range.compute_laden_jump_range: масса пустого корабля + груз),
+    через jump_range.jump_range_from_fsd. None — данных нет / расчёт
+    невалиден (проверку дальности в этом случае не выполняем)."""
+    if fuel_data is None:
+        return None
+    fsd_entry, _mass_empty, fuel_available = fuel_data
+    try:
+        from app import jump_range as _jr
+        return _jr.jump_range_from_fsd(fsd_entry, float(mass_t),
+                                       fuel_available)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _pair_age_h(buy_info, sell_info, now: datetime) -> float:
     """Парный возраст по САМОЙ СТАРОЙ дате (CR-7, как в v1/v2)."""
     dates = [_parse_ts(buy_info.data_date or None),
@@ -409,6 +520,15 @@ def _make_leg(ctx: _Context, node, target, symbol, cname, buy, sell,
     contr = contraband_status(target.prohibited, symbol, cname)
     if contr == CONTRABAND_PROHIBITED and not cfg.allow_prohibited:
         return None
+    # N5: laden-дальность гружёного лега + топливо ([ОЦЕНКА]). ctx.fuel —
+    # (fsd_entry, масса пустого, доступное топливо) или None (фолбэк).
+    fuel_t = None
+    if ctx.fuel is not None and dist is not None and hops > 0:
+        mass_loaded = ctx.fuel[1] + float(volume)
+        laden_r = _laden_range_ly(ctx.fuel, mass_loaded)
+        if laden_r is not None and dist / hops > laden_r + 1e-9:
+            return None  # гружёный корабль прыжок не вытягивает (r > laden)
+        fuel_t = leg_fuel_t(dist, hops, mass_loaded, ctx.fuel[0])
     return (ChainLeg(
         step=step, system_name=target.system, station_id=target.station_id,
         station_name=target.name, symbol=symbol, commodity_name=cname,
@@ -418,7 +538,7 @@ def _make_leg(ctx: _Context, node, target, symbol, cname, buy, sell,
         data_age_h=age_h,
         age_flag=_age_flag(age_h, node.info, target.info, ctx.now),
         data_date=node.info.data_date or "", source=ctx.source_tag,
-        note=note, contraband=contr), capital + profit)
+        note=note, contraband=contr, fuel_t=fuel_t), capital + profit)
 
 
 def _expand(ctx: _Context, node, capital: float, step: int,
@@ -486,6 +606,13 @@ def _return_leg(ctx: _Context, node, capital: float, dist: float | None,
             cand = (profit, symbol)
             if best is None or cand > best[0]:
                 best = (cand, symbol, bc, ac, volume, margin, profit, contr)
+    # N5: топливо лег возврата ([ОЦЕНКА]): порожний возврат — по массе
+    # пустого корабля, загруженный — по массе пустого + объём возврата
+    fuel_t = None
+    if ctx.fuel is not None and dist is not None and hops > 0:
+        vol_return = float(best[4]) if best is not None else 0.0
+        fuel_t = leg_fuel_t(dist, hops, ctx.fuel[1] + vol_return,
+                            ctx.fuel[0])
     time_min = estimate_time_min([dist], 1, ctx.adapter)
     if best is None:
         return ChainLeg(step=cfg.n_legs, system_name=anchor.system,
@@ -495,7 +622,8 @@ def _return_leg(ctx: _Context, node, capital: float, dist: float | None,
                         profit_cr=0, hops=hops, distance_ly=dist,
                         time_min=time_min, data_age_h=0.0,
                         age_flag="unknown", data_date="",
-                        source=ctx.source_tag, note=NOTE_EMPTY_RETURN)
+                        source=ctx.source_tag, note=NOTE_EMPTY_RETURN,
+                        fuel_t=fuel_t)
     (_, symbol, bc, ac, volume, margin, profit, contr) = best
     return ChainLeg(step=cfg.n_legs, system_name=anchor.system,
                     station_id=anchor.station_id, station_name=anchor.name,
@@ -507,7 +635,8 @@ def _return_leg(ctx: _Context, node, capital: float, dist: float | None,
                     age_flag=_age_flag(age_h, node.info, anchor.info,
                                        ctx.now),
                     data_date=node.info.data_date or "",
-                    source=ctx.source_tag, note=None, contraband=contr)
+                    source=ctx.source_tag, note=None, contraband=contr,
+                    fuel_t=fuel_t)
 
 
 def _finish(ctx: _Context, legs, truncated: bool,
@@ -520,6 +649,10 @@ def _finish(ctx: _Context, legs, truncated: bool,
         and legs[-1].station_name == anchor.name
     if truncation_note is None and not truncated and relaxed_used:
         truncation_note = NOTE_CONTINUE_BEST
+    # N5: суммарное топливо ([ОЦЕНКА]); None — данные корабля недоступны
+    total_fuel = None
+    if ctx.fuel is not None:
+        total_fuel = sum((l.fuel_t or 0.0) for l in legs)
     return ChainOffer(
         legs=tuple(legs), total_profit_cr=total_profit,
         total_time_min=total_time,
@@ -528,7 +661,7 @@ def _finish(ctx: _Context, legs, truncated: bool,
         systems_count=len(systems),
         chain_age_h=max((l.data_age_h for l in legs), default=0.0),
         finished_at_anchor=finished, truncated=truncated,
-        truncation_note=truncation_note)
+        truncation_note=truncation_note, total_fuel_t=total_fuel)
 
 
 def _close(ctx: _Context, st: _State):
@@ -545,9 +678,16 @@ def _close(ctx: _Context, st: _State):
     if pair is None:
         return _finish(ctx, st.legs, True, NOTE_NO_RETURN, st.relaxed)
     dist, hops = pair
-    return _finish(ctx, st.legs + (_return_leg(ctx, cur, st.capital, dist,
-                                               hops),),
-                   False, None, st.relaxed)
+    ret = _return_leg(ctx, cur, st.capital, dist, hops)
+    # N5: загруженная лега возврата обязана вытягивать прыжок по laden-
+    # дальности (масса пустого + объём возврата); иначе — честный обрыв
+    if (ctx.fuel is not None and dist is not None and hops > 0
+            and ret.volume_t > 0):
+        laden_r = _laden_range_ly(ctx.fuel,
+                                  ctx.fuel[1] + float(ret.volume_t))
+        if laden_r is not None and dist / hops > laden_r + 1e-9:
+            return _finish(ctx, st.legs, True, NOTE_NO_RETURN, st.relaxed)
+    return _finish(ctx, st.legs + (ret,), False, None, st.relaxed)
 
 
 # ------------------------------------------------------------------ поиск
@@ -701,6 +841,7 @@ def build_chains(region: dict, cfg: ChainConfig, now: datetime) -> list[ChainOff
         return []
     source_tag = "region:%s" % ((region.get("meta") or {}).get("source")
                                 or "cache")
-    ctx = _Context(graph, anchor, cfg, now, _time_adapter(cfg), source_tag)
+    ctx = _Context(graph, anchor, cfg, now, _time_adapter(cfg), source_tag,
+                   fuel=_resolve_fuel_data(cfg))
     offers = _search(ctx)
     return _rank(offers, cfg)

@@ -11,6 +11,12 @@
     (геометрический обрыв возврата).
   intra — две станции ОДНОЙ системы (intra-легa: t_intra + t_dock).
 
+N5 (вечерний batch 2026-12-29, волна C): топливо лега (leg_fuel_t —
+инверсия формулы дальности jump_range.py:296-297), ChainLeg.fuel_t /
+ChainOffer.total_fuel_t, laden-guard гружёных лег, честный фолбэк при
+недоступных данных корабля. Интеграционные проверки топлива используют
+реальные data/coriolis (корабль Adder) — как test_jump_range.py.
+
 Запуск: из корня `python app/tests/test_chain_engine.py` или run_all.py.
 """
 from __future__ import annotations
@@ -146,6 +152,9 @@ def main() -> int:
        and c0.jump_range_ly == 15.0 and c0.t_jump_min == 4.0
        and c0.t_intra_min == 3.0 and c0.t_dock_min == 3.0 and c0.top_n == 10,
        "дефолты ChainConfig = контракт задачи C")
+    # N5: расширение контракта — поля со значением по умолчанию
+    ok(c0.ship is None and c0.mass_empty_t is None,
+       "N5: дефолты ship/mass_empty_t = None (существующие вызовы не меняются)")
 
     region = golden_region()
 
@@ -505,6 +514,148 @@ def main() -> int:
            build_chains(region, _cfg(n_legs=3), NOW)[0].legs),
        "9: межзвёздные леги golden (включая лега возврата): каждая 5.0 "
        "(SCO 2 + t_dock 3)")
+
+    # ========= 10) N5: топливо лега,laden-guard, фолбэк =========
+    from app.chain_engine import leg_fuel_t
+    from app.jump_range import jump_range_from_fsd
+
+    # 10a) дефолт без корабля: топливо не оценивается (честный «н/д»)
+    ok(build_chains(region, _cfg(n_legs=3), NOW)[0].total_fuel_t is None,
+       "10a: без ship total_fuel_t = None (не ноль)")
+
+    # 10b) инверсия формулы: round-trip через СУЩЕСТВУЮЩУЮ дальность
+    # (jump_range_from_fsd — синтетический FSD, data-файлы не нужны)
+    fsd_syn = {"fuelmul": 0.02, "fuelpower": 2.0, "optmass": 100.0,
+               "maxfuel": 1000.0}
+    params_syn = {"fuelmul": 0.02, "fuelpower": 2.0, "optmass": 100.0}
+    mass_syn = 120.0
+    fuel_syn = 2.5
+    r_syn = jump_range_from_fsd(fsd_syn, mass_syn, fuel_syn)
+    back_syn = leg_fuel_t(r_syn, 1, mass_syn, params_syn)
+    ok(back_syn is not None and abs(back_syn - fuel_syn) < 1e-9,
+       "10b: инверсия формулы — round-trip range->fuel (%r != %r)"
+       % (back_syn, fuel_syn))
+
+    # 10c) multi-hop: лега из N прыжков равной длины = N * топливо прыжка
+    one = leg_fuel_t(10.0, 1, mass_syn, params_syn)
+    two = leg_fuel_t(20.0, 2, mass_syn, params_syn)
+    ok(one is not None and two is not None
+       and abs(two - 2.0 * one) < 1e-9,
+       "10c: hops=2 (r=dist/2) = 2 * fuel(hops=1): %r vs %r" % (two, one))
+
+    # 10d) граничные значения — честный None (не ноль, не исключение)
+    ok(leg_fuel_t(None, 0, mass_syn, params_syn) is None,
+       "10d: intra (dist=None, hops=0) -> None")
+    ok(leg_fuel_t(10.0, 0, mass_syn, params_syn) is None,
+       "10d: hops=0 -> None")
+    ok(leg_fuel_t(0.0, 1, mass_syn, params_syn) is None
+       and leg_fuel_t(-5.0, 1, mass_syn, params_syn) is None,
+       "10d: dist <= 0 -> None")
+    ok(leg_fuel_t(10.0, 1, 0.0, params_syn) is None
+       and leg_fuel_t(10.0, 1, -3.0, params_syn) is None,
+       "10d: масса <= 0 -> None")
+    ok(leg_fuel_t(10.0, 1, mass_syn,
+                  {"fuelmul": 0.0, "fuelpower": 2.0, "optmass": 100.0})
+       is None
+       and leg_fuel_t(10.0, 1, mass_syn,
+                      {"fuelmul": 0.02, "fuelpower": 0.0,
+                       "optmass": 100.0}) is None
+       and leg_fuel_t(10.0, 1, mass_syn,
+                      {"fuelmul": 0.02, "fuelpower": 2.0,
+                       "optmass": 0.0}) is None,
+       "10d: fuelmul/fuelpower/optmass <= 0 -> None")
+    ok(leg_fuel_t(10.0, 1, mass_syn, {"fuelmul": 0.02}) is None,
+       "10d: отсутствующие ключи fsd_params -> None")
+
+    # 10e) интеграция с реальными данными корабля (Adder, data/coriolis):
+    # цепочки ТЕ ЖЕ, топливо > 0, масса лега = пустая + объём
+    offers_f = build_chains(region, _cfg(n_legs=3, ship="Adder",
+                                         mass_empty_t=10.0), NOW)
+    ok(len(offers_f) == 1, "10e: ship=Adder — цепочка та же (1)")
+    o = offers_f[0]
+    ok([l.profit_cr for l in o.legs] == [1500, 1800, 900],
+       "10e: прибыли не изменились (топливо — метрика, не фильтр прибыли)")
+    ok(all(l.fuel_t is not None and l.fuel_t > 0 for l in o.legs),
+       "10e: fuel_t > 0 на всех межсистемных лега: %s"
+       % [l.fuel_t for l in o.legs])
+    ok(o.total_fuel_t is not None
+       and abs(o.total_fuel_t - sum(l.fuel_t for l in o.legs)) < 1e-12,
+       "10e: total_fuel_t = сумма fuel_t лег (%r)" % o.total_fuel_t)
+    # гружёная лега (30 т) тяжелее порожнего возврата (N=2) -> топливо больше
+    offers2f = build_chains(region, _cfg(n_legs=2, ship="Adder",
+                                         mass_empty_t=10.0), NOW)
+    o2 = offers2f[0]
+    ok(o2.legs[1].volume_t == 0.0 and o2.legs[1].note == "порожний возврат",
+       "10e: N=2 — порожний возврат (контекст)")
+    ok(o2.legs[0].fuel_t > o2.legs[1].fuel_t > 0,
+       "10e: масса лега = пустая + груз: гружёная 40 т > порожняя 10 т "
+       "(%r > %r)" % (o2.legs[0].fuel_t, o2.legs[1].fuel_t))
+    # меньший объём -> меньшая масса -> меньшее топливо той же леги
+    offers5f = build_chains(region, _cfg(n_legs=3, ship="Adder",
+                                         mass_empty_t=10.0,
+                                         cargo_max_t=5.0), NOW)
+    ok(offers5f and offers5f[0].legs[0].fuel_t is not None
+       and o.legs[0].fuel_t > offers5f[0].legs[0].fuel_t > 0,
+       "10e: объём 30 т > 5 т -> топливо леги 1 больше (%r > %r)"
+       % (o.legs[0].fuel_t, offers5f[0].legs[0].fuel_t))
+
+    # 10f) идемпотентность: повторный расчёт побитово равен
+    again = build_chains(region, _cfg(n_legs=3, ship="Adder",
+                                      mass_empty_t=10.0), NOW)
+    ok(again == offers_f,
+       "10f: повторный build_chains == первый (идемпотентность)")
+
+    # 10g) laden-guard: гружёный лег с прыжком дальше laden-дальности
+    # отсечён; лёгкий груз — достраивается. Adder (real data): пустая
+    # оценка 58.8 т; здесь масса задана (10 т) — гружёная 40 т даёт
+    # laden-дальность ~17.7 ly < 25 ly прыжка.
+    far_region = {
+        "meta": {"anchor": "Alpha", "source": "edsm"},
+        "anchor": {"name": "Alpha",
+                   "coords": {"x": 0.0, "y": 0.0, "z": 0.0},
+                   "distance_ly": 0.0},
+        "systems": [
+            _sys("Alpha", 0, 0, 0, 0.0,
+                 [_st("Alpha Port", 1, [_com("Gold", 100, 0)])]),
+            _sys("Beta", 25, 0, 0, 25.0,
+                 [_st("Beta Hub", 2, [_com("Gold", 0, 150)])]),
+        ],
+    }
+    ok(len(build_chains(far_region,
+                        _cfg(n_legs=2, jump_range_ly=30.0), NOW)) == 1,
+       "10g: без корабля 25 ly достижимы (дальность 30)")
+    ok(build_chains(far_region, _cfg(n_legs=2, jump_range_ly=30.0,
+                                     ship="Adder",
+                                     mass_empty_t=10.0), NOW) == [],
+       "10g: laden-guard — гружёная лега (40 т, прыжок 25 ly > ~17.7 ly) "
+       "-> цепочки нет")
+    far_light = build_chains(far_region, _cfg(n_legs=2, jump_range_ly=30.0,
+                                              ship="Adder",
+                                              mass_empty_t=10.0,
+                                              cargo_max_t=5.0), NOW)
+    ok(len(far_light) == 1 and far_light[0].total_fuel_t is not None
+       and far_light[0].total_fuel_t > 0,
+       "10g: лёгкий груз (15 т, laden ~47 ly > 25) — цепочка есть, "
+       "топливо > 0 (%r)" % (far_light[0].total_fuel_t,))
+
+    # 10h) неизвестный корабль — честный фолбэк: топливо «н/д», цепочки
+    # строятся как обычно (дальность — константа jump_range_ly)
+    offers_unk = build_chains(region,
+                              _cfg(n_legs=3, ship="Нет Такого Корабля"), NOW)
+    ok(len(offers_unk) == 1 and offers_unk[0].total_fuel_t is None
+       and all(l.fuel_t is None for l in offers_unk[0].legs),
+       "10h: неизвестный ship -> fuel/total = None (фолбэк без падения)")
+    ok(offers_unk[0].total_profit_cr == 4200,
+       "10h: цепочки при фолбэке те же (4200 CR)")
+
+    # 10i) intra-леги топлива не имеют даже при заданном корабле
+    offers_intra = build_chains(intra_region(), _cfg(n_legs=2, ship="Adder",
+                                                     mass_empty_t=10.0),
+                                NOW)
+    ok(len(offers_intra) == 1
+       and all(l.fuel_t is None for l in offers_intra[0].legs)
+       and offers_intra[0].total_fuel_t == 0.0,
+       "10i: intra-леги — fuel_t None, total_fuel_t = 0 (прыжков нет)")
 
     print(f"OK test_chain_engine: {checks} checks")
     return 0

@@ -362,6 +362,41 @@ def test_copy_button_fallback_no_tray():
           "запасная ветка копирует прямо в буфер: %s" % fake.texts)
 
 
+def test_flash_copy_feedback_double_click_guard():
+    """QA-1B (edge, вечерний batch 2026-12-29): двойное нажатие кнопки
+    «Копировать маршрут» в пределах таймера 2.5 с — исходный текст НЕ
+    теряется: кнопка гарантированно возвращается к нему (раньше второй
+    клик в окне таймера сохранял «Скопировано ✓» как «старый» текст —
+    кнопка оставалась в нём навсегда). Таймер перезапускается от
+    последнего нажатия."""
+    from PySide6.QtWidgets import QApplication, QPushButton
+    from app.window import _flash_copy_feedback
+    app = QApplication.instance() or QApplication([])
+    check(app is not None, "QApplication создан")
+    btn = QPushButton("Копировать маршрут")
+    _flash_copy_feedback(btn, interval_ms=60)
+    check(btn.text() == "Скопировано ✓", "первое нажатие — обратная связь")
+    # второе нажатие В ПРЕДЕЛАХ таймера (edge QA-1B)
+    _flash_copy_feedback(btn, interval_ms=60)
+    check(btn.text() == "Скопировано ✓",
+          "второе нажатие в пределах таймера — фидбэк активен")
+    t0 = time.time()
+    while btn.text() != "Копировать маршрут" and time.time() - t0 < 3.0:
+        app.processEvents()
+        time.sleep(0.005)
+    check(btn.text() == "Копировать маршрут",
+          "QA-1B: таймер вернул ИСХОДНЫЙ текст (кнопка не «залипла»): %s"
+          % btn.text())
+    # нажатие после сброса — снова работает (полный цикл)
+    _flash_copy_feedback(btn, interval_ms=60)
+    check(btn.text() == "Скопировано ✓", "нажатие после сброса — фидбэк")
+    t0 = time.time()
+    while btn.text() != "Копировать маршрут" and time.time() - t0 < 3.0:
+        app.processEvents()
+        time.sleep(0.005)
+    check(btn.text() == "Копировать маршрут", "второй цикл сброса завершён")
+
+
 def main() -> int:
     tests = [v for k, v in sorted(globals().items())
              if k.startswith("test_") and callable(v)]
