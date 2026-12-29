@@ -218,8 +218,19 @@ def main():
         captured.clear()
         win.show_fit_power_details()
         det = captured[-1][1] if captured else ""
-        ok("+53 т" in det and "ship_bulkheads.mass" in det,
-           "расчёт энергии и массы: строка массы брони +53 т (источник ship_bulkheads.mass)")
+        # Раунд 1.4 (решение ГЧ): строка источника массы брони
+        # «ship_bulkheads.mass в ed.db» → «из каталога брони». Проверка
+        # НОВОГО текста + отсутствие внутренних имён ed.db/ship_bulkheads
+        # в строке (тот же принцип, что раунд 1.3).
+        mass_line = [ln for ln in det.split("\n")
+                     if "Броня корпуса (bulkhead)" in ln]
+        ok("+53 т" in det and mass_line
+           and "сырое значение из каталога брони" in mass_line[0]
+           and "ed.db" not in mass_line[0]
+           and "ship_bulkheads" not in mass_line[0],
+           "расчёт энергии и массы: строка массы брони +53 т — источник "
+           "«каталог брони», без внутренних имён ed.db/ship_bulkheads "
+           "(правка раунда 1.4)")
         ok("Итоговая броня: 910" in det and "игровая сверка не выполнена" in det,
            "расчёт энергии и массы: итоговая броня 910 + метка §7.2")
         ok(HEAT_TEXT_PY in det and HEAT_SOURCE_LINE in det,

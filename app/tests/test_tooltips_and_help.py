@@ -1291,6 +1291,30 @@ def test_survivability_card_no_internal_codes():
               "строка «ИТОГО» без ed.db/имени таблицы — дословно")
         check("Множитель бронепластин НЕ включён" in text2,
               "«Множитель бронепластин» без (bulkheads)")
+        # Раунд 1.4 (решение ГЧ): плашка фита (ft_bulkhead_info_label) в ОБЕИХ
+        # состояниях — внутренние имена (ships.base_armour/ed.db/ship_bulkheads/
+        # heat_capacity) = 0 в UI-тексте плашки.
+        win._equip_catalog = lambda: {"ships": [_fixture_ship_with_pad()],
+                                      "modules": [], "edid_map": {},
+                                      "systems_xyz": {}}
+        win.ft_ship_combo.addItem("Fix Hauler", "test_fix_pad_ship")
+        win.ft_ship_combo.setCurrentIndex(win.ft_ship_combo.count() - 1)
+        plates = {}
+        for bh_state in (None, {"name": "Тестовая броня", "mass": 53}):
+            win._ft_selected_bulkhead = lambda _s=bh_state: bh_state
+            win._ft_update_bulkhead_info_label()
+            plates[bool(bh_state)] = win.ft_bulkhead_info_label.text()
+        for state_name, plate in (("НЕ выбрана", plates[False]),
+                                  ("выбрана", plates[True])):
+            for pat in ("ships.base_armour", "ed.db", "ship_bulkheads",
+                        "heat_capacity"):
+                check(pat not in plate,
+                      "плашка фита (броня %s): нет «%s»" % (state_name, pat))
+        check("Голый корпус (стоковое поведение): броня — базовое значение "
+              "из каталога кораблей" in plates[False],
+              "плашка «голый корпус» — ясный текст раунда 1.4 дословно")
+        check("итоговая броня" in plates[True],
+              "плашка «броня выбрана» — итоговая броня на месте")
     finally:
         win.close()
 
@@ -1316,6 +1340,56 @@ def test_k2new_source_literals():
     for old, new in pairs:
         check(old not in src, "старый литерал НЕ в исходнике: %r" % old[:50])
         check(new in src, "новый литерал в исходнике: %r" % new[:50])
+
+
+def test_round14_source_literals():
+    """Раунд 1.4 (решение ГЧ): остаточные UI-видимые внутренние токены
+    плашки фита и карточки «Энергия и масса» заменены ясными формулировками;
+    «ships.base_armour» в window.py не осталось ВООБЩЕ (код-ключи
+    ship.get("base_armour") — другой литерал)."""
+    import app.window as wmod
+    with open(wmod.__file__, encoding="utf-8") as fh:
+        src = fh.read()
+    check("ships.base_armour" not in src,
+          "«ships.base_armour» в исходнике нет (плашка и twin очищены)")
+    pairs = [
+        # Плашка «голый корпус» (:11270-округ).
+        ("броня = ships.base_armour", "броня — базовое значение"),
+        ("масса брони +0 т. Выберите тип брони, чтобы учесть её",
+         "из каталога кораблей, масса брони +0 т"),
+        # Строка массы брони карточки «Энергия и масса» (:13150-округ).
+        ("ship_bulkheads.mass в ed.db", "из каталога брони)"),
+        # Заголовок секции теплоёмкости (:13177-округ).
+        ("ed.db ships.heat_capacity", "ТЕПЛОЁМКОСТЬ КОРАБЛЯ (данные каталога)"),
+        # Оговорка «голый корпус» (:13201-округ).
+        ("брони есть в ed.db (таблица ship_bulkheads); для тяжёлых кораблей",
+         "брони есть в локальном каталоге; для тяжёлых кораблей"),
+    ]
+    for old, new in pairs:
+        check(old not in src, "старый литерал НЕ в исходнике: %r" % old[:50])
+        check(new in src, "новый литерал в исходнике: %r" % new[:50])
+
+
+def test_round15_tooltip_and_topic():
+    """Раунд 1.5 (решение ГЧ): тултип комбо «Тип брони корпуса» и предложение
+    темы «Помощи» про массу брони — 0 паттернов `ed.db`/`ship_bulkheads`;
+    ясные формулировки отрисованы дословно (после снятия нормализации)."""
+    win, app = _make_win()
+    try:
+        tip = _flat(win.ft_bulkhead_combo.toolTip())
+        for pat in ("ed.db", "ship_bulkheads"):
+            check(pat not in tip, "тултип комбо брони: нет «%s»" % pat)
+        check("EN-названия из локального каталога "
+              "(данные справочника EDCD/coriolis)" in tip,
+              "тултип комбо брони — ясная формулировка дословно")
+        topic_flat = _flat("\n".join(b for _t, b in win._help_topics))
+        check("Данные брони есть в локальном каталоге; при выборе брони "
+              "её масса добавляется к массе фита РОВНО один раз" in topic_flat,
+              "тема «Помощи»: ясная формулировка дословно")
+        check("ship_bulkheads" not in topic_flat,
+              "темы «Помощи»: нет «ship_bulkheads»")
+    finally:
+        win.close()
 
 
 def main():
@@ -1345,6 +1419,8 @@ def main():
     test_pad_and_plate_dynamic_tooltips()
     test_survivability_card_no_internal_codes()
     test_k2new_source_literals()
+    test_round14_source_literals()
+    test_round15_tooltip_and_topic()
     print("OK test_tooltips_and_help: %d checks" % CHECKS)
     return 0
 
