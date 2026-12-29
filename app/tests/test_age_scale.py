@@ -62,7 +62,7 @@ def _fmt_h(hours: float) -> str:
 
 
 def test_tooltip_wording_per_source():
-    assert "price_ts" in age_tooltip(SOURCE_MARKET_PRICE)
+    assert "время обновления рынка станции" in age_tooltip(SOURCE_MARKET_PRICE)
     assert "скачивания" in age_tooltip(SOURCE_DOWNLOAD)
     assert "синхронизации региона" in age_tooltip(SOURCE_REGION_SYNC)
     assert "fast-TTL" in age_tooltip(SOURCE_FAST_TTL)

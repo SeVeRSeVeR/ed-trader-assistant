@@ -158,10 +158,10 @@ def test_mismatches_honest_list():
     # модуль вне пресета — честная причина
     hr = _mm(r, HULL_REINFORCEMENT)
     assert hr is not None and "отсутствует в пресете" in hr["reason"]
-    # неизвестный символ — не выдумываем имя, честно «нет в ed.db»
+    # неизвестный символ — не выдумываем имя, честно «нет в локальном каталоге»
     unk = _mm(r, UNKNOWN)
     assert unk is not None and unk["name"] == UNKNOWN
-    assert "нет в каталоге ed.db" in unk["reason"]
+    assert "нет в локальном каталоге" in unk["reason"]
     # трюм размера 3: filler занял размер 1 — раскладка не совпала (честно)
     cr = _mm(r, CARGO_RACK)
     assert cr is not None and "раскладка не заняла" in cr["reason"]

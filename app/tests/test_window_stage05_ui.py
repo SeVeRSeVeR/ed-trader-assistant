@@ -52,6 +52,15 @@ def check(cond, msg):
     CHECKS += 1
 
 
+def _same_after_denorm(live: str, expected: str) -> bool:
+    """Сравнение тултипа ПОСЛЕ снятия нормализации (образец §3.3 вердикта
+    08, этап 08): нормализатор вставляет ZWSP/переносы — они не несут
+    смысла; сравнение с исходной строкой сохраняет смысл проверки
+    («тултип = дословный текст», без потерь символов)."""
+    return (live.replace("\u200b", "").replace("\n", "")
+            == expected.replace("\u200b", "").replace("\n", ""))
+
+
 def _make_win():
     from PySide6.QtWidgets import QApplication
     from app.settings import default_settings
@@ -200,8 +209,10 @@ def test_fast_button_exists_and_clickable():
     try:
         check(win.fast_manual_btn.text() == "Быстро обновить цены (у якоря)",
               "дословное имя кнопки: %r" % win.fast_manual_btn.text())
-        check(win.fast_manual_btn.toolTip() == FAST_MANUAL_TIP,
-              "тултип кнопки = дословный текст вердикта")
+        check(_same_after_denorm(win.fast_manual_btn.toolTip(),
+                                 FAST_MANUAL_TIP),
+              "тултип кнопки = дословный текст вердикта (после снятия "
+              "нормализации, §3.3)")
         check(win.fast_manual_btn.isEnabled(), "в hybrid кнопка активна")
         win.sync_region_anchor_combo.setCurrentText("HIP 97950")
         win.sync_region_radius_spin.setValue(15)
@@ -409,13 +420,16 @@ def test_fast_button_offline_disabled():
         win._update_network_buttons_enabled()
         check(not win.fast_manual_btn.isEnabled(),
               "fast-кнопка disabled в offline")
-        check(win.fast_manual_btn.toolTip() == OFFLINE_NETWORK_TIP,
-              "единый offline-тултип fast-кнопки")
+        check(_same_after_denorm(win.fast_manual_btn.toolTip(),
+                                 OFFLINE_NETWORK_TIP),
+              "единый offline-тултип fast-кнопки (после снятия "
+              "нормализации, §3.3)")
         for btn in (win.sync_region_tab_btn, win.sync_region_refresh_btn,
                     win.econ_from_pos_btn):
             check(not btn.isEnabled(), "региональная кнопка disabled")
-            check(btn.toolTip() == OFFLINE_NETWORK_TIP,
-                  "единый offline-тултип региональной кнопки")
+            check(_same_after_denorm(btn.toolTip(), OFFLINE_NETWORK_TIP),
+                  "единый offline-тултип региональной кнопки (после снятия "
+                  "нормализации, §3.3)")
         win._fast_manual_clicked()
         app.processEvents()
         check(not stub.calls, "defense-in-depth: воркер не запущен")
@@ -536,7 +550,8 @@ def test_diagnostics_button_exists_and_texts():
     try:
         check(win.diag_btn.text() == "Собрать диагностику…",
               "дословное имя: %r" % win.diag_btn.text())
-        check(win.diag_btn.toolTip() == DIAGNOSTICS_TIP, "дословный тултип")
+        check(_same_after_denorm(win.diag_btn.toolTip(), DIAGNOSTICS_TIP),
+              "дословный тултип (после снятия нормализации, §3.3)")
         win._settings.economy_mode = "offline"
         win._update_network_buttons_enabled()
         check(win.diag_btn.isEnabled(),

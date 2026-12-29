@@ -274,8 +274,13 @@ def test_edsm_unknown_ui_consistency():
         item = win.results_table.item(0, 9)
         check(item.text() == "возраст неизвестен",
               "подпись без числа: %r" % item.text())
-        check(item.toolTip() == "%s\n%s" % (item.text(), AGE_UNKNOWN_TIP),
-              "тултип unknown дословно (§8.3 Б)")
+        # Этап 08 (вердикт 08 §3.3, плановая правка): AGE_UNKNOWN_TIP —
+        # 248 симв. одной строкой, нормализатор тултипов (§2) расставляет
+        # переносы; сравнение после снятия нормализации (ZWSP/\n) — смысл
+        # проверки «тултип содержит tip без потерь» сохранён.
+        check(item.toolTip().replace("\u200b", "").replace("\n", "")
+              == ("%s\n%s" % (item.text(), AGE_UNKNOWN_TIP)).replace("\n", ""),
+              "тултип unknown дословно (§8.3 Б, после снятия нормализации)")
         check("Возраст неизвестен" in AGE_UNKNOWN_TIP, "суть пояснения")
     finally:
         win.close()

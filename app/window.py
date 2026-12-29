@@ -54,6 +54,9 @@ from app.route_tracker import (RouteTracker, begin_route, resolve_buy_station,
 from app.settings import (AppSettings, apply_overlay_clean_start,
                           effective_jump_range_ly, load_settings,
                           save_settings, to_trade_config)
+# Нормализация тултипов (этап 08, UXP-7, вердикт 08 §3.1): модуль волны 1 —
+# normalize_tooltip + обёртки для ячеек таблиц и виджетов.
+from app.tooltip_utils import set_item_tooltip, set_widget_tooltip
 # Оверлей поверх игры (вердикт 06-overlay-consensus §16): СТАТИЧЕСКИЙ
 # module-level импорт — видимость в графе модулей PyInstaller (hiddenimports
 # не требуются); модуль оверлея НЕ импортирует app/window (цикла нет).
@@ -474,10 +477,12 @@ def _diag_default_zip_name() -> str:
 
 # Трекер активного маршрута (вердикт 03 §4.4, тултип пункта контекстного
 # меню дословно S4-r1 §3.4): без внутренних кодов.
+# N-13 (вердикт 08 §7.2): хвост «Подробнее» у сложного контрола (трекер).
 TRACKER_MENU_TIP = (
     "Вести этот маршрут по журналу игры: программа будет отмечать фактически "
     "совершённые покупки и продажи и считать шаги маршрута. Чтение журнала — "
-    "без сети. Журнал игры для этого должен вестись и быть доступен.")
+    "без сети. Журнал игры для этого должен вестись и быть доступен. "
+    "Подробнее — вкладка «Помощь».")
 
 # Тултипы кнопки переноса профиля (вердикт 03 §6.6 дословно; опечатка
 # проекта «сама программа» в тултипе экспорта приведена к «Сама программа»
@@ -499,7 +504,10 @@ PROFILE_IMPORT_TIP_BUSY = (
 HEADER_HINTS = {
     2: "Маржа на 1 т: цена продажи минус цена покупки",
     3: "Маржа в процентах: спред к цене покупки",
-    7: "v1: только петли внутри одной системы (0 переходов)",
+    # UXP-4 (вердикт 08 §4 п.7, якорь-твин ячейки :_populate_results):
+    # внутренний код «v1:» заменён явным режимом поиска (та же формулировка).
+    7: "В режиме «В текущей системе» — только петли внутри одной системы "
+       "(0 переходов).",
     8: "Дистанция между системами в световых годах; «—» — маршрут внутри одной системы",
     # N4-1a (06B): колонка «Возраст данных» — единый язык возраста;
     # вердикт 05 §3.2 п.3: v1-таблица читает ed.db — время снимка Spansh
@@ -640,12 +648,13 @@ def _fmt_cr(value) -> str:
 
 
 def _set_left_headers(table: QTableWidget, labels, hints: dict | None = None):
-    """Заголовки колонок — по левому краю (D5/U13); тултипы — на заголовках."""
+    """Заголовки колонок — по левому краю (D5/U13); тултипы — на заголовках
+    (этап 08, UXP-7 контур 2: нормализация через set_item_tooltip)."""
     for col, text in enumerate(labels):
         item = QTableWidgetItem(text)
         item.setTextAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         if hints and col in hints:
-            item.setToolTip(hints[col])
+            set_item_tooltip(item, hints[col])
         table.setHorizontalHeaderItem(col, item)
 
 
@@ -2395,9 +2404,11 @@ class MainWindow(QMainWindow):
         self._activity_label.setObjectName("activity_status_label")
         self._activity_label.setTextFormat(Qt.TextFormat.PlainText)
         self._activity_label.setStyleSheet(_muted_style())
+        # N-8 (вердикт 08 §5 п.3): дословно — «+N» поясняется здесь и в
+        # теме №10 «Помощи»; старый хвост с logs/app.log убран.
         self._activity_label.setToolTip(
-            "Текущая длительная операция: прошедшее время и примерная оценка. "
-            "Подробности — вкладка «Синхронизация» и logs/app.log.")
+            "При нескольких одновременных операциях «+N» — сколько других "
+            "операций идёт параллельно.")
         self._activity_label.setVisible(False)
         self.statusBar().addWidget(self._activity_label)
         self._build_search_tab()
@@ -2410,6 +2421,10 @@ class MainWindow(QMainWindow):
         self._build_help_tab()
         self._ensure_button_tooltips()
         self._tune_tables_compact()
+        # Этап 08 (UXP-7, контур 1, вердикт 08 §3.2): статический
+        # нормализующий проход по тултипам ВСЕХ дочерних виджетов — после
+        # _ensure_button_tooltips, чтобы автохвосты кнопок тоже нормализовались.
+        self._normalize_static_tooltips()
 
         if bridge is not None:
             bridge.sync_finished.connect(self._on_sync_finished)
@@ -2895,8 +2910,10 @@ class MainWindow(QMainWindow):
             "В радиусе R ly (любые станции области)", "radius")
         self.area_mode_combo.addItem(
             "В пределах N прыжков от точки (любые станции)", "jumps")
+        # UXP-8 (вердикт 08 §4): 452 → 439 — снят 1 оценочный оборот
+        # («классический»), все числа и условия сохранены.
         self.area_mode_combo.setToolTip(
-            "Что считать: «Покупка в системе-якоре» — классический поиск от "
+            "Что считать: «Покупка в системе-якоре» — поиск от "
             "текущей точки (берём товары, которые продаются в якоре). Остальные "
             "три категории ищут ВЫГОДНЫЕ СДЕЛКИ МЕЖДУ ЛЮБЫМИ СТАНЦИЯМИ охвата, "
             "не опираясь на покупки именно в якоре: односторонний рейс «купил "
@@ -3205,7 +3222,10 @@ class MainWindow(QMainWindow):
         self._filter_shortcut.setContext(
             Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self._filter_shortcut.activated.connect(self._focus_commodity_filter)
-        self.tabs.addTab(page, "Поиск контрактов")
+        _ti = self.tabs.addTab(page, "Поиск контрактов")
+        # N-10 (вердикт 08 §7.2): тултип вкладки дословно.
+        self.tabs.setTabToolTip(_ti, "Поиск контрактов и маршрутов: фильтры, "
+                                     "регион, текущая позиция.")
 
     @Slot()
     def _reset_filters_to_settings(self):
@@ -5072,10 +5092,11 @@ class MainWindow(QMainWindow):
                                             o.buy_station_name)
             for col, text in enumerate(values):
                 item = QTableWidgetItem(text)
+                # Этап 08 (UXP-7, контур 2): нормализация тултипов ячеек.
                 if col in (0, 1):
-                    item.setToolTip("%s\n%s" % (text, buy_tip))
+                    set_item_tooltip(item, "%s\n%s" % (text, buy_tip))
                 elif col == 13:
-                    item.setToolTip(text)
+                    set_item_tooltip(item, text)
                 elif col == 2:
                     tip = _commodity_tooltip(o.commodity_name, o.symbol,
                                              o.category)
@@ -5083,7 +5104,7 @@ class MainWindow(QMainWindow):
                     if cb_note:
                         tip += "\n%s" % cb_note
                     tip += "\n%s" % buy_tip
-                    item.setToolTip(tip)
+                    set_item_tooltip(item, tip)
                 elif col == 12:
                     # C-фикс (волна 3): AGE_COLORS красил колонку 11 (CR/час);
                     # цвет возраста — колонка 12 «Возраст данных».
@@ -5096,7 +5117,7 @@ class MainWindow(QMainWindow):
                         # §8.3 Б: age_flag="unknown" — время рынка неизвестно,
                         # пояснение дословно (AGE_UNKNOWN_TIP).
                         tip += "\n%s" % AGE_UNKNOWN_TIP
-                    item.setToolTip(tip)
+                    set_item_tooltip(item, tip)
                 self.region_table.setItem(row, col, item)
         # N4-3 (волна 3): покрытие выдачи — уникальные системы продажи строк,
         # свежие системы (<= FRESH_LIMIT_H) против устаревших.
@@ -5146,7 +5167,7 @@ class MainWindow(QMainWindow):
             item = QTableWidgetItem(name + arrow)
             item.setTextAlignment(Qt.AlignLeft | Qt.AlignVCenter)
             if i in REGION_HEADER_HINTS:
-                item.setToolTip(REGION_HEADER_HINTS[i])
+                set_item_tooltip(item, REGION_HEADER_HINTS[i])
             self.region_table.setHorizontalHeaderItem(i, item)
 
     def _open_region_details(self, row: int):
@@ -5636,11 +5657,16 @@ class MainWindow(QMainWindow):
         hbox.setContentsMargins(0, 0, 0, 0)
         edit = QLineEdit()
         edit.setPlaceholderText("Фильтр по товару (EN, символ, RU)…")
+        # N-1 (вердикт 08 §7.2): нативный «×» при непустом тексте.
+        edit.setClearButtonEnabled(True)
+        # N-1 + N-13 (вердикт 08 §7.2): хвост про счётчик + хвост «Подробнее».
         edit.setToolTip(
             "Быстрый фильтр видимых строк по названию товара (EN или RU) и "
             "символу товара. Фильтр скрывает только показ строк — расчёт "
             "прибыли, сортировка и выбор маршрута не меняются. Горячие "
-            "клавиши: Ctrl+F — фокус в поле, Esc — очистить.")
+            "клавиши: Ctrl+F — фокус в поле, Esc — очистить. "
+            "Счётчик «Показано X из Y» появляется справа от поля при вводе "
+            "текста. Подробнее — вкладка «Помощь».")
         edit.textChanged.connect(self._on_commodity_filter_changed)
         # Esc В поле фильтра: очистить текст (фильтр снят — видны все строки)
         # и вернуть фокус на таблицу; Esc вне поля — без действия
@@ -6262,7 +6288,8 @@ class MainWindow(QMainWindow):
             item = QTableWidgetItem(name + arrow)
             item.setTextAlignment(Qt.AlignLeft | Qt.AlignVCenter)
             if i in HEADER_HINTS:
-                item.setToolTip(HEADER_HINTS[i])
+                # Этап 08 (UXP-7, контур 2): нормализация тултипа заголовка.
+                set_item_tooltip(item, HEADER_HINTS[i])
             self.results_table.setHorizontalHeaderItem(i, item)
 
     def _populate_results(self, offers):
@@ -6293,32 +6320,38 @@ class MainWindow(QMainWindow):
                       age_txt)
             for col, text in enumerate(values):
                 item = QTableWidgetItem(text)
+                # Этап 08 (UXP-7, контур 2): нормализация тултипов ячеек.
                 if col == 0:
                     # D8: маршрут — нейтральный цвет (зелёный оставлен за
                     # статусами свежести); U1: тултип полного значения.
-                    item.setToolTip(route)
+                    set_item_tooltip(item, route)
                 elif col == 1:
                     tip = _commodity_tooltip(o.commodity_name, o.symbol,
                                              o.category)
                     cb_note = _contraband_note(getattr(o, "contraband", ""))
                     if cb_note:
                         tip += "\n%s" % cb_note
-                    item.setToolTip(tip)
+                    set_item_tooltip(item, tip)
                 elif col == 7:
-                    item.setToolTip("v1: только петли внутри одной системы "
-                                    "(0 переходов)")
+                    # UXP-4 (вердикт 08 §4): внутренний код «v1:» заменён
+                    # явным режимом поиска.
+                    set_item_tooltip(
+                        item,
+                        "В режиме «В текущей системе» — только петли внутри "
+                        "одной системы (0 переходов).")
                 elif col == 9:
                     # Этап 08 (U2-10): fallback — unknown-роль (был #000000)
                     item.setForeground(QColor(
                         AGE_COLORS.get(o.age_flag, AGE_COLORS["unknown"])))
                     if getattr(o, "age_flag", "") == "unknown":
                         # §8.3 Б: age_flag="unknown" — пояснение дословно.
-                        item.setToolTip("%s\n%s" % (text, AGE_UNKNOWN_TIP))
+                        set_item_tooltip(item, "%s\n%s" % (text,
+                                                           AGE_UNKNOWN_TIP))
                     else:
                         # Вердикт 05 §3.2 п.4: источник строки — локальная база
                         # (ed.db), «Показано время» — снимок Spansh (симметрично
                         # региональной ячейке).
-                        item.setToolTip("%s\n%s" % (text, AGE_TIP_DUMP))
+                        set_item_tooltip(item, "%s\n%s" % (text, AGE_TIP_DUMP))
                 self.results_table.setItem(row, col, item)
         if offers:
             self._refresh_sort_headers()
@@ -6697,10 +6730,12 @@ class MainWindow(QMainWindow):
         # 06B-GCH-WAVE6 (решение ГЧ по п.17): CR/час сводки — модель времени,
         # может отличаться от региональной строки (расхождение зафиксировано
         # golden-тестом; каноничная модель в игру не вводится до живой сверки)
+        # UXP-4 (вердикт 08 §4): токсичный токен пути теста убран —
+        # «расхождение отслеживается автопроверкой расчётов программы».
         self.chain_summary.setToolTip(
             "Модель времени цепочки может отличаться от региональной строки: "
             "разные входы (трюм/капитал) и модель плеча; расхождение "
-            "зафиксировано golden-тестом app/tests/test_golden_time_model.py. "
+            "отслеживается автопроверкой расчётов программы. "
             "CR/час сводки — [ОЦЕНКА] модели времени.")
         rl.addWidget(self.chain_summary)
         self.chain_age_label = QLabel("")
@@ -6799,7 +6834,10 @@ class MainWindow(QMainWindow):
         self.chain_states.setCurrentWidget(self._chain_empty_page)
         self._refresh_chain_templates()
         self.chains_tab = page
-        self.tabs.addTab(page, "Сложные маршруты")
+        _ti = self.tabs.addTab(page, "Сложные маршруты")
+        # N-10 (вердикт 08 §7.2): тултип вкладки дословно.
+        self.tabs.setTabToolTip(_ti, "Многоступенчатые цепочки: построение "
+                                     "маршрутов и обновление цен.")
 
     def _open_chain_dialog(self, anchor_system: str, anchor_station: str,
                            anchor_id_hint, template: dict | None = None):
@@ -7196,12 +7234,13 @@ class MainWindow(QMainWindow):
                         anom_pct = m_pct
             for col, text in enumerate(values):
                 item = QTableWidgetItem(text)
+                # Этап 08 (UXP-7, контур 2): нормализация тултипов ячеек.
                 if col in (1, 2, 3):
-                    item.setToolTip(text)
+                    set_item_tooltip(item, text)
                 if row > 0:
                     leg = best.legs[row - 1]
                     if col == 0 and leg.note:
-                        item.setToolTip(leg.note)
+                        set_item_tooltip(item, leg.note)
                     if anom_pct is not None:
                         item.setBackground(warn_bg)
                         item.setForeground(warn_fg)
@@ -7211,14 +7250,17 @@ class MainWindow(QMainWindow):
                                    "сверьте цены и спрос на рынке в игре "
                                    "перед закупкой" % anom_pct)
                             cur_tip = item.toolTip()
-                            item.setToolTip(
+                            # Составной тултип нормализуется ЦЕЛИКОМ после
+                            # склейки (§3.1: идемпотентность).
+                            set_item_tooltip(
+                                item,
                                 (cur_tip + "\n" + tip) if cur_tip else tip)
                     if col == 3:
                         # R2-02: пояснение пометки контрабанды в тултипе
                         cb_note = _contraband_note(
                             getattr(leg, "contraband", ""))
                         if cb_note:
-                            item.setToolTip(text + "\n" + cb_note)
+                            set_item_tooltip(item, text + "\n" + cb_note)
                     if col == 7 and leg.profit_cr < 0:
                         # Убыточное обратное плечо — видно как есть (решение 3)
                         item.setForeground(QColor(AGE_COLORS["stale"]))
@@ -7234,7 +7276,8 @@ class MainWindow(QMainWindow):
                             item.setForeground(QColor(
                                 AGE_COLORS.get(getattr(leg, "age_flag", ""),
                                                AGE_COLORS["unknown"])))
-                        item.setToolTip("%s\n%s" % (text, AGE_TIP_MARKET))
+                        set_item_tooltip(item, "%s\n%s" % (text,
+                                                           AGE_TIP_MARKET))
                 self.chain_table.setItem(row, col, item)
         # N4-2 (волна 3): янтарная строка — леги на устаревших ценах;
         # подсказка-триггер кнопки «Освежить цены этого маршрута» (A4)
@@ -7465,6 +7508,15 @@ class MainWindow(QMainWindow):
         for module, title in (("ships", "Синхронизировать корабли"),
                               ("modules", "Синхронизировать модули"),
                               ("all", "Синхронизировать всё")):
+            if module == "all":
+                # UXP-2 (вердикт 08 §4): VLine-разделитель перед кнопкой «всё»
+                # — массовая синхронизация визуально отделена от точечных.
+                btns.addSpacing(24)
+                _sep = QFrame()
+                _sep.setFrameShape(QFrame.Shape.VLine)
+                _sep.setFrameShadow(QFrame.Shadow.Sunken)
+                btns.addWidget(_sep)
+                btns.addSpacing(24)
             b = QPushButton(title)
             if module == "economy":
                 b.setToolTip(
@@ -7472,7 +7524,13 @@ class MainWindow(QMainWindow):
                     "модуля (data/economy/systems.json — сейчас только Sol). "
                     "После успешного синка ваша «Система игрока» (если она не "
                     "Sol) дополнительно обновляется режимом «только якорь».")
-            b.clicked.connect(lambda _=False, m=module: self._start_sync(m))
+            if module == "all":
+                # UXP-2: подтверждение — ТОЛЬКО в обёртке клика (не в
+                # _start_sync: прямой вызов теста stage05 не должен висеть
+                # на модалке в offscreen).
+                b.clicked.connect(lambda _=False: self._confirm_and_start_sync())
+            else:
+                b.clicked.connect(lambda _=False, m=module: self._start_sync(m))
             btns.addWidget(b)
             # Вердикт 05 §4.3 п.3: явная сетевая кнопка — под offline-гейт
             self._network_btns.append((b, b.toolTip()))
@@ -7583,14 +7641,15 @@ class MainWindow(QMainWindow):
         self.econ_from_pos_btn.setMinimumWidth(320)
         # Этап 08 (U5-9/U5-11(б)): кнопка не растягивается на всю строку
         self.econ_from_pos_btn.setMaximumWidth(520)
+        # UXP-8 (вердикт 08 §4): 467 → 359 дословно.
         self.econ_from_pos_btn.setToolTip(
-            "Синхронизировать цены и станции вокруг ВАШЕГО текущего положения: "
-            "система берётся из журнала игры (последняя известная позиция), если "
-            "журнал доступен — иначе из поля системы-якоря / настроек. Радиус и "
-            "режим «Только система якоря» — из полей этого блока выше; свежие "
-            "системы переиспользуются из общего склада без повторной загрузки. "
-            "После синка ed.db пересобирается автоматически — данные доступны и "
-            "в классическом поиске, и в «От текущей точки». Дамп Sol не качается.")
+            "Синхронизировать цены и станции вокруг ВАШЕГО текущего "
+            "положения (система — из журнала игры, иначе из поля "
+            "системы-якоря). Радиус и режим «Только система якоря» — из "
+            "полей этого блока выше. Свежие системы переиспользуются из "
+            "общего склада. После синка локальная база пересобирается "
+            "автоматически — данные доступны в обоих режимах поиска. Дамп "
+            "Sol не качается.")
         self.econ_from_pos_btn.clicked.connect(
             self.sync_region_from_current_position)
         form_reg.addRow(self.econ_from_pos_btn)
@@ -7636,7 +7695,11 @@ class MainWindow(QMainWindow):
         # (offline — disabled с честным тултипом).
         self._update_network_buttons_enabled()
         self.sync_tab = page
-        self.tabs.addTab(page, "Синхронизация")
+        _ti = self.tabs.addTab(page, "Синхронизация")
+        # N-10 (вердикт 08 §7.2): тултип вкладки дословно.
+        self.tabs.setTabToolTip(_ti, "Скачивание и обновление данных "
+                                     "программы: корабли, модули, реестры, "
+                                     "экономика.")
 
     def _sync_region_fields_from_sync_tab(self):
         anchor = self.sync_region_anchor_combo.currentText().strip()
@@ -7935,6 +7998,24 @@ class MainWindow(QMainWindow):
                  self.region_radius_spin.value(),
                  self.region_only_anchor_chk.isChecked())
         return self.sync_region(force_refresh=False)
+
+    def _confirm_and_start_sync(self):
+        """UXP-2 (вердикт 08 §4): подтверждение «Синхронизировать всё» —
+        модалка ТОЛЬКО здесь (в обёртке клика), не в _start_sync. Текст и
+        заголовок дословно из вердикта; кнопка по умолчанию — отказная
+        (защита от случайного Enter, r2-A OI-2); образцом служит
+        подтверждение догрузки региона (_confirm_region_reload).
+        Точечные синки (корабли/модули) диалог НЕ получают."""
+        answer = QMessageBox.question(
+            self, "Синхронизировать всё?",
+            "Синхронизировать все данные сразу: корабли, модули (каталог), "
+            "реестры ID, экономику и координаты — и пересобрать локальную "
+            "базу? Это длительная сетевая операция. Кнопки слева запускают "
+            "один вид данных по отдельности.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if answer == QMessageBox.StandardButton.Yes:
+            self._start_sync("all")
 
     def _start_sync(self, module: str):
         log.info("Запрошена синхронизация: %s", module)
@@ -8269,24 +8350,39 @@ class MainWindow(QMainWindow):
             # Причина ошибки — в «Детали» (инцидент 28.12.2026: статус
             # «ошибка» без объяснения — причина была только в логах).
             # Полный текст — в logs/sync.log.
+            err_full = ""
             if status == "error" and entry.get("error"):
                 detail_parts.insert(0, str(entry["error"])[:300])
+                err_full = str(entry["error"])
             rows.append((key, label, status,
                          fmt_hours(age_h) if last else "никогда",
-                         "; ".join(detail_parts)))
+                         "; ".join(detail_parts), err_full))
         self._update_disclaimer()
         self.sync_table.setRowCount(len(rows))
-        for r, (key, label, status, age_txt, detail) in enumerate(rows):
+        for r, (key, label, status, age_txt, detail, err_full) in enumerate(rows):
             # U10: статусы — «готово / частично / ошибка» (внутренние
             # ok/partial/error остаются в кодах и логах)
             for col, text in enumerate((label, sync_status_label(status),
                                         age_txt, detail)):
                 item = QTableWidgetItem(text)
                 # D1/U13: тултип на обрезанные значения; U16: источник
-                # модуля — в тултипе имени (имя без внутреннего жаргона)
-                item.setToolTip(
-                    "Источник: %s" % MODULE_SOURCES.get(key, key)
-                    if col == 0 else text)
+                # модуля — в тултипе имени (имя без внутреннего жаргона).
+                # N-11 (вердикт 08 §7.2): (а) тултип «Детали» получает
+                # ПОЛНЫЙ текст ошибки (обрезка [:300] остаётся только в
+                # ячейке) + хвост про диагностику; (б) тултип колонки
+                # «Статус» (col-1) убран — мёртвый дубль слова статуса;
+                # col-2 «Последняя синхронизация» НЕ трогается.
+                if col == 0:
+                    set_item_tooltip(
+                        item, "Источник: %s" % MODULE_SOURCES.get(key, key))
+                elif col == 3:
+                    if err_full:
+                        set_item_tooltip(
+                            item,
+                            "%s\nПолный текст — в «Собрать диагностику…»."
+                            % err_full)
+                    else:
+                        set_item_tooltip(item, text)
                 if col == 1:
                     item.setForeground(QColor(_sync_status_color(status)))
                 if col == 2:
@@ -8294,7 +8390,8 @@ class MainWindow(QMainWindow):
                     age_tip = {"edsm_region": AGE_TIP_REGION,
                                "fast_economy": AGE_TIP_FAST}.get(
                         key, AGE_TIP_DOWNLOAD)
-                    item.setToolTip("%s\n%s" % (age_tip, AGE_THRESHOLD_NOTE))
+                    set_item_tooltip(
+                        item, "%s\n%s" % (age_tip, AGE_THRESHOLD_NOTE))
                 self.sync_table.setItem(r, col, item)
         # D5: высота таблицы — по содержимому (строки статусов без пустоты)
         row_h = max(self.sync_table.verticalHeader().defaultSectionSize(),
@@ -8410,9 +8507,12 @@ class MainWindow(QMainWindow):
         self._age_banner.setStyleSheet("color: %s%s" % (
             AGE_COLORS.get(palette_key, AGE_COLORS["unknown"]), bold))
         if level == "warning":
+            # N-4 (вердикт 08 §7.2): дословно; возраст в часах — только в
+            # глобальном баннере статус-бара, привязка «в строке состояния
+            # внизу» обязательна (r2-B).
             self._econ_warn_label.setText(
-                "База экономики не обновлялась %s — рекомендуется "
-                "синхронизация." % fmt_hours(age_h))
+                "Экономика устарела (>24 ч): расчёт прибыли по старым "
+                "ценам. Возраст снимка — в строке состояния внизу.")
             self._econ_warn_bar.setVisible(True)
         else:
             self._econ_warn_bar.setVisible(False)
@@ -8534,9 +8634,12 @@ class MainWindow(QMainWindow):
         grp_economy = QGroupBox("Поиск маршрутов (режим экономики)")
         form_economy = QFormLayout(grp_economy)
         self.set_economy_combo = QComboBox()
+        # N-13 (вердикт 08 §7.2): хвост «Подробнее» у сложного контрола
+        # (БЕЗ номеров тем — хрупко).
         self.set_economy_combo.setToolTip(
             "Режим экономики поиска «От текущей точки». Смена режима НЕ "
-            "сбрасывает корабль, трюм, капитал и позицию игрока.")
+            "сбрасывает корабль, трюм, капитал и позицию игрока. "
+            "Подробнее — вкладка «Помощь».")
         self.set_economy_combo.addItem(
             "Быстрый: поиск + онлайн-обновление лучших предложений",
             "hybrid")
@@ -8601,6 +8704,7 @@ class MainWindow(QMainWindow):
         self.set_region_auto_sync_combo.addItem("Выключено", 0)
         for _h in (2, 4, 6, 12):
             self.set_region_auto_sync_combo.addItem("Каждые %d ч" % _h, _h)
+        # N-13 (вердикт 08 §7.2): хвост «Подробнее» у сложного контрола.
         self.set_region_auto_sync_combo.setToolTip(
             "Программа сама будет обновлять данные региона каждые N часов — "
             "вокруг системы-якоря и с радиусом из блока «От текущей точки». "
@@ -8608,11 +8712,18 @@ class MainWindow(QMainWindow):
             "режиме «Только сохранённые данные» авто-синк не выполняется. "
             "Компьютерная задача планировщика Windows не используется — "
             "работает, пока программа запущена (в том числе свёрнутой в "
-            "трей).")
+            "трей). Подробнее — вкладка «Помощь».")
         self.set_region_auto_sync_combo.currentIndexChanged.connect(
             self._on_region_auto_sync_changed)
         form_economy.addRow("Авто-синхронизация региона",
                             self.set_region_auto_sync_combo)
+        # UXP-3 (вердикт 08 §4): модель сохранения интервала — сразу.
+        self._autosync_saves_note = QLabel(
+            "Интервал сохраняется сразу при выборе; поля группы выше — "
+            "кнопкой «Сохранить».")
+        self._autosync_saves_note.setWordWrap(True)
+        self._autosync_saves_note.setStyleSheet(_muted_style())
+        form_economy.addRow(self._autosync_saves_note)
         self.region_auto_sync_next_label = QLabel("")
         self.region_auto_sync_next_label.setWordWrap(True)
         self.region_auto_sync_next_label.setStyleSheet(_muted_style())
@@ -8712,6 +8823,14 @@ class MainWindow(QMainWindow):
         sp_row.addWidget(self.trip_history_btn)
         sp_row.addStretch()
         form_time.addRow(sp_row)
+        # N-3 (вердикт 08 §7.2): метка «Временные параметры…» перенесена в
+        # layout группы «Временные модели [ОЦЕНКА]» (после её кнопок) —
+        # осиротевшая метка внизу вкладки относилась именно к этой группе.
+        note = QLabel("Временные параметры — оценки; изменение пересчитывает "
+                      "CR/час.")
+        note.setWordWrap(True)
+        note.setStyleSheet(_muted_style())
+        form_time.addRow(note)
         root.addWidget(grp_time)
 
         grp_notify = QGroupBox("Уведомления")
@@ -8751,16 +8870,23 @@ class MainWindow(QMainWindow):
             "Запускать приложение вместе с Windows")
         self.set_autostart_chk.setChecked(
             bool(getattr(self._settings, "autostart_with_windows", False)))
+        # UXP-4 (вердикт 08 §4): путь реестра (токен 275 px) снят.
         self.set_autostart_chk.setToolTip(
-            "Добавляет запуск помощника в автозагрузку Windows "
-            "(HKEY_CURRENT_USER\\...\\CurrentVersion\\Run). По умолчанию "
-            "выключено.")
+            "Добавляет запуск помощника в автозагрузку Windows. "
+            "По умолчанию выключено.")
         if not autostart.is_available():
             self.set_autostart_chk.setEnabled(False)
             self.set_autostart_chk.setToolTip(
                 "Автозапуск вместе с Windows доступен только в Windows.")
         self.set_autostart_chk.toggled.connect(self._toggle_autostart)
         form_app.addWidget(self.set_autostart_chk)
+        # UXP-3 (вердикт 08 §4): группа «Программа» сохраняется СРАЗУ.
+        self._program_saves_note = QLabel(
+            "Переключатели этой группы сохраняются СРАЗУ при щелчке — "
+            "кнопка «Сохранить» не нужна.")
+        self._program_saves_note.setWordWrap(True)
+        self._program_saves_note.setStyleSheet(_muted_style())
+        form_app.addWidget(self._program_saves_note)
         root.addWidget(grp_app)
 
         # Оверлей поверх игры (вердикт 06 §15.3): группа СРАЗУ после
@@ -8773,13 +8899,15 @@ class MainWindow(QMainWindow):
             "Показывать оверлей поверх игры")
         self.set_overlay_enabled_chk.setChecked(
             bool(getattr(self._settings, "overlay_enabled", False)))
+        # N-13 (вердикт 08 §7.2): хвост «Подробнее» у сложного контрола.
         self.set_overlay_enabled_chk.setToolTip(
             "Оверлей отображается поверх оконных режимов игры (Windowed — "
             "«оконный», Borderless — «оконный режим без рамок»). Если игра "
             "запущена в полноэкранном монопольном режиме (Fullscreen), окно "
             "оверлея может не отображаться поверх игры. Для гарантированной "
             "видимости переключите режим отображения игры на Borderless или "
-            "Windowed: в Elite Dangerous это Options → Graphics → Display.")
+            "Windowed: в Elite Dangerous это Options → Graphics → Display. "
+            "Подробнее — вкладка «Помощь».")
         self.set_overlay_enabled_chk.toggled.connect(
             self._toggle_overlay_enabled)
         form_overlay.addWidget(self.set_overlay_enabled_chk)
@@ -8880,6 +9008,13 @@ class MainWindow(QMainWindow):
         font_row.addWidget(self.set_overlay_font_spin)
         font_row.addStretch(1)
         form_overlay.addLayout(font_row)
+        # UXP-3 (вердикт 08 §4): блок «Оверлей поверх игры» сохраняется СРАЗУ.
+        self._overlay_saves_note = QLabel(
+            "Переключатели этого блока сохраняются СРАЗУ при щелчке — "
+            "кнопка «Сохранить» не нужна.")
+        self._overlay_saves_note.setWordWrap(True)
+        self._overlay_saves_note.setStyleSheet(_muted_style())
+        form_overlay.addWidget(self._overlay_saves_note)
         root.addWidget(grp_overlay)
 
         # Перенос настроек и кэша (вердикт 03 §6.6): новая группа СРАЗУ после
@@ -8917,20 +9052,22 @@ class MainWindow(QMainWindow):
 
         # U9: «Мин. прибыль» — только на вкладке поиска (здесь дубля нет)
         self.save_btn = QPushButton("Сохранить")
+        # UXP-3 (вердикт 08 §4): слитый тултип — две модели сохранения,
+        # без внутреннего пути %LOCALAPPDATA%... (токен 303 px)
         self.save_btn.setToolTip(
-            "Сохранить все поля вкладки «Настройки» в файл настроек (%LOCALAPPDATA%\\"
-            "EDTraderAssistant\\settings.json), подтянуть новый трюм/капитал/"
-            "корабль в панели поиска и добычи и перезапустить обычный поиск.")
+            "Сохранить все поля формы вкладки «Настройки» в файл настроек "
+            "программы, подтянуть новый трюм/капитал/корабль в панели поиска "
+            "и добычи и перезапустить обычный поиск. Поля формы сохраняются "
+            "этой кнопкой; переключатели групп «Программа» и «Оверлей» и "
+            "интервал авто-синхронизации региона сохраняются сразу при "
+            "изменении. Где лежит файл настроек — тема «Перенос настроек и "
+            "кэша» на вкладке «Помощь».")
         self.save_btn.clicked.connect(self._save_settings)
         self.settings_status = QLabel("")
-        root.addWidget(self.save_btn, 0, Qt.AlignLeft)
-        root.addWidget(self.settings_status)
-        # D7/U4: без ссылок на внутренние документы
-        note = QLabel("Временные параметры — оценки; изменение пересчитывает "
-                      "CR/час.")
-        note.setWordWrap(True)
-        note.setStyleSheet(_muted_style())
-        root.addWidget(note)
+        # UXP-3: save_btn и статус-метка — ИЗ QScrollArea в нижний ряд
+        # вкладки (всегда видны без прокрутки).
+        outer.addWidget(self.save_btn, 0, Qt.AlignLeft)
+        outer.addWidget(self.settings_status)
         root.addStretch(1)
         # Этап 08 (U5-9): однострочные поля настроек не растягиваются на
         # всю ширину вкладки (UX5-r1: чересчур широкие QLineEdit/комбо)
@@ -8941,7 +9078,11 @@ class MainWindow(QMainWindow):
                    self.set_forbidden_edit):
             _w.setMaximumWidth(560)
         self.settings_tab = page
-        self.tabs.addTab(page, "Настройки")
+        _ti = self.tabs.addTab(page, "Настройки")
+        # N-10 (вердикт 08 §7.2): тултип вкладки дословно.
+        self.tabs.setTabToolTip(_ti, "Настройки программы: поиск, "
+                                     "уведомления, трей, оверлей, перенос "
+                                     "профиля.")
 
     def _on_economy_mode_changed(self, _index: int = -1):
         """Смена режима экономики: обновляются ТОЛЬКО economy-поля settings +
@@ -9008,8 +9149,18 @@ class MainWindow(QMainWindow):
         interval = int(getattr(self._settings,
                                "region_auto_sync_interval_h", 0) or 0)
         if planner is None or interval <= 0:
-            lbl.setText("Авто-синхронизация региона: выключено.")
-            lbl.setVisible(True)
+            # N-2 (вердикт 08 §7.2): интервал 0 и не-offline — метка
+            # СКРЫТА (комбо «Авто-синхронизация региона» выше уже показывает
+            # «Выключено»); offline — текст остаётся (пояснение полезное).
+            if self._economy_mode() == "offline":
+                lbl.setText("Авто-синхронизация региона: выключено "
+                            "(режим «Только сохранённые данные» — без сети).")
+                lbl.setVisible(True)
+            elif interval <= 0:
+                lbl.setVisible(False)
+            else:
+                lbl.setText("Авто-синхронизация региона: выключено.")
+                lbl.setVisible(True)
             return
         if self._economy_mode() == "offline":
             lbl.setText("Авто-синхронизация региона: выключено "
@@ -9067,7 +9218,12 @@ class MainWindow(QMainWindow):
         tips = getattr(self, "_economy_tips", ())
         idx = self.set_economy_combo.currentIndex()
         if 0 <= idx < len(tips):
-            self.set_economy_combo.setToolTip(tips[idx])
+            # N-13 (вердикт 08 §7.2): хвост «Подробнее — вкладка «Помощь».»
+            # — у динамического описания ТЕКУЩЕГО пункта (статический
+            # тултип :8637 этот метод перетирает при инициализации).
+            set_widget_tooltip(
+                self.set_economy_combo,
+                "%s Подробнее — вкладка «Помощь»." % tips[idx])
 
     def _read_player_market_id(self):
         """Кнопка «Прочитать из журнала игры»: MarketID станции игрока ->
@@ -9104,18 +9260,21 @@ class MainWindow(QMainWindow):
     def _update_cargo_base_tooltip(self, _text: str):
         if not hasattr(self, "set_cargo_spin"):
             return
-        base_txt = "неизвестен (корабль не найден в ed.db)"
+        # UXP-4 (вердикт 08 §4): формулировка дословно — без snake_case-поля
+        # cargo_max_t и имени ed.db («предел из локального каталога»).
+        base_txt = "неизвестен (корабль не найден в локальном каталоге)"
         for i in range(self.ship_combo.count()):
             if self.ship_combo.itemText(i) == self.set_ship_combo.currentText():
                 sh = self.ship_combo.itemData(i)
                 if sh is not None and getattr(sh, "cargo_max_t", None):
-                    base_txt = "%s т (из ed.db)" % sh.cargo_max_t
+                    base_txt = "%s т" % sh.cargo_max_t
                 break
-        self.set_cargo_spin.setToolTip(
+        set_widget_tooltip(self.set_cargo_spin,
             "МАКСИМАЛЬНЫЙ трюм выбранного корабля (со ВСЕМИ грузовыми стойками — "
-            "cargo_max_t ed.db): %s. Укажите итоговый объём с грузовыми модулями — "
-            "он подтянется в поиск контрактов и добычу; «максимальный трюм "
-            "корабля» (0) — использовать это значение из ed.db." % base_txt)
+            "предел из локального каталога): %s. Укажите итоговый объём с "
+            "грузовыми модулями — он подтянется в поиск контрактов и добычу; "
+            "«максимальный трюм корабля» (0) — использовать это значение из "
+            "каталога." % base_txt)
 
     def _refresh_station_combo(self, select_id):
         """U5: дропдаун «Станция игрока» — станции системы игрока из econ_markets
@@ -10478,7 +10637,8 @@ class MainWindow(QMainWindow):
             "Поиск идёт по точному системному коду модуля (symbol), поэтому турель не подменится "
             "фиксированной версией. Ручной текст вне списка не ищется. Поиск подсказки — по части названия. "
             "Модули с ограничением покупки помечены в подписи: «Powerplay», «доступ по entitlement: …», "
-            "«только корабль: …», «преинженерный/CG» (данные ed.db: extra_json и fdev_outfitting).")
+            "«только корабль: …», «преинженерный/CG» (ограничения берутся из "
+            "локального каталога).")
         cat = self._equip_catalog()
         for m in cat.get("modules") or []:
             self.eq_module_combo.addItem(equipment_engine.module_label(m), m)
@@ -10596,10 +10756,13 @@ class MainWindow(QMainWindow):
         self.eq_db_btn.clicked.connect(self.run_equip_db_search)
         r4.addWidget(self.eq_db_btn)
         self.eq_sync_btn = QPushButton("Синхронизировать регион и найти")
+        # UXP-4 (вердикт 08 §4): дословно — без пути .py и snake_case-полей.
         self.eq_sync_btn.setToolTip(
-            "Запускает отдельный sync-подпроцесс tools/sync/fetch_equipment.py: скачивает станции Spansh с "
-            "outfitting/shipyard в выбранном охвате, сохраняет в local_cache.db (с датами outfitting_updated_at / "
-            "shipyard_updated_at источника) и сразу выполняет поиск. Если свежий охват (<24 ч) уже в БД — сеть не вызывается.")
+            "Запускает отдельный процесс синхронизации: скачивает с Spansh "
+            "станции с модульными и корабельными верфями в выбранном радиусе, "
+            "сохраняет в локальный кэш (с датами обновления источника) и сразу "
+            "выполняет поиск. Если свежий охват (<24 ч) уже в кэше — сеть не "
+            "вызывается.")
         self.eq_sync_btn.clicked.connect(lambda: self.sync_equipment_and_search(False))
         r4.addWidget(self.eq_sync_btn)
         # Этап 08 (T11/U3-11): единое имя действия с вкладкой «Синхронизация»
@@ -10645,7 +10808,9 @@ class MainWindow(QMainWindow):
         root.addWidget(self.eq_table, 1)
 
         rb = QHBoxLayout()
-        self.eq_details_btn = QPushButton("Детали выбранного")
+        # N-5 (вердикт 08 §7.2): единое имя с «Детали выбранной строки»;
+        # добычное «Детали выбранного места» НЕ трогается.
+        self.eq_details_btn = QPushButton("Детали выбранной строки")
         self.eq_details_btn.setToolTip("Открыть подробную карточку станции, цены, площадок и дат обновления выбранной строки.")
         self.eq_details_btn.clicked.connect(lambda: self._open_eq_details(None))
         rb.addWidget(self.eq_details_btn)
@@ -10668,7 +10833,10 @@ class MainWindow(QMainWindow):
         self._refresh_eq_anchor_items()
         self._refresh_eq_db_label()
         self.equip_tab = page
-        self.tabs.addTab(page, "Где купить")
+        _ti = self.tabs.addTab(page, "Где купить")
+        # N-10 (вердикт 08 §7.2): тултип вкладки дословно.
+        self.tabs.setTabToolTip(_ti, "Где найти корабль или модуль: станции "
+                                     "и верфи.")
 
     def _on_eq_ship_picked(self, _idx):
         pass
@@ -10807,39 +10975,47 @@ class MainWindow(QMainWindow):
                     age_txt, "Файл игры" if r.get("data_source") == "game_files" else "Spansh"]
             for c, val in enumerate(vals):
                 it = QTableWidgetItem(str(val))
+                # Этап 08 (UXP-7, контур 2): нормализация тултипов ячеек.
                 if c == 0:
                     it.setData(Qt.ItemDataRole.UserRole, i)
                     if r.get("rarity_marks"):
                         # FIX-4: плашка ограничения покупки — контрастная пара warn
-                        it.setToolTip(str(r.get("item_label"))
-                                      + "\nОграничение покупки: " + "; ".join(r["rarity_marks"])
-                                      + ("\nСимвол: %s" % r.get("symbol") if r.get("symbol") else ""))
+                        set_item_tooltip(
+                            it, str(r.get("item_label"))
+                            + "\nОграничение покупки: " + "; ".join(r["rarity_marks"])
+                            + ("\nСимвол: %s" % r.get("symbol") if r.get("symbol") else ""))
                         bg_c, fg_c = _cell_contrast_colors("warn")
                         it.setBackground(bg_c)
                         it.setForeground(fg_c)
                     else:
-                        it.setToolTip(str(r.get("item_label")) + ("\nСимвол: %s" % r.get("symbol") if r.get("symbol") else ""))
+                        set_item_tooltip(
+                            it, str(r.get("item_label")) + ("\nСимвол: %s" % r.get("symbol") if r.get("symbol") else ""))
                 elif c == 7:
                     if r.get("price_kind") == "catalog":
-                        it.setToolTip("Цена на станции в данных отсутствует — показана КАТАЛОЖНАЯ цена из modules.ed.db (*). "
-                                      "Реальная цена покупки в игре может отличаться.")
+                        set_item_tooltip(
+                            it, "Цена на станции в данных отсутствует — показана КАТАЛОЖНАЯ цена из modules.ed.db (*). "
+                                "Реальная цена покупки в игре может отличаться.")
                     elif r.get("price_kind") == "arx":
-                        it.setToolTip("В Outfitting.json у позиции BuyPrice=0 и указана цена BuyMercCoinsPrice (ARX): "
-                                      "модуль продаётся за ARX, а НЕ за кредиты! Каталожные кредиты НЕ подставлены; "
-                                      "в расчёт бюджета плана закупки за кредиты позиция не включается.")
+                        set_item_tooltip(
+                            it, "В Outfitting.json у позиции BuyPrice=0 и указана цена BuyMercCoinsPrice (ARX): "
+                                "модуль продаётся за ARX, а НЕ за кредиты! Каталожные кредиты НЕ подставлены; "
+                                "в расчёт бюджета плана закупки за кредиты позиция не включается.")
                     elif r.get("price_kind") == "station":
-                        it.setToolTip("Цена покупки игроком на этой станции из отчёта станции (Spansh или BuyPrice/ShipPrice файла игры).")
+                        set_item_tooltip(
+                            it, "Цена покупки игроком на этой станции из отчёта станции (Spansh или BuyPrice/ShipPrice файла игры).")
                 elif c == 10:
                     # A2 (волна 3): к существующему тултипу — единая формулировка источника
-                    it.setToolTip("Основа возраста: %s\nВремя: %s\nСкачано в нашу БД: %s\n%s"
-                                  % (r.get("age_basis"), r.get("source_ts"), r.get("synced_at"),
-                                     AGE_TIP_DOWNLOAD))
+                    set_item_tooltip(
+                        it, "Основа возраста: %s\nВремя: %s\nСкачано в нашу БД: %s\n%s"
+                        % (r.get("age_basis"), r.get("source_ts"), r.get("synced_at"),
+                           AGE_TIP_DOWNLOAD))
                 elif c in (1, 2, 3):
                     # Этап 08 (U1-1): Станция/Система/Тело — полный текст в
                     # тултипе (в узких колонках элидируются без него)
-                    it.setToolTip(str(val))
+                    set_item_tooltip(it, str(val))
                 elif c in (5, 6):
-                    it.setToolTip("Прыжки — [ОЦЕНКА] BFS по прямым расстояниям между системами охвата; LS — удаление от точки выхода.")
+                    set_item_tooltip(
+                        it, "Прыжки — [ОЦЕНКА] BFS по прямым расстояниям между системами охвата; LS — удаление от точки выхода.")
                 if r.get("stale") and c == 10:
                     bg_c, fg_c = _cell_contrast_colors("warn")
                     it.setBackground(bg_c)
@@ -11285,8 +11461,10 @@ class MainWindow(QMainWindow):
         self.ft_power_details_btn.clicked.connect(self.show_fit_power_details)
         pp_bar.addWidget(self.ft_power_details_btn)
         self.ft_surv_btn = QPushButton("Живучесть: оценка")
+        # UXP-4 (вердикт 08 §4): код «GAP-2 вердикта 2026-12-28» снят;
+        # остальной текст без изменений.
         self.ft_surv_btn.setToolTip(
-            "Оценочная карточка живучести фита [ОЦЕНКА] (GAP-2 вердикта 2026-12-28): "
+            "Оценочная карточка живучести фита [ОЦЕНКА]: "
             "броня (база корпуса + усиления корпуса, аддитивно; при выбранной броне "
             "корпуса — итоговая по формуле EDCD/coriolis Calculations.js с пометкой "
             "«игровая сверка не выполнена»), щит (реген/резисты/бустер из "
@@ -11499,7 +11677,19 @@ class MainWindow(QMainWindow):
         self.ft_table.setToolTip("Двойной клик — полное пояснение позиции и ограничения раскладки. Ширина колонок тянется мышью.")
         self.ft_table.cellDoubleClicked.connect(lambda row, _c: self._open_ft_position_details(row))
         v1.addWidget(self.ft_table)
-        self.ft_subtabs.addTab(p1, "1. Состав фита")
+        # N-6 (вердикт 08 §7.2): hint-метка под таблицей (образец :3184/:6763).
+        self._ft_table_hint_label = QLabel(
+            "Двойной клик по позиции — полное пояснение и ограничения "
+            "раскладки; ширина колонок тянется мышью и запоминается.")
+        self._ft_table_hint_label.setWordWrap(True)
+        self._ft_table_hint_label.setStyleSheet(_muted_style())
+        v1.addWidget(self._ft_table_hint_label)
+        _si = self.ft_subtabs.addTab(p1, "1. Состав фита")
+        # N-10 (вердикт 08 §7.2): тултип подвкладки (образец — формулировки
+        # 8 вкладок; guard теста ≤80 симв.).
+        self.ft_subtabs.setTabToolTip(
+            _si, "Модули корабля по шаблону: статус, масса, стоимость и "
+                 "пояснения позиций.")
 
         p2 = QWidget()
         v2 = QVBoxLayout(p2)
@@ -11520,7 +11710,10 @@ class MainWindow(QMainWindow):
         self.ft_plan_table.setToolTip("Двойной клик — полный состав закупки на этой станции с ценами каждой позиции.")
         self.ft_plan_table.cellDoubleClicked.connect(lambda row, _c: self._open_ft_stop_details(row))
         v2.addWidget(self.ft_plan_table)
-        self.ft_subtabs.addTab(p2, "2. План закупки")
+        _si = self.ft_subtabs.addTab(p2, "2. План закупки")
+        # N-10 (вердикт 08 §7.2): тултип подвкладки.
+        self.ft_subtabs.setTabToolTip(
+            _si, "Покупка модулей фита: станции, цены и порядок остановок.")
 
         p3 = QWidget()
         v3 = QVBoxLayout(p3)
@@ -11533,14 +11726,16 @@ class MainWindow(QMainWindow):
         self._guide_sort_reverse = False
         self.ft_guide_label = QLabel(ship_guide.METHOD_NOTES.get("laser_mining", ""))
         self.ft_guide_label.setWordWrap(True)
+        # UXP-8 (вердикт 08 §4): 642 → 371 дословно; внутренние пути
+        # guide/beginner-guide.html, «§9-10», «этап 09» убраны.
         self.ft_guide_label.setToolTip(
-            "Как читается справка: «Вики» — корабль входит в официальный список рекомендованных кораблей профиля "
-            "(infobox suggestedships вики Miner/Trader/Explorer/Combat, дата обращения 27.12.2026). «Гайд» — назван "
-            "в лестницах/описаниях гайда проекта guide/beginner-guide.html (§9–10). «Вики + гайд» — назван в обоих "
-            "списках. Честная оговорка (этап 09): гайд проекта — авторский синтез с указанными источниками (вики + "
-            "расчёт по слотам/трюму ed.db), поэтому «Вики + гайд» НЕ означает независимое подтверждение двух "
-            "разных источников. Цены и вместимость берутся из локальной БД; наличие ключевых слотов проверяется "
-            "нашим фит-движком, а не берётся на веру.")
+            "Как читать пометки корабля: «Вики» — корабль рекомендован в "
+            "списках профиля вики (Miner/Trader/Explorer/Combat, проверено "
+            "27.12.2026). «Гайд» — назван в гайде проекта. «Вики + гайд» — "
+            "назван в обоих; это НЕ независимое подтверждение: гайд проекта "
+            "составлен с опорой на ту же вики. Цены и вместимость — из "
+            "локального каталога; слоты проверяет наш расчёт, а не список "
+            "вики.")
         v3.addWidget(self.ft_guide_label)
         gf_row = QHBoxLayout()
         self.ft_guide_only_rec_chk = QCheckBox("Только рекомендованные источниками")
@@ -11605,7 +11800,11 @@ class MainWindow(QMainWindow):
         self.ft_guide_table.horizontalHeader().sectionClicked.connect(self._on_guide_header_clicked)
         self.ft_guide_table.cellDoubleClicked.connect(lambda row, _c: self.show_guide_details(row))
         v3.addWidget(self.ft_guide_table, 1)
-        self.ft_subtabs.addTab(p3, "3. Корабли под метод")
+        _si = self.ft_subtabs.addTab(p3, "3. Корабли под метод")
+        # N-10 (вердикт 08 §7.2): тултип подвкладки.
+        self.ft_subtabs.setTabToolTip(
+            _si, "Какие корабли подходят под выбранный метод и сколько они "
+                 "стоят.")
         # Этап 07 (вердикт 07-engineering-consensus §4.1-4.4): подвкладка
         # «4. Инженерия (справка)» — СПРАВОЧНЫЙ просмотр инженерных
         # модификаций. БЕЗ пересчёта фита: итоги (масса, трюм, цена, прыжок,
@@ -11660,10 +11859,12 @@ class MainWindow(QMainWindow):
             ["Модуль (EN)", "Название RU", "Эффект (EN)", "Суть (RU)",
              "Значения", "Заметка"],
             [220, 200, 180, 340, 200, 300])
+        # N-13 (вердикт 08 §7.2): хвост «Подробнее» у сложного контрола
+        # (инженерная подвкладка).
         self.ft_eng_table.setToolTip(
             "Справочник инженерных модификаций: сырые значения по ступеням "
             "Improvement (G1–G5). Клик по заголовку сортирует по колонке. "
-            "На итоги фита не влияет.")
+            "На итоги фита не влияет. Подробнее — вкладка «Помощь».")
         self.ft_eng_table.horizontalHeader().sectionClicked.connect(
             self._on_eng_header_clicked)
         v4.addWidget(self.ft_eng_table, 1)
@@ -11680,7 +11881,11 @@ class MainWindow(QMainWindow):
         self._eng_sort_col = None
         self._eng_sort_reverse = False
         self._refresh_eng_table()
-        self.ft_subtabs.addTab(p4, "4. Инженерия (справка)")
+        _si = self.ft_subtabs.addTab(p4, "4. Инженерия (справка)")
+        # N-10 (вердикт 08 §7.2): тултип подвкладки.
+        self.ft_subtabs.setTabToolTip(
+            _si, "Справочник инженерных модификаций: эффекты и значения по "
+                 "ступеням.")
         self.ft_subtabs.currentChanged.connect(self._on_fit_subtab_changed)
 
         self.ft_guide_only_rec_chk.toggled.connect(lambda *_a: self._apply_guide_filter())
@@ -11702,7 +11907,10 @@ class MainWindow(QMainWindow):
         self._refresh_ft_anchor_items()
         self.ft_rebuild_fit()
         self.fit_tab = page
-        self.tabs.addTab(page, "Оснащение (фит)")
+        _ti = self.tabs.addTab(page, "Оснащение (фит)")
+        # N-10 (вердикт 08 §7.2): тултип вкладки дословно.
+        self.tabs.setTabToolTip(_ti, "Сборка корабля: модули, броня, план "
+                                     "закупки, инженерия (справка).")
 
     def ft_rebuild_fit(self, *_args):
         ship = self._ft_selected_ship()
@@ -11789,13 +11997,14 @@ class MainWindow(QMainWindow):
             vals = [p["label"], mod_txt, p["slot_label"], status, cost_txt, "%g" % p["mass"], reason_txt]
             for c, val in enumerate(vals):
                 it = QTableWidgetItem(str(val))
+                # Этап 08 (UXP-7, контур 2): нормализация тултипов ячеек.
                 if c == 0:
                     it.setData(Qt.ItemDataRole.UserRole, i)
                     # Этап 08 (U1-1): полный текст позиции в тултипе
-                    it.setToolTip(str(val))
+                    set_item_tooltip(it, str(val))
                 elif c in (2, 4, 5):
                     # Этап 08 (U1-1/U5-6): слот/стоимость/масса — тултип
-                    it.setToolTip(str(val))
+                    set_item_tooltip(it, str(val))
                 if not p["fitted"]:
                     bg_c, fg_c = _cell_contrast_colors("bad")
                     it.setBackground(bg_c)
@@ -11805,7 +12014,9 @@ class MainWindow(QMainWindow):
                     it.setBackground(bg_c)
                     it.setForeground(fg_c)
                 if c in (1, 3, 6):
-                    it.setToolTip((str(val) + "\n" if c == 3 else "") + str(p.get("why") or ""))
+                    set_item_tooltip(
+                        it, (str(val) + "\n" if c == 3 else "")
+                        + str(p.get("why") or ""))
                 t.setItem(i, c, it)
         warn_s = (" ВНИМАНИЕ: не поместилось позиций — %d (см. красные строки)." % res["unplaced_count"]
                   if res["unplaced_count"] else "")
@@ -12477,10 +12688,14 @@ class MainWindow(QMainWindow):
                 vals.append(r.get("values_full") or "—")
             for c, val in enumerate(vals):
                 it = QTableWidgetItem(str(val))
-                it.setToolTip(str(val))
+                # Этап 08 (UXP-7, контур 2): таблица наполняется при
+                # инициализации — тултипы ячеек нормализуются (§6(a) вердикта:
+                # ячейки ВСЕХ таблиц проходят проверку длин).
+                set_item_tooltip(it, str(val))
                 if c == 2 and r.get("effect_name"):
-                    it.setToolTip("%s — %s" % (r.get("fdname") or "",
-                                               r.get("effect_name")))
+                    set_item_tooltip(
+                        it, "%s — %s" % (r.get("fdname") or "",
+                                         r.get("effect_name")))
                 t.setItem(i, c, it)
 
     def _on_ft_eng_apply_toggled(self, checked: bool):
@@ -12913,8 +13128,9 @@ class MainWindow(QMainWindow):
                 "  WEP (оружие): перезарядка %s MW/s, запас конденсатора %s MJ" % (_ov(pd.get("weprate")), _ov(pd.get("wepcap"))),
                 "  ENG (двигатели/форсаж): перезарядка %s MW/s, запас %s MJ" % (_ov(pd.get("engrate")), _ov(pd.get("engcap"))),
                 "  SYS (системы/щиты): перезарядка %s MW/s, запас %s MJ" % (_ov(pd.get("sysrate")), _ov(pd.get("syscap"))),
-                "  Примечание (FIX-14/D19 вердикта): в игре запас конденсатора отображается как «MW», "
-                "физически — МВт·с (МДж); числа выше не изменены (вики Power Distributor Notes).",
+                "  Примечание: в игре запас конденсатора отображается как «MW», "
+                "физически — МВт·с (МДж); числа выше не изменены (по данным "
+                "вики Power Distributor Notes).",
             ]
         else:
             lines.append("  Нет данных о распределителе в каталоге.")
@@ -12943,8 +13159,10 @@ class MainWindow(QMainWindow):
         # FIX-5 (D6 вердикта): строка «с грузом раскладки» в расшифровке массы
         cargo = float(fit.get("cargo_added_t") or 0)
         dry = float(ps["mass_total_t"])
-        lines.append("  • С грузом раскладки: %.1f + %g = %.1f т — вердикт optmass выше считается по СУХОЙ "
-                     "массе; с полным трюмом он может измениться (загрузку игрока программа не выдумывает)."
+        # UXP-5 (вердикт 08 §4): «вердикт optmass» → «оценка оптимальной массы».
+        lines.append("  • С грузом раскладки: %.1f + %g = %.1f т — оценка оптимальной массы выше "
+                     "считается по СУХОЙ массе; с полным трюмом он может измениться "
+                     "(загрузку игрока программа не выдумывает)."
                      % (dry, cargo, dry + cargo))
         # Волна 2 (вердикт §7.3, решение ГЧ OI-6): теплоёмкость — дословный текст
         # показа + строка источника; «время до перегрева» НЕ показывается и НЕ
@@ -12973,11 +13191,12 @@ class MainWindow(QMainWindow):
                          "игровая сверка не выполнена."
                          % (float(bh_sel.get("mass") or 0.0), bh_sel.get("name")))
         else:
+            # UXP-5 (вердикт 08 §4): «вердикт optmass» → «оценка оптимальной массы».
             lines.append("  - Масса сменных бронепластин (bulkheads) НЕ учитывается: выбран "
                          "голый корпус (комбо «Тип брони корпуса» — «не выбрана»). Данные "
                          "брони есть в ed.db (таблица ship_bulkheads); для тяжёлых кораблей "
-                         "замена брони заметно меняет массу и вердикт optmass (пример: Python "
-                         "Lightweight→Military +53 т).")
+                         "замена брони заметно меняет массу и оценку оптимальной массы "
+                         "(пример: Python Lightweight→Military +53 т).")
         _show_text_dialog(self, "Расчёт энергии и массы — %s" % (fit.get("ship_name") or ""), "\n".join(lines))
 
     def show_fit_survivability(self):
@@ -13013,9 +13232,12 @@ class MainWindow(QMainWindow):
         """Текст карточки живучести [ОЦЕНКА] — вынесено из show_fit_survivability
         (пункт 15 «Карточка корабля» переиспользует его без дублирования)."""
         ship = ship or {}
+        # UXP-5 (вердикт 08 §4): внутренние коды GAP-2/арбитраж сняты; фраза
+        # «синтетические коэффициенты» сохранена (тест test_ui_equipment.py).
         lines = ["Живучесть фита «%s» — корабль %s" % (res["preset_title"], res["ship_name"]),
-                 "[ОЦЕНКА] только по данным каталога ed.db (GAP-2 вердикта 2026-12-28, арбитраж №7: "
-                 "синтетические коэффициенты запрещены). Значения не заменяют игровую сводку корабля.", ""]
+                 "[ОЦЕНКА] только по данным локального каталога (синтетические "
+                 "коэффициенты не используются). Значения не заменяют игровую "
+                 "сводку корабля.", ""]
         fitted = [p for p in res["positions"] if p.get("fitted") and p.get("module")]
 
         # 1. Броня
@@ -13071,14 +13293,16 @@ class MainWindow(QMainWindow):
                 continue
             ex = sg_extra.get(str(p["symbol"]).lower()) or {}
             mod_ex = p["module"].get("extra") or {}
+            # UXP-5 (вердикт 08 §4): «(extra_json ed.db)» → «(данные каталога)».
             lines.append("  • %s [%s %s]: regen %s/s, regen после пробоя %s/s; резисты: взрыв %s, "
-                         "кинетика %s, термо %s (extra_json ed.db)."
+                         "кинетика %s, термо %s (данные каталога)."
                          % (p["label"], p["cls"], p["rating"],
                             _ov_num(ex.get("regen")), _ov_num(ex.get("brokenregen")),
                             _ov_num(ex.get("explres")), _ov_num(ex.get("kinres")),
                             _ov_num(ex.get("thermres"))))
             if "optmass" in mod_ex or "maxmass" in mod_ex:
-                lines.append("    Рабочие массы генератора (extra_json): min %s / opt %s / max %s т — "
+                # UXP-5 (вердикт 08 §4): «(extra_json)» снят.
+                lines.append("    Рабочие массы генератора: min %s / opt %s / max %s т — "
                              "ёмкость щита зависит от массы корабля."
                              % (_ov_num(mod_ex.get("minmass")), _ov_num(mod_ex.get("optmass")),
                                 _ov_num(mod_ex.get("maxmass"))))
@@ -13086,17 +13310,21 @@ class MainWindow(QMainWindow):
             sb = (p["module"].get("extra") or {}).get("shieldboost")
             if isinstance(sb, (int, float)) and sb > 0:
                 boost_sum += float(sb)
-                lines.append("  • Бустер %s [%s %s]: +%.0f%% к максимальному щиту (extra_json.shieldboost)."
+                # UXP-5 (вердикт 08 §4): «(extra_json.shieldboost)» →
+                # «(данные каталога)».
+                lines.append("  • Бустер %s [%s %s]: +%.0f%% к максимальному щиту (данные каталога)."
                              % (p["label"], p["cls"], p["rating"], sb * 100))
         if boost_sum > 1:
             lines.append("    Суммарный бустер фита: +%.0f%% (складывается аддитивно по данным каталога)."
                          % (boost_sum * 100))
         base_mj = float(ship.get("base_shield_mj") or 0)
         if base_mj > 0:
+            # UXP-5 (вердикт 08 §4): «([спорно] — вердикт §6.3)» →
+            # «(допущение требует проверки)».
             lines.append("  • Ёмкость [ОЦЕНКА]: база корпуса (ships.base_shield_mj) = %g MJ; формула «база "
-                         "корпуса x рейтинг генератора», модификатор массы неизвестен точно ([спорно] — "
-                         "вердикт §6.3) — точное значение смотрите в игре; диапазон без формализованного "
-                         "коэффициента не выводится (синтетика запрещена)." % base_mj)
+                         "корпуса x рейтинг генератора», модификатор массы неизвестен точно "
+                         "(допущение требует проверки) — точное значение смотрите в игре; диапазон без "
+                         "формализованного коэффициента не выводится (синтетика запрещена)." % base_mj)
         else:
             lines.append("  • Ёмкость щита в ed.db (base_shield_mj) отсутствует — не оценивается.")
 
@@ -13184,8 +13412,10 @@ class MainWindow(QMainWindow):
         lines = ["КАРТОЧКА КОРАБЛЯ — свой реальный корабль (журнал игры + каталог ed.db;",
                  "расчётные величины помечены [ОЦЕНКА]; сеть не используется).", ""]
         if ship is None:
+            # UXP-5 (вердикт 08 §4 п.12): «нет в каталоге ed.db» →
+            # «нет в локальном каталоге».
             lines.append("Корабль не определён: Loadout журнала не найден, и корабль")
-            lines.append("настроек («%s») нет в каталоге ed.db."
+            lines.append("настроек («%s») нет в локальном каталоге."
                          % (getattr(self._settings, "ship_name", "") or "—"))
             _show_text_dialog(self, "Карточка корабля", "\n".join(lines))
             return
@@ -13247,7 +13477,9 @@ class MainWindow(QMainWindow):
         else:
             lines.append("Масса корпуса в ed.db отсутствует — масса не считается.")
         if missing_mass:
-            lines.append("Масса не учтена для модулей, нет в каталоге ed.db: %s."
+            # UXP-5 (вердикт 08 §4 п.12): «нет в каталоге ed.db» →
+            # «нет в локальном каталоге».
+            lines.append("Масса не учтена для модулей, нет в локальном каталоге: %s."
                          % ", ".join(missing_mass[:6])
                          + (" …и ещё %d" % (len(missing_mass) - 6)
                             if len(missing_mass) > 6 else ""))
@@ -13491,7 +13723,8 @@ class MainWindow(QMainWindow):
                 "4) Кликните по заголовку любой колонки — таблица отсортируется (повторный клик меняет порядок). "
                 "По умолчанию сделки уже отсортированы по доходности CR/час (денег в час), а не просто по цене товара.\n\n"
                 "5) Двойной клик по строке (или Enter) открывает детальный расчёт: цены покупки и продажи, "
-                "планету/тело, у которых стоят станции, остаток товара, точную формулу прибыли и времени, возраст цен и источник."
+                "планету/тело, у которых стоят станции, остаток товара, точную формулу прибыли и времени, возраст цен и источник.\n\n"
+                "Запускать приложение вместе с Windows — «Настройки» → «Программа» (по умолчанию выключено)."
             )),
             ("2. Позиция из игры: кнопка и автозаполнение", (
                 "КАК ПОЛУЧАЕТСЯ ПОЗИЦИЯ И ПОЧЕМУ ПОЛЯ ТЕПЕРЬ СИНХРОНИЗИРОВАНЫ\n\n"
@@ -13558,7 +13791,7 @@ class MainWindow(QMainWindow):
                 "Охват считается внутри загруженного радиуса кэша R ly: если нужно больше — увеличьте «Радиус».\n\n"
                 "В трёх последних режимах рейс считается ОДНОСТОРОННИМ «купил в A → продал в B» (без возврата к "
                 "начальной точке и без выдуманного обратного плеча): прибыль честная за груз, время = перелёт плеча "
-                "+ посадки/торговля [ОЦЕНКА]. В таблице колонка «Хопов» и «Distance» означают прыжки и дистанцию "
+                "+ посадки/торговля [ОЦЕНКА]. В таблице колонка «Хопов» и «Ly» означают прыжки и дистанцию "
                 "между покупкой A и продажей B.\n\n"
                 "«Макс. прыжков до цели» (спин «без лимита» = 0): ограничивает число прыжков В ОДНУ СТОРОНУ. "
                 "В режиме «от якоря» — от якоря до цели, в режиме охвата области — на плече покупка → продажа.\n"
@@ -13760,7 +13993,9 @@ class MainWindow(QMainWindow):
                 "(6 ч), синк пропускается — свежие данные уже на диске. В режиме «Только сохранённые данные (без "
                 "сети)» авто-синк не выполняется: ноль сетевых вызовов при любом возрасте кэша. Компьютерная задача "
                 "планировщика Windows не используется — авто-синк работает, пока программа запущена (в том числе "
-                "свёрнутой в трей), и завершение приходит ровно одним баллуном трея."
+                "свёрнутой в трей), и завершение приходит ровно одним баллуном трея.\n\n"
+                "Что показывает строка прогресса внизу окна: название операции, прошедшее время, примерная "
+                "оценка; «+N» — другие операции."
             )),
             ("11. Трей, уведомления и гайд", (
                 "ИКОНКА В СИСТЕМНОМ ТРЕЕ И ВСПОМОГАТЕЛЬНЫЕ ДЕЙСТВИЯ\n\n"
@@ -14034,7 +14269,7 @@ class MainWindow(QMainWindow):
             "корабля с модулями (корпус из hull_mass_t + базовые модули с учётом выбранного рейтинга PP + модули фита, "
             "БЕЗ массы топлива и лимпетов) и сравнивается с оптимальной массой двигателей (optmass каталога — выше неё "
             "управляемость и тяга хуже идеальных); рядом строка «с грузом раскладки: X + cargo = Y т» с оговоркой, что "
-            "с полным трюмом вердикт optmass может измениться (загрузка игрока не выдумывается). Бронепластины "
+            "с полным трюмом оценка оптимальной массы может измениться (загрузка игрока не выдумывается). Бронепластины "
             "(bulkheads) в расчёте массы НЕ учитываются, пока в комбо «Тип брони корпуса» (вкладка «Оснащение "
             "(фит)») не выбран тип брони: «не выбрана» — голый корпус (стоковое поведение). Данные брони есть в "
             "ed.db (таблица ship_bulkheads); при выборе брони её масса добавляется к массе фита РОВНО один раз, а "
@@ -14052,12 +14287,14 @@ class MainWindow(QMainWindow):
             "корпуса, аддитивно), щит (реген/резисты из каталога, "
             "бустеры; ёмкость — только оценка с пометкой, что модификатор массы неизвестен точно) и вооружение (DPS с "
             "нормализацией по скорострельности и ролью типа урона T/K/E; значения между типами урона несопоставимы).\n\n"
+            "Теплоёмкость (параметр корпуса): N — условная единица из данных Coriolis; не физическая "
+            "величина, модель нагрева не симулируется.\n\n"
             "6) ПОДВКЛАДКА «3. Корабли под метод» — справка, какие корабли подходят под выбранный сверху метод "
             "и сколько стоят. Программа НЕ выдумывает собственный «балл лучшего корабля». Вместо него показываются "
             "проверяемые рекомендации двух источников проекта и фактическая проверка слотов:\n"
             "   • «Вики» — корабль входит в список рекомендованных (infobox suggestedships) страниц вики Miner, "
-            "Trader, Explorer, Combat (обращение 27.12.2026; зафиксировано в аудите night-02a; ссылки — в деталях "
-            "каждой строки и в docs/sources.md). В списках вики «Eagle Mk II» и «Viper Mk III» соответствуют "
+            "Trader, Explorer, Combat (список проверен 27.12.2026; ссылки — в деталях каждой строки). "
+            "В списках вики «Eagle Mk II» и «Viper Mk III» соответствуют "
             "записям в нашей БД «Eagle» и «Viper» (точное сопоставление по ships.id). Список вики Explorer также "
             "включает Nomad, но это SLV (запускаемый аппарат), а не корабль верфи в нашей таблице из 49 корпусов — "
             "его в списке нет, как нет и Copperhead, которого нет в таблице ships ed.db.\n"
@@ -14504,7 +14741,7 @@ class MainWindow(QMainWindow):
             "«Инженерия и питание/тепло в бою не моделируются» (заметка "
             "пересборки фита) и допущения расчёта энергоблока остаются в "
             "силе; дальность прыжка тоже считается без инженерных "
-            "множителей (решение night-11 D1.4).\n"
+            "множителей.\n"
             "5. Данные: источник и дата снимка — строкой сверху таблицы; "
             "справочник односторонний (независимый второй источник не "
             "подтверждён), значения — [ОЦЕНКА], сверяйтесь с игрой перед "
@@ -14517,7 +14754,10 @@ class MainWindow(QMainWindow):
         ))
         self.help_list.currentRowChanged.connect(self._show_help_row)
         self.help_tab = page
-        self.tabs.addTab(page, "Помощь")
+        _ti = self.tabs.addTab(page, "Помощь")
+        # N-10 (вердикт 08 §7.2): тултип вкладки дословно.
+        self.tabs.setTabToolTip(_ti, "Справочник по программе: темы по всем "
+                                     "вкладкам и функциям.")
         self._filter_help_topics("")
 
     # Этап 08 (U4-5, консенсус §6, арбитраж 10): карта «тема (№) → секция»
@@ -14620,6 +14860,17 @@ class MainWindow(QMainWindow):
                 label = btn.text().strip()
                 btn.setToolTip(by_label.get(
                     label, "Выполнить действие «%s». Подробнее — на вкладке «Помощь»." % label))
+
+    def _normalize_static_tooltips(self):
+        """Этап 08 (UXP-7, контур 1, вердикт 08 §3.2): нормализация тултипов
+        всех дочерних виджетов по стандарту §2 (длинные токены/строки — без
+        потери символов; короткие подсказки остаются текстуально идентичными).
+        Динамическое наполнение таблиц — контур 2 (set_item_tooltip в местах
+        наполнения)."""
+        for w in self.findChildren(QWidget):
+            tip = w.toolTip()
+            if tip:
+                set_widget_tooltip(w, tip)
 
     # ------------------------------------ layout, автопересчёт, факты игры
 
@@ -15565,12 +15816,14 @@ class MainWindow(QMainWindow):
 
         self.mining_only_system_chk = QCheckBox(
             "Скан колец только в текущей системе (системы точки отсчёта)")
+        # UXP-8 (вердикт 08 §4): 453 → 429 — снят 1 оценочный оборот
+        # («Честное предупреждение»), само предупреждение и условия сохранены.
         self.mining_only_system_chk.setToolTip(
             "Когда включено: ищем кольца с сигналами минералов СТРОГО внутри системы, "
             "указанной в «Точке отсчёта», без соседних систем (поле «Радиус колец» "
             "тогда не используется и отключено). Где искать рынок сбыта — отдельная "
-            "настройка «Система рынка сбыта» в блоке ниже. Честное предупреждение: "
-            "если в самой этой системе в базе Spansh нет отсканированных колец с "
+            "настройка «Система рынка сбыта» в блоке ниже. "
+            "Если в самой этой системе в базе Spansh нет отсканированных колец с "
             "хотспотами, программа прямо сообщит об этом и предложит снять галочку "
             "для поиска в соседних системах.")
         self.mining_only_system_chk.toggled.connect(
@@ -15586,14 +15839,16 @@ class MainWindow(QMainWindow):
         self.mining_include_res_chk = QCheckBox(
             "Добавлять точки «Место добычи ресурсов» (RES) из моего журнала FSS")
         self.mining_include_res_chk.setChecked(True)
+        # UXP-8 (вердикт 08 §4): 548 → 398 дословно; имя события
+        # FSSSignalDiscovered убрано, числа/условия сохранены.
         self.mining_include_res_chk.setToolTip(
-            "Точки «Место добычи ресурсов [низк./сред./…]» — это Resource Extraction Site "
-            "(RES): скопления астероидов в космосе, которые вы находите сканером FSS, а НЕ "
-            "планетарные кольца с хотспотами минералов. В базе Spansh по колец их нет, "
-            "но ваш игровой журнал их записывает (события FSSSignalDiscovered). Включите — "
-            "и такие точки из систем в радиусе от точки отсчёта (или только текущей системы "
-            "при галочке выше) будут добавляться в таблицу с расчётом сбыта по локальным ценам. "
-            "В деталях честно написано, что точный состав астероидов точки журнал не хранит.")
+            "«Место добычи ресурсов [низк./сред./…]» — это RES: скопления "
+            "астероидов в космосе, которые находит сканер FSS, а НЕ "
+            "планетарные кольца. В базе Spansh таких колец нет, но они есть "
+            "в вашем игровом журнале. Включите — и такие точки из систем в "
+            "радиусе будут добавлены в таблицу с расчётом сбыта по "
+            "локальным ценам. Точный состав астероидов точка в журнале не "
+            "хранит — в деталях об этом предупреждение.")
         f.addRow(self.mining_include_res_chk)
 
         row_b = QHBoxLayout()
@@ -15837,7 +16092,10 @@ class MainWindow(QMainWindow):
         root.addWidget(self.mining_table, 1)
 
         self.mining_tab = page
-        self.tabs.addTab(page, "Добыча")
+        _ti = self.tabs.addTab(page, "Добыча")
+        # N-10 (вердикт 08 §7.2): тултип вкладки дословно.
+        self.tabs.setTabToolTip(_ti, "Места майнинга колец и астероидов с "
+                                     "расчётом сбыта.")
         self._refresh_mining_anchor_items()
         init_j = None
         try:

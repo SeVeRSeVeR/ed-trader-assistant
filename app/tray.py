@@ -151,8 +151,18 @@ class TrayController:
             "из «Настроек». Результат придёт уведомлением в трее.")
         region_action.triggered.connect(self._sync_region)
 
+        # N-7 (вердикт 08 §7.2): разделитель между блоком синков и блоком
+        # окон/оверлея.
+        self.menu.addSeparator()
+
+        # UXP-1 (вердикт 08 §4): имя пункта СОХРАНИТЬ; меню-пункт переключает
+        # окно на вкладку «Поиск контрактов» (двойной клик — как раньше).
         search_action = self.menu.addAction("Поиск контрактов")
-        search_action.triggered.connect(self._show_window)
+        search_action.setToolTip(
+            "Показывает окно помощника и переключает на вкладку "
+            "«Поиск контрактов»; сам поиск запускается кнопкой на вкладке.")
+        search_action.triggered.connect(
+            lambda: self._show_window(switch_to_search=True))
 
         guide_action = self.menu.addAction("Открыть гайд")
         from app.data_layer import ROOT
@@ -235,10 +245,15 @@ class TrayController:
         else:
             self._window.sync_requested.emit(module)
 
-    def _show_window(self):
+    def _show_window(self, switch_to_search: bool = False):
+        # UXP-1 (вердикт 08 §4): двойной клик по значку зовёт БЕЗ аргумента —
+        # возврат окна НА ТЕКУЩЕЙ вкладке (как обещает RELEASE_NOTES);
+        # переключение на «Поиск контрактов» — только от меню-пункта.
         self._window.show()
         self._window.raise_()
         self._window.activateWindow()
+        if switch_to_search:
+            self._window.tabs.setCurrentIndex(0)
 
     # ------------------------------------------------------------- overlay
 

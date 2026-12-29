@@ -44,7 +44,7 @@ SOURCE_KINDS = (SOURCE_MARKET_PRICE, SOURCE_DOWNLOAD,
 
 # «Что за время показано» — формулировки для тултипов у меток возраста.
 SOURCE_TIME_DESC = {
-    SOURCE_MARKET_PRICE: "время рынка станции (price_ts / market_update_time)",
+    SOURCE_MARKET_PRICE: "время обновления рынка станции",
     SOURCE_DOWNLOAD: "время скачивания данных",
     SOURCE_REGION_SYNC: "время синхронизации региона (кэш region-данных)",
     SOURCE_FAST_TTL: "время fast-TTL кэша (быстрая проверка экономики)",

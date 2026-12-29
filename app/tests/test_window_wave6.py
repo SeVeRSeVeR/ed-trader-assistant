@@ -47,7 +47,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 # Хелперы изоляции и синтетики — из волны 1 (единый образец)
 from test_window_trust_fixes import (  # noqa: E402
-    _IsolatedSync, _now_iso, check, wait_until, _make_window, _qapp)
+    _IsolatedSync, _now_iso, check, wait_until, _make_window, _qapp,
+    _denorm)
 # Ручные контекст-менеджеры и заглушка QMessageBox — из волны 3 (паттерн)
 from test_window_wave3 import _env_journal, _patched, _FakeMsgBox  # noqa: E402
 
@@ -332,7 +333,10 @@ def test_tooltips_and_help_topics_wave6():
                 wdg = getattr(win, name, None)
                 check(wdg is not None and (wdg.toolTip() or "").strip() != "",
                       "тултип %s непустой" % name)
-            tips = {name: (getattr(win, name).toolTip() or "")
+            # Этап 08 (§3.3): тултипы нормализованы (возможны ZWSP/переносы) —
+            # подстрочные проверки по исходному тексту через снятие
+            # нормализации (образец test_window_stage05_ui.py).
+            tips = {name: _denorm(getattr(win, name).toolTip() or "")
                     for name in ("trip_history_btn", "ft_compare_btn", "ft_dps_btn")}
             check("Journal.*.log" in tips["trip_history_btn"],
                   "тултип истории рейсов указывает источник (файлы журнала)")

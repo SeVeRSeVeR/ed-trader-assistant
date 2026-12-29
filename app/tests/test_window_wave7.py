@@ -3,7 +3,9 @@
 
 Покрытие (задача волны 7, п.2):
   п.1  сводка цепочки: «CR/час цепочки: … [ОЦЕНКА]» + тултип про модель
-       времени (входы трюм/капитал, golden-тест test_golden_time_model.py);
+       времени (входы трюм/капитал; дословная ссылка тултипа на golden-тест
+       test_golden_time_model.py заменена вердиктом 08 UXP-4.1 на
+       «автопроверка расчётов программы» — токен пути 205 px снят);
   (б)  сложные маршруты: янтарная строка лег с устаревшими ценами, колонка
        «Возраст», кнопка «Освежить цены этого маршрута» offline — disabled +
        тултип «Режим без сети»;
@@ -52,7 +54,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 # Хелперы изоляции и синтетики — из волн 1/3 (единый образец)
 from test_window_trust_fixes import (  # noqa: E402
     _IsolatedSync, _now_iso, check, wait_until, _make_window, _qapp,
-    _pads, _com, _write_cache)
+    _pads, _com, _write_cache, _denorm)
 from test_window_wave3 import (  # noqa: E402
     _env_journal, _patched, _FakeMsgBox, _leg, _setup_chains,
     _mining_offer, _tray_recorder, _journal_dir_with_location)
@@ -112,10 +114,17 @@ def test_chain_summary_estimate_and_chain_regression():
             summary = win.chain_summary.text()
             check("CR/час цепочки:" in summary and "[ОЦЕНКА]" in summary,
                   "сводка цепочки: CR/час помечен [ОЦЕНКА]: %r" % summary[:200])
-            tip = win.chain_summary.toolTip()
-            check("golden-тест" in tip and "трюм/капитал" in tip
-                  and "модель плеча" in tip,
-                  "тултип сводки: входы/модель плеча/golden-тест: %r" % tip[:200])
+            # Этап 08 (§3.3 + UXP-4.1 дословно): тултип нормализован
+            # (переносы после «разные входы » / «расчётов ») — подстроки
+            # по исходному тексту через снятие нормализации (образец
+            # stage05). Подстрока «golden-тест» ЗАМЕНЕНА вердиктом UXP-4.1
+            # на «автопроверкой расчётов» (токен пути снят) — проверка
+            # механизма верификации сохранена по новой дословной фразе.
+            tip = _denorm(win.chain_summary.toolTip())
+            check("трюм/капитал" in tip and "модель плеча" in tip
+                  and "автопроверкой расчётов" in tip,
+                  "тултип сводки: входы/модель плеча/автопроверка: %r"
+                  % tip[:200])
             # (б) янтарная строка + колонка возраста + refresh offline
             tbl = win.chain_table
             age2 = tbl.item(2, 10)

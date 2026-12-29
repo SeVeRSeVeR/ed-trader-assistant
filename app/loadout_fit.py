@@ -257,7 +257,7 @@ def build_loadout_basis(journal_dir=None, ship_symbol=None, db_path=None,
             continue
         rec = sym_map.get(sym)
         if rec is None:
-            reason = "нет в каталоге ed.db (модуль с таким символом не найден)"
+            reason = "нет в локальном каталоге (модуль с таким символом не найден)"
         elif rec.get("category") == "standard":
             # стандартное оснащение корабля (энергия/тяги/FSD и т.п.) — не позиция
             # фита; в mismatches не дублируем, но честно считаем в warnings.
@@ -269,8 +269,9 @@ def build_loadout_basis(journal_dir=None, ship_symbol=None, db_path=None,
             reason = ("позиция пресета группы %s выключена в текущей конфигурации "
                       "(снята галочкой/по умолчанию)" % rec.get("grp"))
         else:
-            reason = ("модуль есть в ed.db и в пуле пресета, но раскладка не заняла "
-                      "его слот (нет свободного совместимого слота под эту позицию)")
+            reason = ("модуль есть в локальном каталоге и в пуле пресета, но "
+                      "раскладка не заняла его слот (нет свободного совместимого "
+                      "слота под эту позицию)")
         empty["mismatches"].append({
             "kind": "module", "symbol": sym,
             "name": (rec or {}).get("name") or sym,

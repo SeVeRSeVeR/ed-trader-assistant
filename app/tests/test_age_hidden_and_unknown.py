@@ -228,7 +228,11 @@ def test_unknown_flag_tooltip():
         win._region_offers = [row]
         win._populate_region_results([row])
         tip = win.region_table.item(0, 12).toolTip()
-        check(AGE_UNKNOWN_TIP in tip,
+        # Этап 08 (вердикт 08 §3.3, плановая правка): AGE_UNKNOWN_TIP —
+        # 248 симв. одной строкой; нормализатор расставляет переносы,
+        # поэтому сравнение — после снятия нормализации (ZWSP/\n).
+        tip_flat = tip.replace("\u200b", "").replace("\n", "")
+        check(AGE_UNKNOWN_TIP in tip_flat,
               "тултип col 12 содержит объяснение unknown: %s" % tip[-120:])
         for code in ("CR-7", "update_time_valid", "730"):
             check(code not in tip, "тултип без внутреннего кода %r" % code)
@@ -236,7 +240,8 @@ def test_unknown_flag_tooltip():
         win._offers = [o]
         win._populate_results([o])
         tip9 = win.results_table.item(0, 9).toolTip()
-        check(AGE_UNKNOWN_TIP in tip9,
+        check(AGE_UNKNOWN_TIP in tip9.replace("\u200b", "")
+              .replace("\n", ""),
               "тултип v1 col 9 содержит объяснение unknown: %s" % tip9[-120:])
         # Пара с валидными метками — тултип БЕЗ AGE_UNKNOWN_TIP
         o_fresh = _FakeOffer()
@@ -245,7 +250,9 @@ def test_unknown_flag_tooltip():
         win._region_offers = [row2]
         win._populate_region_results([row2])
         tip_ok = win.region_table.item(0, 12).toolTip()
-        check(AGE_UNKNOWN_TIP not in tip_ok,
+        # Этап 08 (вердикт 08 §3.3): сравнение после снятия нормализации.
+        check(AGE_UNKNOWN_TIP not in tip_ok.replace("\u200b", "")
+              .replace("\n", ""),
               "валидная пара — тултип без unknown-пояснения")
     finally:
         win.close()
