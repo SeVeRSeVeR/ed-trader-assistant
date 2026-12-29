@@ -54,6 +54,8 @@ Soft-deadline прогона EDDN_TIMEOUT_S (600 с); по исчерпании 
   - сервис работает, но commodity-событий нет (покрытие архива неравномерное —
     тихие станции могут не иметь ни одного) — status 'empty', rc 0, это НОРМАЛЬНЫЙ
     исход, а не ошибка; EDDN — ДОПОЛНЕНИЕ к Spansh/EDSM-синке, не замена.
+  - цены получены, но запись склада price_history упала — status 'partial', rc 2
+    (данные НЕ сохранены; сетевая часть при этом не считается ошибкой).
 
 Статус — НОВЫЙ ключ sync_state "eddn_prices" (существующие НЕ трогаем); лог —
 logs/sync.log (sc.log). Коды возврата: 0 — ok/empty/skipped; 2 — partial;
@@ -86,7 +88,8 @@ SOURCE = "eddn_prices"          # НОВЫЙ ключ sync_state; существ
 LOOKUP_BASE = "https://edgalaxydata.space/eddn-lookup-v2"
 COMMODITY_SCHEMA = "/commodity/3"   # Schema матча: https://eddn.edcd.io/schemas/commodity/3
 
-PAUSE_S = 2.0                   # pacing между запросами (ED-8; как fetch_region)
+# PAUSE_S здесь НЕ дублируется: пейсер _Pacer (fetch_region) держит свою
+# PAUSE_S=2.0 между ВСЕМИ запросами (ED-8) — единый источник значения.
 LIMIT_MATCHES = 100             # лимит Matches на станцию (дефолт API — 100)
 MAX_EVENTS_PER_STATION = 5      # извлечений /events на станцию (анализ §4: ≤3-5)
 MIN_DATE_DAYS = 7               # окно поиска свежих сообщений (minDate = now-Nd)
@@ -452,15 +455,18 @@ def fetch_eddn_prices(*, http=None, sleep=time.sleep, monotonic=time.monotonic,
                    ev_parsed, stats["requests"]))
 
     # 3) запись в склад (append_history + prune — паттерн fetch_region);
-    #    сбой склада НЕ отменяет статус сетевой части — только WARN.
+    #    сбой склада ПОНЖАЕТ итоговый статус до 'partial' (данные не
+    #    сохранены), сетевую часть прогона не роняет.
     rows = 0
     store_db = (Path(store_path) if store_path is not None
                 else cache_path.parent / "market_store.db")
+    store_failed = False
     if records:
         try:
             rows = mstore.append_history(store_db, records)
             mstore.prune_history(store_db)
         except Exception as e:  # noqa: BLE001 — сбой склада не роняет прогон
+            store_failed = True
             stats["errors"].append("склад: %s" % e)
             log("склад price_history %s не обновлён (%s)" % (store_db, e),
                 "WARN")
@@ -496,6 +502,11 @@ def fetch_eddn_prices(*, http=None, sleep=time.sleep, monotonic=time.monotonic,
         detail = ("EDDN-архив не содержит свежих commodity-сообщений по "
                   "выбранным станциям за %d дней — покрытие архива "
                   "неравномерное, это нормальный исход" % int(min_date_days))
+    elif store_failed:
+        status = "partial"
+        detail = ("частично: цены получены (%d %s), но склад price_history "
+                  "не обновлён — см. WARN в логах"
+                  % (rows, _plural_prices(rows)))
     else:
         status = "ok"
         detail = ("добавлено %d %s цен с %d станций (%d событий)"

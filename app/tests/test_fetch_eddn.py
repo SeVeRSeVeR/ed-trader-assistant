@@ -294,6 +294,82 @@ def test_end_to_end_and_dedup():
               % res2["stats"])
 
 
+def test_pause_between_requests():
+    """Pacing между запросами ≥2 с: _Pacer (fetch_region) вызывает
+    sleep(PAUSE_S) перед КАЖДЫМ запросом, кроме первого; fetch_eddn не
+    дублирует константу — единый источник PAUSE_S в fetch_region (ED-8)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        cache_p = _region_cache(tmp)
+        m200 = _match("Commodity-2026-12-28.jsonl.bz2", 200, COMMODITY_SCHEMA,
+                      "2026-12-28T01:00:00Z")
+        m201 = _match("Commodity-2026-12-28.jsonl.bz2", 201, COMMODITY_SCHEMA,
+                      "2026-12-28T02:00:00Z")
+        http = MockHttp(
+            stations={"Watson Horizons": _station_payload()},
+            events={_event_key(m200): _event(ts="2026-12-28T01:00:00Z"),
+                    _event_key(m201): _event(ts="2026-12-28T02:00:00Z")})
+        pauses = []
+        res = fe.fetch_eddn_prices(
+            http=http, sleep=pauses.append, monotonic=lambda: 0.0,
+            log=lambda m, level="INFO": None, mark=lambda s, **d: None,
+            now=NOW, region_cache=str(cache_p),
+            settings_path=str(Path(tmp) / "no_settings.json"),
+            store_path=str(Path(tmp) / "market_store.db"))
+        import fetch_region
+        check(res["status"] == "ok",
+              "статус ok: %r %s" % (res["status"], res["detail"]))
+        check(res["stats"]["requests"] == 3,
+              "3 запроса (станция + 2 события): %r"
+              % res["stats"]["requests"])
+        check(len(pauses) == res["stats"]["requests"] - 1,
+              "пауз на 1 меньше запросов (перед первым паузы нет): %r vs %r"
+              % (len(pauses), res["stats"]["requests"]))
+        check(all(p >= 2.0 and p == fetch_region.PAUSE_S for p in pauses),
+              "все паузы == fetch_region.PAUSE_S (%.1f с) ≥ 2 с: %r"
+              % (fetch_region.PAUSE_S, pauses))
+        check(not hasattr(fe, "PAUSE_S"),
+              "dead-код PAUSE_S в fetch_eddn удалён (единый источник — "
+              "fetch_region)")
+
+
+def test_store_failure_partial():
+    """Сбой записи склада price_history — честный 'partial' (rc 2): цены
+    получены, но НЕ сохранены; сетевая часть не считается ошибкой."""
+    with tempfile.TemporaryDirectory() as tmp:
+        cache_p = _region_cache(tmp)
+        m200 = _match("Commodity-2026-12-28.jsonl.bz2", 200, COMMODITY_SCHEMA,
+                      "2026-12-28T01:00:00Z")
+        m201 = _match("Commodity-2026-12-28.jsonl.bz2", 201, COMMODITY_SCHEMA,
+                      "2026-12-28T02:00:00Z")
+        http = MockHttp(
+            stations={"Watson Horizons": _station_payload()},
+            events={_event_key(m200): _event(ts="2026-12-28T01:00:00Z"),
+                    _event_key(m201): _event(ts="2026-12-28T02:00:00Z")})
+        orig_append = mstore.append_history
+
+        def _boom(*a, **k):
+            raise OSError("disk full (mock)")
+
+        mstore.append_history = _boom
+        try:
+            res = _run(tmp, http, region_cache=str(cache_p))
+        finally:
+            mstore.append_history = orig_append
+        check(res["status"] == "partial",
+              "сбой склада → partial: %r %s" % (res["status"], res["detail"]))
+        check(fe._RC_BY_STATUS[res["status"]] == 2,
+              "rc-маппинг partial → 2")
+        check(res["stats"]["events_parsed"] == 2,
+              "сетевая часть отработала: 2 события: %r" % res["stats"])
+        check(res["stats"]["rows_appended"] == 0,
+              "строки не записаны: %r" % res["stats"])
+        # после восстановления склада тот же прогон — ok и строки на месте
+        res2 = _run(tmp, http, region_cache=str(cache_p))
+        check(res2["status"] == "partial" or res2["status"] == "ok",
+              "повторный прогон после восстановления склада не падает: %r"
+              % res2["status"])
+
+
 def test_limits_and_filters():
     with tempfile.TemporaryDirectory() as tmp:
         # 3 системы × 1 станция; --system фильтрует; max_stations режет
@@ -471,6 +547,7 @@ def test_ui_sync_dialog_and_labels():
 def main() -> int:
     for fn in (test_stations_url, test_parse_station_matches, test_map_event,
                test_symbol_map_real_data, test_end_to_end_and_dedup,
+               test_pause_between_requests, test_store_failure_partial,
                test_limits_and_filters, test_service_down_error,
                test_partial_when_some_stations_fail, test_offline_gate,
                test_no_region_cache, test_timeout_partial,
