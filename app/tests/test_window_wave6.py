@@ -227,7 +227,7 @@ def test_compare_no_catalog_honest():
         try:
             win.ft_compare_btn.click()
             check(_FakeMsgBox.calls and _FakeMsgBox.calls[-1][0] == "warning"
-                  and "Каталог кораблей ed.db недоступен" in _FakeMsgBox.calls[-1][2],
+                  and "Каталог кораблей недоступен" in _FakeMsgBox.calls[-1][2],
                   "честное предупреждение пустого каталога: %s"
                   % (_FakeMsgBox.calls,))
         finally:

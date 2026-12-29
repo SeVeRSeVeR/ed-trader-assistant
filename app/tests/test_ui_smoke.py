@@ -210,7 +210,7 @@ def main():
     bridge = SyncBridge(app)
     win = MainWindow(data, settings, bridge)
     check(win.states.currentWidget() is win._busy_page,
-          "начальное состояние — loading (спиннер «Читаем ed.db…»)")
+          "начальное состояние — loading (спиннер «Читаем локальную базу данных…»)")
     tabs = [win.tabs.tabText(i) for i in range(win.tabs.count())]
     check(tabs == ["Поиск контрактов", "Синхронизация", "Настройки",
                    "Сложные маршруты", "Добыча", "Где купить",

@@ -61,6 +61,21 @@ DEFAULT_TIMEOUT_S = 900
 REBUILD_TIMEOUT_S = 300
 DETAIL_LIMIT = 2000
 
+# N1 (вечерний batch 2026-12-29, QA-1B §7.2): сериализация пересборок в
+# процессе. Два параллельных rebuild_db (авто-пересборка economy-синка ×
+# DbRebuildWorker после синка региона) давали второму DbLockBusyError:
+# main() подпроцесса build_db пишет при этом mark "error" в
+# data/sync_state.json, и он мог перезатереть СВЕЖИЙ mark "ok" первого
+# процесса (sc.mark — read-modify-write без атомарности). Второй вызов
+# теперь ЖДЁТ завершения первого (mark'и пишутся строго в порядке
+# завершения — busy не рвёт и не дублирует марки); если ожидание не
+# помогло — запускается параллельно (финальный арбитр — лок build_db),
+# а busy честно репортуется в detail (ниже, _REBUILD_BUSY_MARKER).
+REBUILD_SERIAL_WAIT_S = 300.0
+_REBUILD_SERIAL = threading.Lock()
+# Маркер сообщения DbLockBusyError (tools/knowledge/build_db.py:_busy_message)
+_REBUILD_BUSY_MARKER = "уже выполняется другим процессом"
+
 # Интервалы фоновой экономики — [ОЦЕНКА], основания: economy_update_cadence.md §4
 # (РЕКОМЕНДАЦИЯ: 2 синка/сутки ~12 ч; порог надёжности данных ~6 ч — sync чаще
 # гоняет один и тот же свежий срез; редкий синк минимизирует риск 503/блока ED-8).
@@ -447,37 +462,55 @@ def rebuild_db(timeout_s: int = REBUILD_TIMEOUT_S, data_layer=None,
     приложение продолжает работу.
 
     build_callable: () -> (rc, out, err) — инъекция запуска для тестов.
+
+    N1 (вечерний batch 2026-12-29, QA-1B §7.2): пересборки в процессе
+    СЕРИАЛИЗУЮТСЯ — второй вызов ждёт завершения первого (марки
+    sync_state.json пишутся строго в порядке завершения; busy-подпроцесс
+    не успевает поставить «error» поверх свежего «ok» первого). Занятый лок
+    ВНЕШНЕГО процесса репортуется честно: причина «пересборка отложена»
+    первой в detail (_REBUILD_BUSY_MARKER).
     """
     log = _logger("db")
     t0 = time.monotonic()
     log.info("rebuild_db: start (--skip-fetch, timeout=%ds)", timeout_s)
-    if data_layer is not None and hasattr(data_layer, "release"):
-        data_layer.release()
-        log.info("rebuild_db: соединение DataLayer освобождено (CR-1)")
+    # гейт берётся ДО release data_layer: ждущий не должен закрывать
+    # общее соединение, пока идущая пересборка делает os.replace (CR-1)
+    got_guard = _REBUILD_SERIAL.acquire(timeout=REBUILD_SERIAL_WAIT_S)
+    if not got_guard:
+        log.warning("rebuild_db: другая пересборка ещё идёт после ожидания "
+                    "%.0f с — запуск параллельно (финальный арбитр — лок "
+                    "build_db)", REBUILD_SERIAL_WAIT_S)
     try:
-        if build_callable is not None:
-            rc, out, err = build_callable()
-        else:
-            rc, out, err = _run_build(timeout_s)
-    except subprocess.TimeoutExpired:
-        rc, out, err = -1, "", "rebuild_db: таймаут %d с" % timeout_s
-        # Вердикт 05 §2.4 п.2: build_db при таком сбое не запускался и своего
-        # mark не ставил — пишем ed_db сами (штатный провал build_db mark
-        # ставит сам — сервис НЕ дублирует)
-        _write_state_failure("ed_db", "error", err)
-    except (SyncInterpreterMissing, FileNotFoundError, OSError) as exc:
-        # Follow-up R3-1 (этап 05): интерпретатор не найден / подпроцесс не
-        # запускается — атрибутируем в detail (раньше исключение уходило
-        # наружу воркера Qt-слоя голым traceback)
-        if isinstance(exc, (SyncInterpreterMissing, FileNotFoundError)):
-            detail = PYTHON_NOT_FOUND_DETAIL
-        else:
-            detail = "rebuild_db: ошибка запуска пересборки: %s" % exc
-        log.error("rebuild_db: %s", detail)
-        rc, out, err = -1, "", detail
-        # Вердикт 05 §2.4 п.2: сбой запуска — своего mark у build_db нет
-        _write_state_failure("ed_db", "error", detail)
-    _reopen_data_layer(data_layer, log)
+        if data_layer is not None and hasattr(data_layer, "release"):
+            data_layer.release()
+            log.info("rebuild_db: соединение DataLayer освобождено (CR-1)")
+        try:
+            if build_callable is not None:
+                rc, out, err = build_callable()
+            else:
+                rc, out, err = _run_build(timeout_s)
+        except subprocess.TimeoutExpired:
+            rc, out, err = -1, "", "rebuild_db: таймаут %d с" % timeout_s
+            # Вердикт 05 §2.4 п.2: build_db при таком сбое не запускался и своего
+            # mark не ставил — пишем ed_db сами (штатный провал build_db mark
+            # ставит сам — сервис НЕ дублирует)
+            _write_state_failure("ed_db", "error", err)
+        except (SyncInterpreterMissing, FileNotFoundError, OSError) as exc:
+            # Follow-up R3-1 (этап 05): интерпретатор не найден / подпроцесс не
+            # запускается — атрибутируем в detail (раньше исключение уходило
+            # наружу воркера Qt-слоя голым traceback)
+            if isinstance(exc, (SyncInterpreterMissing, FileNotFoundError)):
+                launch_detail = PYTHON_NOT_FOUND_DETAIL
+            else:
+                launch_detail = "rebuild_db: ошибка запуска пересборки: %s" % exc
+            log.error("rebuild_db: %s", launch_detail)
+            rc, out, err = -1, "", launch_detail
+            # Вердикт 05 §2.4 п.2: сбой запуска — своего mark у build_db нет
+            _write_state_failure("ed_db", "error", launch_detail)
+        _reopen_data_layer(data_layer, log)
+    finally:
+        if got_guard:
+            _REBUILD_SERIAL.release()
     duration = time.monotonic() - t0
     for line in (out or "").splitlines():
         log.info("[stdout] %s", line)
@@ -491,9 +524,20 @@ def rebuild_db(timeout_s: int = REBUILD_TIMEOUT_S, data_layer=None,
     else:
         state = get_status()
         status = _status_from_state("db", state, rc)
+    detail = _tail((out or "") + "\n" + (err or ""))
+    # N1 (QA-1B §7.2 / QA-1A §5 п.5): busy ЛОКА build_db (внешний процесс
+    # или гонка вне этого гейта) — честное «пересборка отложена» вместо
+    # голого error; mark за итог пишет та пересборка, что владеет локом
+    if rc != 0 and _REBUILD_BUSY_MARKER in ((out or "") + "\n" + (err or "")):
+        log.warning("rebuild_db: лок занят другой пересборкой — текущая "
+                    "отложена")
+        detail = _with_cause(
+            "Пересборка отложена: уже выполняется другая пересборка базы "
+            "данных (лок занят); результат — в марке этой пересборки",
+            detail)
     log.info("rebuild_db: rc=%d status=%s (%.1f с)", rc, status, duration)
     return SyncResult(module="db", rc=rc, status=status,
-                      detail=_tail((out or "") + "\n" + (err or "")), duration_s=duration)
+                      detail=detail, duration_s=duration)
 
 
 def _run_build(timeout_s: int) -> tuple[int, str, str]:

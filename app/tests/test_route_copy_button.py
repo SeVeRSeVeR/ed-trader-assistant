@@ -239,6 +239,90 @@ def test_copy_button_in_region_details():
         win.close()
 
 
+class _FixOfferV1(_FixOffer):
+    """v1-оффер для _open_details: дополнительные атрибуты текста формулы
+    (legs/id64/станция-id) — как у TradeOffer из trade_engine."""
+
+    legs = 2
+    buy_station_id = 100
+    sell_station_id = 200
+    buy_system_id64 = 1000
+    sell_system_id64 = 2000
+
+
+def test_copy_button_in_v1_details():
+    """N1 (вечерний batch 2026-12-29, QA-1B §7.4): v1-модалка деталей
+    _open_details тоже имеет кнопку «Копировать маршрут» — тот же механизм,
+    что в v2 (_show_text_dialog(copy_route=True)): буфер обмена + баллун
+    трея через _copy_route_text; тултип по стандарту этапа 08."""
+    from PySide6.QtWidgets import QApplication, QPushButton, QTextEdit
+    import app.window as wmod
+    win, app = _make_win()
+    try:
+        o = _FixOfferV1()
+        win._offers = [o]
+        got = []
+        win.region_tray_message.connect(
+            lambda title, text: got.append((title, text)))
+        # шпион на _offer_details_text: точный исходный текст, который
+        # обязан быть скопирован (toPlainText QTextEdit нормализует \xa0)
+        captured = []
+        orig_static = wmod.MainWindow._offer_details_text
+
+        def _spy(oo, extra=None):
+            txt = orig_static(oo, extra)
+            captured.append(txt)
+            return txt
+
+        win._offer_details_text = staticmethod(_spy)
+        fake = _FakeClipboard()
+        try:
+            with _clip_patched(fake):
+                diags, _opened = _run_with_exec_captured(
+                    lambda: win._open_details(0),
+                    lambda d: d.windowTitle() == "Детали контракта")
+                check(len(diags) == 1, "v1-модалка «Детали контракта» открыта: %d"
+                      % len(diags))
+                dlg = diags[0]
+                btns = [b for b in dlg.findChildren(QPushButton)
+                        if b.text() == "Копировать маршрут"]
+                check(len(btns) == 1,
+                      "в v1-модалке кнопка «Копировать маршрут» ровно одна")
+                btn = btns[0]
+                edit = dlg.findChild(QTextEdit)
+                check(edit is not None and edit.toPlainText().strip() != "",
+                      "текст деталей v1 непустой")
+                # клик — ВЕСЬ текст деталей в буфер (мок QClipboard)
+                btn.click()
+        finally:
+            win._offer_details_text = orig_static
+        check(captured and fake.texts and fake.texts[-1] == captured[-1],
+              "в буфер скопирован ВЕСЬ текст деталей v1")
+        copied = _flat(fake.texts[-1])
+        for frag in ("Маршрут", "Gold", "ly"):
+            check(frag in copied, "копия v1 содержит %r" % frag)
+        # обратная связь: баллун трея через _copy_route_text
+        check(got and got[0][0] == "Скопировано"
+              and "буфер" in got[0][1].lower(),
+              "баллун трея v1 отправлен: %s" % (got,))
+        # тултип кнопки — стандарт этапа 08 (те же лимиты, что у v2)
+        tip = btn.toolTip()
+        check(bool(tip.strip()), "тултип кнопки v1 непустой")
+        for ln in tip.split("\n"):
+            check(len(ln) <= MAX_LINE,
+                  "строка тултипа v1 ≤%d: %r" % (MAX_LINE, ln[:60]))
+        for tok in _tokens(tip):
+            check(len(tok) <= MAX_TOKEN,
+                  "токен тултипа v1 ≤%d: %r" % (MAX_TOKEN, tok[:50]))
+        check(len(_flat(tip)) <= MAX_BODY, "тело тултипа v1 ≤%d" % MAX_BODY)
+        check("ed.db" not in tip, "тултип кнопки v1 без «ed.db»")
+        for pat in _JARGON:
+            check(pat.search(_flat(tip)) is None,
+                  "тултип кнопки v1 без жаргона: %r" % pat.pattern)
+    finally:
+        win.close()
+
+
 def test_copy_button_absent_without_flag():
     """F2 п.5: диалоги без copy_route=True кнопку НЕ получают (образец
     _show_text_dialog для остальных ~20 вызовов не изменился)."""
