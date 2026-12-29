@@ -1009,3 +1009,15 @@
   QA: 2 круга до «НЕТ»×2 + кросс-чеки×2 (K-1/K-2 исправлены `b6e6499`; личный прогон ГЧ
   RC=0/90). Консенсус: `reports/05-sync-economy-trust-consensus.md` (5 подписей).
   Сводка: `instructions/2026-12-29/reports/05-summary.md`.
+
+- 2026-12-29: этап 06 «Оверлей поверх игры» закрыт (ночная сессия). Спецификация
+  `reports/06-overlay-consensus.md` (CONSENSUS_REACHED + 5 подписей O1–O5);
+  реализация OX-1/OX-2/OX-3 (`app/overlay_window.py`, 10 полей AppSettings,
+  пункт трея «Показать/Скрыть оверлей», интеграция window.py, тема «Помощи»
+  №35, RELEASE_NOTES +3); UX-план `reports/06-overlay-ux-plan.md`
+  (CONSENSUS_REACHED + 5 подписей; K-A/K-B/K-C/K-D + N-правки) → доработка
+  `b37e946` → UX-круг r3 «НЕТ»×5 + кросс-чеки×5; универсальный QA qa1
+  «НЕТ»×2 + кросс-чеки×2. Источники: CLIENT_CHECKS C29-A-уточнение,
+  docs/sources.md +8 (№48–55), knowledge/GAPS.md +2 (ED-RU-TERMS,
+  ED-JOURNAL-POLICY). Личный прогон ГЧ: run_all RC=0/93, CJK=0.
+  Сводка: `instructions/2026-12-29/reports/06-summary.md`.
