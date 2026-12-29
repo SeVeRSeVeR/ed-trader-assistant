@@ -286,6 +286,17 @@ def test_help_topic_and_version():
         first_bullet = RELEASE_NOTES[0][2][0]
         check(first_bullet in topic32[1],
               "тема содержит первый пункт изменений")
+        # Порядок «новая версия — первой» (обещание в тексте темы 32):
+        # заголовок ПОСЛЕДНЕЙ версии встречается в тексте РАНЬШЕ заголовка
+        # ПЕРВОЙ (RELEASE_NOTES хранит старые первыми — показ через reversed).
+        if len(RELEASE_NOTES) >= 2:
+            last_head = "Версия %s от %s:" % (RELEASE_NOTES[-1][0],
+                                              RELEASE_NOTES[-1][1])
+            first_head = "Версия %s от %s:" % (RELEASE_NOTES[0][0],
+                                               RELEASE_NOTES[0][1])
+            check(last_head in topic32[1] and first_head in topic32[1]
+                  and topic32[1].index(last_head) < topic32[1].index(first_head),
+                  "список изменений: новая версия — первой (обещание темы)")
         check(32 in sec_nums.get("Сессии и разное", ()),
               "тема №32 в карте секций")
         check(33 in sec_nums.get("Сессии и разное", ())

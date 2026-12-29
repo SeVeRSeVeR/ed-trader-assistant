@@ -12,7 +12,10 @@ loading/error/empty не падают, меню трея строится (ик�
 
 Данные — фейковый DataLayer (duck-typing по фактическим сигнатурам app/data_layer;
 датаклассы берутся НАПРЯМУЮ из app.data_layer — сигнатуры гарантированно верны).
-Реальный app/settings.json НЕ трогается (save_settings патчится).
+Реальный app/settings.json НЕ трогается (save_settings патчится); при автономном
+запуске (вне run_all.py) тест сам изолирует профиль пользовательских данных
+во временный каталог (ED_TRADER_USER_DATA/ED_JOURNAL_DIR) — реальные настройки
+и кэши регионов на UI не попадают.
 """
 import os
 import sys
@@ -21,6 +24,23 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+# Самодостаточная изоляция профиля (автономный запуск `python
+# app/tests/test_ui_smoke.py` из корня): run_all.py выставляет
+# ED_TRADER_USER_DATA/ED_JOURNAL_DIR сам, но при прямом запуске их НЕТ —
+# и UI читает РЕАЛЬНЫЙ профиль %LOCALAPPDATA% (настройки системы-якоря и
+# кэши регионов), из-за чего U5 «Станция игрока» получает реальные станции
+# вместо тестовых FakeDataLayer. setdefault сохраняет окружение run_all.
+if not os.environ.get("ED_TRADER_USER_DATA"):
+    import atexit
+    import shutil
+    import tempfile as _tf
+    _UD = _tf.mkdtemp(prefix="ed_ui_smoke_ud_")
+    os.environ["ED_TRADER_USER_DATA"] = _UD
+    _JDIR = Path(_UD) / "empty_journal"
+    _JDIR.mkdir(parents=True, exist_ok=True)
+    os.environ["ED_JOURNAL_DIR"] = str(_JDIR)
+    atexit.register(shutil.rmtree, _UD, ignore_errors=True)
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))

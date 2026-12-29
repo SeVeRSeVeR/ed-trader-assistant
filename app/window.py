@@ -15628,8 +15628,11 @@ class MainWindow(QMainWindow):
             "величины, не «эффективность» оружия. Только каталог — без сети."
         ))
         # Запрос пользователя 2026-12-28: версия и список изменений.
+        # Порядок показа — «новая версия — первой» (обещание в тексте темы
+        # ниже); RELEASE_NOTES хранит старые версии ПЕРВЫМИ (конвенция:
+        # publish_update_meta берёт [-1]), поэтому показываем reversed().
         _notes_lines = []
-        for _ver, _date, _bullets in RELEASE_NOTES:
+        for _ver, _date, _bullets in reversed(RELEASE_NOTES):
             _notes_lines.append("Версия %s от %s:" % (_ver, _date))
             _notes_lines.extend("  • %s" % b for b in _bullets)
             _notes_lines.append("")
