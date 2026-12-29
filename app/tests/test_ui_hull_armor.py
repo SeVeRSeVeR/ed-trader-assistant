@@ -171,10 +171,21 @@ def main():
         captured.clear()
         win.show_fit_survivability()
         surv_stock = captured[-1][1] if captured else ""
-        ok("НЕ включён" in surv_stock and "не выбрана" in surv_stock
-           and "ship_bulkheads" in surv_stock,
-           "живучесть (стоковое состояние): броня НЕ включена — голый корпус, "
-           "честная ссылка на ed.db ship_bulkheads (старый текст «данные в ed.db отсутствуют» заменён)")
+        # Раунд 1.3 (фикс после правки 1.2): карточка «голый корпус» честно
+        # ссылается на ЛОКАЛЬНЫЙ КАТАЛОГ; внутренняя строка «ИТОГО» (секция
+        # брони) НЕ содержит внутренних имён ed.db/ship_bulkheads. Проверка
+        # ограничена строкой «ИТОГО»: в щитовой/оружейной секциях той же карточки
+        # упоминания ed.db остались ВНЕ объёма правок 1.2 (наблюдение в отчёте).
+        itog_line = [ln for ln in surv_stock.split("\n")
+                     if "Множитель бронепластин" in ln]
+        ok(itog_line and "НЕ включён" in itog_line[0]
+           and "не выбрана" in itog_line[0]
+           and "данные брони есть в локальном каталоге" in itog_line[0]
+           and "ed.db" not in itog_line[0]
+           and "ship_bulkheads" not in itog_line[0],
+           "живучесть (стоковое состояние): броня НЕ включена — голый корпус; "
+           "строка «ИТОГО» честно ссылается на локальный каталог и НЕ содержит "
+           "внутренних имён ed.db/ship_bulkheads (правка раунда 1.2)")
 
         # --- 5. Карточка корабля: массы 350/376/403 + теплоёмкость (§5.4, §7.3) ---
         for bh_id, en_name, bh_mass, armor_ref, hull_total in PYTHON_REFERENCE:

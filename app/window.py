@@ -3649,8 +3649,9 @@ class MainWindow(QMainWindow):
             btn_text, slot = spec[0], spec[1]
             tip = spec[2] if len(spec) > 2 else _plate_btn_tooltip(btn_text)
             btn = QPushButton(btn_text)
-            # QA-A N-1: непустые русские тултипы динамических кнопок плашек
-            btn.setToolTip(tip or _plate_btn_tooltip(btn_text))
+            # QA-A N-1: непустые русские тултипы динамических кнопок плашек;
+            # QA-круг 1 N-1-new (план 08 §1.3): через обёртку нормализатора.
+            set_widget_tooltip(btn, tip or _plate_btn_tooltip(btn_text))
             btn.clicked.connect(slot)
             self.quick_plate_btns.addWidget(btn, i // cols, i % cols)
         self.quick_plate.setVisible(True)
@@ -12041,7 +12042,10 @@ class MainWindow(QMainWindow):
 
     def _ft_populate_pad_tooltip(self):
         if getattr(self, "ft_pad_chk", None) is not None:
-            self.ft_pad_chk.setToolTip(
+            # QA-круг 1 N-1-new (план 08 §1.3): динамический тултип — через
+            # обёртку нормализатора (§2 стандарта тултипов).
+            set_widget_tooltip(
+                self.ft_pad_chk,
                 "Учитывать посадочный пад корабля ФИТА (%s) — станция покупки должна принимать корабль такого размера."
                 % ((self._ft_selected_ship() or {}).get("pad_size") or "?"))
 
@@ -12793,8 +12797,8 @@ class MainWindow(QMainWindow):
                     it.setData(Qt.ItemDataRole.UserRole, i)
                     it.setToolTip("Клик «Построить фит на этом корабле» подставит этот корпус в расчёт фита. Полная карточка — двойной клик.")
                 elif c == 1:
-                    it.setToolTip("Вики — список рекомендованных кораблей профиля вики (suggestedships, обращение 27.12.2026). "
-                                  "Гайд — лестница/описание проверенного гайда проекта (§9–10). «Вне списков (по слотам)» — в "
+                    it.setToolTip("Вики — корабль в списках рекомендованных кораблей профиля вики (проверено 27.12.2026). "
+                                  "Гайд — назван в гайде проекта. «Вне списков (по слотам)» — в "
                                   "рекомендациях источников нет, но фит-движок смог разместить ключевые позиции. Красная плашка — нет ключевого слота.")
                     if r.get("crit_failed"):
                         bg_c, fg_c = _cell_contrast_colors("bad")
@@ -13043,7 +13047,7 @@ class MainWindow(QMainWindow):
             cargo = float(res.get("cargo_added_t") or 0)
             dry = float(ps["mass_total_t"])
             line2_parts.append("Масса с модулями — СУХАЯ (без топлива), %.1f т (оптимум двигателей %g т) — %s. "
-                               "С грузом раскладки: %.1f + %g = %.1f т — с полным трюмом вердикт может измениться."
+                               "С грузом раскладки: %.1f + %g = %.1f т — с полным трюмом оценка может измениться."
                                % (dry, ps["engines_opt_mass_t"], mtxt, dry, cargo, dry + cargo))
         else:
             cargo = float(res.get("cargo_added_t") or 0)
@@ -13081,7 +13085,7 @@ class MainWindow(QMainWindow):
             return
         lines = [
             "Расчёт энергоснабжения и массы — корабль %s (%s)" % (fit.get("ship_name"), fit.get("preset_title")),
-            "Источник: локальная БД knowledge/ed.db (каталог modules и ships), без сети.", "",
+            "Источник: локальная база программы (каталог модулей и кораблей), без сети.", "",
             "1. БАЛАНС МОЩНОСТИ (MW):",
             "  • Выработка стандартного энергоблока класса %d рейтинга %s: %g MW (поле pgen каталога)." % (
                 ps["pp_class"], ps["pp_rating"], ps["pp_gen_mw"]),
@@ -13255,8 +13259,8 @@ class MainWindow(QMainWindow):
         if bh_sel is not None:
             armor = _bulkhead_armor_total(base_arm, bh_sel)
             lines += ["1. БРОНЯ:",
-                      "  • База корпуса (ships.base_armour): %g" % base_arm,
-                      "  • Броня корпуса: %s (hullboost +%g — сырое значение ship_bulkheads ed.db)"
+                      "  • База корпуса: %g (базовое значение брони из каталога кораблей)" % base_arm,
+                      "  • Броня корпуса: %s (hullboost +%g — сырое значение из каталога брони)"
                       % (bh_sel.get("name"), float(bh_sel.get("hullboost") or 0.0)),
                       "  • ИТОГО: %g очков корпуса — формула EDCD/coriolis Calculations.js, "
                       "сверка 2026-12-29; игровая сверка не выполнена." % armor]
@@ -13264,17 +13268,17 @@ class MainWindow(QMainWindow):
                 # Слой HRP в базовую модель не входит (вердикт §5.2): параметр
                 # по умолчанию 0 — значения показаны справочно.
                 lines.append("  • Справочно: усиление корпуса модулей фита +%g (аддитивно, "
-                             "вики-модель GAP-2; в формулу брони не входит — слой HRP, вердикт §5.2)."
+                             "по вики-модели проекта; в формулу брони не входит — слой HRP, справочно)."
                              % sum(h for _p, h in hr_rows))
         else:
             armor_total = base_arm + sum(h for _p, h in hr_rows)
-            lines += ["1. БРОНЯ (аддитивно «база + Σ усиления корпуса» — вики-подтверждено, HRP «add hull points»):",
-                      "  • База корпуса (ships.base_armour): %g" % base_arm]
+            lines += ["1. БРОНЯ (аддитивно «база + Σ усиления корпуса» — вики-подтверждено, усиление корпуса добавляет очки брони):",
+                      "  • База корпуса: %g (базовое значение брони из каталога кораблей)" % base_arm]
             for p, h in hr_rows:
                 lines.append("  • + %s [%s %s]: +%g" % (p["label"], p["cls"], p["rating"], h))
-            lines.append("  • ИТОГО: %g очков корпуса. Множитель бронепластин (bulkheads) НЕ "
+            lines.append("  • ИТОГО: %g очков корпуса. Множитель бронепластин НЕ "
                          "включён — в комбо «Тип брони корпуса» не выбрана броня (голый корпус); "
-                         "данные брони есть в ed.db (таблица ship_bulkheads) — выберите тип "
+                         "данные брони есть в локальном каталоге — выберите тип "
                          "брони, чтобы учесть её в карточке." % armor_total)
 
         # 2. Щит

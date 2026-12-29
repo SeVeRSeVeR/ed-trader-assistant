@@ -1186,6 +1186,138 @@ def test_short_tooltips_unchanged():
         win.close()
 
 
+# ------------------- QA-круг 1 (план 08): N-1-new падовая фикстура + K-2-new
+
+def _fixture_ship_with_pad():
+    """Синтетический корабль с падом для `_ft_selected_ship` (N-1-new)."""
+    return {"id": "test_fix_pad_ship", "name": "Fix Hauler",
+            "pad_size": "L", "base_armour": 60}
+
+
+def test_pad_and_plate_dynamic_tooltips():
+    """N-1-new (план 08 §1.3): ДИНАМИЧЕСКИЕ тултипы (ft_pad_chk + кнопки
+    плашек) ставятся через обёртку нормализатора — после нормализации:
+    строки ≤85 симв., неразрывные токены ≤40+ZWSP (§2 стандарта).
+    Свип-фикстура: состояние «выбран корабль с падом» (текущий свип на
+    FakeDataLayer без корабля падовую ветку не видит)."""
+    win, app = _make_win()
+    try:
+        # Состояние «выбран корабль с падом»: каталог + комбо + тултип пада.
+        ship = _fixture_ship_with_pad()
+        win._equip_catalog = lambda: {"ships": [ship], "modules": [],
+                                      "edid_map": {}, "systems_xyz": {}}
+        win.ft_ship_combo.addItem(ship["name"], ship["id"])
+        win.ft_ship_combo.setCurrentIndex(win.ft_ship_combo.count() - 1)
+        win._ft_populate_pad_tooltip()
+        tip = win.ft_pad_chk.toolTip()
+        check("ФИТА (L)" in _flat(tip),
+              "тултип ft_pad_chk содержит пад корабля: %r" % _flat(tip)[:80])
+        check(not _geometry_problems("ft_pad_chk", tip),
+              "тултип ft_pad_chk §2 (после нормализации): %s"
+              % _geometry_problems("ft_pad_chk", tip))
+        # Кнопки плашек: тултипы 92-107 симв. одной строкой ДО нормализатора.
+        win._show_quick_plate("warn", "Фикстура свипа N-1-new", buttons=[
+            ("Повторить онлайн-проверку", lambda: None),
+            ("Полная синхронизация региона", lambda: None),
+            ("Перейти в режим «Только сохранённые данные»", lambda: None),
+        ])
+        app.processEvents()
+        btns = [win.quick_plate_btns.itemAt(i).widget()
+                for i in range(win.quick_plate_btns.count())]
+        btns = [b for b in btns if b is not None]
+        check(len(btns) == 3, "кнопки плашек созданы: %d" % len(btns))
+        for b in btns:
+            check(b.toolTip().strip() != "",
+                  "тултип кнопки плашки «%s» непустой" % b.text()[:30])
+            check(not _geometry_problems(b.text(), b.toolTip()),
+                  "тултип кнопки плашки «%s» §2: %s"
+                  % (b.text()[:30],
+                     _geometry_problems(b.text(), b.toolTip())[:2]))
+    finally:
+        win.close()
+
+
+def test_survivability_card_no_internal_codes():
+    """K-2-new (план 08 §1.2 «Проверка») + хвост раунда 1.2: точечные
+    ассерты — карточка живучести в ОБЕИХ ветках (выбранная броня + усиление
+    корпуса; «голый корпус») не содержит «GAP-2»/«вердикт §»/«knowledge/»/
+    «ship_bulkheads»/«suggestedships»/«ships.base_armour»/«add hull points»;
+    отредактированные строки отрисованы дословно (формат-спецификаторы
+    сохранены: %g/%s/%g → числа на месте)."""
+    win, app = _make_win()
+    try:
+        res = {
+            "ship_id": "test_fix_pad_ship",
+            "ship_name": "Fix Hauler",
+            "preset_title": "Сборка фикстуры",
+            "positions": [
+                {"fitted": True, "label": "Усиление корпуса",
+                 "cls": "Utility", "rating": "1", "grp": "util",
+                 "kind": "internal",
+                 "module": {"extra": {"hullreinforcement": 12}}},
+            ],
+        }
+        win._ft_bulkhead_for_ship = lambda _sid: {
+            "name": "Тестовая броня", "hullboost": 30}
+        lines = win._survivability_text(res, {"base_armour": 60})
+        text = "\n".join(lines)
+        for pat in ("GAP-2", "вердикт §", "knowledge/", "ship_bulkheads",
+                    "suggestedships", "ships.base_armour"):
+            check(pat not in text, "в карточке нет «%s»" % pat)
+        check("База корпуса: 60 (базовое значение брони из каталога кораблей)"
+              in text, "согласовательная строка «База корпуса» дословно")
+        check("Броня корпуса: Тестовая броня (hullboost +30 — сырое значение "
+              "из каталога брони)" in text,
+              "K-2-new п.4 строка дословно (hullboost сохранён)")
+        check("по вики-модели проекта; в формулу брони не входит — слой HRP, "
+              "справочно" in text, "K-2-new п.5 строка дословно")
+        # Хвостовая когерентная правка (решение ГЧ, раунд 1.2): else-ветка
+        # карточки — «голый корпус» (броня НЕ выбрана): паттерны решения
+        # «ships.base_armour»/«ship_bulkheads»/«knowledge/ed.db» + EN-лейбл
+        # «add hull points» = 0; отредактированные строки отрисованы дословно.
+        win._ft_bulkhead_for_ship = lambda _sid: None
+        lines2 = win._survivability_text(res, {"base_armour": 60})
+        text2 = "\n".join(lines2)
+        for pat in ("ships.base_armour", "ship_bulkheads",
+                    "knowledge/ed.db", "add hull points"):
+            check(pat not in text2, "в карточке «голый корпус» нет «%s»" % pat)
+        check("База корпуса: 60 (базовое значение брони из каталога кораблей)"
+              in text2,
+              "twin «База корпуса» в else-ветке дословно (когерентно :13258)")
+        check("вики-подтверждено, усиление корпуса добавляет очки брони"
+              in text2, "заголовок без EN-лейбла поля — дословно")
+        check("данные брони есть в локальном каталоге — выберите тип брони, "
+              "чтобы учесть её в карточке" in text2,
+              "строка «ИТОГО» без ed.db/имени таблицы — дословно")
+        check("Множитель бронепластин НЕ включён" in text2,
+              "«Множитель бронепластин» без (bulkheads)")
+    finally:
+        win.close()
+
+
+def test_k2new_source_literals():
+    """K-2-new (план 08 §1.2): строчные ассерты исходника — старые литералы
+    (:13046 «вердикт»→«оценка», :13084 источник, :12796-98 вики-тултип)
+    заменены дословно; новые литералы присутствуют."""
+    import app.window as wmod
+    with open(wmod.__file__, encoding="utf-8") as fh:
+        src = fh.read()
+    pairs = [
+        ("с полным трюмом вердикт может измениться",
+         "с полным трюмом оценка может измениться"),
+        ("локальная БД knowledge/ed.db (каталог modules и ships)",
+         "локальная база программы (каталог модулей и кораблей)"),
+        ("suggestedships, обращение 27.12.2026",
+         "корабль в списках рекомендованных кораблей профиля вики "
+         "(проверено 27.12.2026)"),
+        ("Гайд — лестница/описание проверенного гайда проекта (§9–10)",
+         "Гайд — назван в гайде проекта."),
+    ]
+    for old, new in pairs:
+        check(old not in src, "старый литерал НЕ в исходнике: %r" % old[:50])
+        check(new in src, "новый литерал в исходнике: %r" % new[:50])
+
+
 def main():
     test_widget_and_cell_sweep()
     test_tooltip_lengths_and_numbers()
@@ -1210,6 +1342,9 @@ def main():
     test_sync_tab_tooltips()
     test_help_tails()
     test_short_tooltips_unchanged()
+    test_pad_and_plate_dynamic_tooltips()
+    test_survivability_card_no_internal_codes()
+    test_k2new_source_literals()
     print("OK test_tooltips_and_help: %d checks" % CHECKS)
     return 0
 

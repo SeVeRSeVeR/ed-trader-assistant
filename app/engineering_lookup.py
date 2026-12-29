@@ -106,17 +106,17 @@ _FEATURE_RU = {
 # RU-пояснения для конкретных blueprint — ТОЛЬКО факты из
 # knowledge/engineers.md (§5.1, §5.3; источники вики с датами там же).
 _WIKI_GISTS = {
-    "FSD_LongRange": ("вики (knowledge/engineers.md §5.1): +60% и более "
+    "FSD_LongRange": ("по данным вики: +60% и более "
                       "дальности прыжка; G5 — оптимальная масса +45–55%."),
-    "Weapon_Overcharged": ("вики (knowledge/engineers.md §5.3): до +70% "
+    "Weapon_Overcharged": ("по данным вики: до +70% "
                            "урона."),
-    "Weapon_HighCapacity": ("вики (knowledge/engineers.md §5.3): +50–100% "
+    "Weapon_HighCapacity": ("по данным вики: +50–100% "
                             "боезапаса."),
-    "ShieldGenerator_Reinforced": ("вики (knowledge/engineers.md §5.3): щит "
+    "ShieldGenerator_Reinforced": ("по данным вики: щит "
                                    "+30%; расхождение источников — см. "
                                    "«Заметку»."),
-    "Armour_HeavyDuty": ("вики (knowledge/engineers.md §5.3): броня +30%."),
-    "Engine_Dirty": ("вики (knowledge/engineers.md §5.3): скорость +40%."),
+    "Armour_HeavyDuty": ("по данным вики: броня +30%."),
+    "Engine_Dirty": ("по данным вики: скорость +40%."),
 }
 
 # Спец-случай §4.2 вердикта: «Armour» (брони корпуса живут в таблице
