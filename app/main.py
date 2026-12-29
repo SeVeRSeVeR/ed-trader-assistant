@@ -8,6 +8,9 @@ UI-поток НЕ блокируется), MainWindow + TrayController.
 Фоновая экономика (economy_update_cadence §4: интервал ~12 ч, порог 6 ч):
 QTimer(60_000) -> SyncBridge.check_background() -> BackgroundEconomySync.due()
 -> запуск sync('economy') через SyncBridge (подпроцесс, не блокируя UI).
+F6 (пакет фич 2026-12-29): в режиме «только сохранённые данные» (offline)
+фоновый таймер НЕ делает сетевых обращений — гейт по режиму стоит в
+SyncBridge.check_background()/background_due() ДО любых сетевых вызовов.
 
 Авто-синхронизация региона (вердикт 03 §3.3): тот же тик check_background —
 RegionAutoSyncPlanner.due() (интервал N ч от meta.generated_at кэша якоря,
@@ -87,6 +90,9 @@ class SyncBridge(QObject):
         self._data_layer = None
         self.last_sync_background = False   # CR-9: путь последнего синка
         self._workers: list = []  # ссылки держат воркеры живыми до завершения
+        # F6 (пакет фич 2026-12-29): провайдер ТЕКУЩЕГО режима экономики для
+        # offline-гейта фонового таймера (см. set_economy_mode_provider).
+        self._mode_provider = None
         # Авто-синк региона (вердикт 03 §3.3): планировщик + колбэки окна.
         self._region_planner: RegionAutoSyncPlanner | None = None
         self._region_busy_fn = None
@@ -104,6 +110,28 @@ class SyncBridge(QObject):
 
     def attach_background(self, scheduler: BackgroundEconomySync) -> None:
         self._bg = scheduler
+
+    def set_economy_mode_provider(self, fn) -> None:
+        """F6 (пакет фич 2026-12-29): источник ТЕКУЩЕГО режима экономики для
+        offline-гейта фонового таймера. Окно мутирует ТОТ ЖЕ объект settings
+        (вкладка «Настройки» -> combo режима), поэтому провайдер читает режим
+        вживую — без кэша и без подписок. Без провайдера гейт не срабатывает
+        (standalone-сценарии и тесты: поведение как раньше)."""
+        self._mode_provider = fn
+
+    def _economy_offline(self) -> bool:
+        """True в режиме «только сохранённые данные» (offline): фоновый
+        таймер НЕ делает сетевых обращений (гейт по режиму ДО вызова сети).
+        Сбой провайдера трактуем как offline — обещание «0 сети» важнее
+        одного пропущенного тика (следующий тик через 60 с проверит снова)."""
+        if self._mode_provider is None:
+            return False
+        try:
+            return str(self._mode_provider() or "hybrid") == "offline"
+        except Exception:  # noqa: BLE001 — тик не должен падать
+            log.warning("Режим экономики недоступен — фоновый синк пропущен "
+                        "(гейт offline)", exc_info=True)
+            return True
 
     def attach_region_planner(self, planner: RegionAutoSyncPlanner,
                               busy_fn=None, launch_fn=None) -> None:
@@ -152,6 +180,10 @@ class SyncBridge(QObject):
         self.sync_finished.emit(result)
 
     def background_due(self) -> bool:
+        """Фон «требуется» для статусов UI: в offline-режиме False — запуск
+        всё равно заблокирован гейтом, показывать «скоро начнётся» нельзя."""
+        if self._economy_offline():
+            return False
         return self._bg is not None and self._bg.due()
 
     def background_info(self) -> dict:
@@ -164,7 +196,14 @@ class SyncBridge(QObject):
         03 §3.3): планировщик.due() и не занято (bridge + busy_fn окна) ->
         launch_fn(). Дочерний процесс из UI-потока НЕ запускается — launch_fn
         это механизм воркеров/подпроцессов окна. При любом занятом условии —
-        ПРОПУСК без очереди: следующий тик (через 60 с) проверит снова."""
+        ПРОПУСК без очереди: следующий тик (через 60 с) проверит снова.
+
+        F6 (пакет фич 2026-12-29): в режиме «только сохранённые данные»
+        (offline) таймер выходит РАНЬШЕ любых сетевых вызовов — ни фоновая
+        экономика, ни авто-синк региона не запускаются (гейт по режиму до
+        сети; у планировщика региона свой offline-гейт в due())."""
+        if self._economy_offline():
+            return False
         if self._bg is not None and self._bg.due() and not self._busy:
             if self.sync("economy", background=True):
                 return True
@@ -267,6 +306,11 @@ def main(argv: list[str] | None = None) -> int:
     # CR-1: мост получает DataLayer — соединение ed.db освобождается на время
     # пересборки и пересоздаётся после (при ошибке — работа на старой БД).
     bridge.attach_background(BackgroundEconomySync())
+    # F6 (пакет фич 2026-12-29): offline-гейт фонового таймера — режим
+    # экономики читается из ТОГО ЖЕ объекта settings вживую (окно мутирует
+    # его при смене режима на вкладке «Настройки» -> combo «Режим экономики»).
+    bridge.set_economy_mode_provider(
+        lambda: getattr(settings, "economy_mode", "hybrid"))
     if data is not None:
         bridge.attach_data_layer(data)
 

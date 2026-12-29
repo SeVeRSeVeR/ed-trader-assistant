@@ -1336,4 +1336,17 @@ GE-1 K-1 подтверждён reconcile GE-2 эмпирически (window.py
   started_at}, stale-detection по PID/возрасту>3600с, DbLockBusyError, build()
   целиком под `with db_lock():`); тест test_build_db_lock.py (24 проверки);
   `knowledge/ed.db.lock` в .gitignore. Отчёты: _expert_reports/feat-f3-dedup.md,
-  feat-f5-db-lock.md; GAPS ED-33/ED-35 закрыты. run_all RC=0/103, CJK=0.
+  feat-f5-db-lock.md; GAPS ED-33/ED-35 закрыты. run_all RC=0/103, CJK=0.- 2026-12-29 (пакет F1–F9, волна 2: F2+F4+F6+F7, agent-310): F2 — кнопка
+  «Копировать маршрут» в панели деталей (`_show_text_dialog(copy_route=True)`,
+  `window.py:927`); F4 ED-36 — чистая функция `_radius_spin_enabled(mode,
+  only_anchor)` (`window.py:369`): спин «Радиус» гасится галочкой «Только
+  система якоря» только в охватах anchor/system, в radius/jumps активен
+  (факт: ключ кэша региона при only_anchor радиуса не содержит); F6 — гейт
+  в `app/main.py`: `SyncBridge.set_economy_mode_provider` (:114) + ранний
+  выход `_economy_offline` до сетевых вызовов, wiring к общему settings
+  (:312); F7 — 20 тултипов «ed.db» → пользовательский язык, 5 длинных
+  тултипов разбиты ≤78 симв./строка (единственная правка теста: ожидаемый
+  текст `set_ship_combo`). Три новых теста (мок QClipboard / логика спина /
+  блокировка сокета+Popen). Личная проверка ГЧ: run_all RC=0/106, CJK=0,
+  спот-чеки по file:line подтверждены. Отчёт:
+  `_expert_reports/feat-f2-f4-f6-f7-window.md`.

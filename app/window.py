@@ -365,6 +365,29 @@ def _region_sync_estimate(radius: float, only_anchor: bool) -> str:
         return "~5–10 мин"
     return "~10–20 мин"
 
+
+def _radius_spin_enabled(area_mode: str, only_anchor: bool) -> bool:
+    """ED-36 (пакет фич 2026-12-29, F4; ревью 09 R9-3/N-3): активность спина
+    «Радиус» при галочке «Только система якоря».
+
+    Факты кода: only_anchor=True -> fetch_region_data грузит кэш РОВНО одной
+    системы якоря (sync_service.region_cache_path: region_<slug>_anchor.json,
+    радиус в ключе кэша не участвует, сфера не запрашивается). Охваты:
+      «anchor» (Покупка в системе-якоре) + галочка — сделки только внутри
+        системы якоря -> радиус НЕ используется -> спин гасим;
+      «system» (В текущей системе) — охват и есть система якоря (галочка на
+        выдачу не влияет) -> радиус НЕ используется -> спин гасим;
+      «radius» (В радиусе R ly) — радиус задаёт охват (поле «Радиус» в
+        подсказке охвата) -> спин активен ВСЕГДА;
+      «jumps» (В пределах N прыжков) — системы берутся из кэша радиуса R ly
+        (подсказка спина прыжков: «увеличьте поле «Радиус»») -> спин активен.
+    Без галочки радиус участвует в ключе кэша во всех охватах — спин активен.
+    Раньше спин гасился безусловно (ED-36) — в охватах radius/jumps поле
+    охвата оставалось без управления."""
+    return (not only_anchor) or (str(area_mode or "anchor")
+                                 in ("radius", "jumps"))
+
+
 MODULE_SOURCES = {
     "ed_commons_ships": "EDCommons",
     "coriolis_modules": "coriolis-data",
@@ -901,9 +924,15 @@ def _dialog_close_btn(parent) -> QPushButton:
     return btn
 
 
-def _show_text_dialog(parent, title: str, text: str):
+def _show_text_dialog(parent, title: str, text: str, copy_route: bool = False):
     """Модальный просмотрщик текста (образец _open_details: моноширинный
-    шрифт, высота по содержимому с учётом переносов, кнопка «Закрыть»)."""
+    шрифт, высота по содержимому с учётом переносов, кнопка «Закрыть»).
+
+    copy_route=True (F2, пакет фич 2026-12-29): слева от «Закрыть» — кнопка
+    «Копировать маршрут», копирующая ВЕСЬ текст диалога в буфер обмена
+    (панель деталей маршрута: покупка→продажа, товар, объёмы, расстояния,
+    остатки рынков). Обратная связь — через _copy_route_text окна (баллун
+    трея), если у родителя есть этот метод; иначе — только буфер."""
     dlg = QDialog(parent)
     dlg.setWindowTitle(title)
     layout = QVBoxLayout(dlg)
@@ -922,7 +951,28 @@ def _show_text_dialog(parent, title: str, text: str):
     layout.addWidget(text_edit)
     close_btn = _dialog_close_btn(dlg)
     close_btn.clicked.connect(dlg.accept)
-    layout.addWidget(close_btn, 0, Qt.AlignRight)
+    if copy_route:
+        copy_btn = QPushButton("Копировать маршрут")
+        set_widget_tooltip(
+            copy_btn,
+            "Скопировать в буфер обмена текст маршрута:\n"
+            "покупка и продажа, товар, объём, расстояния и остатки рынков.")
+
+        def _do_copy():
+            fn = getattr(parent, "_copy_route_text", None)
+            if callable(fn):
+                fn(text, "Маршрут скопирован в буфер обмена.")
+            else:
+                QGuiApplication.clipboard().setText(text)
+
+        copy_btn.clicked.connect(_do_copy)
+        bar = QHBoxLayout()
+        bar.addStretch(1)
+        bar.addWidget(copy_btn)
+        bar.addWidget(close_btn)
+        layout.addLayout(bar)
+    else:
+        layout.addWidget(close_btn, 0, Qt.AlignRight)
     dlg.adjustSize()
     dlg.exec()
 
@@ -2515,8 +2565,9 @@ class MainWindow(QMainWindow):
         self._econ_warn_btn = QPushButton("Синхронизировать экономику")
         self._econ_warn_btn.setToolTip(
             "Запустить фоновое обновление снимка канонической экономики "
-            "(корабли/модули не трогает) с последующей пересборкой ed.db. "
-            "Пока идёт синхронизация, поиск продолжает работать по текущей БД.")
+            "(корабли/модули не трогает) с последующей пересборкой локальной "
+            "базы. Пока идёт синхронизация, поиск продолжает работать по "
+            "текущим данным.")
         self._econ_warn_btn.clicked.connect(lambda: self._start_sync("economy"))
         warn_layout.addWidget(self._econ_warn_btn)
         self._econ_warn_bar.setVisible(False)
@@ -2537,9 +2588,9 @@ class MainWindow(QMainWindow):
         self.search_cargo_spin.setToolTip(
             "Фактическая вместимость трюма (с грузовыми модулями) — все расчёты "
             "объёма сделки, прибыли и CR/ч используют это число. По умолчанию "
-            "подтягивается из Настроек (или базовый трюм выбранного корабля из "
-            "ed.db). Ручная правка сохраняется в Настройках и действует также "
-            "для сложных маршрутов и добычи.")
+            "подтягивается из Настроек (или базовый трюм выбранного корабля "
+            "из локального каталога). Ручная правка сохраняется в Настройках "
+            "и действует также для сложных маршрутов и добычи.")
         self._loading_cargo = False
         self.search_cargo_spin.valueChanged.connect(self._on_search_cargo_changed)
         self.capital_edit = QLineEdit()
@@ -2590,22 +2641,29 @@ class MainWindow(QMainWindow):
         self.pad_combo.addItem("Medium (M)", "M")
         self.pad_combo.addItem("Large (L)", "L")
         # Вердикт 03 §5.3 (дословно; тултипа у комбо не было — добавлен по §4а)
+        # F7 (пакет фич 2026-12-29, ревью 09 R9-3/N-1): текст дословен, явные
+        # переносы ≤78 симв. — строка 84 симв. давала ~541 px (ориентир ≤540).
         self.pad_combo.setToolTip(
             "Фильтр по размеру посадочной площадки станции (S/M/L). "
-            "«любая» — без фильтра: станции с неизвестными размерами площадок "
-            "допускаются с предупреждением. При выборе S/M/L станции с "
-            "неизвестными палами в выдачу не попадают.")
+            "«любая» — без фильтра:\n"
+            "станции с неизвестными размерами площадок допускаются с "
+            "предупреждением.\n"
+            "При выборе S/M/L станции с неизвестными палами в выдачу не "
+            "попадают.")
         self.search_btn = QPushButton("Найти контракты")
         # Этап 08 (U5-5): primary-кнопка экрана поиска (v1 и v2 — один
         # objectName, видны попарно в разных режимах)
         self.search_btn.setObjectName("primarySearchBtn")
         self.search_btn.setStyleSheet(_primary_btn_style())
+        # F7 (пакет фич 2026-12-29): «ed.db» -> пользовательский язык; явные
+        # переносы строк ≤78 симв. — строка 85 симв. давала ~568 px (ревью 09
+        # R9-3/N-1, ориентир ≤540 px): разбита по границам слов.
         self.search_btn.setToolTip(
-            "Обычный поиск по локальной БД ed.db ВНУТРИ выбранной «Системы "
-            "игрока» (без сети): режим «петли A→B→A» — маршруты между разными "
-            "станциями системы; режим «от станции» — рейсы покупки именно с "
-            "указанной «Станции игрока». Все расчёты объёма и прибыли — от "
-            "вашего трюма и капитала.")
+            "Обычный поиск по локальной базе данных ВНУТРИ выбранной "
+            "«Системы игрока»\n(без сети): режим «петли A→B→A» — маршруты "
+            "между разными станциями системы;\nрежим «от станции» — рейсы "
+            "покупки именно с указанной «Станции игрока».\n"
+            "Все расчёты объёма и прибыли — от вашего трюма и капитала.")
         # Вердикт 03 §2.5: НОВЫЙ поиск по команде пользователя сбрасывает
         # фильтр товара (сброс — В КНОПКАХ-обёртках, не внутри run_search:
         # тихий автопересчёт _auto_rerun_filtered фильтр сохраняет)
@@ -2700,7 +2758,7 @@ class MainWindow(QMainWindow):
             "системы-якоря, охваты, радиус и прыжки). Кнопка запуска — «Лучшие контракты отсюда».")
         self.search_mode_v1_rb = QRadioButton("В текущей системе (обычный поиск)")
         self.search_mode_v1_rb.setToolTip(
-            "Показывает панель обычного поиска по локальной базе ed.db внутри выбранной "
+            "Показывает панель обычного поиска по локальной базе данных внутри выбранной "
             "«Системы игрока» (петли между станциями или рейсы от выбранной станции). "
             "Кнопка запуска — «Найти контракты». Работает офлайн без кэша региона.")
         is_reg = (getattr(self._settings, "search_ui_mode", "region") == "region")
@@ -2780,13 +2838,17 @@ class MainWindow(QMainWindow):
         # что у «Найти контракты» (попарная видимость режимов)
         self.region_search_btn.setObjectName("primarySearchBtn")
         self.region_search_btn.setStyleSheet(_primary_btn_style())
+        # F7 (пакет фич 2026-12-29, ревью 09 R9-3/N-1): строка 85 симв. давала
+        # ~543 px (ориентир ≤540) — явные переносы ≤78 симв. по границам слов.
         self.region_search_btn.setToolTip(
             "Межзвёздный поиск от якоря, ранжир CR/час. Поведение зависит от "
-            "режима экономики («Настройки» → «Поиск маршрутов»): «Быстрый» — "
-            "сразу по сохранённым данным + онлайн-проверка лучших предложений; "
+            "режима\n"
+            "экономики («Настройки» → «Поиск маршрутов»): «Быстрый» — сразу "
+            "по\n"
+            "сохранённым данным + онлайн-проверка лучших предложений;\n"
             "«Только сохранённые данные» — без сети; «Сначала полная "
-            "синхронизация региона» — загрузить все системы радиуса перед "
-            "поиском (долго).")
+            "синхронизация\n"
+            "региона» — загрузить все системы радиуса перед поиском (долго).")
         self.region_search_btn.clicked.connect(
             self._on_region_search_btn_clicked)
         self.region_use_player_btn = QPushButton("Система игрока")
@@ -2817,9 +2879,11 @@ class MainWindow(QMainWindow):
         # «Синхронизация» (имя контрола поиска сохранено по консенсусу)
         self.region_only_anchor_chk.setToolTip(
             "Синхронизировать и искать строго внутри одной системы-якоря, без "
-            "соседних систем (сфера не запрашивается; радиус не используется). "
-            "Кэш хранится отдельно — общий регион не затирается. Значение "
-            "зеркалируется на вкладку «Синхронизация».")
+            "соседних систем (сфера не запрашивается). Кэш хранится отдельно — "
+            "общий регион не затирается. Значение зеркалируется на вкладку "
+            "«Синхронизация». Поле «Радиус» гаснет в охватах «Покупка в "
+            "системе-якоре» и «В текущей системе»; в охватах «В радиусе» и "
+            "«В пределах N прыжков» радиус остаётся активен.")
         self.region_only_anchor_chk.toggled.connect(
             self._on_search_only_anchor_toggled)
         reg_info = QHBoxLayout()
@@ -3023,7 +3087,7 @@ class MainWindow(QMainWindow):
         err_btn = QPushButton("Синхронизировать данные")
         err_btn.setToolTip(
             "Запустить полную синхронизацию справочников и экономики (корабли, "
-            "модули, цены), чтобы заполнить локальную базу ed.db.")
+            "модули, цены), чтобы заполнить локальную базу данных.")
         err_btn.clicked.connect(lambda: self._start_sync("all"))
         err_layout.addWidget(err_btn, 0, Qt.AlignCenter)
         err_layout.addStretch()
@@ -5201,7 +5265,8 @@ class MainWindow(QMainWindow):
         extra["area_mode"] = getattr(self, "_region_area_mode", "anchor")
         extra["status_footer"] = self._status_footer_text(r.offer.sell_station_name)
         _show_text_dialog(self, "Детали контракта",
-                          self._region_offer_details_text(r, extra))
+                          self._region_offer_details_text(r, extra),
+                          copy_route=True)
 
     def _offer_cache_extra(self, o) -> dict:
         """Из последнего кэша региона достать для деталей реальные остаток/
@@ -6036,6 +6101,11 @@ class MainWindow(QMainWindow):
             self.area_jumps_spin.setEnabled(mode == "jumps")
         chk = getattr(self, "region_only_anchor_chk", None)
         only_a = bool(chk.isChecked()) if chk is not None else False
+        if hasattr(self, "region_radius_spin"):
+            # ED-36 (F4, пакет фич 2026-12-29): активность спина «Радиус»
+            # зависит от охвата и галочки — обновляем при смене охвата.
+            self.region_radius_spin.setEnabled(
+                _radius_spin_enabled(mode, only_a))
         anchor_hint = (
             "Режим «Покупка в системе-якоре» вместе с «Только система якоря»: "
             "покупка на станциях системы-якоря, продажа — на других станциях "
@@ -7741,8 +7811,15 @@ class MainWindow(QMainWindow):
     def _on_search_only_anchor_toggled(self, checked: bool):
         """Этап 08 (U4-1, арбитраж 1): действие пользователя на вкладке
         поиска — спинбокс радиуса + зеркало на вкладку «Синхронизация»
-        (программные установки под _anchor_mirroring зеркало НЕ запускают)."""
-        self.region_radius_spin.setEnabled(not checked)
+        (программные установки под _anchor_mirroring зеркало НЕ запускают).
+        ED-36 (F4, пакет фич 2026-12-29): спин «Радиус» гасится ТОЛЬКО в
+        охватах, где радиус не используется (anchor/system при галочке);
+        в radius/jumps спин активен — охват задаёт радиус (_radius_spin_enabled)."""
+        amode = "anchor"
+        if hasattr(self, "area_mode_combo"):
+            amode = self.area_mode_combo.currentData() or "anchor"
+        self.region_radius_spin.setEnabled(
+            _radius_spin_enabled(amode, checked))
         if self._anchor_mirroring:
             return
         self._anchor_mirroring = True
@@ -8615,7 +8692,7 @@ class MainWindow(QMainWindow):
             "Диалог «Карточка корабля»: масса без/с грузом, дальность прыжка "
             "без груза/с грузом, трюм, живучесть [ОЦЕНКА] + список "
             "установленных модулей (RU+EN) из Loadout журнала игры. "
-            "Только чтение журнала и каталога ed.db — без сети.")
+            "Только чтение журнала и локального каталога — без сети.")
         self.set_ship_card_btn.clicked.connect(self._show_ship_card)
         jr_row.addWidget(self.set_ship_card_btn)
         jr_row.addStretch()
@@ -8627,9 +8704,11 @@ class MainWindow(QMainWindow):
         form_ship = QFormLayout(grp_ship)
         self.set_ship_combo = QComboBox()
         self.set_ship_combo.setEditable(True)
+        # F7 (пакет фич 2026-12-29): «ed.db» -> пользовательский язык; длина
+        # ≤85 симв. сохранена (короткий тултип остаётся одной строкой).
         self.set_ship_combo.setToolTip(
-            "Выберите корабль из списка (корабли из базы ed.db) или введите "
-            "название вручную")
+            "Выберите корабль из списка (локальный каталог кораблей) или "
+            "введите название вручную")
         self.set_capital_edit = QLineEdit()
         self.set_capital_edit.setValidator(QIntValidator(0, 2_000_000_000))  # CR-16/и
         self.set_cargo_spin = QSpinBox()
@@ -8640,8 +8719,9 @@ class MainWindow(QMainWindow):
         self.set_cargo_spin.setToolTip(
             "Размер трюма с учётом установленных грузовых модулей. «максимальный "
             "трюм корабля» (0) — брать МАКСИМАЛЬНЫЙ cargo_max_t выбранного корабля "
-            "из базы ed.db (вместимость СО ВСЕМИ грузовыми стойками, не «базовый» "
-            "размер). Заданное число подтягивается на вкладках «Поиск контрактов» "
+            "из локального каталога (вместимость СО ВСЕМИ грузовыми стойками, "
+            "не «базовый» размер). Заданное число подтягивается на вкладках "
+            "«Поиск контрактов» "
             "и «Добыча» (где его тоже можно скорректировать), и все расчёты "
             "прибыли, объёма закупки и CR/ч опираются на него.")
         self._update_cargo_base_tooltip(self.set_ship_combo.currentText())
@@ -8921,13 +9001,17 @@ class MainWindow(QMainWindow):
         self.set_overlay_enabled_chk.setChecked(
             bool(getattr(self._settings, "overlay_enabled", False)))
         # N-13 (вердикт 08 §7.2): хвост «Подробнее» у сложного контрола.
+        # F7 (пакет фич 2026-12-29, ревью 09 R9-3/N-1): строка 85 симв. давала
+        # ~541 px (ориентир ≤540) — явные переносы ≤78 симв.; хвост на месте.
         self.set_overlay_enabled_chk.setToolTip(
             "Оверлей отображается поверх оконных режимов игры (Windowed — "
-            "«оконный», Borderless — «оконный режим без рамок»). Если игра "
-            "запущена в полноэкранном монопольном режиме (Fullscreen), окно "
-            "оверлея может не отображаться поверх игры. Для гарантированной "
-            "видимости переключите режим отображения игры на Borderless или "
-            "Windowed: в Elite Dangerous это Options → Graphics → Display. "
+            "«оконный»,\n"
+            "Borderless — «оконный режим без рамок»).\n"
+            "Если игра запущена в полноэкранном монопольном режиме "
+            "(Fullscreen),\nокно оверлея может не отображаться поверх игры. "
+            "Для гарантированной\nвидимости переключите режим отображения "
+            "игры на Borderless или\nWindowed: в Elite Dangerous это "
+            "Options → Graphics → Display.\n"
             "Подробнее — вкладка «Помощь».")
         self.set_overlay_enabled_chk.toggled.connect(
             self._toggle_overlay_enabled)
@@ -10761,7 +10845,7 @@ class MainWindow(QMainWindow):
         self.eq_pad_chk = QCheckBox("Пад под корабль настроек")
         self.eq_pad_chk.setToolTip(
             "Показывать только станции, где максимальная посадочная площадка НЕ МЕНЬШЕ пада корабля, "
-            "выбранного в настройках. Размер пада берётся из ships.pad_size в ed.db, пады станции — из Spansh.")
+            "выбранного в настройках. Размер пада берётся из локального каталога кораблей, пады станции — из данных Spansh.")
         r3.addWidget(self.eq_pad_chk)
         r3.addStretch(1)
         g.addLayout(r3)
@@ -11369,7 +11453,7 @@ class MainWindow(QMainWindow):
         self.ft_ship_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.ft_ship_combo.setMinimumContentsLength(12)
         self.ft_ship_combo.setMinimumWidth(160)
-        self.ft_ship_combo.setToolTip("Корабль, чьи слоты берутся из ed.db (optional_slots, hardpoints, utility).")
+        self.ft_ship_combo.setToolTip("Корабль, чьи слоты берутся из локального каталога (оружейные, специальные и вспомогательные).")
         cat = self._equip_catalog()
         for s in cat.get("ships") or []:
             self.ft_ship_combo.addItem(s["name"], s["id"])
@@ -11441,7 +11525,7 @@ class MainWindow(QMainWindow):
         self.ft_cost_label.setWordWrap(True)
         self.ft_cost_label.setStyleSheet(_muted_style())
         self.ft_cost_label.setToolTip(
-            "Цена фита: каталожные цены ed.db (корпус + размещённые модули), а НЕ "
+            "Цена фита: каталожные цены локальной базы (корпус + размещённые модули), а НЕ "
             "цены станции покупки. Rebuy (повторная покупка) [ОЦЕНКА]: стоимость "
             "страховки по уровням 95.0% (Стандарт) / 96.3% (Beta тестер) / 97.5% "
             "(Alpha тестер) — терминология уровней по дампу локализации EDSY "
@@ -11457,7 +11541,7 @@ class MainWindow(QMainWindow):
         self.ft_power_label = QLabel("")
         self.ft_power_label.setWordWrap(True)
         self.ft_power_label.setToolTip(
-            "Расчёт энергобаланса и массы по каталогу модулей ed.db. Нажмите кнопку справа, чтобы увидеть "
+            "Расчёт энергобаланса и массы по каталогу модулей локальной базы. Нажмите кнопку справа, чтобы увидеть "
             "потребление по модулям, базовые системы, характеристики распределителя (в игре запас "
             "конденсатора отображается как «MW», физически ≈ МВт·с / МДж) и все допущения.")
         root.addWidget(self.ft_power_label)
@@ -11475,10 +11559,14 @@ class MainWindow(QMainWindow):
         self.ft_pp_rating_combo.currentIndexChanged.connect(self._on_ft_pp_rating_changed)
         pp_bar.addWidget(self.ft_pp_rating_combo)
         self.ft_power_details_btn = QPushButton("Энергия и масса: расчёт")
+        # F7 (пакет фич 2026-12-29, ревью 09 R9-3/N-1): строка 84 симв. давала
+        # ~541 px (ориентир ≤540) — явные переносы ≤78 симв. по границам слов.
         self.ft_power_details_btn.setToolTip(
-            "Подробная расшифровка: выработка энергоблока, потребление каждой группы модулей, базовые системы, "
-            "минимально достаточный рейтинг энергоблока при дефиците, масса против оптимальной массы двигателей, "
-            "параметры распределителя энергии (SYS/WEP/ENG) и полный список допущений.")
+            "Подробная расшифровка: выработка энергоблока, потребление каждой "
+            "группы\nмодулей, базовые системы, минимально достаточный рейтинг "
+            "энергоблока\nпри дефиците, масса против оптимальной массы "
+            "двигателей, параметры\nраспределителя энергии (SYS/WEP/ENG) и "
+            "полный список допущений.")
         self.ft_power_details_btn.clicked.connect(self.show_fit_power_details)
         pp_bar.addWidget(self.ft_power_details_btn)
         self.ft_surv_btn = QPushButton("Живучесть: оценка")
@@ -11489,7 +11577,7 @@ class MainWindow(QMainWindow):
             "броня (база корпуса + усиления корпуса, аддитивно; при выбранной броне "
             "корпуса — итоговая по формуле EDCD/coriolis Calculations.js с пометкой "
             "«игровая сверка не выполнена»), щит (реген/резисты/бустер из "
-            "ed.db; ёмкость — только оценка), вооружение (DPS с нормализацией по fireint и ролью "
+            "локального каталога; ёмкость — только оценка), вооружение (DPS с нормализацией по fireint и ролью "
             "типа урона). Только данные каталога — без синтетических коэффициентов.")
         self.ft_surv_btn.clicked.connect(self.show_fit_survivability)
         pp_bar.addWidget(self.ft_surv_btn)
@@ -11497,12 +11585,13 @@ class MainWindow(QMainWindow):
         self.ft_dps_btn = QPushButton("Сырой DPS: агрегация")
         self.ft_dps_btn.setToolTip(
             "Сырая агрегация DPS по оружию текущего фита — по типам урона T/K/E "
-            "(каталожные damagedist/fireint/reload ed.db). БЕЗ модели "
-            "проникновения брони/резистов противника — полная боевая модель не "
-            "строится. Майнинг-лазеры (группа 'ml') ИСКЛЮЧЕНЫ: их damage "
-            "относится к добыче, а не к бою. Оружие без damagedist в ed.db — "
-            "честное предупреждение; пустой агрегат — честный текст. Только "
-            "каталог ed.db — без сети.")
+            "(каталожные damagedist/fireint/reload из локального каталога). "
+            "БЕЗ модели проникновения брони/резистов противника — полная "
+            "боевая модель не строится. Майнинг-лазеры (группа 'ml') "
+            "ИСКЛЮЧЕНЫ: их "
+            "damage относится к добыче, а не к бою. Оружие без damagedist в "
+            "локальном каталоге — честное предупреждение; пустой агрегат — "
+            "честный текст. Только локальный каталог — без сети.")
         self.ft_dps_btn.clicked.connect(self._ft_dps_clicked)
         pp_bar.addWidget(self.ft_dps_btn)
         pnote = QLabel("Считается для ВСЕХ включённых одновременно модулей (пиковый случай), без тепла/нагрева.")
@@ -11637,7 +11726,7 @@ class MainWindow(QMainWindow):
             "Диалог «Карточка корабля»: масса без/с грузом, дальность прыжка "
             "без груза/с грузом, трюм, живучесть [ОЦЕНКА] + список "
             "установленных модулей (RU+EN) из Loadout журнала игры. "
-            "Только чтение журнала и каталога ed.db — без сети.")
+            "Только чтение журнала и локального каталога — без сети.")
         self.ft_ship_card_btn.clicked.connect(self._show_ship_card)
         lo_row.addWidget(self.ft_ship_card_btn)
         # Пункт 8 (волна 4): «Экспорт фита…» (app/fit_export.py)
@@ -11655,7 +11744,8 @@ class MainWindow(QMainWindow):
             "таблица мощность/баланс, сухая масса, трюм, прыжок [ОЦЕНКА], "
             "каталожная цена, живучесть [ОЦЕНКА] + строка «что выигрывает B». "
             "ВНИМАНИЕ: прыжок — оценка от базового FSD пресета (явный FSD из "
-            "фита сравнение не поддерживает); цены каталожные (ed.db), не "
+            "фита сравнение не поддерживает); цены каталожные (локальная "
+            "база), не "
             "станционные; это не метамодель и не симуляция. Только локальные "
             "данные — без сети.")
         self.ft_compare_btn.clicked.connect(self._ft_compare_clicked)
@@ -11764,7 +11854,7 @@ class MainWindow(QMainWindow):
         self.ft_guide_only_rec_chk.setToolTip(
             "Включено по умолчанию: показаны только корабли из списков вики и/или лестниц гайда проекта — чистый "
             "справочник рекомендаций, а не все формально подходящие корпуса. Снимите галочку — увидите все 49 кораблей "
-            "таблицы ships в ed.db, включая варианты «вне списков источников, но по слотам влезает» и в самом конце "
+            "локального каталога, включая варианты «вне списков источников, но по слотам влезает» и в самом конце "
             "те, которым не хватает ключевого слота.")
         gf_row.addWidget(self.ft_guide_only_rec_chk)
         gf_row.addWidget(QLabel("Комплект (корабль+модули) до:"))
@@ -11856,7 +11946,7 @@ class MainWindow(QMainWindow):
         self.ft_eng_group_combo = QComboBox()
         self.ft_eng_group_combo.setToolTip(
             "Фильтр справочной таблицы по нормализованной категории модулей "
-            "(join категорийный, ed.db modules.name; «Все группы» — без "
+            "(по именам модулей из локального каталога; «Все группы» — без "
             "фильтра). На расчёт фита не влияет.")
         self.ft_eng_group_combo.currentIndexChanged.connect(
             lambda *_a: self._apply_eng_filter())
@@ -12394,7 +12484,7 @@ class MainWindow(QMainWindow):
 
         btn = QPushButton("Сравнить")
         btn.setToolTip("Посчитать дельта-таблицу двух выбранных сборок "
-                       "(каталог ed.db + локальные данные, без сети).")
+                       "(по локальному каталогу, без сети).")
         btn.clicked.connect(_run)
         lay.addWidget(btn)
         lay.addWidget(status)
@@ -12829,7 +12919,7 @@ class MainWindow(QMainWindow):
                         it.setBackground(bg_c)
                         it.setForeground(fg_c)
                 elif c == 2:
-                    it.setToolTip("Базовая цена корпуса из ships.retail_cost_cr (EDCommons в ed.db, verified, без скидок). Скидки и страховка не учтены.")
+                    it.setToolTip("Базовая цена корпуса из локального каталога кораблей (данные EDCommons, без скидок). Скидки и страховка не учтены.")
                 elif c == 3:
                     it.setToolTip("Оценка «корабль + размещённые в слоты модули шаблона» (корпус %s + модули %s CR). Без покупных лимпетов, "
                                   "скидок и страховки. На разных корпусах влезают модули разных классов, поэтому сумма модулей разная."
