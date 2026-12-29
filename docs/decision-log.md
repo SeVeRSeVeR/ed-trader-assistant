@@ -1397,4 +1397,20 @@ GE-1 K-1 подтверждён reconcile GE-2 эмпирически (window.py
   версии (test_build_info.py:13/:81, test_guide_night29.py:23/:284) и пример
   имени диагностического архива в гайде (v1.1.0→v1.2.0; тесты имени
   используют APP_VERSION динамически). Личная проверка ГЧ до коммита:
-  run_all RC=0/110, CJK=0 изменённых файлов.
+  run_all RC=0/110, CJK=0 изменённых файлов.- 2026-12-29 (пакет F1–F9, ФИНАЛ — сборка и приёмка 1.2.0): make_dist.py
+  RC=0, BUILD_INFO-гейт пройден (git_head=3ad22d4 == HEAD коммита bump;
+  sources_sha256=b1406c53b8ca8bd693b07dc013d1c569683803d497b4b730eef5043ee5675785
+  == независимый пересчёт compute_sources_sha256). Живой exe ≥20 с: poll=None,
+  BUILD_INFO в логе, без Traceback/CRITICAL, остановка по PID (LIFECHECK OK).
+  make_installer.py «Successful compile» →
+  `dist/installer/EDTraderAssistant-Setup-1.2.0.exe` (43 226 201 байт,
+  SHA-256 bece28b125d939b41bc577f3192ba688b96cef33c5403a2b981a5ce68a95c3de).
+  Тихий прогон Setup (прототип night29-12 адаптирован): установка RC=0,
+  .app.lock до запуска отсутствует, exe жив 20 с с BUILD_INFO, деинсталляция
+  RC=0, каталог удалён, реестр чист, реальный settings.json не тронут,
+  SHA установщика не изменился. НАБЛЮДЕНИЕ: `engineering_data_in_install=false`
+  — ОЖИДАЕМО по вердикту 07 §2.2 (measure: ignore-паттерн `engineering` в
+  make_dist.py:244, тест-ловушка test_engineering_dist_exclusion.py, коммит
+  d4f5d2c); ожидание прототипа устарело, справочник инженерии в инсталлятор
+  не входит по решению ветви A. OneDrive НЕ трогал — команды публикации
+  даны пользователю в финальном сообщении.
