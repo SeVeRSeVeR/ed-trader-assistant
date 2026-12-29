@@ -608,13 +608,14 @@ _EXPECTED_SECTIONS = (
 
 
 def test_help_sections_integrity():
-    """§6 (f): 39 тем (36 вердиктов + №37-39 пакета фич 2026-12-29);
+    """§6 (f): 40 тем (36 вердиктов + №37-39 пакета фич 2026-12-29 +
+    №40 «Риск и закон» EXEC-P2 major batch 2026-12-29 — дописана в конец);
     каждая ровно в одной секции; ни одна не потеряна; карта секций не
     сдвинута (§1 п.14, POD-08 §5)."""
     win, app = _make_win()
     try:
         topics = win._help_topics
-        check(len(topics) == 39, "тем ровно 39: %d" % len(topics))
+        check(len(topics) == 40, "тем ровно 40: %d" % len(topics))
         sections = win._HELP_SECTIONS
         check(tuple(t for t, _ in sections) == _EXPECTED_SECTIONS,
               "порядок секций не сдвинут: %s"
@@ -623,9 +624,11 @@ def test_help_sections_integrity():
         check(len(mapped) == len(set(mapped)),
               "каждая тема ровно в ОДНОЙ секции (дубли: %s)"
               % [n for n in set(mapped) if mapped.count(n) > 1])
-        check(set(mapped) == set(range(1, 40)),
+        # EXEC-P2: тема №40 «Риск и закон» — в карте секций («Поиск
+        # контрактов»), нумерация 1–40.
+        check(set(mapped) == set(range(1, 41)),
               "ни одна тема не потеряна: вне карты %s"
-              % sorted(set(range(1, 40)) - set(mapped)))
+              % sorted(set(range(1, 41)) - set(mapped)))
         # Нумерация заголовков непрерывна (тема №N — индекс N-1).
         for idx, (title, _body) in enumerate(topics):
             check(title.startswith("%d." % (idx + 1)),

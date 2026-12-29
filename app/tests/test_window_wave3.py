@@ -425,8 +425,10 @@ def test_chain_age_column_and_stale_row():
             win._populate_chains()
             tbl = win.chain_table
             # N5 (волна C 2026-12-29): колонка «Топливо, т» добавлена В КОНЕЦ
-            check(tbl.columnCount() == 12,
-                  "таблица лег: 12 колонок (11 + «Топливо, т» N5): %d"
+            # EXEC-P2 (major batch 2026-12-29): после неё — «Риск» (12),
+            # индексы 0–11 не сдвинуты.
+            check(tbl.columnCount() == 13,
+                  "таблица лег: 13 колонок (12 + «Риск» EXEC-P2): %d"
                   % tbl.columnCount())
             hdr10 = tbl.horizontalHeaderItem(10)
             check(hdr10 is not None and "Возраст" in hdr10.text(),

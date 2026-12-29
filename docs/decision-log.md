@@ -1677,3 +1677,20 @@ GE-1 K-1 подтверждён reconcile GE-2 эмпирически (window.py
   некритичные хвосты: сдвиг якоря DEFAULT_MAX_STATIONS :93→:96 — легитимен
   (коммит b2fa471, значение не менялось); формулировочные неточности в
   отчётах QA — косметика. Коммит QA-1 — см. git log. Далее — EXEC-P2.
+- 2026-12-29 (крупный batch, EXEC-P2 риск — код закрыт): новый `app/risk.py`
+  (чистый Python без Qt: normalize_security tolerant unknown→«н/д»,
+  SECURITY_ORDER, meets_threshold, risk_label, station_state_notes,
+  SECURITY_FILTER_OPTIONS — enum-токены security берутся из него же по
+  решению волны A). `settings.py`: `min_security_level: str = ""` (дефолт
+  «Не важно»). `window.py`: колонка «Риск» строго В КОНЕЦ трёх таблиц
+  (RESULT_COLUMNS[10], REGION_COLUMNS[14], CHAIN_COLUMNS[12]), комбо
+  «Уровень закона» в фильтрах с персистом, блок «Риск и закон» в деталях
+  маршрута/лег, тема помощи №40. Follow-up (право data_layer.py раскрыто ГЧ):
+  read-only аксессоры get_station_state/get_faction_states + честное молчание
+  `_system_state_notes` при отсутствии данных; в реальных данных активных
+  состояний нет (Sol: 9 станций 'UnderRepairs', 6 фракций 'None') — сверено
+  с замером ГЧ mode=ro. Спорное решено ГЧ: оба порога комбо оставлены по
+  анализу; пути cargo_sell фильтр не применяют (сбыт уже купленного груза);
+  «н/д» в выдаче — норма данных. Тесты: test_risk.py 149 чеков + 7
+  обновлённых; run_all RC=0/117, CJK=0 — проверено лично ГЧ. Отчёт
+  `_expert_reports/major-p2-exec.md`. Далее QA-2 (agent-323/324).

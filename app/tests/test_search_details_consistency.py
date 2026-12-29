@@ -202,15 +202,19 @@ def test_buy_tooltip_columns():
 
 def test_region_columns_integrity():
     from app.window import REGION_COLUMNS
-    check(len(REGION_COLUMNS) == 14,
-          "REGION_COLUMNS: 14 колонок (получено %d)" % len(REGION_COLUMNS))
+    # EXEC-P2 (major batch 2026-12-29): «Риск» добавлена В КОНЕЦ (индекс 14)
+    check(len(REGION_COLUMNS) == 15,
+          "REGION_COLUMNS: 15 колонок (получено %d)" % len(REGION_COLUMNS))
     # Индексы 0-13 не сдвинуты: колонка 13 — «Покупка: система/станция»
     # (F-TR-1), колонка 12 — «Возраст данных», колонка 0/1 — система/станция
-    # продажи. Состав сверяем по ключевым позициям.
+    # продажи; колонка 14 — «Риск» (EXEC-P2). Состав сверяем по ключевым
+    # позициям.
     check("Возраст" in str(REGION_COLUMNS[12]),
           "колонка 12 — возраст: %s" % REGION_COLUMNS[12])
     check("Покупка" in str(REGION_COLUMNS[13]),
           "колонка 13 — покупка: %s" % REGION_COLUMNS[13])
+    check(str(REGION_COLUMNS[14]) == "Риск",
+          "колонка 14 — «Риск» (EXEC-P2, в конце): %s" % REGION_COLUMNS[14])
 
 
 def main() -> int:

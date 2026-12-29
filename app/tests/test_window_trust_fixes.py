@@ -221,7 +221,10 @@ def test_tr1_purchase_column():
     станцией покупки; индексы 0–12 не сдвинуты; ширины под 1366/1100."""
     from PySide6.QtCore import Qt
     from app.window import REGION_COLUMNS
-    check(len(REGION_COLUMNS) == 14
+    # EXEC-P2 (major batch 2026-12-29): «Риск» добавлена В КОНЕЦ (индекс 14)
+    # — индексы 0–13 не сдвинуты.
+    check(len(REGION_COLUMNS) == 15
+          and REGION_COLUMNS[14] == "Риск"
           and REGION_COLUMNS[13] == "Покупка: система/станция"
           and REGION_COLUMNS[12] == "Возраст данных"
           and REGION_COLUMNS[5] == "Маржа, %",
@@ -236,8 +239,9 @@ def test_tr1_purchase_column():
                 and win.states.currentWidget() is win._region_results_page,
                 timeout=15), "offline-поиск отрендерил результаты")
             tbl = win.region_table
-            check(tbl.columnCount() == 14,
-                  "14 колонок: %d" % tbl.columnCount())
+            # EXEC-P2 (major batch 2026-12-29): 15 колонок («Риск» в конце)
+            check(tbl.columnCount() == 15,
+                  "15 колонок: %d" % tbl.columnCount())
             hdr13 = tbl.horizontalHeaderItem(13)
             check(hdr13 is not None
                   and "Покупка: система/станция" in hdr13.text(),

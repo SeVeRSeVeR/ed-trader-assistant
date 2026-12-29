@@ -98,6 +98,14 @@ class AppSettings:
     # пал = класс палы корабля в обычном поиске v1. False по умолчанию —
     # прежняя семантика «любая» (неизвестные палы допускаются с предупреждением).
     ship_strict_landing: bool = False
+    # Фильтр «Уровень закона» (EXEC-P2, major batch 2026-12-29): "" =
+    # «Не важно» (дефолт — фильтр ВЫКЛЮЧЕН, выдача не меняется); иначе
+    # токен порога ("criminal"/"low"/"medium"/"high" — data-значения комбо
+    # на вкладке поиска, app/risk.SECURITY_FILTER_OPTIONS). Фильтр применяет
+    # UI-слой окна (движки НЕ меняются); системы БЕЗ данных о законе (н/д)
+    # НЕ исключаются (решение ГЧ 2026-12-29 п.1). Валидация —
+    # _validate_values (вне набора -> "" + warning, не raise).
+    min_security_level: str = ""
     horizon_radius_ly: float | None = None
     # v2 «От текущей точки» (interstellar-spec §4 Q4): радиус регионального
     # поиска, ly. None = авто 2×jump_range_ly (дефолт 30 ly при дальности 15);
@@ -284,6 +292,11 @@ _ECONOMY_MODES = ("hybrid", "offline", "sync_first")
 # Кортеж режимов точки закупки v2 (вердикт 03 §8.2 А — новый, рядом с
 # _ECONOMY_MODES; ветка в _validate_values по образцу economy_mode).
 _BUY_POINT_MODES = ("any", "my_station")
+# Пороги фильтра «Уровень закона» (EXEC-P2, major batch 2026-12-29): "" =
+# «Не важно» (фильтр выключен) + data-токены комбо (app/risk —
+# SECURITY_FILTER_OPTIONS; ветка в _validate_values по образцу
+# buy_point_mode).
+_MIN_SECURITY_LEVELS = ("", "criminal", "low", "medium", "high")
 _QUICK_CHECK_COUNT_RANGE = (3, 10)
 _QUICK_CHECK_TTL_MIN_VALUES = (15, 30, 60)
 # region_auto_sync_interval_h (вердикт 03 §3.2): 0 (выкл) или 1..72 ч;
@@ -377,6 +390,16 @@ def _validate_values(s: AppSettings, warnings: list) -> None:
             "settings.json: eddn_auto_sync=%r не bool — взят default "
             "False" % (s.eddn_auto_sync,))
         s.eddn_auto_sync = False
+    # EXEC-P2 (major batch 2026-12-29): min_security_level — только из
+    # набора порогов фильтра «Уровень закона»; вне набора -> "" + warning
+    # (по образцу buy_point_mode; не raise). Тип уже проверен _type_ok
+    # (str-поле): сюда попадают только строки.
+    if s.min_security_level not in _MIN_SECURITY_LEVELS:
+        warnings.append(
+            "settings.json: min_security_level=%r вне набора %s — взят "
+            "default ''" % (s.min_security_level,
+                            "/".join(repr(v) for v in _MIN_SECURITY_LEVELS)))
+        s.min_security_level = ""
 
 
 def _validate_active_route(route, warnings: list):

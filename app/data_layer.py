@@ -511,6 +511,44 @@ class DataLayer:
     def get_stations_with_bad_update_time(self) -> list[StationInfo]:
         return [st for st in self.get_stations() if not st.update_time_valid]
 
+    # --- EXEC-P2 follow-up (major batch 2026-12-29): состояния станций/
+    # фракций системы для блока «Риск и закон» деталей (read-only, те же
+    # таблицы ed.db; интерпретация значений — в потребителе:
+    # risk.station_state_notes, NULL/'None' -> без заметки) ---
+
+    def get_station_state(self, system_id64: int, station_name: str):
+        """Поле station_state станции (econ_markets.station_state) в системе.
+
+        Возвращает значение КАК ЕСТЬ (NULL -> None; строка 'None' -> 'None':
+        её отбрасывает потребитель, а не БД). Станция не найдена / пустое
+        имя -> None. Сверка имени без учёта регистра (прецедент: станции
+        кэшей и ed.db различаются регистром; _v1_body_extra в окне).
+        Ошибки БД — DataLayerError (контракт модуля: наружу)."""
+        name = str(station_name or "").strip()
+        if not name:
+            return None
+        # _query принимает ТОЛЬКО текст SQL (кэш по тексту) — одинарные
+        # кавычки в имени станции экранируются удвоением
+        safe = name.replace("'", "''")
+        rows = self._query(
+            "SELECT station_state FROM econ_markets "
+            f"WHERE system_id64 = {int(system_id64)} "
+            f"AND LOWER(station_name) = LOWER('{safe}')")
+        return rows[0][0] if rows else None
+
+    def get_faction_states(self, system_id64: int) -> list:
+        """Состояния фракций системы (econ_factions): список (name, state)
+        в порядке имён. Значения как есть ('None' не фильтруется —
+        отбрасывает потребитель risk.station_state_notes).
+
+        Таблица econ_factions НЕ входит в _REQUIRED_TABLES (старые ed.db):
+        при её отсутствии _query бросает DataLayerError — вызывающая
+        сторона трактует это как «данных нет» (честное молчание)."""
+        rows = self._query(
+            "SELECT name, state FROM econ_factions "
+            f"WHERE system_id64 = {int(system_id64)} ORDER BY name")
+        return [(r[0], r[1]) for r in rows]
+
     # --- meta / sync-состояние ---
 
     def get_sync_state(self) -> dict:

@@ -260,10 +260,11 @@ def test_help_topic_and_version():
         # дописана в КОНЕЦ (вердикт 07 §4.5) — номера 1-35 не сдвинуты.
         # Темы №37-39 (пакет фич 2026-12-29: «Проверка обновлений»,
         # «Фильтр контрактов», «История цен») дописаны в КОНЕЦ — номера
-        # 1-36 не сдвинуты.
+        # 1-36 не сдвинуты. Тема №40 «Риск и закон» (EXEC-P2, major batch
+        # 2026-12-29) дописана в КОНЕЦ — номера 1-39 не сдвинуты.
         topics = win._help_topics
-        check(len(topics) == 39,
-              "число тем == 39 (получено %d)" % len(topics))
+        check(len(topics) == 40,
+              "число тем == 40 (получено %d)" % len(topics))
         for i, (title, _text) in enumerate(topics):
             head = title.split(".", 1)[0]
             check(head.isdigit() and int(head) == i + 1,
@@ -271,8 +272,9 @@ def test_help_topic_and_version():
                   % (i + 1, title[:48]))
         sec_nums = dict(win._HELP_SECTIONS)
         union = {n for nums in sec_nums.values() for n in nums}
-        check(union == set(range(1, 40)),
-              "объединение _HELP_SECTIONS == {1..39}")
+        # EXEC-P2: тема №40 в карте секций («Поиск контрактов»)
+        check(union == set(range(1, 41)),
+              "объединение _HELP_SECTIONS == {1..40}")
         check(all(nums for nums in sec_nums.values()),
               "каждая секция непуста")
         check(28 in sec_nums.get("Сессии и разное", ()),

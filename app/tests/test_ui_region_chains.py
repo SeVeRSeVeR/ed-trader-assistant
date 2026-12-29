@@ -696,11 +696,13 @@ def test_chains_tab(bridge):
               % win.chain_age_label.text())
         check(best.total_profit_cr > 0, "прибыль цепочки > 0")
 
-        # N5 (волна C): колонка «Топливо, т» (в конце, индекс 11), сводка
-        # топлива [ОЦЕНКА] и пометка динамической дальности по кораблю
-        fuel_col = len(CHAIN_COLUMNS) - 1
-        check(CHAIN_COLUMNS[fuel_col] == "Топливо, т",
-              "N5: последняя колонка — «Топливо, т»: %s" % (CHAIN_COLUMNS,))
+        # N5 (волна C): колонка «Топливо, т» (индекс 11), сводка
+        # топлива [ОЦЕНКА] и пометка динамической дальности по кораблю.
+        # EXEC-P2 (major batch 2026-12-29): после неё В КОНЕЦ добавлена
+        # «Риск» (индекс 12) — индексы 0–11 не сдвинуты.
+        fuel_col = CHAIN_COLUMNS.index("Топливо, т")
+        check(fuel_col == 11 and CHAIN_COLUMNS[fuel_col] == "Топливо, т",
+              "N5: колонка «Топливо, т» — индекс 11: %s" % (CHAIN_COLUMNS,))
         hdr = win.chain_table.horizontalHeaderItem(fuel_col)
         check(hdr is not None and "ОЦЕНКА" in (hdr.toolTip() or ""),
               "N5: тултип колонки — [ОЦЕНКА] с оговорками: %s"
@@ -797,7 +799,7 @@ def test_chains_fuel_fallback_no_ship_data(bridge):
     топливо «н/д» (НЕ ноль), cfg.ship=None."""
     from app import sync_service
     from app.settings import default_settings
-    from app.window import MainWindow
+    from app.window import CHAIN_COLUMNS, MainWindow
     import app.window as window_module
     from test_ui_smoke import FakeDataLayer
 
@@ -831,7 +833,9 @@ def test_chains_fuel_fallback_no_ship_data(bridge):
               % summary)
         check("Дальность прыжка" not in summary,
               "N5: пометки дальности по кораблю нет (тихий фолбэк на настройку)")
-        fuel_col = win.chain_table.columnCount() - 1
+        # EXEC-P2 (major batch 2026-12-29): «Топливо, т» — индекс 11 (не
+        # последняя: в конце добавлена «Риск», индекс 12)
+        fuel_col = CHAIN_COLUMNS.index("Топливо, т")
         for r in range(1, win.chain_table.rowCount()):
             cell = win.chain_table.item(r, fuel_col).text()
             leg_r = win._chains[0].legs[r - 1]

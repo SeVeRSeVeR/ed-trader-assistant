@@ -43,7 +43,8 @@ from app import (age_scale, autostart, cache_db, engineering_calc,
                  game_session, hull_armor, i18n,
                  journal_tracker, jump_range, loadout_fit, market_import,
                  mining_trade_bridge, profile_transfer, quick_check,
-                 refresh_service, ship_guide, sync_service, update_check)
+                 refresh_service, risk, ship_guide, sync_service,
+                 update_check)
 from app.version_info import (APP_VERSION, RELEASE_NOTES, read_build_info)
 from app.chain_engine import ChainConfig, build_chains
 from app.data_layer import DataLayerError
@@ -437,14 +438,33 @@ MODULE_SOURCES = {
 
 # Колонки таблицы результатов (порядок фиксирован; сортировка — по CR/ч, M1).
 # «Хопов»/«Ly» — U2: абсолютное усилие поездки (в v1 петли внутри системы).
+# EXEC-P2 (major batch 2026-12-29): «Риск» добавлена В КОНЕЦ (индекс 10) —
+# существующие индексы 0–9 не сдвинуты (прецеденты N1-4/N4-2: тесты и
+# сортировка не затрагиваются).
 RESULT_COLUMNS = ("Маршрут", "Товар", "Маржа/т, CR", "Маржа, %", "Объём, т",
-                  "Прибыль, CR", "CR/час", "Хопов", "Ly", "Возраст данных")
+                  "Прибыль, CR", "CR/час", "Хопов", "Ly", "Возраст данных",
+                  "Риск")
 
 # Ширины колонок (D2/U1/U14): «Маршрут» — приоритет (Stretch), «Товар» и
 # числовые — компактные, «Возраст данных» — сжатая; номера строк убраны
-# (vertical header скрыт).
+# (vertical header скрыт). EXEC-P2: «Риск» (10) — значения короткие
+# («High», «н/д»), ширина 90.
 COL_WIDTHS = {0: 275, 1: 140, 2: 95, 3: 80, 4: 70, 5: 105, 6: 100, 7: 80,
-              8: 48, 9: 115}
+              8: 48, 9: 115, 10: 90}
+
+# ---------------------------------------------------------------------------
+# EXEC-P2 (major batch 2026-12-29): общие тексты колонки/блока «Риск».
+# Факты — только из подтверждённых источников (major-p2-analysis §2/§4.3):
+# уровень закона системы берётся из локальной базы (дамп Spansh); кэш
+# региона EDSM уровень закона НЕ несёт — у большинства синхронизированных
+# систем значение «н/д» (324 из 325 систем ed.db на 2026-12-29).
+# «н/д» — полноценное состояние, НЕ «ноль риска» (решение ГЧ п.1).
+# Строки тултипов ≤85 симв. (стандарт этапа 08), неразрывные токены ≤41.
+# ---------------------------------------------------------------------------
+RISK_SOURCE_NOTE = (
+    "Источник уровня закона: локальная база данных (снимок Spansh системы).\n"
+    "Кэш региона EDSM уровень закона не несёт — у большинства\n"
+    "синхронизированных систем значение «н/д» (это не «ноль риска»).")
 
 # Единый язык возраста (06B волна 3, пункт 4/N4-1a): тултипы «какое время
 # какого источника показывает метка» — текст из age_scale (единый модуль),
@@ -566,6 +586,11 @@ HEADER_HINTS = {
     # N4-1a (06B): колонка «Возраст данных» — единый язык возраста;
     # вердикт 05 §3.2 п.3: v1-таблица читает ed.db — время снимка Spansh
     9: "%s %s" % (AGE_TIP_DUMP, AGE_THRESHOLD_NOTE),
+    # EXEC-P2 (major batch 2026-12-29): колонка «Риск» (10) — уровень
+    # закона системы поиска (v1 — поиск в одной системе). Примечание
+    # источника — отдельными строками (стандарт ≤85 симв./строка).
+    10: ("Уровень закона системы: High / Medium / Low / Criminal / "
+         "Un-Policed\nили «н/д» (не синхронизирован).\n%s" % RISK_SOURCE_NOTE),
 }
 
 # Ключи сортировки по колонкам таблицы (None — спец-кейс колонки «Ly»).
@@ -576,10 +601,12 @@ SORT_COLUMNS = ("buy_station_name", "commodity_name", "unit_margin_cr",
 # Колонки таблицы межзвёздного поиска v2 «От текущей точки» (interstellar-
 # spec §4). «Купил по/Продал по» — цены станций из кэша региона (в
 # InterstellarOffer их нет — воркер обогащает строку _price_index по кэшу).
+# EXEC-P2 (major batch 2026-12-29): «Риск» добавлена В КОНЕЦ (индекс 14) —
+# существующие индексы 0–13 не сдвинуты (прецеденты N1-4/N4-2).
 REGION_COLUMNS = ("Система", "Станция", "Товар", "Купил по, CR",
                   "Продал по, CR", "Маржа, %", "Объём, т", "Прибыль, CR",
                   "Хопов", "Дистанция, ly", "Время, мин", "CR/час",
-                  "Возраст данных", "Покупка: система/станция")
+                  "Возраст данных", "Покупка: система/станция", "Риск")
 
 # Ширины пересчитаны под F-TR-1 (волна 1, 06B): добавлена колонка покупки
 # (индекс 13 — СУЩЕСТВУЮЩИЕ индексы 0–12 не сдвинуты), ширины 0–12 урезаны так,
@@ -588,8 +615,10 @@ REGION_COLUMNS = ("Система", "Станция", "Товар", "Купил 
 # в окно 1366 px. Колонки интерактивные: пользователь может двигать границы.
 # Этап 08 (T10/U1-2): колонка 9 «Дистанция, ly» 64→84 — заголовок после
 # переименования с «Distance, ly» не элидируется.
+# EXEC-P2: «Риск» (14) — 90 px (значения короткие: «High», «н/д», «Low/High»).
 REGION_COL_WIDTHS = {0: 104, 1: 112, 2: 108, 3: 82, 4: 82, 5: 70, 6: 58,
-                     7: 85, 8: 50, 9: 84, 10: 64, 11: 85, 12: 115, 13: 175}
+                     7: 85, 8: 50, 9: 84, 10: 64, 11: 85, 12: 115, 13: 175,
+                     14: 90}
 
 REGION_HEADER_HINTS = {
     4: "Цена продажи за 1 т на станции продажи (CR); в узкой колонке полное "
@@ -605,6 +634,12 @@ REGION_HEADER_HINTS = {
     13: "F-TR-1: где покупается товар — система и станция покупки. Колонки "
         "«Система»/«Станция» — точка ПРОДАЖИ; строки с одинаковой продажей "
         "различаются станцией покупки.",
+    # EXEC-P2 (major batch 2026-12-29): «Риск» (14) — уровень закона систем
+    # покупки и продажи (major-p2-analysis §4.3: «н/д» не смешивается с риск-
+    # токеном; при разных уровнях — «ТокенПокупки/ТокенПродажи»).
+    14: ("Уровень закона систем покупки и продажи (порядок покупка/продажа;\n"
+         "разные уровни — через «/»; «н/д» — не синхронизирован).\n%s"
+         % RISK_SOURCE_NOTE),
 }
 
 # Колонки таблицы лег «Сложных маршрутов» (complex-routes-spec §3.4).
@@ -654,14 +689,17 @@ MINING_MINERALS = (
 # существующие индексы 0–9 не сдвинуты (тесты и сортировка не затрагиваются).
 # N5 (вечерний batch 2026-12-29, волна C): «Топливо, т» — ТАКЖЕ в конец
 # (индекс 11); индексы 0–10 не сдвинуты (тесты и сортировка не затрагиваются).
+# EXEC-P2 (major batch 2026-12-29): «Риск» — ТАКЖЕ в конец (индекс 12);
+# индексы 0–11 не сдвинуты (тесты и сортировка не затрагиваются).
 CHAIN_COLUMNS = ("Шаг", "Система", "Станция", "Товар", "Купил по",
                  "Продал по", "Объём, т", "Прибыль за лег", "Перелёт",
-                 "Время, мин", "Возраст", "Топливо, т")
+                 "Время, мин", "Возраст", "Топливо, т", "Риск")
 
 # Этап 08 (U1-3): колонка 0 «Шаг» 60→80 — подпись «⟲ 2 (возврат)» не
 # элидируется (сумма с горизонтальным скроллом не сравнивается: скролл есть).
+# EXEC-P2: «Риск» (12) — 90 px (значения короткие: «High», «н/д»).
 CHAIN_COL_WIDTHS = {0: 80, 1: 150, 2: 160, 3: 150, 4: 100, 5: 100, 6: 80,
-                    7: 110, 8: 140, 9: 90, 10: 130, 11: 90}
+                    7: 110, 8: 140, 9: 90, 10: 130, 11: 90, 12: 90}
 
 # N5 (волна C): тултип колонки «Топливо, т» (стандарт этапа 08: строки ≤85
 # симв., тело ≤450). Честные оговорки: формула ИНВЕРТИРОВАНА из кода игры
@@ -732,6 +770,11 @@ def _set_left_headers(table: QTableWidget, labels, hints: dict | None = None):
 
 def _sort_key(col: int):
     """Ключ сортировки колонки таблицы результатов (U14)."""
+    if col >= len(SORT_COLUMNS):
+        # EXEC-P2 (major batch 2026-12-29): «Риск» (последняя колонка) —
+        # справочная: v1-поиск идёт в ОДНОЙ системе (у всех строк один
+        # уровень закона); ключ константен, порядок строк не меняется.
+        return lambda o: ""
     attr = SORT_COLUMNS[col]
     if attr is None:  # «Ly»: None (нет данных) — в конец списка
         return lambda o: (o.distance_ly is None,
@@ -2801,6 +2844,25 @@ class MainWindow(QMainWindow):
             "влияет; станции без данных о палах там допускаются с\n"
             "предупреждением (кэш региона не всегда их содержит).")
         self.strict_landing_chk.toggled.connect(self._on_strict_landing_toggled)
+        # EXEC-P2 (major batch 2026-12-29): фильтр «Уровень закона» —
+        # исключает системы НИЖЕ порога из выдачи (оба режима поиска).
+        # Дефолт «Не важно» (фильтр выключен — решение ГЧ п.2); системы БЕЗ
+        # данных о законе (н/д) фильтром НЕ исключаются (решение ГЧ п.1:
+        # иначе выдача обнулилась бы — 324 из 325 систем ed.db без security).
+        # Применяется в UI-слое (движки trade_engine/chain_engine НЕ тронуты).
+        self.security_combo = QComboBox()
+        for _label, _data in risk.SECURITY_FILTER_OPTIONS:
+            self.security_combo.addItem(_label, _data)
+        self.security_combo.setToolTip(
+            "Уровень закона системы — фильтр выдачи (действует в обоих\n"
+            "режимах поиска). «Не важно» — фильтр выключен (по умолчанию).\n"
+            "Остальные пункты исключают системы с более низким уровнем\n"
+            "закона. Системы БЕЗ данных о законе (н/д) фильтром НЕ\n"
+            "исключаются. Уровень закона есть у систем из снимков Spansh;\n"
+            "у остальных — «н/д» (кэш региона EDSM его не несёт).\n"
+            "Подробности — столбец «Риск» и тема «Помощи» №40.")
+        self.security_combo.currentIndexChanged.connect(
+            self._on_security_filter_changed)
         self.min_profit_edit = QSpinBox()
         self.min_profit_edit.setRange(0, 2_000_000_000)
         self.min_profit_edit.setSingleStep(10_000)
@@ -2854,8 +2916,9 @@ class MainWindow(QMainWindow):
         self.reset_filters_btn = QPushButton("Сбросить фильтры")
         self.reset_filters_btn.setToolTip(
             "Снять все активные фильтры выдачи: «Только в наличии»,\n"
-            "«Строгий спрос», категорию товара («Любая») и строгую палу\n"
-            "корабля — и запустить поиск заново в текущем режиме.\n"
+            "«Строгий спрос», категорию товара («Любая»), уровень закона\n"
+            "(«Не важно») и строгую палу корабля — и запустить поиск\n"
+            "заново в текущем режиме.\n"
             "«Сбросить к настройкам» возвращает значения полей к\n"
             "вкладке «Настройки».")
         self.reset_filters_btn.clicked.connect(self._reset_strict_filters)
@@ -2929,6 +2992,14 @@ class MainWindow(QMainWindow):
         f8_row.addWidget(self.strict_landing_chk)
         f8_row.addStretch()
         cg.addLayout(f8_row, 5, 0, 1, 4)
+        # EXEC-P2 (major batch 2026-12-29): ряд «Уровень закона» — общий
+        # фильтр выдачи (действует в обоих режимах поиска, по образцу F8).
+        sec_row = QHBoxLayout()
+        sec_row.setContentsMargins(0, 0, 0, 0)
+        sec_row.addWidget(QLabel("Уровень закона"))
+        sec_row.addWidget(self.security_combo)
+        sec_row.addStretch()
+        cg.addLayout(sec_row, 6, 0, 1, 4)
         root.addWidget(common_grp)
 
         # Строка переключения активного режима поиска
@@ -3570,6 +3641,251 @@ class MainWindow(QMainWindow):
         self._update_active_filters_label()
         self._schedule_recalc_if_ready()
 
+    # ------------------------- EXEC-P2 (major batch 2026-12-29): фильтр
+    # «Уровень закона» — персист и применение в UI-слое (движки не тронуты)
+
+    @Slot(int)
+    def _on_security_filter_changed(self, _idx):
+        """Фильтр «Уровень закона» — персист в настройки при ДЕЙСТВИИ
+        пользователя (программная установка в _load_filters идёт под флагом
+        _loading_filters; по образцу строгих фильтров U4-2 / категории F8)."""
+        if getattr(self, "_loading_filters", False):
+            return
+        self._settings.min_security_level = str(
+            self.security_combo.currentData() or "")
+        try:
+            save_settings(self._settings)
+        except Exception:  # noqa: BLE001
+            log.warning("Не удалось сохранить фильтр уровня закона",
+                        exc_info=True)
+        self._update_active_filters_label()
+        self._schedule_recalc_if_ready()
+
+    def _security_map(self) -> dict:
+        """Карта «имя системы (lower) -> SystemInfo» из econ_systems (ed.db).
+        Прецедент ed_ages (_start_coverage_check): имена в ed.db
+        нормализованы merge_region_caches — сверять по lower(). Нет данных —
+        пустая карта (все системы получают «н/д»)."""
+        out: dict = {}
+        if self._data is not None:
+            try:
+                for s in self._data.get_systems():
+                    out[str(s.name).lower()] = s
+            except Exception:  # noqa: BLE001 — риск справочен, данные могут быть
+                out = {}
+        return out
+
+    def _security_value(self) -> str:
+        """Текущий порог фильтра «Уровень закона»: комбо (если построено) —
+        иначе настройка (старые сессии/тесты без виджета)."""
+        combo = getattr(self, "security_combo", None)
+        if combo is not None:
+            return str(combo.currentData() or "")
+        return str(getattr(self._settings, "min_security_level", "") or "")
+
+    def _system_security_category(self, name, smap: dict | None = None):
+        """Категория уровня закона системы по имени (None — «н/д»)."""
+        if smap is None:
+            smap = self._security_map()
+        info = smap.get(str(name or "").strip().lower())
+        raw = getattr(info, "security", None) if info is not None else None
+        return risk.normalize_security(raw)
+
+    def _region_risk_cell(self, o, smap: dict):
+        """EXEC-P2: значение и тултип ячейки «Риск» таблицы v2 (правило
+        major-p2-analysis §4.3): уровень закона систем покупки и продажи;
+        «н/д», если хотя бы одна система неизвестна (не смешивать)."""
+        cats = []
+        for name in (o.buy_system_name, o.sell_system_name):
+            info = smap.get(str(name or "").strip().lower())
+            raw = getattr(info, "security", None) if info is not None else None
+            cats.append(risk.normalize_security(raw))
+        txt = risk.security_pair_label(cats[0], cats[1])
+        tip = ("Уровень закона систем:\n  покупка «%s»: %s\n  продажа «%s»: %s\n%s"
+               % (o.buy_system_name or "—", risk.security_token(cats[0]),
+                  o.sell_system_name or "—", risk.security_token(cats[1]),
+                  RISK_SOURCE_NOTE))
+        return txt, tip
+
+    def _chain_risk_cell(self, system_name, smap: dict):
+        """EXEC-P2: значение и тултип ячейки «Риск» таблицы лег (система
+        лег; строка старта — система-якорь)."""
+        cat = self._system_security_category(system_name, smap)
+        txt = risk.security_token(cat)
+        tip = ("Уровень закона системы «%s»: %s\n%s"
+               % (system_name or "—", txt, RISK_SOURCE_NOTE))
+        return txt, tip
+
+    def _v1_risk_cell(self):
+        """EXEC-P2: значение и тултип ячейки «Риск» таблицы v1 — уровень
+        закона системы поиска (v1 — поиск в ОДНОЙ системе)."""
+        anchor = str((getattr(self, "_v1_search_ctx", None) or {}).get("anchor")
+                     or (self.system_combo.currentText() or "")).strip()
+        cat = self._system_security_category(anchor) if anchor else None
+        txt = risk.security_token(cat)
+        tip = ("Уровень закона системы «%s»: %s\n%s"
+               % (anchor or "—", txt, RISK_SOURCE_NOTE))
+        return txt, tip
+
+    def _system_state_notes(self, info, station_names) -> list:
+        """EXEC-P2 follow-up: заметки risk.station_state_notes для системы —
+        состояния станций маршрута в ней (DataLayer.get_station_state) и
+        фракции системы (DataLayer.get_faction_states).
+
+        Нет аксессора (фейковые данные тестов) / нет id64 / ошибка БД /
+        нет таблицы econ_factions — пустой список: ЧЕСТНОЕ МОЛЧАНИЕ
+        (пусто/'None'/'NULL' не показываются и НЕ заменяются на «н/д» —
+        состояния событийные, а не шкала; выдумывать нельзя)."""
+        if info is None:
+            return []
+        id64 = getattr(info, "id64", None)
+        if id64 is None:
+            return []
+        notes: list = []
+        fn_state = getattr(self._data, "get_station_state", None)
+        if callable(fn_state):
+            seen_st: set = set()
+            for st_name in (station_names or []):
+                k = str(st_name or "").strip().lower()
+                if not k or k in seen_st:
+                    continue
+                seen_st.add(k)
+                try:
+                    state = fn_state(id64, st_name)
+                except Exception:  # noqa: BLE001 — состояния справочны
+                    state = None
+                notes += risk.station_state_notes(state, [])
+        fn_factions = getattr(self._data, "get_faction_states", None)
+        if callable(fn_factions):
+            try:
+                factions = fn_factions(id64)
+            except Exception:  # noqa: BLE001 — нет таблицы/ошибка БД
+                factions = []
+            notes += risk.station_state_notes(None, factions)
+        return notes
+
+    @staticmethod
+    def _stations_by_system_map(pairs) -> dict:
+        """EXEC-P2 follow-up: {имя системы (lower) -> [имена станций]} из
+        пар (система, станция) для stations_by_system _risk_law_lines."""
+        out: dict = {}
+        for sys_name, st_name in pairs:
+            key = str(sys_name or "").strip().lower()
+            if not key or not str(st_name or "").strip():
+                continue
+            out.setdefault(key, []).append(st_name)
+        return out
+
+    def _risk_law_lines(self, *system_names,
+                        stations_by_system: dict | None = None) -> list:
+        """EXEC-P2: строки блока «Риск и закон» для деталей (v1/v2/леги):
+        уровень закона каждой системы + RU-пояснение категории
+        (risk.risk_label — источники: консенсус knowledge/game_mechanics.md
+        и офиц. заметки 4.5.0.0; выдуманных переводов нет).
+
+        EXEC-P2 follow-up: под уровнем закона — событийные заметки
+        risk.station_state_notes: состояния станций МАРШРУТА в системе и
+        фракции системы (аксессоры DataLayer get_station_state /
+        get_faction_states; пусто/'None' -> без заметки).
+        stations_by_system: {имя системы (lower) -> [имена станций маршрута]}.
+        Чёрный рынок по синхронизированным данным НЕ обещается (решение ГЧ
+        п.3/ED-42): факт из журнала уже показывает статус-фуер деталей."""
+        lines = ["Риск и закон:"]
+        seen = set()
+        smap = self._security_map()
+        stations_by_system = stations_by_system or {}
+        for name in system_names:
+            key = str(name or "").strip().lower()
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            info = smap.get(key)
+            cat = self._system_security_category(key, smap)
+            lines.append("  %s: %s" % (str(name).strip(),
+                                       risk.risk_label(cat)))
+            # EXEC-P2 follow-up: состояния станции/фракций (честное молчание
+            # при отсутствии данных — не «н/д», состояния не шкала)
+            notes = self._system_state_notes(
+                info, stations_by_system.get(key, []))
+            lines += ["    %s" % n for n in notes]
+        lines.append("  Источник: локальная база данных (снимок Spansh "
+                     "системы); кэш региона EDSM уровень закона не несёт — "
+                     "у большинства синхронизированных систем значение «н/д».")
+        return lines
+
+    def _security_filter_rows(self, rows):
+        """EXEC-P2: фильтр «Уровень закона» для выдачи v2 (UI-слой, движки
+        НЕ тронуты): строка остаётся, если ОБЕ системы (покупка и продажа)
+        допускают порог; системы без данных (н/д) НЕ исключаются (решение
+        ГЧ 2026-12-29 п.1). Фильтр выключен — rows без изменений."""
+        min_level = self._security_value()
+        if not min_level or not rows:
+            return rows
+        smap = self._security_map()
+        kept = []
+        hidden = 0
+        for r in rows:
+            o = r.offer
+            ok = True
+            for name in (o.buy_system_name, o.sell_system_name):
+                cat = self._system_security_category(name, smap)
+                if not risk.meets_threshold(cat, min_level):
+                    ok = False
+                    break
+            if ok:
+                kept.append(r)
+            else:
+                hidden += 1
+        if hidden:
+            log.info("Фильтр «Уровень закона» (%s): исключено строк выдачи: %d",
+                     min_level, hidden)
+        return kept
+
+    def _security_filter_chains(self, chains):
+        """EXEC-P2: фильтр «Уровень закона» для цепочек (UI-слой): цепочка
+        остаётся, если ВСЕ системы лег допускают порог; системы без данных
+        (н/д) НЕ исключаются (решение ГЧ 2026-12-29 п.1)."""
+        min_level = self._security_value()
+        if not min_level or not chains:
+            return chains
+        smap = self._security_map()
+        kept = []
+        for ch in chains:
+            ok = True
+            for leg in (getattr(ch, "legs", None) or []):
+                cat = self._system_security_category(
+                    getattr(leg, "system_name", ""), smap)
+                if not risk.meets_threshold(cat, min_level):
+                    ok = False
+                    break
+            if ok:
+                kept.append(ch)
+        return kept
+
+    def _v1_security_note(self, ctx: dict) -> str:
+        """EXEC-P2: честная строка-примечание фильтра уровня закона для v1
+        (поиск в ОДНОЙ системе): порог не проходит — выдача пуста; система
+        без данных (н/д) НЕ исключается (решение ГЧ п.1). "" — фильтр не
+        активен или система проходит порог."""
+        min_level = self._security_value()
+        if not min_level:
+            return ""
+        anchor = str((ctx or {}).get("anchor") or "").strip()
+        if not anchor:
+            return ""
+        cat = self._system_security_category(anchor)
+        if cat is None:
+            # Системы без данных о законе фильтром НЕ исключаются.
+            return ""
+        if risk.meets_threshold(cat, min_level):
+            return ""
+        combo = getattr(self, "security_combo", None)
+        option = combo.currentText() if combo is not None else min_level
+        return ("Фильтр «Уровень закона»: система «%s» — уровень закона %s "
+                "не проходит порог «%s», выдача пуста. Системы без данных "
+                "о законе (н/д) фильтром не исключаются."
+                % (anchor, risk.security_token(cat), option))
+
     def _populate_search_category_combo(self):
         """Фича F8: комбо категорий из данных каталога (не выдуманный
         список); текущий выбор сохраняется (программная установка — под
@@ -3605,8 +3921,8 @@ class MainWindow(QMainWindow):
         """Этап 08 (U4-2) + UX-29 N4 (Р-3.2/UX-1 #2): «Сбросить фильтры»
         снимает ВСЕ сужающие фильтры, которые перечисляет строка
         «Активные фильтры»: две строгие галочки, категорию товара (F8 —
-        в «Любая») и строгую палу (F8 — выкл), затем перезапускает поиск
-        в текущем режиме."""
+        в «Любая»), строгую палу (F8 — выкл) и уровень закона (EXEC-P2 —
+        в «Не важно»), затем перезапускает поиск в текущем режиме."""
         self.strict_stock_chk.setChecked(False)
         self.strict_demand_chk.setChecked(False)
         combo = getattr(self, "search_category_combo", None)
@@ -3614,6 +3930,11 @@ class MainWindow(QMainWindow):
             combo.setCurrentIndex(0)  # «Любая» (data=None)
         if getattr(self, "strict_landing_chk", None) is not None:
             self.strict_landing_chk.setChecked(False)
+        # EXEC-P2 (major batch 2026-12-29): «Сбросить фильтры» возвращает
+        # комбо уровня закона в «Не важно» (фильтр выключен).
+        sec_combo = getattr(self, "security_combo", None)
+        if sec_combo is not None and sec_combo.currentIndex() != 0:
+            sec_combo.setCurrentIndex(0)
         if self.search_mode_region_rb.isChecked():
             self.run_region_search()
         else:
@@ -3648,6 +3969,13 @@ class MainWindow(QMainWindow):
         if (getattr(self, "strict_landing_chk", None) is not None
                 and self.strict_landing_chk.isChecked() and not region_mode):
             parts.append("только палы моего корабля")
+        # EXEC-P2 (major batch 2026-12-29): фильтр «Уровень закона» — при
+        # активном честная пометка: системы без данных о законе оставлены
+        # (н/д) (решение ГЧ п.1 — исключение unknown обнулило бы выдачу).
+        sec_combo = getattr(self, "security_combo", None)
+        if sec_combo is not None and sec_combo.currentData():
+            parts.append("уровень закона: %s" % sec_combo.currentText())
+            parts.append("системы без данных о законе оставлены (н/д)")
         if parts:
             lbl.setText("Активные фильтры: %s" % "; ".join(parts))
             lbl.setVisible(True)
@@ -4365,6 +4693,10 @@ class MainWindow(QMainWindow):
         # thin), её плашка должна остаться над строками фазы 0; скрытие —
         # в начале proceed и в фазах 1/2 обработчика quick-check
         rows = result["offers"]
+        # EXEC-P2 (major batch 2026-12-29): фильтр «Уровень закона» —
+        # UI-слой (движки НЕ тронуты); системы без данных (н/д) не
+        # исключаются (решение ГЧ п.1).
+        rows = self._security_filter_rows(rows)
         self._region_offers = rows
         # Предупреждения движка не теряются (вердикт 03 §8.2 Е): агрегация по
         # шаблону + log.warning на группу; плашка — в search_notes_label ниже.
@@ -4514,6 +4846,9 @@ class MainWindow(QMainWindow):
                     anchor_coords=self._quick_anchor_coords,
                     max_hops=cfg.max_hops)
                 rows = [_RegionRow(o, bp, sp) for o, bp, sp in out["rows"]]
+                # EXEC-P2 (major batch 2026-12-29): фильтр «Уровень закона»
+                # (UI-слой; н/д-системы не исключаются — решение ГЧ п.1)
+                rows = self._security_filter_rows(rows)
                 self._quick_last = {
                     "loops_items": loops_items,
                     "prohibited_map": summary.get("prohibited_map") or {},
@@ -4961,6 +5296,10 @@ class MainWindow(QMainWindow):
         for warning in warnings:
             log.warning("Регион «%s»: %s", anchor, warning)
         rows = result["offers"]
+        # EXEC-P2 (major batch 2026-12-29): фильтр «Уровень закона» —
+        # UI-слой (движки НЕ тронуты); системы без данных (н/д) не
+        # исключаются (решение ГЧ п.1).
+        rows = self._security_filter_rows(rows)
         self._region_offers = rows
         # SEARCH_DONE (вердикт 03 §8.5): одна строка на поиск, ДО раннего
         # return при N=0 (включая пустую выдачу с stale_hint/no_data).
@@ -5451,13 +5790,25 @@ class MainWindow(QMainWindow):
             order = (Qt.AscendingOrder if col in (0, 1, 2, 13)
                      else Qt.DescendingOrder)
         self._region_sort_col, self._region_sort_order = col, order
+        # EXEC-P2 (major batch 2026-12-29): «Риск» (последняя колонка) —
+        # справочная; карта security живёт в окне, а не в модульном
+        # кортеже _region_sort_key — ключ берётся из значения ячейки
+        # (строковая сортировка приемлема для справочной колонки).
+        if col >= len(REGION_COLUMNS) - 1:
+            smap = self._security_map()
+            key = lambda r: self._region_risk_cell(r.offer, smap)[0]
+        else:
+            key = _region_sort_key(col)
         self._region_offers = sorted(
-            self._region_offers, key=_region_sort_key(col),
+            self._region_offers, key=key,
             reverse=(order == Qt.DescendingOrder))
         self._populate_region_results(self._region_offers)
 
     def _populate_region_results(self, rows, sort_headers: bool = True):
         self.region_table.setRowCount(len(rows))
+        # EXEC-P2 (major batch 2026-12-29): карта security строится ОДИН раз
+        # на перестроение (прецедент ed_ages) — колонка «Риск» (14).
+        risk_smap = self._security_map()
         for row, r in enumerate(rows):
             o = r.offer
             # R2-02: пометка контрабанды (движки выставляют offer.contraband;
@@ -5483,7 +5834,13 @@ class MainWindow(QMainWindow):
                       age_flag_label(o.data_age_h, o.age_flag),
                       # F-TR-1: станция покупки видна в строке — дубли
                       # выдачи различимы (0–12 индексы не сдвинуты)
-                      "%s — %s" % (o.buy_system_name, o.buy_station_name))
+                      "%s — %s" % (o.buy_system_name, o.buy_station_name),
+                      )
+            # EXEC-P2 (major batch 2026-12-29): «Риск» (14) — В КОНЕЦ
+            # (индексы 0–13 не сдвинуты); уровень закона систем покупки
+            # и продажи, «н/д» — если хоть одна система неизвестна.
+            risk_txt, risk_tip = self._region_risk_cell(o, risk_smap)
+            values = values + (risk_txt,)
             # Тултип «Покупка: система — станция» (вердикт 03 §8.4 Г п.4):
             # станции purchases видны на ЛЮБОЙ видимой колонке строки — при
             # узком окне (1366×768) колонки 0-2 режутся, маршрут не теряется.
@@ -5517,6 +5874,10 @@ class MainWindow(QMainWindow):
                         # пояснение дословно (AGE_UNKNOWN_TIP).
                         tip += "\n%s" % AGE_UNKNOWN_TIP
                     set_item_tooltip(item, tip)
+                elif col == 14:
+                    # EXEC-P2 (major batch 2026-12-29): «Риск» — тултип
+                    # расшифровки по системам и источника уровня закона.
+                    set_item_tooltip(item, risk_tip)
                 self.region_table.setItem(row, col, item)
         # N4-3 (волна 3): покрытие выдачи — уникальные системы продажи строк,
         # свежие системы (<= FRESH_LIMIT_H) против устаревших.
@@ -5578,6 +5939,14 @@ class MainWindow(QMainWindow):
         extra["t_dock"] = float(self._settings.t_dock_min)
         extra["area_mode"] = getattr(self, "_region_area_mode", "anchor")
         extra["status_footer"] = self._status_footer_text(r.offer.sell_station_name)
+        # EXEC-P2 (major batch 2026-12-29): блок «Риск и закон» — уровень
+        # закона систем покупки и продажи маршрута; follow-up: + состояния
+        # станций маршрута и фракции системы.
+        extra["risk_block"] = self._risk_law_lines(
+            r.offer.buy_system_name, r.offer.sell_system_name,
+            stations_by_system=self._stations_by_system_map(
+                ((r.offer.buy_system_name, r.offer.buy_station_name),
+                 (r.offer.sell_system_name, r.offer.sell_station_name))))
         # Фича F9: мини-график истории цен товара (внутри модалки деталей v2)
         chart_box = None
         try:
@@ -5815,6 +6184,9 @@ class MainWindow(QMainWindow):
             ("  прыжков на плече покупка → продажа: %d (не от якоря)" % o.hops)
             if extra.get("area_mode", "anchor") != "anchor"
             else ("  переходов между системами: %d" % o.hops))
+        # EXEC-P2 (major batch 2026-12-29): блок «Риск и закон»
+        if extra.get("risk_block"):
+            lines += [""] + list(extra["risk_block"])
         if extra.get("status_footer"):
             lines += ["", extra["status_footer"]]
         return "\n".join(lines)
@@ -5879,6 +6251,14 @@ class MainWindow(QMainWindow):
         # — программная установка под _loading_filters, handler не срабатывает)
         self.strict_landing_chk.setChecked(
             bool(getattr(self._settings, "ship_strict_landing", False)))
+        # EXEC-P2 (major batch 2026-12-29): фильтр «Уровень закона» из
+        # настроек (программная установка — под _loading_filters, handler
+        # персиста не срабатывает; getattr-дефолт для старых settings.json)
+        sec_combo = getattr(self, "security_combo", None)
+        if sec_combo is not None:
+            sec_idx = sec_combo.findData(
+                str(getattr(self._settings, "min_security_level", "") or ""))
+            sec_combo.setCurrentIndex(sec_idx if sec_idx >= 0 else 0)
         self._populate_search_category_combo()
         # Контракт точки закупки (вердикт 03 §8.2 Б): восстановление из
         # настроек — программная установка под _loading_filters (handler
@@ -6405,6 +6785,10 @@ class MainWindow(QMainWindow):
         ranked = rank_interstellar_offers(offers)
         idx = _price_index(cache)
         rows = [_RegionRow(o, *_prices_of(idx, o)) for o in ranked]
+        # EXEC-P2 (major batch 2026-12-29): фильтр «Уровень закона» —
+        # UI-слой (движки НЕ тронуты); н/д-системы не исключаются
+        # (решение ГЧ п.1).
+        rows = self._security_filter_rows(rows)
         self._region_area_mode = amode
         self._region_offers = rows
         self._region_sort_col = None
@@ -6653,6 +7037,13 @@ class MainWindow(QMainWindow):
             self._set_error("Поиск завершился ошибкой: %s" % error)
             return
         ranked = rank_offers(offers)
+        # EXEC-P2 (major batch 2026-12-29): фильтр «Уровень закона» (v1 —
+        # поиск в ОДНОЙ системе): система ниже порога — выдача пуста с
+        # честным примечанием; системы без данных (н/д) НЕ исключаются
+        # (решение ГЧ 2026-12-29 п.1). Примечание — ниже, в строках выдачи.
+        sec_note = self._v1_security_note(ctx or {})
+        if sec_note:
+            ranked = []
         if self._sort_col is not None:
             # пользователь уже сортировал таблицу — применить его колонку
             # к новому результату (иначе стрелка и порядок разойдутся)
@@ -6675,6 +7066,10 @@ class MainWindow(QMainWindow):
         lines: list = []
         if ctx.get("source_note"):
             lines.append(ctx["source_note"])
+        # EXEC-P2 (major batch 2026-12-29): честная строка фильтра уровня
+        # закона (пустая — фильтр не активен или система проходит порог)
+        if sec_note:
+            lines.append(sec_note)
         if unknown_pads:
             shown = ", ".join(unknown_pads[:4])
             more = ("" if len(unknown_pads) <= 4
@@ -6749,6 +7144,10 @@ class MainWindow(QMainWindow):
 
     def _populate_results(self, offers):
         self.results_table.setRowCount(len(offers))
+        # EXEC-P2 (major batch 2026-12-29): колонка «Риск» (10) — уровень
+        # закона системы поиска (v1 — поиск в ОДНОЙ системе, значение
+        # одинаково для всех строк); нет данных — «н/д» (не ноль).
+        v1_risk_txt, v1_risk_tip = self._v1_risk_cell()
         for row, o in enumerate(offers):
             # U1/D12: полный текст маршрута («Daedalus → Abraham Lincoln →
             # Daedalus») без усечения станций + тултип с полным значением;
@@ -6772,7 +7171,9 @@ class MainWindow(QMainWindow):
                       _hops_text(o),
                       "%.1f" % o.distance_ly if o.distance_ly is not None
                       else "—",
-                      age_txt)
+                      age_txt,
+                      # EXEC-P2: «Риск» (10) — в КОНЕЦ (индексы 0–9 целы)
+                      v1_risk_txt)
             for col, text in enumerate(values):
                 item = QTableWidgetItem(text)
                 # Этап 08 (UXP-7, контур 2): нормализация тултипов ячеек.
@@ -6807,6 +7208,10 @@ class MainWindow(QMainWindow):
                         # (ed.db), «Показано время» — снимок Spansh (симметрично
                         # региональной ячейке).
                         set_item_tooltip(item, "%s\n%s" % (text, AGE_TIP_DUMP))
+                elif col == 10:
+                    # EXEC-P2 (major batch 2026-12-29): «Риск» — тултип
+                    # расшифровки и источника уровня закона.
+                    set_item_tooltip(item, v1_risk_tip)
                 self.results_table.setItem(row, col, item)
         if offers:
             self._refresh_sort_headers()
@@ -6958,6 +7363,16 @@ class MainWindow(QMainWindow):
         text.setFont(QFont("Consolas"))
         d_extra = self._v1_body_extra(o)
         d_extra["status_footer"] = self._status_footer_text(o.sell_station_name)
+        # EXEC-P2 (major batch 2026-12-29): блок «Риск и закон» — уровень
+        # закона систем маршрута (v1: покупка/продажа в одной системе);
+        # follow-up: + состояния станций маршрута и фракции системы.
+        buy_sys_name = self._system_name_by_id64(o.buy_system_id64)
+        sell_sys_name = self._system_name_by_id64(o.sell_system_id64)
+        d_extra["risk_block"] = self._risk_law_lines(
+            buy_sys_name, sell_sys_name,
+            stations_by_system=self._stations_by_system_map(
+                ((buy_sys_name, o.buy_station_name),
+                 (sell_sys_name, o.sell_station_name))))
         if str(o.source or "").startswith("cargo_sell"):
             key = (o.sell_station_id, o.symbol)
             d_extra["cargo_detail"] = (getattr(self, "_cargo_detail_map", None) or {}).get(key)
@@ -7164,6 +7579,9 @@ class MainWindow(QMainWindow):
                 "  дата цен сбыта в локальной БД: %s (возраст: %s)" % (
                     fmt_data_date(o.data_date), AGE_LABELS.get(o.age_flag, o.age_flag)),
             ]
+            # EXEC-P2 (major batch 2026-12-29): блок «Риск и закон»
+            if extra.get("risk_block"):
+                lines += [""] + list(extra["risk_block"])
             if extra.get("status_footer"):
                 lines += ["", extra["status_footer"]]
             return "\n".join(lines)
@@ -7214,6 +7632,9 @@ class MainWindow(QMainWindow):
                                                AGE_LABELS.get(o.age_flag, o.age_flag)),
             "  переходов: %d; дистанция: %s" % (o.hops, dist_txt),
         ]
+        # EXEC-P2 (major batch 2026-12-29): блок «Риск и закон»
+        if extra.get("risk_block"):
+            lines += [""] + list(extra["risk_block"])
         if extra.get("status_footer"):
             lines += ["", extra["status_footer"]]
         return "\n".join(lines)
@@ -7336,6 +7757,11 @@ class MainWindow(QMainWindow):
                 "рынка лег. %s" % AGE_TIP_MARKET,
             # N5 (волна C): топливо лега — [ОЦЕНКА], формула инвертирована
             11: CHAIN_FUEL_TIP,
+            # EXEC-P2 (major batch 2026-12-29): «Риск» (12) — уровень закона
+            # системы лег (строка старта — система-якорь).
+            12: ("Уровень закона системы лег: токен игры (High/Medium/Low/"
+                 "Criminal/Un-Policed)\nили «н/д» (не синхронизирован). "
+                 "Строка «Старт» — система-якорь.\n%s" % RISK_SOURCE_NOTE),
         })
         chdr = self.chain_table.horizontalHeader()
         chdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
@@ -7666,11 +8092,21 @@ class MainWindow(QMainWindow):
                     self._last_region = {"anchor": anchor, "radius": radius,
                                          "cache": cache}
                     self._update_region_cache_label()
-                chains = res.get("chains")
+                chains_raw = res.get("chains")
+                # EXEC-P2 (major batch 2026-12-29): фильтр «Уровень закона»
+                # (UI-слой); если фильтр исключил ВСЕ обновлённые цепочки —
+                # прежний результат маршрута сохраняется (честная строка).
+                chains = self._security_filter_chains(chains_raw or [])
                 if chains:
                     self._chains = chains
                     self._populate_chains()
                 else:
+                    if chains_raw and self._security_value():
+                        self.chain_refresh_label.setText(
+                            "Обновлённые цепочки содержат системы ниже порога "
+                            "фильтра «Уровень закона» — прежний результат "
+                            "маршрута сохранён.")
+                        self.chain_refresh_label.setVisible(True)
                     self._update_chain_refresh_btn()
             elif status == "discarded":
                 self.chain_refresh_label.setText(
@@ -7698,16 +8134,30 @@ class MainWindow(QMainWindow):
             self.chain_states.setCurrentWidget(self._chain_error_page)
             self._update_chain_refresh_btn()
             return
-        chains = result["chains"]
+        chains_raw = result["chains"]
+        # EXEC-P2 (major batch 2026-12-29): фильтр «Уровень закона» —
+        # UI-слой (движки НЕ тронуты): цепочка остаётся, если ВСЕ системы
+        # лег допускают порог; системы без данных (н/д) НЕ исключаются
+        # (решение ГЧ п.1).
+        chains = self._security_filter_chains(chains_raw)
         self._chain_anchor = result["anchor"]
         self._last_chain_params = result["params"]
         anchor_system, anchor_station = result["anchor"]
         if not chains:
-            self._chain_empty_label.setText(
-                "Цепочки от «%s» (система «%s») не найдены: нет выгодных лег "
-                "в пределах дальности прыжка.\nПопробуйте больше лег, "
-                "больший радиус региона или другой контракт."
-                % (anchor_station, anchor_system))
+            if chains_raw and self._security_value():
+                # Честный текст: цепочки ЕСТЬ, но фильтр их исключил.
+                self._chain_empty_label.setText(
+                    "Цепочки от «%s» (система «%s») не показаны: все "
+                    "содержат системы ниже порога фильтра «Уровень закона».\n"
+                    "Системы без данных о законе (н/д) фильтром не "
+                    "исключаются — ослабьте фильтр или выберите «Не важно»."
+                    % (anchor_station, anchor_system))
+            else:
+                self._chain_empty_label.setText(
+                    "Цепочки от «%s» (система «%s») не найдены: нет выгодных лег "
+                    "в пределах дальности прыжка.\nПопробуйте больше лег, "
+                    "больший радиус региона или другой контракт."
+                    % (anchor_station, anchor_system))
             self.chain_states.setCurrentWidget(self._chain_empty_page)
             self._update_chain_refresh_btn()
             return
@@ -7815,8 +8265,15 @@ class MainWindow(QMainWindow):
             "color: %s;" % AGE_COLORS.get(flag, AGE_COLORS["unknown"]))
         # Таблица лег: строка старта + леги
         dash = "—"
+        # EXEC-P2 (major batch 2026-12-29): колонка «Риск» (12) — уровень
+        # закона системы лег; строка старта — система-якорь; карта security
+        # строится ОДИН раз на перестроение (прецедент ed_ages).
+        risk_smap = self._security_map()
+        anchor_risk_txt, anchor_risk_tip = self._chain_risk_cell(
+            anchor_system, risk_smap)
         rows = [("Старт", anchor_system, anchor_station, dash, dash, dash,
-                 dash, dash, dash, dash, dash, dash)]
+                 dash, dash, dash, dash, dash, dash, anchor_risk_txt)]
+        risk_tips = [anchor_risk_tip]
         for idx, leg in enumerate(best.legs):
             is_return = (is_closed and idx == len(best.legs) - 1
                          and leg.station_name == anchor_station
@@ -7846,6 +8303,10 @@ class MainWindow(QMainWindow):
                 fuel_txt = "н/д"
             else:
                 fuel_txt = "%.2f" % leg_fuel
+            # EXEC-P2 (major batch 2026-12-29): «Риск» (12) — В КОНЕЦ
+            # (индексы 0–11 не сдвинуты); нет данных — «н/д» (не ноль)
+            leg_risk_txt, leg_risk_tip = self._chain_risk_cell(
+                leg.system_name, risk_smap)
             rows.append((step, leg.system_name, leg.station_name,
                          commodity_txt,
                          "{:,} CR".format(leg.buy_price).replace(",", " ")
@@ -7857,7 +8318,9 @@ class MainWindow(QMainWindow):
                          transfer,
                          "%.1f" % leg.time_min,
                          leg_age,
-                         fuel_txt))
+                         fuel_txt,
+                         leg_risk_txt))
+            risk_tips.append(leg_risk_tip)
         self.chain_table.setRowCount(len(rows))
         # F-JT-6 (06B волна 1): янтарная подсветка лега с аномальной маржой
         # (≥100 %) — пара warn из _cell_contrast_colors (контраст WCAG
@@ -7879,6 +8342,10 @@ class MainWindow(QMainWindow):
                 # Этап 08 (UXP-7, контур 2): нормализация тултипов ячеек.
                 if col in (1, 2, 3):
                     set_item_tooltip(item, text)
+                if col == 12:
+                    # EXEC-P2 (major batch 2026-12-29): «Риск» — тултип
+                    # расшифровки и источника уровня закона системы.
+                    set_item_tooltip(item, risk_tips[row])
                 if row > 0:
                     leg = best.legs[row - 1]
                     if col == 0 and leg.note:
@@ -7960,15 +8427,27 @@ class MainWindow(QMainWindow):
             return
         leg = self._chains[0].legs[row - 1]
         anchor_system, anchor_station = (self._chain_anchor or ("?", "?"))
+        # EXEC-P2 (major batch 2026-12-29): блок «Риск и закон» — уровень
+        # закона системы лег и системы-якоря старта цепочки; follow-up:
+        # + состояния станций (лег — своя станция продажи; якорь — стартовая).
+        risk_lines = self._risk_law_lines(
+            leg.system_name, anchor_system,
+            stations_by_system=self._stations_by_system_map(
+                ((leg.system_name, leg.station_name),
+                 (anchor_system, anchor_station))))
         _show_text_dialog(self, "Детали леги",
                           self._chain_leg_details_text(
-                              leg, row, anchor_system, anchor_station))
+                              leg, row, anchor_system, anchor_station,
+                              risk_lines=risk_lines))
 
     @staticmethod
     def _chain_leg_details_text(leg, row: int, anchor_system: str,
-                                anchor_station: str) -> str:
+                                anchor_station: str,
+                                risk_lines: list | None = None) -> str:
         """Формула леги цепочки с подстановкой чисел. Покупка лег k — станция
-        предыдущего лега (для лег 1 — якорь); станция продажи — в самой леге."""
+        предыдущего лега (для лег 1 — якорь); станция продажи — в самой леге.
+        EXEC-P2 (major batch 2026-12-29): risk_lines — строки блока
+        «Риск и закон» (строятся в окне; None — блок не добавляется)."""
         lines = [
             "Лега %d: покупка «%s» → продажа «%s» (система «%s»)"
             % (leg.step, leg.commodity_name or "—", leg.station_name,
@@ -8011,6 +8490,9 @@ class MainWindow(QMainWindow):
         if leg.step > 1:
             lines.append("  покупка предыдущей лег: станция шага %d таблицы"
                          % (leg.step - 1))
+        # EXEC-P2 (major batch 2026-12-29): блок «Риск и закон» в конце
+        if risk_lines:
+            lines += [""] + list(risk_lines)
         return "\n".join(lines)
 
     # --------------------------------------------------------------- шаблоны
@@ -15999,6 +16481,52 @@ class MainWindow(QMainWindow):
             "График — только просмотр цен из уже сохранённых данных; "
             "сеть для него не вызывается."
         ))
+        # EXEC-P2 (major batch 2026-12-29): тема №40 — столбец «Риск» и
+        # фильтр «Уровень закона» (дописана в конец; номера 1–39 не сдвинуты).
+        self._help_topics.append((
+            "40. Столбец «Риск» и фильтр «Уровень закона»",
+            "РИСК И ЗАКОН (справочный столбец «Риск» и фильтр выдачи)\n\n"
+            "1) СТОЛБЕЦ «РИСК» — в самом конце таблиц результатов: «Поиск "
+            "контрактов» (оба режима) и «Сложные маршруты». Что показывает: "
+            "уровень закона системы маршрута — токен игры (High / Medium / "
+            "Low / Criminal / Un-Policed) или «н/д», если уровень закона "
+            "системы не синхронизирован. Для сделок между системами "
+            "указываются системы покупки и продажи; при разных уровнях — "
+            "значение через «/» в порядке покупка → продажа.\n\n"
+            "2) ЧЕСТНО О «Н/Д»: «н/д» — это НЕ «ноль риска» и НЕ «закон не "
+            "действует». Уровень закона есть у систем из снимков Spansh (в "
+            "текущей синхронизации — Sol); региональный кэш EDSM уровень "
+            "закона не несёт, поэтому у большинства синхронизированных "
+            "систем значение — «н/д». Это состояние данных, а не оценка "
+            "опасности маршрута.\n\n"
+            "3) ФИЛЬТР «УРОВЕНЬ ЗАКОНА» (блок «Ваш корабль и общие фильтры» "
+            "— действует в обоих режимах поиска): «Не важно» (по умолчанию — "
+            "фильтр выключен, выдача не меняется), «Исключать "
+            "Anarchy/Criminal», «Исключать Low и ниже», «Только Medium и "
+            "выше», «Только High». Выбор сохраняется в настройках и "
+            "восстанавливается при перезапуске; кнопка «Сбросить фильтры» "
+            "возвращает «Не важно». ВАЖНО: системы БЕЗ данных о законе "
+            "(«н/д») фильтром НЕ исключаются — при активном фильтре строка "
+            "«Активные фильтры» честно об этом напоминает. В обычном поиске "
+            "(в одной системе) фильтр может оставить выдачу пустой — "
+            "программа напишет причину строкой над таблицей.\n\n"
+            "4) БЛОК «РИСК И ЗАКОН» В ДЕТАЛЯХ: двойной клик по строке "
+            "(«Детали контракта», «Детали расчёта…», «Детали леги») — в "
+            "конце текста уровень закона систем маршрута и русское "
+            "пояснение категории. Если в данных есть активное состояние "
+            "станции или фракции системы маршрута — оно показано токеном "
+            "как есть (например, 'UnderRepairs'); пустые состояния и "
+            "'None' не показываются. Основание: обитые системы Anarchy "
+            "реклассифицированы в Criminal (официальные заметки 4.5.0.0); "
+            "для контрабандистов риск растёт вместе с уровнем закона "
+            "системы (там же). Программа не придумывает «угроз»: данных "
+            "о пиратах и патрулях в ней нет.\n\n"
+            "5) ЧЁРНЫЙ РЫНОК: по синхронизированным данным наличие чёрного "
+            "рынка НЕ обещается — в базах программы и кэшах этого признака "
+            "нет. Факт посадки на станцию с чёрным рынком фиксируется "
+            "только вашим журналом игры (блок «Состояние игрока» в деталях; "
+            "отсутствие записи не доказывает отсутствие чёрного рынка)."
+        ))
         self.help_list.currentRowChanged.connect(self._show_help_row)
         self.help_tab = page
         _ti = self.tabs.addTab(page, "Помощь")
@@ -16013,7 +16541,9 @@ class MainWindow(QMainWindow):
     _HELP_SECTIONS = (
         ("Старт", (1, 2, 13)),
         # Темы №38/№39 (фичи F8/F9, пакет 2026-12-29) — дописаны в конец.
-        ("Поиск контрактов", (3, 4, 5, 6, 7, 12, 27, 38, 39)),
+        # Тема №40 «Риск и закон» (EXEC-P2, major batch 2026-12-29) —
+        # в ту же секцию «Поиск контрактов» (дописана в конец списка).
+        ("Поиск контрактов", (3, 4, 5, 6, 7, 12, 27, 38, 39, 40)),
         ("Синхронизация и данные", (10, 11, 17, 21)),
         ("Маршруты и цепочки", (8, 20)),
         ("Добыча", (9, 19)),
@@ -16416,6 +16946,10 @@ class MainWindow(QMainWindow):
             anchor_coords=last.get("anchor_coords"),
             max_hops=cfg.max_hops)
         rows = [_RegionRow(o, bp, sp) for o, bp, sp in out["rows"]]
+        # EXEC-P2 (major batch 2026-12-29): фильтр «Уровень закона» —
+        # UI-слой (движки НЕ тронуты); н/д-системы не исключаются
+        # (решение ГЧ п.1).
+        rows = self._security_filter_rows(rows)
         if not rows:
             return  # пусто — прежняя выдача остаётся на экране
         self._region_offers = rows
