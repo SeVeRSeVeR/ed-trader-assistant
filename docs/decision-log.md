@@ -1819,4 +1819,24 @@ GE-1 K-1 подтверждён reconcile GE-2 эмпирически (window.py
   диагностического архива v1.3.0.zip→v1.4.0.zip (:1673); исторические
   упоминания 1.3.0 в гайде (редакции r3, 17.15) — НЕ тронуты (описывают
   прошлые редакции). Коммит bump — ДО make_dist (BUILD_INFO
-  git_head==HEAD).
+  git_head==HEAD).- 2026-12-29 (крупный batch P1–P4 — волна C ЗАКРЫТА, сборка 1.4.0):
+  Personal-проверки ГЧ после bump 6adac9f: run_all RC=0/**119 файлов**;
+  make_dist RC=0; гейт BUILD_INFO пройден — git_head=6adac9f==HEAD,
+  sources_sha256=2e900f5b45be… совпал с НЕЗАВИСИМЫМ пересчётом
+  compute_sources_sha256 (BUILD_SOURCES=app/window.py+app/trade_engine.py);
+  живой exe ≥20 с — LIFECHECK_RESULT: OK (20.2 с, изолированный профиль,
+  BUILD_INFO present=1 git_head=6adac9f в логе); make_installer —
+  «Successful compile», dist/installer/EDTraderAssistant-Setup-1.4.0.exe
+  (43 333 543 байт), SHA-256
+  419e33d9bc55a80dcf072e7f5d3d1e6dac298e7bd1ee2cca7508aa337f63750a;
+  тихий прогон Setup (адаптация silent_install_check_130→140): install_rc=0,
+  exe жил ≥20 с и остановлен, .app.lock до запуска ОТСУТСТВУЕТ,
+  uninstall_rc=0, каталог удалён деинсталлятором, BUILD_INFO в установке
+  (git_head=6adac9f, sha==dist), engineering_data_in_install=false
+  (ОЖИДАЕМО, dist-ignore), реестр/реальные settings/SHA установщика не
+  тронуты, traceback/critical в логе exe — 0; полный CJK-скан app/ +
+  tools/ + guide/ + data/*.json — 344 файла, 0 хитов; временные каталоги
+  сессии (_scratch/night29-qa*, major-p*, feat-testinstall-140,
+  night29-12-launch-*) удалены; git status ПУСТО. OneDrive НЕ трогал —
+  команды публикации даны пользователю в финальном сообщении. BATCH
+  P1–P4 ЗАВЕРШЁН.
