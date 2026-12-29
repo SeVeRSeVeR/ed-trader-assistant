@@ -289,6 +289,47 @@ def test_hybrid_fallback_note():
             win.close()
 
 
+def test_hybrid_phase0_empty_shows_searching_state():
+    """FIX 2026-12-29 (жалоба пользователя): в гибриде фаза 0 пуста и фаза
+    1 (онлайн-проверка) ЕЩЁ идёт — показывается промежуточное состояние
+    «идёт онлайн-проверка», а НЕ финальное «не найдено» (поиск не завершён,
+    сообщение сбивало с толку рядом со статус-баром «Быстрая проверка
+    цен…»). Когда фаза 1 НЕ идёт — финальное сообщение как прежде."""
+    import app.window as wm
+    win, app = _make_win()
+    try:
+        win._quick_mode_snapshot = "hybrid"
+        win._quick_running = True      # фаза 1 идёт
+        win._region_running = False    # фаза 0 завершилась
+        result = {
+            "seq": win._quick_seq, "status": "ok", "error": "",
+            "stale_hint": 0, "warnings": [], "cache": None,
+            "anchor": "HIP 97950", "radius_ly": 10.0,
+            "only_anchor": False, "area_mode": "system", "area_jumps": 3,
+            "intra_fallback": False, "intra_hidden": 0,
+            "fast_local": True, "age_hidden": None, "buy_point": None,
+            "offers": [],
+        }
+        win._on_fast_local_finished(result)
+        app.processEvents()
+        label = win._empty_label.text()
+        check("онлайн-проверка" in label and "идёт" in label,
+              "промежуточное состояние «идёт онлайн-проверка»: %r" % label)
+        check("не найдено" not in label.lower(),
+              "финальное «не найдено» НЕ показано при идущей фазе 1")
+        check(win.states.currentWidget() is win._empty_page,
+              "страница пустого состояния отображается")
+        # Фаза 1 НЕ идёт — финальное сообщение (прежнее поведение).
+        win._quick_running = False
+        win._on_fast_local_finished(result)
+        app.processEvents()
+        label2 = win._empty_label.text()
+        check("не найдено" in label2.lower(),
+              "финальное сообщение без идущей фазы 1: %r" % label2)
+    finally:
+        win.close()
+
+
 def test_stale_finish_respects_owner():
     """P1 ревью: устаревший финал НЕ снимает флаг занятости, если фазу 1
     уже зарегистрировал НОВЫЙ поиск (owner != stale_seq) — иначе guard
@@ -341,6 +382,7 @@ def main() -> int:
     test_phase1_guard_blocks_double_launch()
     test_hybrid_fallback_note()
     test_stale_finish_respects_owner()
+    test_hybrid_phase0_empty_shows_searching_state()
     import test_quick_activity_pairing as _nbr
     print("OK test_hybrid_fast_fixes: %d checks" % _nbr.CHECKS)
     return 0

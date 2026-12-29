@@ -5034,6 +5034,15 @@ class MainWindow(QMainWindow):
                 "Контрактов найдено: %d" % len(rows),
                 token=self._quick_token)
         if not rows:
+            # FIX (2026-12-29): в гибриде, если фаза 1 (онлайн-проверка)
+            # ЕЩЁ идёт, финальное «не найдено» вводит в заблуждение — поиск
+            # не завершён (раньше пустое состояние фазы 0 показывалось
+            # одновременно со статус-баром «Быстрая проверка цен…»).
+            # Промежуточное состояние; финал покажет обработчик фазы 1.
+            if (self._quick_mode_snapshot == "hybrid"
+                    and self._quick_running):
+                self._show_region_searching_empty(anchor)
+                return
             self._show_region_empty({
                 "anchor": anchor, "radius_ly": radius,
                 "only_anchor": result.get("only_anchor"),
@@ -5771,6 +5780,22 @@ class MainWindow(QMainWindow):
         self._empty_bridge_btn.setVisible(False)
         self._empty_sync_btn.setText("Повторить поиск от «%s»"
                                      % result.get("anchor", ""))
+        self.states.setCurrentWidget(self._empty_page)
+
+    def _show_region_searching_empty(self, anchor: str):
+        """Промежуточное пустое состояние (гибрид, фикс 2026-12-29): фаза 0
+        по сохранённым данным ничего не нашла, но фаза 1 (онлайн-проверка)
+        ЕЩЁ идёт — финальное «не найдено» с советами было бы неправдой
+        (поиск не завершён). Режим диспетчера — «region» (кнопка «Повторить
+        поиск» работает как обычно, видимость кнопок не менялась)."""
+        self._empty_mode = "region"
+        self._empty_label.setText(
+            "По охвату «%s» в сохранённых данных сделок нет — идёт "
+            "онлайн-проверка свежих цен (до 30 сек).\nРезультат появится "
+            "автоматически по завершении проверки." % anchor)
+        self._empty_age_btn.setVisible(False)
+        self._empty_bridge_btn.setVisible(False)
+        self._empty_sync_btn.setText("Повторить поиск от «%s»" % anchor)
         self.states.setCurrentWidget(self._empty_page)
 
     @Slot()
