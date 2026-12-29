@@ -1605,3 +1605,17 @@ GE-1 K-1 подтверждён reconcile GE-2 эмпирически (window.py
   профиль во временный каталог (setdefault-семантика: окружение run_all
   сохраняется), cleanup через atexit. Личная проверка ГЧ: оба теста зелёные
   АВТОНОМНО (117 и 92 проверки), run_all RC=0/115, CJK=0.
+- 2026-12-29 (пересборка 1.3.0 #2 + перезалив OneDrive — по просьбе
+  пользователя): инсталлятор пересобран ПОСЛЕ быстрых фиксов раунда 2
+  (15a5b77: reversed RELEASE_NOTES в «О программе», самодостаточный
+  test_ui_smoke). make_dist RC=0, BUILD_INFO-гейт git_head==15a5b77,
+  sources_sha256 == независимый пересчёт; живой exe 20.2 с LIFECHECK OK;
+  «Successful compile»; Setup-1.3.0.exe 43 283 549 байт, НОВЫЙ SHA-256
+  4e2034f7974a2e1a6200ec7e430f08447f9b48bc24c4053191b04dfae05db58e
+  (предыдущий 500db2a5… — до фиксов раунда 2; первый 5db634e1… — до
+  быстрых фиксов раунда 1). Тихий прогон: install rc=0, .app.lock
+  отсутствует, exe жив (без traceback/critical), uninstall rc=0, настройки
+  целы. OneDrive: copyto тем же именем (размер сверен 43 283 549 ==
+  локальный), ССЫЛКА СОХРАНИЛАСЬ прежняя
+  (1drv.ms/u/c/347e4913371b03eb/IQBJf85fYMS0Q4Xvm9bA68GyAVJgvXmGkbRI6OUB9B3YlvA)
+  — перезапись не изменила элемент. Старых версий на OneDrive нет.
