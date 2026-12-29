@@ -21,13 +21,23 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
+import tempfile
 import urllib.error
 from pathlib import Path
 from unittest import mock
 
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+_UD = tempfile.mkdtemp(prefix="ed_upd_check_ud_")
+os.environ.setdefault("ED_TRADER_USER_DATA", _UD)
+_JD = os.path.join(_UD, "empty_journal")
+os.makedirs(_JD, exist_ok=True)
+os.environ.setdefault("ED_JOURNAL_DIR", _JD)
+
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "app" / "tests"))
 
 CHECKS = 0
 
@@ -52,7 +62,7 @@ def _gh_release(tag="v1.6.0", with_exe=True, body="# Заголовок\n\nТе�
     return {
         "tag_name": tag,
         "html_url": "https://github.com/SeVeRSeVeR/ed-trader-assistant/"
-                    "releases/tag/v1.6.0",
+                    "releases/tag/" + str(tag),
         "published_at": published,
         "body": body,
         "assets": assets,
@@ -97,6 +107,61 @@ def test_parse_meta_legacy_format():
     check(meta["version"] == "1.2.0" and meta["url"] == "https://example/x.exe"
           and meta["published_at"] == "29.12.2026",
           "прежний формат не сломан: %r" % meta)
+    check(meta.get("release_page") == "",
+          "JSON-мета: страницы релиза нет: %r" % meta.get("release_page"))
+
+
+def test_release_page_fields():
+    """Кнопка «Открыть страницу релиза»: release_page — html_url GitHub
+    (проходит в UpdateCheckResult); download_url — .exe-ассет."""
+    from app import update_check as uc
+    meta = uc.parse_meta(json.dumps(_gh_release()))
+    check(meta["release_page"].endswith("/releases/tag/v1.6.0"),
+          "release_page = html_url: %r" % meta["release_page"])
+    payload = json.dumps(_gh_release(tag="v9.0.0")).encode("utf-8")
+    with mock.patch.object(uc, "_fetch_bytes",
+                           lambda url, timeout, opener=None: payload):
+        res = uc.check_for_updates(uc.DEFAULT_UPDATE_CHECK_URL, "1.5.0")
+    check(res.release_page and res.release_page.endswith("/tag/v9.0.0"),
+          "результат несёт страницу релиза: %r" % res.release_page)
+    check(res.download_url and res.download_url.endswith(".exe"),
+          "ссылка загрузки — .exe: %r" % res.download_url)
+
+
+def test_update_dialog_open_release_button():
+    """Кнопка «Открыть страницу релиза» в диалоге результата: есть только
+    при доступном обновлении со ссылкой; ошибка — иконка Warning, без
+    кнопки открытия."""
+    from PySide6.QtWidgets import QMessageBox
+    from app import update_check as uc
+    from test_quick_activity_pairing import _make_win
+    win, app = _make_win()
+    try:
+        res_avail = uc.UpdateCheckResult(
+            status=uc.STATUS_OK, message="Доступна новая версия 9.0.0",
+            update_available=True, download_url="https://x/e.exe",
+            release_page="https://github.com/r/releases/tag/v9")
+        box = win._update_result_dialog(res_avail)
+        texts = [b.text() for b in box.buttons()]
+        check("Открыть страницу релиза" in texts,
+              "кнопка открытия есть при доступном обновлении: %r" % texts)
+        check(box.icon() == QMessageBox.Information, "информационная иконка")
+        res_uptodate = uc.UpdateCheckResult(
+            status=uc.STATUS_OK, message="У вас актуальная версия",
+            update_available=False)
+        box2 = win._update_result_dialog(res_uptodate)
+        check("Открыть страницу релиза" not in
+              [b.text() for b in box2.buttons()],
+              "актуальная версия — кнопки открытия нет")
+        res_err = uc.UpdateCheckResult(status=uc.STATUS_ERROR,
+                                       message="Сбой проверки")
+        box3 = win._update_result_dialog(res_err)
+        check(box3.icon() == QMessageBox.Warning, "ошибка — иконка Warning")
+        check("Открыть страницу релиза" not in
+              [b.text() for b in box3.buttons()],
+              "ошибка — без кнопки открытия")
+    finally:
+        win.close()
 
 
 # --------------------------------------------- (2) effective URL
@@ -202,6 +267,8 @@ def main() -> int:
     test_parse_meta_github_without_exe()
     test_parse_meta_github_empty_tag()
     test_parse_meta_legacy_format()
+    test_release_page_fields()
+    test_update_dialog_open_release_button()
     test_effective_update_check_url()
     test_check_update_available()
     test_check_up_to_date()

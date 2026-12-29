@@ -643,11 +643,21 @@ def test_diagnostics_button_saves_to_mocked_path():
         finally:
             _restore_diagnostics(saved2)
         # Анкор: в исходнике window.py нет вызова QDesktopServices.openUrl
-        # (§5 п.6: без автооткрытия почты/папки)
+        # (§5 п.6: без АВТОоткрытия почты/папки). Уточнение 2026-12-29
+        # (1.5.2): openUrl разрешён ТОЛЬКО в явной кнопке «Открыть страницу
+        # релиза» результата проверки обновлений (клик пользователя);
+        # автооткрытие по-прежнему запрещено — анкор скоупится телом метода.
         src = (ROOT / "app" / "window.py").read_text(encoding="utf-8")
-        check("QDesktopServices.openUrl" not in src
-              and "openUrl(" not in src,
-              "без QDesktopServices.openUrl (анкор по исходнику)")
+        dlg_start = src.find("def _update_result_dialog")
+        check(dlg_start != -1, "метод _update_result_dialog существует")
+        dlg_end = src.find("\n    def ", dlg_start + 1)
+        dlg_body = src[dlg_start:dlg_end if dlg_end != -1 else len(src)]
+        outside = src.replace(dlg_body, "", 1)
+        check("QDesktopServices.openUrl" not in outside
+              and "openUrl(" not in outside,
+              "openUrl вне кнопки обновления не встречается (анкор)")
+        check("openUrl(" in dlg_body,
+              "кнопка «Открыть страницу релиза» использует openUrl")
     finally:
         _restore_diagnostics(saved)
         win.close()

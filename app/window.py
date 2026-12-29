@@ -26,9 +26,10 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QObject, QRunnable, Qt, QTimer, Signal, Slot
-from PySide6.QtGui import (QColor, QFont, QGuiApplication, QIntValidator,
-                           QKeySequence, QPalette, QShortcut)
+from PySide6.QtCore import (QEvent, QObject, QRunnable, QUrl, Qt, QTimer,
+                            Signal, Slot)
+from PySide6.QtGui import (QColor, QDesktopServices, QFont, QGuiApplication,
+                           QIntValidator, QKeySequence, QPalette, QShortcut)
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFormLayout,
     QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
@@ -17562,12 +17563,38 @@ class MainWindow(QMainWindow):
             if saved:
                 btn.setText(saved)
         self._update_check_status_label()
-        if getattr(res, "status", "") == update_check.STATUS_ERROR:
-            QMessageBox.warning(self, "Проверка обновлений",
-                                getattr(res, "message", "Неизвестная ошибка"))
-        else:
-            QMessageBox.information(self, "Проверка обновлений",
-                                    getattr(res, "message", ""))
+        self._update_result_dialog(res).exec()
+
+    def _update_result_dialog(self, res) -> QMessageBox:
+        """Диалог результата проверки обновлений (собирается БЕЗ exec —
+        тесты инспектируют кнопки). Кнопка «Открыть страницу релиза» —
+        только когда обновление доступно и ссылка известна (страница
+        релиза, иначе ссылка на скачивание); открывается в браузере по
+        умолчанию (QDesktopServices)."""
+        is_error = getattr(res, "status", "") == update_check.STATUS_ERROR
+        box = QMessageBox(self)
+        box.setWindowTitle("Проверка обновлений")
+        box.setIcon(QMessageBox.Warning if is_error
+                    else QMessageBox.Information)
+        box.setText(getattr(res, "message", "Неизвестная ошибка") if is_error
+                    else getattr(res, "message", ""))
+        release_page = (getattr(res, "release_page", None)
+                        or getattr(res, "download_url", None))
+        has_open = bool(not is_error
+                        and getattr(res, "update_available", None)
+                        and release_page)
+        if has_open:
+            open_btn = box.addButton("Открыть страницу релиза",
+                                     QMessageBox.AcceptRole)
+            open_btn.setToolTip(str(release_page))
+            open_btn.setDefault(True)
+
+            def _open(url=str(release_page)):
+                QDesktopServices.openUrl(QUrl(url))
+
+            open_btn.clicked.connect(_open)
+        box.addButton(QMessageBox.Close if has_open else QMessageBox.Ok)
+        return box
 
     def _tune_tables_compact(self):
         """Однострочные ячейки и заголовки без переноса (длинный текст — многоточие

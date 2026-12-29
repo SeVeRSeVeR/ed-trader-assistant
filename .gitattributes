@@ -1,0 +1,30 @@
+# .gitattributes — нормализация переводов строк и бинарники (фикс 2026-12-29).
+# В репозитории текст хранится с LF; при checkout на Windows — CRLF
+# (явно фиксирует поведение core.autocrlf и убирает предупреждения git).
+* text=auto
+
+# Текст:
+*.py text
+*.md text
+*.html text
+*.json text
+*.yml text
+*.yaml text
+*.toml text
+*.iss text
+*.txt text
+*.cfg text
+*.ini text
+
+# Бинарники — без преобразований:
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.ico binary
+*.gif binary
+*.exe binary
+*.dll binary
+*.zip binary
+*.db binary
+*.pdf binary
+*.sqlite binary

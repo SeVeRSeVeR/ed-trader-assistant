@@ -90,6 +90,9 @@ class UpdateCheckResult:
     download_url: str | None = None
     published_at: str | None = None
     notes: str | None = None
+    # Страница релиза (GitHub html_url; для JSON-меты — пусто): кнопка
+    # «Открыть страницу релиза» в результате проверки (фикс 2026-12-29).
+    release_page: str | None = None
 
 
 def parse_version(text) -> tuple[int, ...] | None:
@@ -166,6 +169,7 @@ def _parse_github_release(data: dict) -> dict:
         "url": url,
         "published_at": _iso_date_ru(_meta_field(data, "published_at")),
         "notes": _github_notes_brief(data.get("body") or ""),
+        "release_page": _meta_field(data, "html_url"),
     }
 
 
@@ -200,6 +204,7 @@ def parse_meta(raw: bytes | str) -> dict:
         "url": _meta_field(data, "url", "installer_url"),
         "published_at": _meta_field(data, "published_at", "date"),
         "notes": _meta_field(data, "notes"),
+        "release_page": "",
     }
 
 
@@ -349,4 +354,5 @@ def check_for_updates(url: str, current_version: str,
         update_available=available, latest_version=latest,
         current_version=current, download_url=meta["url"] or None,
         published_at=meta["published_at"] or None,
-        notes=meta["notes"] or None)
+        notes=meta["notes"] or None,
+        release_page=meta.get("release_page") or None)

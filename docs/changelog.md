@@ -1241,3 +1241,24 @@
   — единичный read-only GET к API подтвердил разбор v1.5.0. Bump
   1.5.0→1.5.1 синхронно (APP_VERSION + .iss + ассерты), RELEASE_NOTES
   1.5.1 (три пункта); run_all RC=0/121.
+
+- 2026-12-29 (1.5.2: публичный репозиторий, кнопка релиза, причёска):
+  bump 1.5.1→1.5.2 (APP_VERSION + .iss + ассерты test_build_info.py и
+  test_guide_night29.py синхронно; в гайде имя diag-архива v1.5.1→v1.5.2).
+  app/update_check.py: поле release_page в UpdateCheckResult (html_url из
+  GitHub-релиза; legacy-ветка — пустая строка), effective_update_check_url.
+  app/window.py: диалог результата проверки обновлений перенесён в
+  _update_result_dialog() (строится без exec); при доступной новой версии и
+  known release_page — кнопка «Открыть страницу релиза» (QDesktopServices.
+  openUrl, открывается только явным кликом). Тесты: test_update_check_github.
+  py расширен (release_page, кнопка в диалоге), test_window_stage05_ui.py —
+  анкор-инвариант уточнён: openUrl разрешён только в теле
+  _update_result_dialog, автооткрытие по-прежнему запрещено.
+  Публикация репозитория SeVeRSeVeR/ed-trader-assistant: README.md (бейджи,
+  скриншот docs/images/main-window.png, возможности, установка, сборка,
+  структура, лицензии GAPS ED-6/ED-8, ссылка на Issues), .gitattributes
+  (text=auto + бинарники), .github/ISSUE_TEMPLATE (bug_report.yml,
+  feature_request.yml, config.yml). Причёска: удалены старые инсталляторы
+  1.3.0/1.4.0/1.5.0 из dist/installer/, удалён GitHub-релиз v1.5.0, репо
+  получены topics (elite-dangerous, trading, pyside6, windows). Сборка
+  dist+инсталлятор 1.5.2, смоук app.log без Traceback/CRITICAL.

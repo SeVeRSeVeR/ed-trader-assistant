@@ -22,7 +22,7 @@
 - ссылка на новый отчёт расчёта есть, старой ссылки (09-guide-income-calc)
   в гайде не осталось;
 - CJK отсутствует в guide/beginner-guide.html, app/version_info.py и
-  tools/knowledge/calc_guide_economy.py; APP_VERSION == "1.5.1".
+  tools/knowledge/calc_guide_economy.py; APP_VERSION == "1.5.2".
 
 Запуск: python app/tests/test_guide_night29.py — exit 0 при зелёных проверках.
 """
@@ -320,7 +320,7 @@ def main() -> int:
         txt = read(ROOT / rel)
         ok(not CJK_RE.search(txt), "CJK отсутствует в %s" % rel)
     vi = read(ROOT / "app" / "version_info.py")
-    ok('APP_VERSION = "1.5.1"' in vi, "APP_VERSION == \"1.5.1\"")
+    ok('APP_VERSION = "1.5.2"' in vi, "APP_VERSION == \"1.5.2\"")
     ok("Обновлён гайд новичка" in vi,
        "RELEASE_NOTES содержит пункт про обновлённый гайд")
 
