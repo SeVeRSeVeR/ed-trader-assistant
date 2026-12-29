@@ -480,6 +480,21 @@ def _radius_spin_enabled(area_mode: str, only_anchor: bool) -> bool:
                                  in ("radius", "jumps"))
 
 
+def _scope_title_text(area_mode: str, only_anchor: bool) -> str:
+    """Человекочитаемое имя текущего охвата для плашек фазы 2."""
+    m = str(area_mode or "anchor")
+    if m == "anchor":
+        return ("Покупка в системе-якоре (только система якоря)"
+                if only_anchor else "Покупка в системе-якоре")
+    if m == "system":
+        return "В текущей системе"
+    if m == "radius":
+        return "В радиусе R ly"
+    if m == "jumps":
+        return "В пределах N прыжков"
+    return m
+
+
 MODULE_SOURCES = {
     "ed_commons_ships": "EDCommons",
     "coriolis_modules": "coriolis-data",
@@ -3408,9 +3423,11 @@ class MainWindow(QMainWindow):
             "Синхронизировать и искать строго внутри одной системы-якоря,\n"
             "без соседних систем (сфера не запрашивается). Кэш хранится\n"
             "отдельно — общий регион не затирается. Значение зеркалируется\n"
-            "на вкладку «Синхронизация». Поле «Радиус» гаснет в охватах\n"
-            "«Покупка в системе-якоре» и «В текущей системе»; в охватах\n"
-            "«В радиусе» и «В пределах N прыжков» радиус остаётся активен.")
+            "на вкладку «Синхронизация». В охватах «Покупка в системе-якоре»\n"
+            "и «В текущей системе» поле «Радиус» гаснет.\n"
+            "Важно: в «Покупке в системе-якоре» включённая галочка ищет\n"
+            "сделки ВНУТРИ якоря (без прыжков); для вывоза в соседние\n"
+            "системы снимите галочку.")
         self.region_only_anchor_chk.toggled.connect(
             self._on_search_only_anchor_toggled)
         reg_info = QHBoxLayout()
@@ -5178,6 +5195,9 @@ class MainWindow(QMainWindow):
         # Фаза 2 — пересчёт loops ЛОКАЛЬНО (наша модель; сети нет — §1.2 п.3)
         rendered = False
         out = None
+        scope_keep_table = False
+        scope_plate_text = ""
+        loops_btn = self._loops_plate_button()
         if loops_items:
             cfg = self._v2_cfg_from_form(radius)
             if cfg is not None:
@@ -5207,25 +5227,32 @@ class MainWindow(QMainWindow):
                 # атрибута нет — охват по умолчанию как в комбо («anchor»).
                 area_mode_p2 = getattr(self, "_region_area_mode", "anchor")
                 offers_p2 = getattr(self, "_region_offers", None)
-                if area_mode_p2 == "system" and rows and offers_p2:
-                    self._hide_quick_plate()
-                    self._show_quick_plate(
-                        "ok",
-                        "Онлайн-проверка нашла %s в пределах радиуса %g ly "
-                        "от «%s» — это межзвёздные маршруты (петли). "
-                        "Таблица оставлена по выбранному охвату «В текущей "
-                        "системе»." % (
-                            plural(len(rows), "петля", "петли", "петель"),
-                            radius, anchor_txt),
-                        buttons=[("Показать петли сервера",
-                                  self._quick_show_loops_clicked,
-                                  "Заменить таблицу на лучшие петли, "
-                                  "найденные онлайн-проверкой (межзвёздные "
-                                  "маршруты в пределах радиуса).")])
+                ctx2 = self._v2_search_ctx or {}
+                only_a_p2 = bool(ctx2.get(
+                    "only_anchor",
+                    self.region_only_anchor_chk.isChecked()))
+                # Охваты «Покупка в системе-якоре» и «В текущей системе»
+                # задают жёсткие границы системы/станции покупки: петли
+                # сервера (межзвёздные леги между любыми станциями) НИКОГДА
+                # не подменяют их автоматически (2026-12-30, скриншот
+                # пользователя: вместо сделок HIP 97950 после синхрона
+                # появились Col 285 Sector / Wailtsu). Показ петель — только
+                # явным кликом по кнопке плашки; для пустой «В текущей
+                # системе» сохранён честный fallback с пометкой петель.
+                if area_mode_p2 == "anchor" or (
+                        area_mode_p2 == "system" and offers_p2):
                     rendered = True
-                elif rows:
-                    # Таблица фазы 0 пуста (или охват не системный) — петли
-                    # как лучшая доступная выдача; честная заметка источника.
+                    scope_keep_table = True
+                    if on_results_page and offers_p2:
+                        scope_plate_text = (
+                            "Онлайн-проверка нашла %s в пределах радиуса "
+                            "%g ly от «%s» — это межзвёздные маршруты "
+                            "(петли) с другими системами. Таблица оставлена "
+                            "по выбранному охвату «%s»." % (
+                                plural(len(rows), "петля", "петли", "петель"),
+                                radius, anchor_txt,
+                                _scope_title_text(area_mode_p2, only_a_p2)))
+                elif area_mode_p2 == "system" and rows:
                     self._render_quick_loops_table(rows, out, anchor_txt,
                                                    radius)
                     rendered = True
@@ -5282,22 +5309,146 @@ class MainWindow(QMainWindow):
                 self.states.setCurrentWidget(self._empty_page)
             return
         # Успех: плашка исчезает (§1.7); для partial/рантайм-гарда — плашка 2
-        self._hide_quick_plate()
         stations_ok = int(summary.get("stations_ok") or 0)
         attempted = int(summary.get("stations_attempted") or 0)
         requested = int(summary.get("verify_requested") or 0)
         guard_note = str(summary.get("verify_note") or "").strip()
         budget_cut = bool(requested) and attempted < requested
+        partial_text = ""
         if status == "partial" or guard_note or budget_cut:
             n_total = attempted or requested or stations_ok
-            text = ("Цены обновлены в %d из %d станций. Остальные — из базы "
-                    "(возраст до %s)." % (stations_ok, n_total, age_txt))
+            partial_text = (
+                "Цены обновлены в %d из %d станций. Остальные — из базы "
+                "(возраст до %s)." % (stations_ok, n_total, age_txt))
             if guard_note:
-                text += " %s" % guard_note
+                partial_text += " %s" % guard_note
             elif budget_cut:
                 # арбитраж C: рантайм-гард бюджета — честная метка
-                text += " Проверено %d из %d систем." % (attempted, requested)
-            self._show_quick_plate("ok", text)
+                partial_text += " Проверено %d из %d систем." % (
+                    attempted, requested)
+        if scope_keep_table:
+            # Раньше здесь стоял безусловный _hide_quick_plate(): он сразу
+            # прятал плашку «Показать петли сервера» охвата «В текущей
+            # системе» — кнопка существовала в памяти, но на экране была
+            # невидима. Также убираем промежуточную строку фазы 0
+            # «Проверяем свежие цены онлайн…» — проверка уже завершена.
+            if "Проверяем свежие цены онлайн" in self.region_note_label.text():
+                self.region_note_label.setText(self._quick_age_note or "")
+                self.region_note_label.setVisible(bool(self._quick_age_note))
+            final_plate = (scope_plate_text + (
+                "\n" + partial_text if partial_text else ""))
+            if final_plate and on_results_page and self._region_offers:
+                self._show_quick_plate("ok", final_plate, buttons=[loops_btn])
+            else:
+                self._hide_quick_plate()
+            self._start_phase0_price_refresh(
+                summary, final_plate if self._region_offers else "")
+            return
+        self._hide_quick_plate()
+        if partial_text:
+            self._show_quick_plate("ok", partial_text)
+
+    def _loops_plate_button(self) -> tuple:
+        return ("Показать петли сервера",
+                self._quick_show_loops_clicked,
+                "Заменить таблицу на лучшие петли, найденные онлайн-проверкой "
+                "(межзвёздные маршруты в пределах радиуса — не охват поиска).")
+
+    def _start_phase0_price_refresh(self, summary: dict,
+                                    plate_text: str) -> bool:
+        """Пересчёт фазы 0 (выбранный охват) на СВЕЖИХ ценах после онлайн-
+        проверки: чтение обновлённого fast-кэша и локальный FastLocalWorker.
+        Фаза 1 (сеть) повторно НЕ запускается (никакой рекурсии проверок)."""
+        if self._quick_mode_snapshot != "hybrid":
+            return False
+        persisted = summary.get("persisted")
+        markets_n = (int((persisted or {}).get("markets") or 0)
+                     if isinstance(persisted, dict) else 0)
+        stations_ok = int(summary.get("stations_ok") or 0)
+        if markets_n <= 0 and not (summary.get("persisted") is None
+                                  and stations_ok > 0):
+            return False
+        ctx = getattr(self, "_hybrid_read_ctx", None) or {}
+        anchor = str(ctx.get("anchor") or "").strip() or (
+            self.region_anchor_combo.currentText() or "").strip()
+        radius = float(ctx.get("radius")
+                       or self.region_radius_spin.value())
+        area_mode = str(ctx.get("area_mode") or getattr(
+            self, "_region_area_mode", "anchor"))
+        only_anchor = bool(ctx.get(
+            "only_anchor", self.region_only_anchor_chk.isChecked()))
+        area_jumps = int(ctx.get("area_jumps")
+                         or int(self.area_jumps_spin.value()))
+        cfg = ctx.get("cfg") or self._v2_cfg_from_form(radius)
+        if cfg is None or not anchor:
+            return False
+        max_age_h = (float(self.age_edit.value())
+                     if self.age_check.isChecked() else None)
+        seq = self._quick_seq
+        self._phase0_refresh_ctx = {
+            "seq": seq, "anchor": anchor, "radius": radius, "cfg": cfg,
+            "area_mode": area_mode, "only_anchor": only_anchor,
+            "area_jumps": area_jumps, "plate_text": plate_text,
+        }
+        worker = RegionCacheReadWorker("fast", anchor, radius,
+                                       only_anchor=only_anchor,
+                                       max_age_h=max_age_h, ttl_s=None,
+                                       seq=seq)
+        worker.finished.connect(self._on_phase0_refresh_read)
+        self._active_workers.append(worker)
+        worker.finished.connect(lambda *a: self._active_workers.remove(worker))
+        from PySide6.QtCore import QThreadPool
+        QThreadPool.globalInstance().start(worker)
+        return True
+
+    @Slot(object)
+    def _on_phase0_refresh_read(self, result):
+        """Перечитан обновлённый fast-кэш — пересчитать выбранный охват."""
+        rctx = getattr(self, "_phase0_refresh_ctx", None) or {}
+        if (int(result.get("seq", 0)) != self._quick_seq
+                or rctx.get("seq") != self._quick_seq):
+            return
+        cache = result.get("cache")
+        if not cache:
+            return
+        age_h = result.get("age_h")
+        unknown_n = int(result.get("unknown_n") or 0)
+        note = ("Цены обновлены онлайн-проверкой: возраст рынков до %s"
+                % _fmt_age_hours(age_h))
+        if unknown_n:
+            note += ("; у %s время рынка неизвестно"
+                     % plural(unknown_n, "станция", "станции", "станций"))
+        if result.get("fast_fallback_region"):
+            note += " (часть станций не вернулась онлайн — кэш региона)"
+        self._quick_age_note = note
+        worker = FastLocalWorker(
+            cache, rctx["anchor"], rctx["radius"], rctx["cfg"],
+            only_anchor=rctx["only_anchor"],
+            area_mode=rctx["area_mode"],
+            area_jumps=rctx["area_jumps"],
+            seq=self._quick_seq,
+            buy_point_mode=self._buy_point_mode_value())
+        worker.finished.connect(self._on_phase0_refresh_finished)
+        self._active_workers.append(worker)
+        worker.finished.connect(lambda *a: self._active_workers.remove(worker))
+        from PySide6.QtCore import QThreadPool
+        QThreadPool.globalInstance().start(worker)
+
+    @Slot(object)
+    def _on_phase0_refresh_finished(self, result):
+        """Локальный пересчёт охвата завершён — рендер через штатный путь
+        фазы 0 и восстановление плашки петель (если она была показана)."""
+        if int(result.get("seq", 0)) != self._quick_seq:
+            return
+        self._on_fast_local_finished(result)
+        rctx = getattr(self, "_phase0_refresh_ctx", None) or {}
+        plate_text = str(rctx.get("plate_text") or "")
+        if (plate_text and self._region_offers
+                and self.states.currentWidget() is self._region_results_page):
+            self._show_quick_plate("ok", plate_text,
+                                   buttons=[self._loops_plate_button()])
+        else:
+            self._hide_quick_plate()
 
     def _quick_loops_note(self, out: dict) -> str:
         """§1.7 фаза 2: сводка петель + «ближайшая петля в X ly от якоря»
@@ -5339,11 +5490,16 @@ class MainWindow(QMainWindow):
         self._populate_region_results(rows)
         self.region_note_label.setText(self._quick_loops_note(out))
         self.region_note_label.setVisible(True)
+        ctx_l = self._v2_search_ctx or {}
+        only_l = bool(ctx_l.get("only_anchor",
+                                self.region_only_anchor_chk.isChecked()))
+        mode_l = getattr(self, "_region_area_mode", None) or "anchor"
         self._set_search_notes([
             "Таблица — лучшие петли, найденные онлайн-проверкой: "
             "межзвёздные маршруты в пределах радиуса %g ly от «%s». "
-            "Охват «В текущей системе» к петлям не применяется."
-            % (radius, anchor_txt)])
+            "Это НЕ выбранный охват поиска «%s» — показаны по явному "
+            "запросу петли сервера."
+            % (radius, anchor_txt, _scope_title_text(mode_l, only_l))])
         self.states.setCurrentWidget(self._region_results_page)
 
     @Slot()
@@ -17764,6 +17920,14 @@ class MainWindow(QMainWindow):
         if hasattr(self, "_recalc_timer"):
             self._recalc_timer.start()  # перезапускает 700 мс дебаунс
 
+    def _showing_server_loops(self) -> bool:
+        """На странице результатов сейчас показаны петли сервера (а не
+        таблица выбранного охвата фазы 0). Признак — source леги."""
+        if not self._region_offers:
+            return False
+        offer = getattr(self._region_offers[0], "offer", None)
+        return str(getattr(offer, "source", "") or "") == "fast:loops"
+
     def _auto_rerun_filtered(self):
         """Тихий пересчёт по УЖЕ загруженным данным (без сети и без диалогов)
         после ручной правки трюма/капитала/лимита прыжков/параметров добычи."""
@@ -17802,7 +17966,8 @@ class MainWindow(QMainWindow):
                 self.run_search()
         elif page is self._region_results_page and self._quick_last \
                 and self._quick_last.get("loops_items") \
-                and self._economy_mode() == "hybrid":
+                and self._economy_mode() == "hybrid" \
+                and self._showing_server_loops():
             # §1.8/инвариант 5: hybrid — пересчёт loops-кандидатов по новым
             # трюму/капиталу ЛОКАЛЬНО (данные уже в _quick_last, сети нет)
             self._rerun_quick_normalized()

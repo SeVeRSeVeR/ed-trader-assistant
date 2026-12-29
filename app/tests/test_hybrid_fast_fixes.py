@@ -406,6 +406,9 @@ def test_phase2_system_coverage_keeps_phase0_table():
               "таблица фазы 0 НЕ заменена петлями")
         check(win.states.currentWidget() is win._region_results_page,
               "остались на странице результатов")
+        check(win.quick_plate.isVisible(),
+              "плашка «Показать петли сервера» видна НА ЭКРАНЕ (не только "
+              "в памяти — безусловный _hide_quick_plate её скрывал)")
         # Явный клик — петЛИ показываются, заметка честная.
         win._quick_show_loops_clicked()
         app.processEvents()
@@ -490,6 +493,253 @@ except ImportError:
     pass
 
 
+class _Sig:
+    def __init__(self):
+        self.slots = []
+
+    def connect(self, cb):
+        self.slots.append(cb)
+
+    def emit(self, *a):
+        for cb in list(self.slots):
+            cb(*a)
+
+
+class _PoolSync:
+    """Синхронный QThreadPool-заменитель: запускает воркер сразу и локально."""
+
+    def __init__(self):
+        self.started = []
+
+    def start(self, w):
+        self.started.append(w)
+        if hasattr(w, "run"):
+            w.run()
+
+
+def test_phase2_anchor_scope_never_auto_replaces_with_loops():
+    """2026-12-30 (скриншот пользователя): охват «Покупка в системе-якоре»
+    (особенно с «Только система якоря») после онлайн-проверки показывал
+    чужие системы (Wailtsu / Col 285 Sector) вместо сделок якоря. Петли
+    сервера не заменяют таблицу; показ — только явным кликом."""
+    import app.window as wm
+    from app.window import _scope_title_text
+    win, app = _make_win()
+    try:
+        check(_scope_title_text("anchor", True) ==
+              "Покупка в системе-якоре (только система якоря)",
+              "подпись охвата anchor + only_anchor")
+        for only_a in (False, True):
+            win._v2_search_ctx = {"area_mode": "anchor",
+                                  "only_anchor": only_a}
+            win.region_only_anchor_chk.setChecked(only_a)
+            _RegionRow = _phase2_state(win, "anchor", [])
+            row0 = _RegionRow(
+                _fake_offer("Gold", "HIP 97950", "HIP 97950"), 46000, 48000)
+            win._region_offers = [row0]
+            win._populate_region_results([row0])
+            win.states.setCurrentWidget(win._region_results_page)
+            loop_offer = _fake_offer("Silver", "Wailtsu", "Col 285 Sector")
+            with mock.patch.object(
+                    wm.quick_check, "normalize_loops",
+                    lambda items, cfg, **kw: {
+                        "loops": [], "rows": [(loop_offer, 100, 200)]}):
+                win._on_quick_check_finished(
+                    {"seq": 1, "status": "ok", "loops_items": [{}],
+                     "detail": ""})
+            app.processEvents()
+            check(len(win._region_offers) == 1
+                  and win._region_offers[0] is row0,
+                  "таблица охвата anchor (only_a=%s) НЕ заменена петлями"
+                  % only_a)
+            check(win.quick_plate.isVisible()
+                  and win.quick_plate_btns.count() == 1,
+                  "плашка с кнопкой петель видна (only_a=%s)" % only_a)
+            check("Покупка в системе-якоре" in win.quick_plate_label.text(),
+                  "подпись плашки называет реальный охват, а не «текущую "
+                  "систему»")
+            win._quick_show_loops_clicked()
+            app.processEvents()
+            check(win._region_offers[0].offer is loop_offer,
+                  "по явному клику петля отображается")
+            check("Покупка в системе-якоре" in win.search_notes_label.text(),
+                  "заметка петель называет выбранный охват честно")
+        check("ВНУТРИ" in win.region_only_anchor_chk.toolTip()
+              and "Покупке в системе-якоре" in
+              win.region_only_anchor_chk.toolTip(),
+              "тултип галочки объясняет сделки внутри якоря")
+    finally:
+        win.close()
+
+
+def test_phase2_anchor_empty_phase0_no_foreign_loops():
+    """Охват anchor, фаза 0 пуста — межзвёздные петли из других систем
+    НЕ подсовываются как «лучшая выдача» (сохраняется пустое состояние
+    выбранного охвата)."""
+    import app.window as wm
+    win, app = _make_win()
+    try:
+        _phase2_state(win, "anchor", [])
+        win._v2_search_ctx = {"area_mode": "anchor", "only_anchor": True}
+        loop_offer = _fake_offer("Silver", "Wailtsu", "Col 285 Sector")
+        with mock.patch.object(
+                wm.quick_check, "normalize_loops",
+                lambda items, cfg, **kw: {
+                    "loops": [], "rows": [(loop_offer, 100, 200)]}):
+            win._on_quick_check_finished(
+                {"seq": 1, "status": "ok", "loops_items": [{}], "detail": ""})
+        app.processEvents()
+        check(not win._region_offers,
+              "чужие системы не появились вместо пустой выдачи охвата")
+        check(win.states.currentWidget() is win._empty_page,
+              "осталось честное пустое состояние выбранного охвата")
+    finally:
+        win.close()
+
+
+def test_phase0_price_refresh_flow_and_guards():
+    """После онлайн-проверки фаза 0 пересчитывается на свежем кэше (только
+    при реально обновлённых рынках, только в hybrid), фаза 1 повторно НЕ
+    запускается; после пересчёта плашка петель остаётся поверх таблицы, а
+    seq-guard отбрасывает устаревшие ответы."""
+    import app.window as wm
+    from PySide6.QtCore import QThreadPool
+    win, app = _make_win()
+    pool = _PoolSync()
+    read_insts = []
+
+    class _FakeRead:
+        def __init__(self, kind, anchor, radius_ly, only_anchor=False,
+                     max_age_h=None, ttl_s=None, seq=0):
+            self.seq = seq
+            self.finished = _Sig()
+            read_insts.append(self)
+
+    class _FakeFastLocal:
+        made = []
+
+        def __init__(self, cache, anchor, radius_ly, cfg, only_anchor=False,
+                     area_mode="anchor", area_jumps=3, seq=0,
+                     buy_point_mode="any"):
+            self.seq = seq
+            self.area_mode = area_mode
+            self.only_anchor = only_anchor
+            self.finished = _Sig()
+            _FakeFastLocal.made.append(self)
+
+    try:
+        with mock.patch.object(QThreadPool, "globalInstance",
+                               lambda: pool), \
+                mock.patch.object(wm, "RegionCacheReadWorker", _FakeRead), \
+                mock.patch.object(wm, "FastLocalWorker", _FakeFastLocal):
+            win._quick_mode_snapshot = "offline"
+            check(win._start_phase0_price_refresh(
+                {"persisted": {"markets": 3}, "stations_ok": 3}, "") is False,
+                "вне hybrid-режима пересчёт не запускается")
+            win._quick_mode_snapshot = "hybrid"
+            check(win._start_phase0_price_refresh(
+                {"persisted": {"markets": 0}, "stations_ok": 0}, "") is False,
+                "без свежих рынков пересчёт не запускается (0 лишних чтений)")
+            check(not pool.started and not read_insts,
+                  "воркеры при отказе шлюза не стартовали")
+
+            win._hybrid_read_ctx = {
+                "anchor": "HIP 97950", "radius": 10.0, "only_anchor": True,
+                "area_mode": "anchor", "area_jumps": 3, "cfg": object()}
+            win._quick_seq = 4
+            ok = win._start_phase0_price_refresh(
+                {"persisted": {"markets": 4}, "stations_ok": 5},
+                "плашка петель охвата")
+            check(ok and len(pool.started) == 1 and len(read_insts) == 1,
+                  "при свежих рынках запущено чтение кэша ровно один раз")
+            check(pool.started[0] is read_insts[0],
+                  "стартовал воркер чтения кэша (пул вызван напрямую, фаза 1 "
+                  "QuickCheckWorker не перезапускается)")
+
+            # Прочитан кэш -> создан FastLocalWorker с параметрами охвата.
+            win._on_phase0_refresh_read({
+                "seq": 4, "cache": {"systems": []}, "age_h": 0.25,
+                "unknown_n": 0})
+            check(len(_FakeFastLocal.made) == 1
+                  and _FakeFastLocal.made[0].area_mode == "anchor"
+                  and _FakeFastLocal.made[0].only_anchor is True,
+                  "FastLocalWorker получил охват поиска (не чужие петли)")
+            check("Цены обновлены онлайн-проверкой" in win._quick_age_note,
+                  "_quick_age_note обновлён возрастом свежих рынков: %r"
+                  % win._quick_age_note)
+
+            # Финал пересчёта: штатный рендер фазы 0 + плашка петель поверх.
+            rctx_res = {"seq": 4, "offers": ["fresh_row"], "error": ""}
+
+            def _fake_fin(res):
+                win._region_offers = list(res["offers"])
+                win.states.setCurrentWidget(win._region_results_page)
+
+            with mock.patch.object(win, "_on_fast_local_finished",
+                                   side_effect=_fake_fin) as m_fin:
+                win._on_phase0_refresh_finished(rctx_res)
+                check(m_fin.call_count == 1,
+                      "результат пересчёта проходит штатный рендер фазы 0")
+                check(win.quick_plate.isVisible()
+                      and win.quick_plate_label.text()
+                      == "плашка петель охвата",
+                      "плашка петель восстановлена поверх свежей таблицы")
+                # Пустой пересчёт -> пустая страница без висячей плашки:
+                win._on_phase0_refresh_finished(
+                    dict(rctx_res, offers=[]))
+                # _fake_fin поставил results page, но _region_offers пуст —
+                # плашка должна быть скрыта.
+                check(not win.quick_plate.isVisible(),
+                      "без строк плашка петель не висит над пустой страницей")
+                # Устаревший seq — рендер вообще не вызывается:
+                m_fin.reset_mock()
+                win._on_phase0_refresh_finished(dict(rctx_res, seq=3))
+                check(m_fin.call_count == 0,
+                      "устаревший финал пересчёта отброшен seq-guard")
+    finally:
+        win.close()
+
+
+def test_auto_rerun_keeps_phase0_scope_table():
+    """Второй путь подмены (2026-12-30): при показанной таблице охвата и
+    заполненном _quick_last правка трюма/капитала НЕ должна заменять её
+    межзвёздными петлями; пересчёт петель — только если петли реально
+    показаны на экране."""
+    win, app = _make_win()
+    try:
+        from app.window import _RegionRow
+        win.tabs.setCurrentWidget(win.search_tab)
+        win._search_running = False
+        win._region_running = False
+        win._mining_running = False
+        o0 = _fake_offer("Gold", "HIP 97950", "HIP 97950")
+        row0 = _RegionRow(o0, 100, 200)
+        win._region_offers = [row0]
+        win.states.setCurrentWidget(win._region_results_page)
+        win._last_region = {"anchor": "HIP 97950", "radius": 10.0,
+                            "cache": {"systems": [{"name": "HIP 97950"}]}}
+        win._quick_last = {"loops_items": [{}]}
+        check(win._showing_server_loops() is False,
+              "по source предмета охвата видно, что это НЕ петли сервера")
+        with mock.patch.object(win, "_rerun_quick_normalized") as m_rl, \
+                mock.patch.object(win, "_recalc_region_view",
+                                  return_value=True) as m_rv:
+            win._auto_rerun_filtered()
+            check(m_rl.call_count == 0 and m_rv.call_count == 1,
+                  "при таблице охвата пересчитан охват, а не петли сервера")
+        # Когда пользователь ЯВНО показал петли сервера — пересчитываем их:
+        win._region_offers = [row0]
+        win._region_offers[0].offer.source = "fast:loops"
+        check(win._showing_server_loops() is True,
+              "строка fast:loops распознана как показанные петли")
+        with mock.patch.object(win, "_rerun_quick_normalized") as m_rl:
+            win._auto_rerun_filtered()
+            check(m_rl.call_count == 1,
+                  "для показанных петель штатный пересчёт петель работает")
+    finally:
+        win.close()
+
+
 def main() -> int:
     _qapp()
     test_quick_fail_reason_mapping()
@@ -503,6 +753,10 @@ def main() -> int:
     test_hybrid_phase0_empty_shows_searching_state()
     test_phase2_system_coverage_keeps_phase0_table()
     test_phase2_system_coverage_empty_phase0_renders_loops()
+    test_phase2_anchor_scope_never_auto_replaces_with_loops()
+    test_phase2_anchor_empty_phase0_no_foreign_loops()
+    test_phase0_price_refresh_flow_and_guards()
+    test_auto_rerun_keeps_phase0_scope_table()
     import test_quick_activity_pairing as _nbr
     print("OK test_hybrid_fast_fixes: %d checks" % _nbr.CHECKS)
     return 0

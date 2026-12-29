@@ -668,6 +668,9 @@ def test_cargo_recalc_without_network(bridge):
                 check(wait_until(
                     lambda: not win._region_running and not win._quick_running,
                     timeout=15), "гибрид с loops завершился")
+                # FIX 2026-12-30: охват «Покупка в системе-якоре» сохраняет
+                # таблицу фазы 0 — показ петель теперь явным кликом.
+                win._quick_show_loops_clicked()
                 check(win.states.currentWidget() is win._region_results_page
                       and win._region_offers,
                       "фаза 2 отрендерила петли: %d" % len(win._region_offers))
@@ -1281,6 +1284,10 @@ def test_loop_anchor_distance_shown(bridge):
                 check(wait_until(
                     lambda: not win._region_running and not win._quick_running,
                     timeout=15), "гибрид с петлями завершился")
+                # FIX 2026-12-30: охват «Покупка в системе-якоре» больше не
+                # подменяет таблицу межзвёздными петлями автоматически —
+                # петли показываются явным действием пользователя.
+                win._quick_show_loops_clicked()
                 check(win._region_offers, "петля отрендерена")
                 offer = win._region_offers[0].offer
                 # лега: euclid((14,20,5),(20,20,5)) = 6 ly; НЕ 999 (Spansh)

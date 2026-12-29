@@ -1262,3 +1262,34 @@
   1.3.0/1.4.0/1.5.0 из dist/installer/, удалён GitHub-релиз v1.5.0, репо
   получены topics (elite-dangerous, trading, pyside6, windows). Сборка
   dist+инсталлятор 1.5.2, смоук app.log без Traceback/CRITICAL.
+
+- 2026-12-30 (1.5.3: охват быстрого режима, чужие системы и устаревшие цены):
+  баг по скриншоту пользователя: охват «Покупка в системе-якоре» (с «Только
+  система якоря» и без) после фазы 1 онлайн-проверки заменялся межзвёздными
+  легами Spansh loops из других систем (Wailtsu, Col 285 Sector…).
+  app/window.py: в _on_quick_check_finished охваты anchor и system
+  (при непустой фазе 0; плюс anchor даже при пустой — чужие петли не
+  подсовываются) больше НЕ подменяют таблицу серверными петлями; показ
+  петель — только явной кнопкой плашки. Исправлен скрытый дефект:
+  безусловный _hide_quick_plate() в хвосте фазы 2 сразу скрывал эту плашку
+  (тесты проверяли count() кнопок в памяти, не isVisible()). После
+  онлайн-проверки со свежими рынками (persisted.markets>0 или stations_ok)
+  в hybrid запускается _start_phase0_price_refresh (RegionCacheReadWorker
+  + FastLocalWorker БЕЗ повторного запуска фазы 1 — сети 0, рекурсии нет):
+  таблица выбранного охвата пересчитывается на свежих ценах и _quick_age_note
+  обновляется («Цены обновлены онлайн-проверкой…»). Второй путь подмены:
+  _auto_rerun_filtered при правке трюма/капитала звал
+  _rerun_quick_normalized по наличию _quick_last — добавлена проверка
+  _showing_server_loops() (offer.source == «fast:loops»); для таблицы
+  охвата пересчитывается охват через _recalc_region_view. Заметка
+  _render_quick_loops_table называет реальный выбранный охват (хелпер
+  _scope_title_text). Тултип region_only_anchor_chk (430 зн. ≤ 450) явно
+  предупреждает: в «Покупке в системе-якоре» включённая галочка ищет сделки
+  ВНУТРИ якоря (include_intra=only_anchor в _compute_region_offers —
+  поведение движка штатное, для вывоза в соседние системы галочку снять).
+  Формулировка RELEASE_NOTES 1.5.2 переписана без «ёлочек» (цитата кнопки
+  из ленивого QMessageBox ловилась test_tooltips_and_help как «битая»).
+  Bump 1.5.2→1.5.3 (APP_VERSION + .iss + ассерты + гайд). Тесты:
+  test_hybrid_fast_fixes расширен (82 checks), test_tooltips_and_help 296,
+  test_ui_economy_modes 226 (два теста переведены на явный клик показа
+  петель).
