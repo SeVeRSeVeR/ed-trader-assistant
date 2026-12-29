@@ -10,6 +10,12 @@
 Читаются оба имени полей (version/app_version, url/installer_url,
 published_at/date) — достаточно любого.
 
+АДРЕС ПО УМОЛЧАНИЮ — GitHub Releases API проекта (DEFAULT_UPDATE_CHECK_URL:
+.../repos/SeVeRSeVeR/ed-trader-assistant/releases/latest). Формат ответа
+GitHub (tag_name/assets/html_url/published_at/body) распознаётся в
+parse_meta автоматически; настройка update_check_url переопределяет адрес
+(пустая настройка = адрес по умолчанию; effective_update_check_url).
+
 Сетевой доступ — ДВУХШАГОВЫЙ для ссылок 1drv.ms (исследование
 _expert_reports/feat-f1-url-research.md: одношагового анонимного прямого URL
 личного OneDrive нет; рабочий поток — 1drv.ms + cookie jar -> OpenBinaryStream
@@ -38,6 +44,22 @@ _USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 STATUS_NOT_CONFIGURED = "not_configured"
 STATUS_OK = "ok"
 STATUS_ERROR = "error"
+
+# Адрес проверки по умолчанию — GitHub Releases API проекта (публичный
+# репозиторий SeVeRSeVeR/ed-trader-assistant, релизы = версии). Настройка
+# update_check_url переопределяет его (пустая настройка = адрес по
+# умолчанию). Лимит API без токена — 60 запросов/час на IP; при исчерпании
+# честное сообщение (см. _fetch_bytes).
+DEFAULT_UPDATE_CHECK_URL = (
+    "https://api.github.com/repos/SeVeRSeVeR/ed-trader-assistant/"
+    "releases/latest")
+
+
+def effective_update_check_url(configured: str) -> str:
+    """Эффективный адрес проверки: настроенный (непустой) ИЛИ адрес по
+    умолчанию (GitHub Releases API проекта)."""
+    url = str(configured or "").strip()
+    return url or DEFAULT_UPDATE_CHECK_URL
 
 # UX-29 N4 (UX-1 §1, UX-2 Р-1.1): в пользовательском сообщении — без
 # репозиторных путей и сырых переменных (%LOCALAPPDATA%, tools/publish,
@@ -92,6 +114,61 @@ def _meta_field(meta: dict, *keys) -> str:
     return ""
 
 
+def _iso_date_ru(iso: str) -> str:
+    """ISO-дата -> «дд.мм.гггг» (иначе — как есть)."""
+    s = str(iso or "").strip()
+    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})", s)
+    if m:
+        return "%s.%s.%s" % (m.group(3), m.group(2), m.group(1))
+    return s
+
+
+def _github_notes_brief(body: str) -> str:
+    """Тело GitHub-релиза -> одна короткая строка (первая непустая,
+    до 200 символов с многоточием) — полное тело длинное, в окно не годится."""
+    text = str(body or "").strip()
+    if not text:
+        return ""
+    first = ""
+    for line in text.splitlines():
+        s = line.strip().lstrip("#").strip()
+        if s:
+            first = s
+            break
+    if len(first) > 200:
+        first = first[:197].rstrip() + "…"
+    return first
+
+
+def _parse_github_release(data: dict) -> dict:
+    """Формат GitHub Releases API (GET /releases/latest): tag_name ->
+    версия (префикс 'v' снят), installer-ассет (.exe) -> ссылка загрузки,
+    html_url -> ссылка на релиз, published_at -> «дд.мм.гггг», body ->
+    краткая заметка."""
+    version = str(data.get("tag_name") or "").strip().lstrip("vV").strip()
+    if not version:
+        raise UpdateCheckError(
+            "в ответе GitHub нет тега версии (tag_name) — релиз незаполнен")
+    url = ""
+    assets = data.get("assets")
+    if isinstance(assets, list):
+        for asset in assets:
+            if not isinstance(asset, dict):
+                continue
+            name = str(asset.get("name") or "").lower()
+            if name.endswith(".exe"):
+                url = _meta_field(asset, "browser_download_url")
+                break
+    if not url:
+        url = _meta_field(data, "html_url")
+    return {
+        "version": version,
+        "url": url,
+        "published_at": _iso_date_ru(_meta_field(data, "published_at")),
+        "notes": _github_notes_brief(data.get("body") or ""),
+    }
+
+
 def parse_meta(raw: bytes | str) -> dict:
     """JSON-мета -> нормализованный dict {version, url, published_at, notes}.
 
@@ -109,6 +186,10 @@ def parse_meta(raw: bytes | str) -> dict:
     if not isinstance(data, dict):
         raise UpdateCheckError(
             "ожидался JSON-объект с полем version, получен другой формат")
+    # Формат GitHub Releases API (tag_name + assets) — публичные релизы
+    # проекта вместо отдельного JSON-файла меты.
+    if isinstance(data.get("tag_name"), str) and data["tag_name"].strip():
+        return _parse_github_release(data)
     version = _meta_field(data, "version", "app_version")
     if not version:
         raise UpdateCheckError(
@@ -149,6 +230,12 @@ def _fetch_bytes(url: str, timeout: float, opener=None) -> bytes:
         with opener.open(url, timeout=timeout) as resp:
             return resp.read()
     except urllib.error.HTTPError as exc:
+        # GitHub API без токена: 60 запросов/час на IP — 403/429 при
+        # исчерпании лимита это НЕ «ошибка сервера».
+        if "api.github.com" in (url or "").lower() and exc.code in (403, 429):
+            raise UpdateCheckError(
+                "GitHub ограничил частоту запросов (лимит без токена — 60 в "
+                "час) — повторите проверку позже") from exc
         raise UpdateCheckError(
             "сервер ответил HTTP %s (%s)" % (exc.code, exc.reason)) from exc
     except urllib.error.URLError as exc:

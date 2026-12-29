@@ -22,7 +22,7 @@
 - ссылка на новый отчёт расчёта есть, старой ссылки (09-guide-income-calc)
   в гайде не осталось;
 - CJK отсутствует в guide/beginner-guide.html, app/version_info.py и
-  tools/knowledge/calc_guide_economy.py; APP_VERSION == "1.5.0".
+  tools/knowledge/calc_guide_economy.py; APP_VERSION == "1.5.1".
 
 Запуск: python app/tests/test_guide_night29.py — exit 0 при зелёных проверках.
 """
@@ -277,7 +277,8 @@ def main() -> int:
         "это нормальное состояние, а не сломанная синхронизация",
         # честные формулировки редакции r2 (версия 1.2.0):
         "не игровые задания",
-        "По умолчанию адрес НЕ задан",
+        # 1.5.1: адрес по умолчанию — GitHub-релизы (раньше «НЕ задан»)
+        "Работает из коробки",
         "не обращается к сети вовсе",
         # UX-29 N4: формулировка приведена к фактам market_store.py
         # (_HISTORY_KEEP=14 на ключ, _HISTORY_MAX_AGE_DAYS=30) — раньше
@@ -319,7 +320,7 @@ def main() -> int:
         txt = read(ROOT / rel)
         ok(not CJK_RE.search(txt), "CJK отсутствует в %s" % rel)
     vi = read(ROOT / "app" / "version_info.py")
-    ok('APP_VERSION = "1.5.0"' in vi, "APP_VERSION == \"1.5.0\"")
+    ok('APP_VERSION = "1.5.1"' in vi, "APP_VERSION == \"1.5.1\"")
     ok("Обновлён гайд новичка" in vi,
        "RELEASE_NOTES содержит пункт про обновлённый гайд")
 
