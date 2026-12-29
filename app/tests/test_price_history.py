@@ -68,24 +68,28 @@ def _day_ts(days_ago: int) -> str:
 
 def test_append_dedup_and_shapes():
     import market_store as mstore
+    # ts фиксируются ОДИН раз: _day_ts посекунден, повторные вызовы через
+    # границу секунды дали бы разные ts и ломали проверку дедупа PK
+    ts1 = _day_ts(1)
+    ts0 = _day_ts(0)
     with tempfile.TemporaryDirectory(prefix="ed_ph_") as td:
         db = Path(td) / "market_store.db"
-        added = mstore.append_history(db, [_rec(_day_ts(1))])
+        added = mstore.append_history(db, [_rec(ts1)])
         check(added == 1, "один снимок -> 1 строка: %s" % added)
-        added2 = mstore.append_history(db, [_rec(_day_ts(1))])
+        added2 = mstore.append_history(db, [_rec(ts1)])
         check(added2 == 0, "тот же ts повторно -> 0 новых (дедуп PK): %s"
               % added2)
         check(_count(db) == 1, "всего 1 строка: %d" % _count(db))
-        mstore.append_history(db, [_rec(_day_ts(0))])
+        mstore.append_history(db, [_rec(ts0)])
         check(_count(db) == 2, "новый ts -> 2 строки: %d" % _count(db))
         # невалидные записи — пропускаются, не роняют
         added3 = mstore.append_history(db, [
             {},                                        # нет name
             {"name": "X"},                             # нет fetched_at
-            {"name": "X", "fetched_at": _day_ts(0), "stations": []},
-            {"name": "X", "fetched_at": _day_ts(0),
+            {"name": "X", "fetched_at": ts0, "stations": []},
+            {"name": "X", "fetched_at": ts0,
              "stations": [{"commodities": [{"symbol": "G"}]}]},  # нет имени
-            {"name": "X", "fetched_at": _day_ts(0),
+            {"name": "X", "fetched_at": ts0,
              "stations": [{"name": "S",
                            "commodities": [{"buy_price": 5}]}]},  # нет symbol
         ])
@@ -95,13 +99,16 @@ def test_append_dedup_and_shapes():
 def test_station_key_id_and_name():
     import market_store as mstore
     with tempfile.TemporaryDirectory(prefix="ed_ph_") as td:
+        # ts фиксируются один раз: сравнение ниже должно видеть тот же ts
+        ts2 = _day_ts(2)
+        ts1 = _day_ts(1)
         db = Path(td) / "market_store.db"
-        mstore.append_history(db, [_rec(_day_ts(2), station_id=777)])
+        mstore.append_history(db, [_rec(ts2, station_id=777)])
         # станция БЕЗ id — ключ по имени (lower)
-        mstore.append_history(db, [_rec(_day_ts(1), station_id=None,
+        mstore.append_history(db, [_rec(ts1, station_id=None,
                                         station_name="No ID Station")])
         rows_id = mstore.load_history(db, "hip 97950", "Test Station", "Gold")
-        check(len(rows_id) == 1 and rows_id[0]["ts"] == _day_ts(2),
+        check(len(rows_id) == 1 and rows_id[0]["ts"] == ts2,
               "поиск станции с id: %s" % rows_id)
         rows_name = mstore.load_history(db, "HIP 97950", "No ID Station",
                                         "Gold")
@@ -112,22 +119,25 @@ def test_station_key_id_and_name():
 def test_prune_keep_and_age():
     import market_store as mstore
     with tempfile.TemporaryDirectory(prefix="ed_ph_") as td:
+        # ts каждого снимка фиксируется один раз: сравнения ниже видят те же
+        # строки, что и append (повторный _day_ts через границу секунды флейкает)
+        ts = {d: _day_ts(d) for d in (5, 4, 3, 2, 1, 60)}
         db = Path(td) / "market_store.db"
         for d in (5, 4, 3, 2, 1):
-            mstore.append_history(db, [_rec(_day_ts(d))])
+            mstore.append_history(db, [_rec(ts[d])])
         check(_count(db) == 5, "5 снимков накоплено")
         removed = mstore.prune_history(db, keep=2)
         check(removed == 3, "prune keep=2 удалил 3: %s" % removed)
         check(_count(db) == 2, "остались 2 последних: %d" % _count(db))
         rows = mstore.load_history(db, "HIP 97950", "Test Station", "Gold")
-        check([r["ts"] for r in rows] == [_day_ts(2), _day_ts(1)],
+        check([r["ts"] for r in rows] == [ts[2], ts[1]],
               "остались СВЕЖИЕ снимки: %s" % [r["ts"] for r in rows])
         # отсечка по возрасту: старый снимок старше 30 дней
-        mstore.append_history(db, [_rec(_day_ts(60))])
+        mstore.append_history(db, [_rec(ts[60])])
         removed2 = mstore.prune_history(db, keep=14)
         check(removed2 >= 1, "prune по возрасту удалил старый: %s" % removed2)
         rows2 = mstore.load_history(db, "HIP 97950", "Test Station", "Gold")
-        check(all(r["ts"] != _day_ts(60) for r in rows2),
+        check(all(r["ts"] != ts[60] for r in rows2),
               "снимок старше 30 дней отсеян: %s" % [r["ts"] for r in rows2])
         # несуществующая БД — 0, без падения
         check(mstore.prune_history(Path(td) / "nope.db") == 0,
@@ -141,7 +151,8 @@ def test_load_history_edges():
         check(mstore.load_history(db, "X", "Y", "Z") == [],
               "БД нет -> []")
         # БД есть, но таблицы price_history нет
-        mstore.upsert_systems(db, [_rec(_day_ts(0))])
+        ts = {d: _day_ts(d) for d in (4, 3, 2, 1, 0)}
+        mstore.upsert_systems(db, [_rec(ts[0])])
         check(mstore.load_history(db, "HIP 97950", "Test Station",
                                   "Gold") == [],
               "таблицы нет -> [] (не исключение)")
@@ -150,15 +161,16 @@ def test_load_history_edges():
         bad.write_bytes(b"not a sqlite file at all")
         check(mstore.load_history(bad, "X", "Y", "Z") == [],
               "битый файл -> []")
-        # limit = последние N, порядок по возрастанию ts
+        # limit = последние N, порядок по возрастанию ts (ts — зафиксированы
+        # выше один раз, сравнение с ts[1] детерминировано)
         for d in (4, 3, 2, 1):
-            mstore.append_history(db, [_rec(_day_ts(d))])
+            mstore.append_history(db, [_rec(ts[d])])
         rows = mstore.load_history(db, "HIP 97950", "Test Station", "Gold",
                                    limit=2)
         check(len(rows) == 2, "limit=2 -> 2 строки: %d" % len(rows))
         ts_list = [r["ts"] for r in rows]
         check(ts_list == sorted(ts_list), "порядок по возрастанию ts")
-        check(ts_list[-1] == _day_ts(1), "последний — самый свежий")
+        check(ts_list[-1] == ts[1], "последний — самый свежий")
         # пустые аргументы — [] без запроса
         check(mstore.load_history(db, "", "Y", "Z") == [],
               "пустая система -> []")
