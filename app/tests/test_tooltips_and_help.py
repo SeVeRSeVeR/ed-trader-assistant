@@ -603,12 +603,13 @@ _EXPECTED_SECTIONS = (
 
 
 def test_help_sections_integrity():
-    """§6 (f): 36 тем; каждая ровно в одной секции; ни одна не потеряна;
-    карта секций не сдвинута (§1 п.14, POD-08 §5)."""
+    """§6 (f): 39 тем (36 вердиктов + №37-39 пакета фич 2026-12-29);
+    каждая ровно в одной секции; ни одна не потеряна; карта секций не
+    сдвинута (§1 п.14, POD-08 §5)."""
     win, app = _make_win()
     try:
         topics = win._help_topics
-        check(len(topics) == 36, "тем ровно 36: %d" % len(topics))
+        check(len(topics) == 39, "тем ровно 39: %d" % len(topics))
         sections = win._HELP_SECTIONS
         check(tuple(t for t, _ in sections) == _EXPECTED_SECTIONS,
               "порядок секций не сдвинут: %s"
@@ -617,9 +618,9 @@ def test_help_sections_integrity():
         check(len(mapped) == len(set(mapped)),
               "каждая тема ровно в ОДНОЙ секции (дубли: %s)"
               % [n for n in set(mapped) if mapped.count(n) > 1])
-        check(set(mapped) == set(range(1, 37)),
+        check(set(mapped) == set(range(1, 40)),
               "ни одна тема не потеряна: вне карты %s"
-              % sorted(set(range(1, 37)) - set(mapped)))
+              % sorted(set(range(1, 40)) - set(mapped)))
         # Нумерация заголовков непрерывна (тема №N — индекс N-1).
         for idx, (title, _body) in enumerate(topics):
             check(title.startswith("%d." % (idx + 1)),

@@ -71,21 +71,22 @@ def _topic(win, number):
 
 
 def test_numbering_34():
-    """Пункт 1: нумерация 1..36 и карта секций (обобщение §8.8 + тема 35
-    вердикта 06 + тема 36 вердикта 07)."""
+    """Пункт 1: нумерация 1..39 и карта секций (обобщение §8.8 + тема 35
+    вердикта 06 + тема 36 вердикта 07 + темы 37-39 пакета фич 2026-12-29:
+    «Проверка обновлений», «Фильтр контрактов», «История цен»)."""
     win = _make_window()
     try:
         topics = win._help_topics
-        check(len(topics) == 36,
-              "len(_help_topics) == 36 (получено %d)" % len(topics))
+        check(len(topics) == 39,
+              "len(_help_topics) == 39 (получено %d)" % len(topics))
         for i, (title, _text) in enumerate(topics):
             head = title.split(".", 1)[0]
             check(head.isdigit() and int(head) == i + 1,
                   "номер темы %d == индекс+1: «%s»" % (i + 1, title[:48]))
         sec_nums = dict(win._HELP_SECTIONS)
         union = {n for nums in sec_nums.values() for n in nums}
-        check(union == set(range(1, 37)),
-              "объединение _HELP_SECTIONS == {1..36}")
+        check(union == set(range(1, 40)),
+              "объединение _HELP_SECTIONS == {1..39}")
         check(all(nums for nums in sec_nums.values()),
               "каждая секция непуста")
         # тема №32 «О программе» — в прежней секции, нумерация не сдвинута

@@ -83,6 +83,15 @@ class AppSettings:
     strict_demand: bool = False
     forbidden_commodities: list[str] = field(default_factory=list)
     categories: list[str] = field(default_factory=list)   # пусто = все
+    # Фильтр контрактов (фича F8, пакет 2026-12-29): выбранная категория
+    # товара (EN-категория из данных каталога) для панели поиска; пусто =
+    # «Любая» — фильтр выключен. UI-комбо на вкладке поиска; движок фильтрует
+    # через TradeConfig.categories (trade_engine).
+    search_categories: list[str] = field(default_factory=list)
+    # Чекбокс «Только станции, где садится мой корабль» (фича F8): строгий
+    # пал = класс палы корабля в обычном поиске v1. False по умолчанию —
+    # прежняя семантика «любая» (неизвестные палы допускаются с предупреждением).
+    ship_strict_landing: bool = False
     horizon_radius_ly: float | None = None
     # v2 «От текущей точки» (interstellar-spec §4 Q4): радиус регионального
     # поиска, ly. None = авто 2×jump_range_ly (дефолт 30 ly при дальности 15);
@@ -145,6 +154,11 @@ class AppSettings:
     # templates (S3)
     saved_searches: dict = field(default_factory=dict)
     language: str = "ru"
+    # Самопроверка обновлений (фича F1, пакет 2026-12-29): публичный URL
+    # JSON-меты последнего релиза. ПУСТО (дефолт) = проверка «не настроена» —
+    # кнопка «Проверить обновления» на вкладке «Помощь» честно об этом пишет.
+    # Ссылка 1drv.ms обрабатывается двухшаговым потоком (app/update_check.py).
+    update_check_url: str = ""
 
 
 def default_settings() -> AppSettings:
@@ -343,6 +357,13 @@ def _validate_values(s: AppSettings, warnings: list) -> None:
             "settings.json: engineering_show_mods=%r не bool — взят default "
             "False" % (s.engineering_show_mods,))
         s.engineering_show_mods = False
+    # Фича F8 (пакет 2026-12-29): ship_strict_landing — только bool;
+    # не-bool -> False + warning (по образцу engineering_show_mods; не raise).
+    if not isinstance(s.ship_strict_landing, bool):
+        warnings.append(
+            "settings.json: ship_strict_landing=%r не bool — взят default "
+            "False" % (s.ship_strict_landing,))
+        s.ship_strict_landing = False
 
 
 def _validate_active_route(route, warnings: list):

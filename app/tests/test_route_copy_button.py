@@ -182,9 +182,10 @@ def test_copy_button_in_region_details():
         captured = []
         orig_std = wmod._show_text_dialog
 
-        def _spy(parent, title, text, copy_route=False):
+        def _spy(parent, title, text, copy_route=False, extra_widget=None):
             captured.append((title, text, copy_route))
-            return orig_std(parent, title, text, copy_route=copy_route)
+            return orig_std(parent, title, text, copy_route=copy_route,
+                            extra_widget=extra_widget)
 
         wmod._show_text_dialog = _spy
         fake = _FakeClipboard()

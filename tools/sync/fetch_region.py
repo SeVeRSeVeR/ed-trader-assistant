@@ -968,8 +968,14 @@ def fetch_region(anchor, radius_ly, *, http=None, sleep=time.sleep,
                                separators=(",", ":")), encoding="utf-8")
     try:
         mstore.upsert_systems(store_db, out_systems)
+        # Фича F9 (пакет 2026-12-29): накопление истории цен + обрезка
+        # (keep=14 снимков / 30 дней). Сбой накопления НЕ отменяет ни
+        # склад, ни кэш региона, ни синк — только WARN в лог.
+        mstore.append_history(store_db, out_systems)
+        mstore.prune_history(store_db)
     except Exception as e:  # noqa: BLE001 — сбой склада не отменяет кэш региона
-        log("склад рынков %s не обновлён (%s)" % (store_db, e), "WARN")
+        log("склад рынков/история цен %s не обновлены (%s)" % (store_db, e),
+            "WARN")
     mark(status, anchor=anchor, radius_ly=radius_ly, systems_ok=ok_n,
          systems_empty=empty_n, systems_fetched=fetched_n,
          systems_fresh_skipped=fresh_skipped, systems_spansh=spansh_n,

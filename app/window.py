@@ -41,13 +41,13 @@ from app import (age_scale, autostart, cache_db, engineering_lookup,
                  equipment_engine, fit_engine, game_session, hull_armor, i18n,
                  journal_tracker, jump_range, loadout_fit, market_import,
                  mining_trade_bridge, profile_transfer, quick_check,
-                 refresh_service, ship_guide, sync_service)
+                 refresh_service, ship_guide, sync_service, update_check)
 from app.version_info import (APP_VERSION, RELEASE_NOTES, read_build_info)
 from app.chain_engine import ChainConfig, build_chains
 from app.data_layer import DataLayerError
 from app.mining_engine import (MiningConfig, evaluate_res_sites, evaluate_sites,
                                mining_offer_details_text)
-from app.paths import user_data_root
+from app.paths import project_root, user_data_root
 from app.route_tracker import (RouteTracker, begin_route, resolve_buy_station,
                                restore_state, save_route_state,
                                take_from_offer)
@@ -924,7 +924,26 @@ def _dialog_close_btn(parent) -> QPushButton:
     return btn
 
 
-def _show_text_dialog(parent, title: str, text: str, copy_route: bool = False):
+_MARKET_STORE_MOD = None
+
+
+def _load_market_store():
+    """Фича F9 (пакет 2026-12-29): ленивый импорт tools/sync/market_store.py
+    (образец app/market_import._load_tools_store — каталог tools/sync в
+    sys.path; модуль stdlib-only)."""
+    global _MARKET_STORE_MOD
+    if _MARKET_STORE_MOD is None:
+        import sys as _sys
+        sys_dir = str(project_root() / "tools" / "sync")
+        if sys_dir not in _sys.path:
+            _sys.path.insert(0, sys_dir)
+        import market_store
+        _MARKET_STORE_MOD = market_store
+    return _MARKET_STORE_MOD
+
+
+def _show_text_dialog(parent, title: str, text: str, copy_route: bool = False,
+                      extra_widget=None):
     """Модальный просмотрщик текста (образец _open_details: моноширинный
     шрифт, высота по содержимому с учётом переносов, кнопка «Закрыть»).
 
@@ -932,7 +951,11 @@ def _show_text_dialog(parent, title: str, text: str, copy_route: bool = False):
     «Копировать маршрут», копирующая ВЕСЬ текст диалога в буфер обмена
     (панель деталей маршрута: покупка→продажа, товар, объёмы, расстояния,
     остатки рынков). Обратная связь — через _copy_route_text окна (баллун
-    трея), если у родителя есть этот метод; иначе — только буфер."""
+    трея), если у родителя есть этот метод; иначе — только буфер.
+
+    extra_widget (фича F9, пакет 2026-12-29): необязательный виджет под
+    текстом — сейчас это мини-график «История цен товара» из деталей
+    контракта v2."""
     dlg = QDialog(parent)
     dlg.setWindowTitle(title)
     layout = QVBoxLayout(dlg)
@@ -949,6 +972,8 @@ def _show_text_dialog(parent, title: str, text: str, copy_route: bool = False):
         n_visual += max(1, -(-len(ln) // per_line))
     text_edit.setFixedHeight(n_visual * fm.height() + 20)
     layout.addWidget(text_edit)
+    if extra_widget is not None:
+        layout.addWidget(extra_widget)
     close_btn = _dialog_close_btn(dlg)
     close_btn.clicked.connect(dlg.accept)
     if copy_route:
@@ -1310,6 +1335,32 @@ class SearchWorker(QRunnable, QObject):
         except Exception as exc:  # noqa: BLE001 — любая ошибка -> состояние error
             log.exception("SearchWorker: ошибка поиска")
             self.finished.emit([], str(exc), 0, None)
+
+
+class UpdateCheckWorker(QRunnable, QObject):
+    """Самопроверка обновлений (фича F1): сетевой GET JSON-меты в пуле
+    потоков — UI не блокируется. Сбой сети/структуры превращается в
+    UpdateCheckResult(status=error) внутри app.update_check — воркер
+    НИКОГДА не бросает наружу."""
+
+    finished = Signal(object)  # UpdateCheckResult
+
+    def __init__(self, url: str, current_version: str):
+        super().__init__()
+        QObject.__init__(self)  # PySide6 6.12: база QObject инициализировать явно
+        self._url = url
+        self._current_version = current_version
+
+    def run(self):
+        try:
+            res = update_check.check_for_updates(self._url,
+                                                 self._current_version)
+        except Exception as exc:  # noqa: BLE001 — мягкая деградация, без трейсбека
+            res = update_check.UpdateCheckResult(
+                status=update_check.STATUS_ERROR,
+                message=("Не удалось проверить обновления: %s. Программа "
+                         "работает дальше как обычно." % exc))
+        self.finished.emit(res)
 
 
 # ------------------------------------------------------------------ v2 / цепи
@@ -2628,6 +2679,27 @@ class MainWindow(QMainWindow):
         # _load_filters под флагом _loading_filters)
         self.strict_stock_chk.toggled.connect(self._on_strict_filter_toggled)
         self.strict_demand_chk.toggled.connect(self._on_strict_filter_toggled)
+        # Фича F8 (пакет фич 2026-12-29): фильтр по категории товара +
+        # строгая пала корабля. Категории наполняются ИЗ ДАННЫХ каталога
+        # (DataLayer.get_commodity_categories — fdev_commodity, не выдуманы);
+        # чекбокс по умолчанию ВЫКЛ (прежняя семантика «любая» палы).
+        self.search_category_combo = QComboBox()
+        self.search_category_combo.addItem("Любая", None)
+        self.search_category_combo.setToolTip(
+            "Сужать контракты по категории товара (например, Металлы,\n"
+            "Потребительские товары). Список — из каталога товаров\n"
+            "программы; «Любая» — без фильтра. При активном фильтре\n"
+            "товары с неизвестной категорией в выдачу не попадают.")
+        self.search_category_combo.currentIndexChanged.connect(
+            self._on_search_category_changed)
+        self.strict_landing_chk = QCheckBox(
+            "Только станции, где садится мой корабль")
+        self.strict_landing_chk.setToolTip(
+            "Обычный поиск: оставлять только станции, куда ваш корабль\n"
+            "садится по классу палы; станции без данных о палах\n"
+            "исключаются. В режиме «От текущей точки» палы корабля\n"
+            "проверяются движком всегда — чекбокс там ни на что не влияет.")
+        self.strict_landing_chk.toggled.connect(self._on_strict_landing_toggled)
         self.min_profit_edit = QSpinBox()
         self.min_profit_edit.setRange(0, 2_000_000_000)
         self.min_profit_edit.setSingleStep(10_000)
@@ -2745,6 +2817,15 @@ class MainWindow(QMainWindow):
         self.search_jump_label.setWordWrap(True)
         self.search_jump_label.setStyleSheet(_muted_style())
         cg.addWidget(self.search_jump_label, 4, 0, 1, 4)
+        # Фича F8: ряд «Категория товара + строгая пала» (общие фильтры —
+        # действуют в обоих режимах поиска)
+        f8_row = QHBoxLayout()
+        f8_row.setContentsMargins(0, 0, 0, 0)
+        f8_row.addWidget(QLabel("Категория товара"))
+        f8_row.addWidget(self.search_category_combo)
+        f8_row.addWidget(self.strict_landing_chk)
+        f8_row.addStretch()
+        cg.addLayout(f8_row, 5, 0, 1, 4)
         root.addWidget(common_grp)
 
         # Строка переключения активного режима поиска
@@ -3351,6 +3432,69 @@ class MainWindow(QMainWindow):
             log.warning("Не удалось сохранить строгие фильтры", exc_info=True)
         self._update_active_filters_label()
 
+    # ------------------------- фича F8: категория товара + строгая пала
+
+    @Slot(int)
+    def _on_search_category_changed(self, _idx):
+        """Фича F8: фильтр категории — персист в настройки при ДЕЙСТВИИ
+        пользователя (программная установка в _load_filters под флагом
+        _loading_filters, по образцу строгих фильтров U4-2)."""
+        if getattr(self, "_loading_filters", False):
+            return
+        data = self.search_category_combo.currentData()
+        self._settings.search_categories = [str(data)] if data else []
+        try:
+            save_settings(self._settings)
+        except Exception:  # noqa: BLE001
+            log.warning("Не удалось сохранить фильтр категории товара",
+                        exc_info=True)
+        self._update_active_filters_label()
+        self._schedule_recalc_if_ready()
+
+    @Slot(bool)
+    def _on_strict_landing_toggled(self, _checked):
+        """Фича F8: строгая пала корабля — персист при действии пользователя."""
+        if getattr(self, "_loading_filters", False):
+            return
+        self._settings.ship_strict_landing = bool(_checked)
+        try:
+            save_settings(self._settings)
+        except Exception:  # noqa: BLE001
+            log.warning("Не удалось сохранить фильтр строгой палы",
+                        exc_info=True)
+        self._update_active_filters_label()
+        self._schedule_recalc_if_ready()
+
+    def _populate_search_category_combo(self):
+        """Фича F8: комбо категорий из данных каталога (не выдуманный
+        список); текущий выбор сохраняется (программная установка — под
+        blockSignals, handler персиста не срабатывает)."""
+        combo = getattr(self, "search_category_combo", None)
+        if combo is None:
+            return
+        current = combo.currentData()
+        was = getattr(self, "_loading_filters", False)
+        self._loading_filters = True
+        combo.blockSignals(True)
+        try:
+            combo.clear()
+            combo.addItem("Любая", None)
+            cats: list[str] = []
+            if self._data is not None:
+                try:
+                    cats = [str(c) for c in
+                            self._data.get_commodity_categories() if c]
+                except Exception:  # noqa: BLE001 — нет данных -> только «Любая»
+                    cats = []
+            for c in sorted(set(cats)):
+                ru = i18n.category_ru(c)
+                combo.addItem(("%s (%s)" % (ru, c)) if ru and ru != c else c, c)
+            idx = combo.findData(current)
+            combo.setCurrentIndex(idx if idx >= 0 else 0)
+        finally:
+            combo.blockSignals(False)
+            self._loading_filters = was
+
     @Slot()
     def _reset_strict_filters(self):
         """Этап 08 (U4-2): «Сбросить фильтры» — снимает две строгие галочки
@@ -3373,6 +3517,14 @@ class MainWindow(QMainWindow):
             parts.append("только в наличии")
         if self.strict_demand_chk.isChecked():
             parts.append("строгий спрос")
+        # Фича F8: активный фильтр категории / строгая пала корабля
+        cat_sel = (self.search_category_combo.currentData()
+                   if hasattr(self, "search_category_combo") else None)
+        if cat_sel:
+            parts.append("категория: %s" % cat_sel)
+        if (getattr(self, "strict_landing_chk", None) is not None
+                and self.strict_landing_chk.isChecked()):
+            parts.append("только палы моего корабля")
         if parts:
             lbl.setText("Активные фильтры: %s" % "; ".join(parts))
             lbl.setVisible(True)
@@ -5264,9 +5416,19 @@ class MainWindow(QMainWindow):
         extra["t_dock"] = float(self._settings.t_dock_min)
         extra["area_mode"] = getattr(self, "_region_area_mode", "anchor")
         extra["status_footer"] = self._status_footer_text(r.offer.sell_station_name)
+        # Фича F9: мини-график истории цен товара (внутри модалки деталей v2)
+        chart_box = None
+        try:
+            chart_box = self._make_offer_price_chart(
+                [(r.offer.buy_system_name, r.offer.buy_station_name),
+                 (r.offer.sell_system_name, r.offer.sell_station_name)],
+                r.offer.symbol, r.offer.commodity_name)
+        except Exception:  # noqa: BLE001 — детали полезны и без графика
+            log.debug("История цен не встроена в детали контракта v2",
+                      exc_info=True)
         _show_text_dialog(self, "Детали контракта",
                           self._region_offer_details_text(r, extra),
-                          copy_route=True)
+                          copy_route=True, extra_widget=chart_box)
 
     def _offer_cache_extra(self, o) -> dict:
         """Из последнего кэша региона достать для деталей реальные остаток/
@@ -5510,6 +5672,11 @@ class MainWindow(QMainWindow):
             "Данные от %s. Цены в игре могут отличаться от показанных. "
             "«Вся вселенная» = синхронизированные системы (%s). "
             "Расчёт времени — модель [ОЦЕНКА], настраивается в «Настройках». "
+            # Фича F8 (пакет 2026-12-29, п. «в»): честная плашка о природе
+            # «контрактов» — игровых заданий (миссий) в данных программы нет
+            "Контракты программы — торговые маршруты «купить → продать», а не "
+            "игровые задания: заданий (bounty/passenger/exploration и т.п.) "
+            "в данных программы нет. "
             # M3-пробел + Permit-ветвь B (вердикт 03 §7.2 правка 1): данных о
             # permits/репутации в проекте НЕТ — честно говорим об этом и
             # отправляем сверять доступ в карту галактики игры.
@@ -5537,6 +5704,11 @@ class MainWindow(QMainWindow):
             bool(getattr(self._settings, "strict_stock", True)))
         self.strict_demand_chk.setChecked(
             bool(getattr(self._settings, "strict_demand", False)))
+        # Фича F8: строгая пала + категория товара из настроек (восстановление
+        # — программная установка под _loading_filters, handler не срабатывает)
+        self.strict_landing_chk.setChecked(
+            bool(getattr(self._settings, "ship_strict_landing", False)))
+        self._populate_search_category_combo()
         # Контракт точки закупки (вердикт 03 §8.2 Б): восстановление из
         # настроек — программная установка под _loading_filters (handler
         # не срабатывает: ни сохранения, ни пересчёта). До раннего return
@@ -6241,6 +6413,12 @@ class MainWindow(QMainWindow):
             ), ship), strict_demand=self.strict_demand_chk.isChecked(),
             strict_stock=self.strict_stock_chk.isChecked(),
             cargo_max_t=int(self.search_cargo_spin.value()))
+            # Фича F8: фильтр категории из UI переопределяет категории
+            # настроек (движок фильтрует TradeConfig.categories сам)
+            cat_sel = (self.search_category_combo.currentData()
+                       if hasattr(self, "search_category_combo") else None)
+            if cat_sel:
+                cfg = replace(cfg, categories=frozenset([str(cat_sel)]))
         except Exception as exc:  # noqa: BLE001
             self._set_error("Настройки поиска некорректны: %s" % exc)
             return
@@ -6269,7 +6447,15 @@ class MainWindow(QMainWindow):
         self.search_btn.setEnabled(False)
         self._busy_label.setText("Читаем ed.db…")
         self.states.setCurrentWidget(self._busy_page)
-        worker = SearchWorker(rows, cfg, stations, self.pad_combo.currentData())
+        # Фича F8: строгая пала — при ВКЛ чекбокса передаётся класс палы
+        # КОРАБЛЯ (вместо «любая» в pad_combo с допускающей семантикой
+        # неизвестных пал); значение запоминается для честного текста примечаний
+        pad_filter = self.pad_combo.currentData()
+        if (self.strict_landing_chk is not None
+                and self.strict_landing_chk.isChecked()):
+            pad_filter = ship.pad_size
+        self._v1_effective_pad_filter = pad_filter
+        worker = SearchWorker(rows, cfg, stations, pad_filter)
         self._v1_unknown_pad_names = list(worker.unknown_pad_names)
         worker.finished.connect(self._on_search_finished)
         # Ссылка держит воркер живым до завершения (иначе GC удалит QObject
@@ -6319,7 +6505,11 @@ class MainWindow(QMainWindow):
             shown = ", ".join(unknown_pads[:4])
             more = ("" if len(unknown_pads) <= 4
                     else " и ещё %d" % (len(unknown_pads) - 4))
-            pad_data = self.pad_combo.currentData()
+            # Фича F8: для ветвления берётся ЭФФЕКТИВНЫЙ фильтр пал (при ВКЛ
+            # чекбоксе строгой палы передаётся пала корабля даже при «любая»
+            # в pad_combo) — текст честно отражает, что было на самом деле
+            pad_data = getattr(self, "_v1_effective_pad_filter",
+                               self.pad_combo.currentData())
             if pad_data is None:
                 # Ветка «любая» (вердикт 03 §5.3, дословно): допуск с
                 # предупреждением — станции НЕ исключались.
@@ -6605,12 +6795,83 @@ class MainWindow(QMainWindow):
             n_visual += max(1, -(-len(ln) // per_line))
         text.setFixedHeight(n_visual * fm.height() + 20)
         layout.addWidget(text)
+        # Фича F9: мини-график истории цен товара контракта (склад
+        # market_store.db; при отсутствии данных — честная плашка)
+        try:
+            buy_sys = self._system_name_by_id64(o.buy_system_id64)
+            sell_sys = self._system_name_by_id64(o.sell_system_id64)
+            layout.addWidget(self._make_offer_price_chart(
+                [(buy_sys, o.buy_station_name),
+                 (sell_sys, o.sell_station_name)],
+                o.symbol, o.commodity_name))
+        except Exception:  # noqa: BLE001 — детали полезны и без графика
+            log.debug("История цен не встроена в детали контракта",
+                      exc_info=True)
         close_btn = _dialog_close_btn(dlg)
         close_btn.setToolTip("Закрыть это окно с подробным расчётом.")
         close_btn.clicked.connect(dlg.accept)
         layout.addWidget(close_btn, 0, Qt.AlignRight)
         dlg.adjustSize()
         dlg.exec()
+
+    # ------------------------- фича F9: история цен (мини-график)
+
+    def _load_price_points(self, system_name, station_name, symbol):
+        """Точки истории цен товара из склада рынков market_store.db
+        (чтение mode=ro; сети НЕТ). Пустой список — данных нет: виджет
+        покажет честную плашку «история накапливается с синхронизаций»."""
+        try:
+            mstore = _load_market_store()
+            db_path = sync_service.region_cache_dir() / "market_store.db"
+            rows = mstore.load_history(db_path, system_name or "",
+                                       station_name or "", symbol or "",
+                                       limit=30)
+        except Exception:  # noqa: BLE001 — график не критичен для деталей
+            return []
+        out = []
+        for r in rows:
+            ts_raw = str(r.get("ts") or "")
+            try:
+                dt = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            out.append((dt, r.get("buy_price"), r.get("sell_price")))
+        return out
+
+    def _make_offer_price_chart(self, stations, symbol, commodity_name):
+        """Блок «История цен товара»: переключатель станции покупки/продажи
+        + PriceHistoryChart. stations: [(system_name|None, station_name)].
+        Виджет строится ВСЕГДА — при отсутствии данных внутри плашка."""
+        from app.price_chart import PriceHistoryChart
+        box = QWidget()
+        vbox = QVBoxLayout(box)
+        vbox.setContentsMargins(0, 8, 0, 0)
+        title = QLabel("История цен товара «%s» (%s) — по снимкам "
+                       "синхронизаций" % (commodity_name, symbol))
+        title.setWordWrap(True)
+        title.setStyleSheet(_muted_style())
+        vbox.addWidget(title)
+        row = QHBoxLayout()
+        combo = QComboBox()
+        for sys_name, st_name in stations:
+            label = st_name or "—"
+            if sys_name:
+                label = "%s (%s)" % (st_name, sys_name)
+            combo.addItem(label)
+        chart = PriceHistoryChart()
+
+        def _reload(idx):
+            if 0 <= idx < len(stations):
+                sys_name, st_name = stations[idx]
+                chart.set_data(self._load_price_points(sys_name, st_name,
+                                                       symbol))
+
+        combo.currentIndexChanged.connect(_reload)
+        row.addWidget(combo)
+        row.addWidget(chart, 1)
+        vbox.addLayout(row)
+        _reload(0)
+        return box
 
     def _v1_body_extra(self, o) -> dict:
         """Планета/тело станций покупки и продажи из кэшей регионов (кэш
@@ -13815,6 +14076,23 @@ class MainWindow(QMainWindow):
         body.addWidget(self.help_browser, 1)
         root.addLayout(body, 1)
 
+        # Фича F1 (пакет фич 2026-12-29): кнопка «Проверить обновления» и
+        # строка состояния адреса проверок (settings.update_check_url).
+        upd_row = QHBoxLayout()
+        self.update_check_btn = QPushButton("Проверить обновления")
+        self.update_check_btn.setToolTip(
+            "Сверить версию программы с последней опубликованной.\n"
+            "Если адрес проверок не задан — программа честно скажет\n"
+            "об этом и как его задать. Сеть — только для этой проверки.")
+        self.update_check_btn.clicked.connect(self._on_update_check_clicked)
+        self.update_check_status = QLabel("")
+        self.update_check_status.setWordWrap(True)
+        self.update_check_status.setStyleSheet(_muted_style())
+        upd_row.addWidget(self.update_check_btn)
+        upd_row.addWidget(self.update_check_status, 1)
+        root.addLayout(upd_row)
+        self._update_check_status_label()
+
         self._help_topics = [
             ("1. Быстрый старт — как получить первые маршруты", (
                 "БЫСТРЫЙ СТАРТ (5 шагов)\n\n"
@@ -14075,7 +14353,9 @@ class MainWindow(QMainWindow):
                 "   • data/local_cache.db (SQLite, в %LOCALAPPDATA%\\EDTraderAssistant\\data\\) — единая локальная БД "
                 "кэшей приложения: снимки регионов поиска и сканы колец добычи хранятся и читаются отсюда.\n"
                 "   • market_store.db — per-system склад рынков (по одной самой свежей системной записи, чтобы "
-                "синхронизация одного региона ускоряла следующий: системы со свежей отметкой fetched_at не качаются заново).\n"
+                "синхронизация одного региона ускоряла следующий: системы со свежей отметкой fetched_at не качаются заново) "
+                "и история цен: снимки накапливаются с каждой синхронизации, мини-график — в деталях контракта "
+                "(тема «39. История цен — мини-график»).\n"
                 "   • settings.json — ваши настройки (корабль, трюм, капитал, позиция и т.д.). Лежит в %LOCALAPPDATA%, "
                 "поэтому пересборка дистрибутива и обновление программы НЕ сбрасывают ваши настройки.\n"
                 "   • data/sync_state.json (в папке проекта) — журнал статусов последних запусков sync-скриптов "
@@ -14700,7 +14980,10 @@ class MainWindow(QMainWindow):
         # при построении темы; тесты подменяют app.window.read_build_info.
         self._help_topics.append((
             "32. О программе — версия и список изменений",
-            "Версия программы: %s.\n\n%s"
+            "Версия программы: %s. Кнопка «Проверить обновления» внизу "
+            "вкладки «Помощь» сверяет её с последней опубликованной "
+            "(адрес задаётся в настройках; тема «37. Проверка "
+            "обновлений»).\n\n%s"
             "Список изменений (новая версия — первой):\n\n%s\n\n%s"
             % (APP_VERSION, self._build_marker_text(),
                "\n".join(_notes_lines).rstrip(),
@@ -14875,6 +15158,78 @@ class MainWindow(QMainWindow):
             "7. Если файл данных отсутствует — подвкладка честно об этом "
             "сообщает, экраны фита работают как прежде."
         ))
+        # Тема №37 (фича F1, пакет фич 2026-12-29) — в КОНЕЦ списка.
+        self._help_topics.append((
+            "37. Проверка обновлений",
+            "КНОПКА «ПРОВЕРИТЬ ОБНОВЛЕНИЯ» (внизу вкладки «Помощь»)\n\n"
+            "Сверяет версию программы (показана в теме «32. О программе») с "
+            "версией, опубликованной разработчиком, и показывает результат в "
+            "окне: есть ли новая версия, её дату и ссылку на релиз.\n\n"
+            "АДРЕС ПРОВЕРКИ:\n"
+            "   • По умолчанию адрес НЕ задан — кнопка тогда честно пишет, "
+            "что проверка не настроена, и как её настроить.\n"
+            "   • Чтобы включить: откройте файл settings.json в папке "
+            "%LOCALAPPDATA%\\EDTraderAssistant и заполните поле "
+            "\"update_check_url\" публичной ссылкой на JSON-файл с метой "
+            "релиза (version, url, published_at). Такую мету и команду "
+            "публикации печатает скрипт tools/publish/publish_update_meta.py "
+            "(в собранной программе он не нужен — только при выпуске "
+            "релиза).\n\n"
+            "ЧЕСНОСТЬ ПРОВЕРКИ:\n"
+            "   • Проверка — единственное сетевое действие по кнопке; все "
+            "остальные функции программы работают с локальными данными.\n"
+            "   • Если сети нет, адрес истёк или формат файла изменился — "
+            "программа не падает, а пишет причину неудачи и работает дальше "
+            "как обычно.\n"
+            "   • Установка новой версии — вручную: старую программу можно "
+            "закрыть (полный выход — «Выход» в меню трея) и запустить "
+            "новый установщик по ссылке из результата проверки."
+        ))
+        # Темы №38/№39 (фичи F8/F9, пакет фич 2026-12-29) — в КОНЕЦ списка.
+        self._help_topics.append((
+            "38. Фильтр контрактов: категория товара и посадка",
+            "ФИЛЬТРЫ ПАНЕЛИ «ВАШ КОРАБЛЬ И ОБЩИЕ ФИЛЬТРЫ» (вкладка "
+            "«Поиск контрактов», действуют в обоих режимах поиска)\n\n"
+            "• «Категория товара» — сужает выдачу по категории товара "
+            "(например, Металлы, Потребительские товары). Список строится "
+            "из каталога товаров программы, «Любая» — без фильтра. "
+            "Важно: при активном фильтре товары с НЕИЗВЕСТНОЙ категорией "
+            "(пустая категория в данных рынка) в выдачу не попадают — это "
+            "правило расчёта, а не потеря данных.\n\n"
+            "• «Только станции, где садится мой корабль» (по умолчанию "
+            "ВЫКЛ) — в обычном поиске оставляет только станции, куда ваш "
+            "корабль садится по классу посадочной площадки (S/M/L); "
+            "станции без данных о посадке исключаются. Без галочки "
+            "действует прежняя мягкая логика «любая пала»: станции с "
+            "неизвестной посадкой допускаются с предупреждением.\n\n"
+            "ЧЕСТНО О ДАННЫХ: «контракты» программы — это торговые маршруты "
+            "«купить товар → продать товар», а не игровые задания. Заданий "
+            "типа bounty/passenger/exploration в данных программы нет — "
+            "фильтровать их нечем; разрешения (permits) и репутация тоже не "
+            "проверяются.\n\n"
+            "Пригодность под корабль учитывается расчётом и без фильтров: "
+            "объём сделки ограничивается вашим трюмом и капиталом, класс "
+            "палы корабля проверяется движком в режиме «От текущей точки»."
+        ))
+        self._help_topics.append((
+            "39. История цен — мини-график в деталях контракта",
+            "МИНИ-ГРАФИК ЦЕН ТОВАРА (фича 2026-12-29)\n\n"
+            "Где: двойной клик по строке результата (или Enter) открывает "
+            "«Детали контракта»; под подробным расчётом — блок «История цен "
+            "товара» с переключателем станции покупки/продажи.\n\n"
+            "Что показывает: две линии — цена закупки и цена сбыта товара "
+            "на выбранной станции по снимкам данных, которые программа "
+            "СОХРАНЯЛА при синхронизациях региона (локальный склад "
+            "market_store.db, таблица price_history). Наведение мышью на "
+            "точку показывает дату и обе цены.\n\n"
+            "ЧЕСТНО О НАКОПЛЕНИИ: история начинается с момента установки "
+            "этой версии программы и накапливается с каждой синхронизацией "
+            "региона (хранятся последние снимки, не старше двух недель). "
+            "Пока снимков меньше двух, блок честно пишет: «истории пока "
+            "нет, накапливается с следующих синхронизаций» — это НЕ ошибка.\n\n"
+            "График — только просмотр цен из уже сохранённых данных; "
+            "сеть для него не вызывается."
+        ))
         self.help_list.currentRowChanged.connect(self._show_help_row)
         self.help_tab = page
         _ti = self.tabs.addTab(page, "Помощь")
@@ -14888,7 +15243,8 @@ class MainWindow(QMainWindow):
     # вкладкам. Непривязанные темы (безопасность карты) — в «Сессии и разное».
     _HELP_SECTIONS = (
         ("Старт", (1, 2, 13)),
-        ("Поиск контрактов", (3, 4, 5, 6, 7, 12, 27)),
+        # Темы №38/№39 (фичи F8/F9, пакет 2026-12-29) — дописаны в конец.
+        ("Поиск контрактов", (3, 4, 5, 6, 7, 12, 27, 38, 39)),
         ("Синхронизация и данные", (10, 11, 17, 21)),
         ("Маршруты и цепочки", (8, 20)),
         ("Добыча", (9, 19)),
@@ -14898,7 +15254,9 @@ class MainWindow(QMainWindow):
         # Темы №33/№34 дописаны в конец (вердикт 03 §8.8) — номера 1-32 не
         # сдвинуты; тема №32 «О программе» остаётся в прежней секции.
         # Тема №35 «Оверлей поверх игры» (вердикт 06 §15.3) — в конец списка.
-        ("Сессии и разное", (14, 28, 29, 32, 33, 34, 35)),
+        # Тема №37 «Проверка обновлений» (фича F1, пакет 2026-12-29) — рядом
+        # с темой №32 «О программе» в этой же секции.
+        ("Сессии и разное", (14, 28, 29, 32, 33, 34, 35, 37)),
     )
 
     def _filter_help_topics(self, query: str):
@@ -14957,6 +15315,55 @@ class MainWindow(QMainWindow):
         t_idx = item.data(Qt.ItemDataRole.UserRole) if item is not None else -1
         if isinstance(t_idx, int) and 0 <= t_idx < len(self._help_topics):
             self.help_browser.setPlainText(self._help_topics[t_idx][1])
+
+    # ------------------------- фича F1: самопроверка обновлений («Помощь»)
+
+    def _update_check_status_label(self):
+        """Строка состояния адреса проверок под справкой (фича F1)."""
+        lbl = getattr(self, "update_check_status", None)
+        if lbl is None:
+            return
+        url = (getattr(self._settings, "update_check_url", "") or "").strip()
+        if url:
+            lbl.setText("Адрес проверок обновлений задан: %s" % url)
+        else:
+            lbl.setText("Адрес проверок обновлений не задан (поле "
+                        "update_check_url в settings.json) — подробности в "
+                        "теме «37. Проверка обновлений».")
+
+    @Slot()
+    def _on_update_check_clicked(self):
+        url = (getattr(self._settings, "update_check_url", "") or "").strip()
+        if not url:
+            QMessageBox.information(
+                self, "Проверка обновлений",
+                update_check.NOT_CONFIGURED_MESSAGE % APP_VERSION)
+            return
+        if getattr(self, "_update_check_running", False):
+            return
+        self._update_check_running = True
+        self.update_check_btn.setEnabled(False)
+        worker = UpdateCheckWorker(url, APP_VERSION)
+        self._active_workers.append(worker)
+        worker.finished.connect(
+            lambda res: self._on_update_check_done(res, worker))
+        worker.finished.connect(lambda *a: self._active_workers.remove(worker))
+        from PySide6.QtCore import QThreadPool
+        QThreadPool.globalInstance().start(worker)
+
+    @Slot(object)
+    def _on_update_check_done(self, res, worker):
+        self._update_check_running = False
+        btn = getattr(self, "update_check_btn", None)
+        if btn is not None:
+            btn.setEnabled(True)
+        self._update_check_status_label()
+        if getattr(res, "status", "") == update_check.STATUS_ERROR:
+            QMessageBox.warning(self, "Проверка обновлений",
+                                getattr(res, "message", "Неизвестная ошибка"))
+        else:
+            QMessageBox.information(self, "Проверка обновлений",
+                                    getattr(res, "message", ""))
 
     def _tune_tables_compact(self):
         """Однострочные ячейки и заголовки без переноса (длинный текст — многоточие
@@ -15263,6 +15670,12 @@ class MainWindow(QMainWindow):
             ), ship), strict_demand=self.strict_demand_chk.isChecked(),
                 strict_stock=self.strict_stock_chk.isChecked(),
                 cargo_max_t=int(self.search_cargo_spin.value()))
+            # Фича F8: фильтр категории товара (v2 — то же поле
+            # TradeConfig.categories; движок фильтрует сам)
+            cat_sel = (self.search_category_combo.currentData()
+                       if hasattr(self, "search_category_combo") else None)
+            if cat_sel:
+                cfg = replace(cfg, categories=frozenset([str(cat_sel)]))
             # Контракт точки закупки (вердикт 03 §8.2 Г): побочный эффект
             # to_trade_config (home_station_id=player_station_id) СНЯТ единым
             # сбросом для ВСЕХ call-site'ов этой функции при режиме "any"

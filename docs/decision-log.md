@@ -1349,4 +1349,21 @@ GE-1 K-1 подтверждён reconcile GE-2 эмпирически (window.py
   текст `set_ship_combo`). Три новых теста (мок QClipboard / логика спина /
   блокировка сокета+Popen). Личная проверка ГЧ: run_all RC=0/106, CJK=0,
   спот-чеки по file:line подтверждены. Отчёт:
-  `_expert_reports/feat-f2-f4-f6-f7-window.md`.
+  `_expert_reports/feat-f2-f4-f6-f7-window.md`.- 2026-12-29 (пакет F1–F9, волна 3: F1+F8+F9, agent-311): F1 — модуль
+  `app/update_check.py` (JSON-мета с алиасами полей; для 1drv.ms — двухшаговый
+  поток из RESEARCH-F1; мягкая деградация без трейсбеков), поле
+  `settings.update_check_url` (пусто = честное сообщение), кнопка «Проверить
+  обновления» в «Помощи» (QThreadPool-воркер), `tools/publish/
+  publish_update_meta.py` (dry-run по умолчанию, --publish только явно;
+  против OneDrive НЕ запускался). F8 — комбо «Категория товара» + чекбокс
+  «Только станции, где садится мой корабль» (default ВЫКЛ), персист
+  `search_categories`/`ship_strict_landing`, интеграция через replace-цепочки
+  run_search/_v2_cfg_from_form, плашка «контракты = торговые маршруты». F9 —
+  таблица `price_history` в market_store (PK system/station/symbol/ts,
+  INSERT OR IGNORE, prune keep=14/30 дней), хук в fetch_region.py в том же
+  try/except (сбой истории не ломает синк), `app/price_chart.py` QPainter-only
+  (QtCharts не бандлится), встраивание в обе модалки деталей, плашка при <2
+  точек. 5 новых тестов; правки 4 существующих (счётчики тем справки 36→39,
+  тултип update_check_url, spy-сигнатура). Личная проверка ГЧ: run_all
+  RC=0/110, CJK=0, секретный скан publish-скрипта чист. Отчёт:
+  `_expert_reports/feat-f1-f8-f9-window.md`.
