@@ -338,6 +338,7 @@ MODULE_LABELS = {
     "system_coords": "Координаты",
     "edsm_region": "Регион «от текущей точки»",
     "fast_economy": "Быстрое обновление цен",
+    "eddn_prices": "Цены из EDDN",
     "ed_db": "База данных",
 }
 
@@ -349,6 +350,8 @@ SYNC_MODULE_NAMES = {
     "economy": "Экономика",
     "coords": "Координаты",
     "all": "Всё",
+    # N7 (вечерний batch 2026-12-29): модуль точечной догрузки цен EDDN
+    "eddn_prices": "Цены из EDDN",
 }
 
 
@@ -368,6 +371,9 @@ SYNC_ESTIMATES = {
     "economy": "~10 сек",
     "coords": "~10 сек",
     "all": "~2–3 мин",
+    # N7: до 25 станций × (1 поиск + до 5 извлечений) × pacing 2 с;
+    # внутренний soft-deadline скрипта — 600 с
+    "eddn_prices": "~2–6 мин",
 }
 
 
@@ -420,6 +426,7 @@ MODULE_SOURCES = {
     "system_coords": "EDSM",
     "edsm_region": "EDSM",
     "fast_economy": "Spansh (loops + /api/station; EDSM-фолбэк)",
+    "eddn_prices": "edgalaxydata.space (community-архив EDDN)",
     "ed_db": "локальная БД проекта",
     "ships": "Корабли",
     "modules": "Модули",
@@ -673,7 +680,10 @@ CHAIN_FUEL_TIP = (
 # (ok/partial/error) остаются в коде и логах. Цвета — theme-aware
 # _sync_status_color() (этап 08, U2-1: был инлайн #2e7d32/#b07d00/#b00020
 # без учёта темы, dark-контраст 2.10-4.23).
-SYNC_STATUS_LABELS = {"ok": "готово", "partial": "частично", "error": "ошибка"}
+# N7: «empty»/«skipped» порождает только модуль eddn_prices (покрытие архива /
+# offline-гейт) — для него статус честный, но НЕ ошибка.
+SYNC_STATUS_LABELS = {"ok": "готово", "partial": "частично", "error": "ошибка",
+                      "empty": "нет данных", "skipped": "пропущено"}
 
 
 def sync_status_label(status: str) -> str:
@@ -2396,9 +2406,20 @@ class ChainDialog(QDialog):
 
 class SyncDialog(QDialog):
     """Диалог выбора модулей синхронизации (меню трея «Синхронизировать…»
-    и вкладка «Синхронизация»): ships / modules / economy (+ coords)."""
+    и вкладка «Синхронизация»): ships / modules / economy (+ coords) +
+    N7 «Цены из EDDN» (точечная догрузка price_history, по умолчанию ВЫКЛ)."""
 
-    def __init__(self, parent=None, available=("ships", "modules", "economy", "coords")):
+    # Тултип чекбокса EDDN (N7, вечерний batch 2026-12-29): честно — что это
+    # ДОПОЛНЕНИЕ к региональной синке и что покрытие архива неравномерное.
+    EDDN_TIP = ("Дополняет историю цен свежими сообщениями EDDN из "
+                "community-архива (edgalaxydata.space) для станций "
+                "синхронизированного региона. Покрытие архива неравномерное: "
+                "для тихих станций свежих сообщений может не быть — это не "
+                "ошибка. Основная синку региона не заменяет.")
+
+    def __init__(self, parent=None,
+                 available=("ships", "modules", "economy", "coords",
+                            "eddn_prices")):
         super().__init__(parent)
         self.setWindowTitle("Синхронизация данных")
         layout = QVBoxLayout(self)
@@ -2407,10 +2428,13 @@ class SyncDialog(QDialog):
         names = {"ships": "Корабли",
                  "modules": "Модули",
                  "economy": "Экономика",
-                 "coords": "Координаты систем"}
+                 "coords": "Координаты систем",
+                 "eddn_prices": "Цены из EDDN (commodity-архив)"}
         for m in available:
             cb = QCheckBox(names.get(m, m))
             cb.setChecked(m == "economy")
+            if m == "eddn_prices":
+                cb.setToolTip(self.EDDN_TIP)
             self._checks[m] = cb
             layout.addWidget(cb)
         btns = QHBoxLayout()
@@ -8866,7 +8890,7 @@ class MainWindow(QMainWindow):
         rows = []
         for key in ("ed_commons_ships", "coriolis_modules", "fdevids_csv",
                     "spansh_economy", "system_coords", "edsm_region",
-                    "fast_economy", "ed_db"):
+                    "fast_economy", "eddn_prices", "ed_db"):
             entry = state.get(key) or {}
             label = MODULE_LABELS.get(key, key)
             status = entry.get("status", "нет данных")
@@ -8935,6 +8959,24 @@ class MainWindow(QMainWindow):
                     # Вердикт 05 §4.1: при «нет данных/никогда» «Детали» не
                     # пустые — человеческое пояснение, чем строка заполняется.
                     detail_parts.append(FAST_ECONOMY_DETAIL_HINT)
+            elif key == "eddn_prices":
+                # N7: догрузка цен EDDN — сколько записей/станций дала
+                # последняя догрузка; «пустой» исход честный (покрытие
+                # архива неравномерное — это не ошибка)
+                if entry.get("rows_appended") is not None:
+                    detail_parts.append(
+                        "добавлено %s"
+                        % plural(int(entry["rows_appended"]),
+                                 "запись цен", "записи цен", "записей цен"))
+                if entry.get("stations_ok") is not None:
+                    detail_parts.append(
+                        "станций с данными: %s"
+                        % plural(int(entry["stations_ok"]),
+                                 "станция", "станции", "станций"))
+                if entry.get("status") == "empty":
+                    detail_parts.append(
+                        "свежих сообщений EDDN по выбранным станциям нет — "
+                        "покрытие архива неравномерное")
             elif key == "ed_db" and entry.get("rows"):
                 detail_parts.append(plural(len(entry["rows"]), "таблица",
                                            "таблицы", "таблиц"))
@@ -15857,6 +15899,14 @@ class MainWindow(QMainWindow):
             "пока нет — она накапливается с следующих синхронизаций "
             "региона. График появится после второго снимка цен этой "
             "станции» — это НЕ ошибка.\n\n"
+            "ДОПОЛНИТЕЛЬНЫЙ ИСТОЧНИК («Цены из EDDN»): в меню трея "
+            "«Синхронизировать…» есть чекбокс «Цены из EDDN (commodity-"
+            "архив)» — он точечно догружает в ту же историю свежие "
+            "сообщения EDDN из community-архива (edgalaxydata.space) для "
+            "станций синхронизированного региона. Покрытие архива "
+            "неравномерное: для тихих станций свежих сообщений может не "
+            "быть — это не ошибка; основная синка региона EDDN не заменяет."
+            "\n\n"
             "График — только просмотр цен из уже сохранённых данных; "
             "сеть для него не вызывается."
         ))

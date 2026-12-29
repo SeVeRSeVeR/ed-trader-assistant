@@ -1499,4 +1499,16 @@ GE-1 K-1 подтверждён reconcile GE-2 эмпирически (window.py
   формулировки), off-by-one строк отчёта (splitlines vs wc -l), срез
   modules.json не персистентизирован (ED-37), указатель fit_engine.py — за
   владельцем. Личная проверка ГЧ: маркеры и CJK=0 во всех 4 отчётах.
-  Далее — N7 EXEC (EDDN live-цены).
+  Далее — N7 EXEC (EDDN live-цены).- 2026-12-29 (вечерний batch, N7 EXEC + docs-хвосты): реализован модуль
+  точечной догрузки цен EDDN — `tools/sync/fetch_eddn.py` (stdlib-only,
+  edgalaxydata.space/eddn-lookup-v2: `/stations/{name}` + точечные `/events`
+  со фильтром `commodity/3`; запись через существующий
+  `market_store.append_history` БЕЗ правок модуля; статус sync_state
+  `eddn_prices`, «empty» — легитимный статус). В UI: чекбокс «Цены из EDDN
+  (commodity-архив)» в SyncDialog, по умолчанию ВЫКЛ (источник сторонний,
+  без SLA — зафиксировано как ED-38; пометка к ED-3). Решение: НЕ включать
+  в run_all и НЕ класть в агрегат «all» (зависимость от внешнего сервиса
+  не должна ронять базовую синхронизацию). Тесты: +63 проверки
+  (`test_fetch_eddn.py`, моки без сети), база 115 файлов, RC=0, CJK=0.
+  Личная проверка ГЧ: спот-чеки fetch_eddn/MODULE_SCRIPTS/чекбокс, маркер
+  отчёта `_expert_reports/evening-n7-exec.md`. Коммит N7 — см. git log.

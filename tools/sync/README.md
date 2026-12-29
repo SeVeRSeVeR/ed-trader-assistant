@@ -44,6 +44,25 @@ python tools/sync/fetch_equipment.py --anchor "HIP 97950" --radius 20
 python tools/sync/fetch_equipment.py --anchor "HIP 97950" --only-system --force
 ```
 
+### Точечная догрузка цен из EDDN (community-архив) — по желанию из приложения
+
+`tools/sync/fetch_eddn.py` **не входит в `run_all.py`**: вызывается из приложения
+синхрон-модулем `eddn_prices` (чекбокс «Цены из EDDN (commodity-архив)» в меню
+«Синхронизировать…», по умолчанию ВЫКЛ). Источник — сторонний community-архив
+edgalaxydata.space (eddn-lookup-v2: `/stations/{name}` + точечные `/events` с
+фильтром схемы `commodity/3`); пауза `PAUSE_S=2`, offline-гейт по настройкам.
+Запись истории — через существующий `market_store.append_history` (модуль не
+правился); статус — `sync_state.json`, ключ `eddn_prices`, статусы
+`ok`/`empty`/`partial`/`error`/`skipped` (`empty` — «свежих сообщений по
+выбранным станциям нет», легитимный статус, не ошибка). Ограничения стороннего
+сервиса (без SLA/rate-limit-документации, неравномерное покрытие станций) —
+GAPS ED-38. Пример CLI (после завершения сеть из приложения не нужна):
+
+```
+python tools/sync/fetch_eddn.py --anchor "HIP 97950" --max-stations 30
+python tools/sync/fetch_eddn.py --system "HIP 97950" --min-date-days 14
+```
+
 ## 3. Артефакты
 
 - `data/ed_commons/ships.json` — перезаписывается целиком.

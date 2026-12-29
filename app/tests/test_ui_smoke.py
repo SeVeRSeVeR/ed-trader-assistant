@@ -325,9 +325,10 @@ def main():
 
     # --- 5. вкладка «Синхронизация» ---
     win.tabs.setCurrentIndex(1)
-    check(win.sync_table.rowCount() == 8,
-          "таблица модулей: 8 строк статусов (6 + edsm_region, GA-1 "
-          "2026-12-27 + fast_economy, этап 02 §1.5 п.3)")
+    check(win.sync_table.rowCount() == 9,
+          "таблица модулей: 9 строк статусов (6 + edsm_region, GA-1 "
+          "2026-12-27 + fast_economy, этап 02 §1.5 п.3 + eddn_prices, "
+          "задача N7 вечернего batch 2026-12-29)")
     check("Возраст данных экономики" in win.economy_age_label.text()
           or "синхронизацию" in win.economy_age_label.text(),
           "возраст экономики отображён: %s" % win.economy_age_label.text())

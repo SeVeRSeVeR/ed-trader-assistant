@@ -44,6 +44,13 @@ MODULE_SCRIPTS = {
     "economy": "fetch_economy.py",
     "coords": "fetch_coords.py",
     "all": "run_all.py",
+    # N7 (вечерний batch 2026-12-29): цены из EDDN — точечная догрузка
+    # price_history из community-архива (tools/sync/fetch_eddn.py; статус
+    # пишет сам скрипт ключом sync_state "eddn_prices"). Ключа НЕТ в
+    # MODULE_STATUS_KEYS намеренно: агрегат «all» (худший из ключей, CR-2)
+    # не должен зависеть от доступности стороннего EDDN-архива (анализ §3.3-1:
+    # сервис без SLA); статус модуля run_sync берёт по rc (0/2 -> ok/partial).
+    "eddn_prices": "fetch_eddn.py",
 }
 MODULE_STATUS_KEYS = {
     "ships": "ed_commons_ships",
