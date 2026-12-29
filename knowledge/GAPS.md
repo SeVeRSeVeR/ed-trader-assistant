@@ -401,9 +401,25 @@
   `f91747808511afb96831049444350a18fd0ee1cc724429c680edc4f58c424048`; тест
   `test_engineering_dataset_integrity.py` расширен (38/0).
   Отчёт: `_expert_reports/feat-f3-dedup.md`.
-- ED-36 (открыт, night29-09 ревью 2026-12-29 — R9-3/N-3) Спин «Радиус»
+- ED-36 (закрыт 2026-12-29, пакет F1–F9 F4; был открыт night29-09 ревью 2026-12-29 — R9-3/N-3) Спин «Радиус»
   задизейблен галочкой «Только система якоря» безусловно
   (`window.py:_on_search_only_anchor_toggled`), в том числе в режимах
   radius/jumps, где значение спина всё же используется. Поведение задокументировано
   вердиктом 03 §8.1 В (подписано) — правка (включать спин в режимах radius/jumps)
   только через шаг D с панелью 03/04.
+  ЗАКРЫТ 2026-12-29 (пакет F1–F9, F4, agent-310, коммит 7178161): чистая
+  функция `_radius_spin_enabled(area_mode, only_anchor)` (app/window.py:369) —
+  спин гасится галочкой только в охватах anchor/system, в radius/jumps активен
+  (факт: ключ кэша региона при only_anchor радиуса не содержит); тест
+  `app/tests/test_radius_spin_gate.py` (34 проверки); QA-раунды 1–2 F-пакета
+  подтвердили. Отчёт: `_expert_reports/feat-f2-f4-f6-f7-window.md`.
+- ED-37 (открыт, вечерний batch 2026-12-29, N6-анализ agent-321 §6 п.1 +
+  статус N6-EXEC agent-326) Срез coriolis-data для инженерии: таксономия
+  применения модификаций (`modifications/modifications.json`, 59 записей
+  type×method) ПЕРСИСТЕНТИЗИРОВАНА — `data/engineering/modifications_taxonomy.json`
+  (сборщик `tools/build/build_engineering_taxonomy.py`, sha256 b3fed130…,
+  лицензионная схема ED-32 personal_use_only, dist-игнор `engineering` действует).
+  НЕ персистентизирован срез `modules.json` (инженеры по grade) — вне
+  минимального плана N6; решение за отдельной волной. [не проверено]: состав
+  среза modules.json. Источник: дампы `_scratch/night29-07-p2/` (временные,
+  могут быть удалены).

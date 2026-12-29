@@ -38,8 +38,9 @@ from PySide6.QtWidgets import (
     QTextEdit, QVBoxLayout, QWidget,
 )
 
-from app import (age_scale, autostart, cache_db, engineering_lookup,
-                 equipment_engine, fit_engine, game_session, hull_armor, i18n,
+from app import (age_scale, autostart, cache_db, engineering_calc,
+                 engineering_lookup, equipment_engine, fit_engine,
+                 game_session, hull_armor, i18n,
                  journal_tracker, jump_range, loadout_fit, market_import,
                  mining_trade_bridge, profile_transfer, quick_check,
                  refresh_service, ship_guide, sync_service, update_check)
@@ -12500,6 +12501,97 @@ class MainWindow(QMainWindow):
         self.ft_subtabs.setTabToolTip(
             _si, "Справочник инженерных модификаций: эффекты и значения по "
                  "ступеням.")
+        # N6 (вечерний batch 2026-12-29): подвкладка «5. Инженерия-расчёт
+        # [ОЦЕНКА]» — ОТДЕЛЬНЫЙ слой «оценка по данным справочника» поверх
+        # базового фита (app/engineering_calc.py). Итоги fit_engine НЕ
+        # пересчитываются (вердикт 07 §1.2 binding): экраны фита и базовый
+        # расчёт остаются стоковыми; здесь — диапазоны «до/после» для ОДНОЙ
+        # выбранной модификации. Датасет/таксономия отсутствуют — честный
+        # fallback (прецедент подвкладки 4).
+        p5 = QWidget()
+        v5 = QVBoxLayout(p5)
+        v5.setContentsMargins(6, 6, 6, 6)
+        v5.setSpacing(5)
+        self.ft_eng_calc_source_label = QLabel("")
+        self.ft_eng_calc_source_label.setWordWrap(True)
+        self.ft_eng_calc_source_label.setStyleSheet(_muted_style())
+        set_widget_tooltip(
+            self.ft_eng_calc_source_label,
+            "Источник данных и формул расчёта «до/после». На итоги фита на "
+            "соседних подвкладках не влияет.")
+        v5.addWidget(self.ft_eng_calc_source_label)
+        ec_row = QHBoxLayout()
+        ec_row.addWidget(QLabel("Модуль:"))
+        self.ft_eng_calc_module_combo = QComboBox()
+        self.ft_eng_calc_module_combo.setMinimumContentsLength(24)
+        set_widget_tooltip(
+            self.ft_eng_calc_module_combo,
+            "Позиция текущего фита: установленный модуль, базовая система "
+            "корабля или выбранная броня корпуса. Список — с подходящими "
+            "инженерными модификациями.")
+        self.ft_eng_calc_module_combo.currentIndexChanged.connect(
+            self._on_eng_calc_module_changed)
+        ec_row.addWidget(self.ft_eng_calc_module_combo, 1)
+        ec_row.addWidget(QLabel("Модификация:"))
+        self.ft_eng_calc_mod_combo = QComboBox()
+        self.ft_eng_calc_mod_combo.setMinimumContentsLength(20)
+        set_widget_tooltip(
+            self.ft_eng_calc_mod_combo,
+            "Модификация для выбранного модуля (имя и суть из справочника). "
+            "Дубли имён помечены «вариант N/M» — это разные игровые "
+            "модификации.")
+        self.ft_eng_calc_mod_combo.currentIndexChanged.connect(
+            self._on_eng_calc_mod_changed)
+        ec_row.addWidget(self.ft_eng_calc_mod_combo, 1)
+        ec_row.addWidget(QLabel("Ступень:"))
+        self.ft_eng_calc_grade_combo = QComboBox()
+        set_widget_tooltip(
+            self.ft_eng_calc_grade_combo,
+            "Ступень Improvement (G1–G5). Значения — диапазон: quality-ролл "
+            "в игре случаен, точечное число не показывается.")
+        self.ft_eng_calc_grade_combo.currentIndexChanged.connect(
+            self._on_eng_calc_grade_changed)
+        ec_row.addWidget(self.ft_eng_calc_grade_combo)
+        v5.addLayout(ec_row)
+        self.ft_eng_calc_table = self._eq_make_table(
+            ["Характеристика", "База (каталог)", "С инженерией [ОЦЕНКА]",
+             "Метод применения", "Пояснение"],
+            [190, 110, 170, 180, 300])
+        _set_left_headers(self.ft_eng_calc_table, (
+            "Характеристика", "База (каталог)", "С инженерией [ОЦЕНКА]",
+            "Метод применения", "Пояснение"), {
+            0: "Характеристика модуля, которую затрагивает модификация "
+               "(EN-ключ источника + RU-пояснение проекта)",
+            1: "Текущее значение модуля из локального каталога; «—» — базы "
+               "нет (число не выдумывается)",
+            2: "Диапазон [низ, верх] после применения: quality-ролл случаен, "
+               "точечного значения нет",
+            3: "Семантика coriolis-data: процент/число × мультипликативно/"
+               "аддитивно/перезапись (формулы Module.js:240-286)",
+            4: "Особенности применения или честный пропуск (базы нет)",
+        })
+        self.ft_eng_calc_table.setToolTip(
+            "Оценка «до/после» для ОДНОЙ выбранной модификации. Итоги фита "
+            "на соседних подвкладках не меняются. Подробнее — вкладка "
+            "«Помощь».")
+        v5.addWidget(self.ft_eng_calc_table, 1)
+        self.ft_eng_calc_summary_label = QLabel("")
+        self.ft_eng_calc_summary_label.setWordWrap(True)
+        self.ft_eng_calc_summary_label.setStyleSheet(_muted_style())
+        v5.addWidget(self.ft_eng_calc_summary_label)
+        self.ft_eng_calc_notes_label = QLabel("")
+        self.ft_eng_calc_notes_label.setWordWrap(True)
+        self.ft_eng_calc_notes_label.setStyleSheet(_muted_style())
+        v5.addWidget(self.ft_eng_calc_notes_label)
+        self._eng_calc_selections = []
+        self._eng_calc_dataset = None
+        self._eng_calc_taxonomy = None
+        self._refresh_eng_calc()
+        _si = self.ft_subtabs.addTab(p5, "5. Инженерия-расчёт [ОЦЕНКА]")
+        # N-10 (вердикт 08 §7.2): тултип подвкладки ≤ 80 симв.
+        self.ft_subtabs.setTabToolTip(
+            _si, "Оценка «до/после» для одной инженерной модификации "
+                 "в текущем фите.")
         self.ft_subtabs.currentChanged.connect(self._on_fit_subtab_changed)
 
         self.ft_guide_only_rec_chk.toggled.connect(lambda *_a: self._apply_guide_filter())
@@ -12535,6 +12627,7 @@ class MainWindow(QMainWindow):
             self._update_fit_cost_line(None)
             self._ft_refresh_bulkhead_combo(None)
             self._ft_update_bulkhead_info_label()
+            self._refresh_eng_calc()
             return None
         # Волна 2 (вердикт §7.4): каталог бронь для выбранного корабля — до
         # чтения выбора; сигналы комбо заблокированы внутри (рекурсии нет).
@@ -12651,6 +12744,9 @@ class MainWindow(QMainWindow):
         self._render_fit_power_label(res)
         self._ft_update_bulkhead_info_label()
         self._ft_populate_pad_tooltip()
+        # N6: экран «Инженерия-расчёт» — ОТДЕЛЬНАЯ оценка поверх нового фита
+        # (итоги фита выше не меняются; вердикт 07 §1.2 binding).
+        self._refresh_eng_calc()
         return res
 
     def _ft_populate_pad_tooltip(self):
@@ -13181,6 +13277,10 @@ class MainWindow(QMainWindow):
             # Этап 07: справочник инженерии перечитывается при входе на
             # подвкладку (датасет мог появиться между запусками окна).
             self._refresh_eng_table()
+        elif index == 4:
+            # N6: экран «Инженерия-расчёт» перечитывается при входе на
+            # подвкладку (фит/датасет/таксономия могли измениться).
+            self._refresh_eng_calc()
 
     # === Этап 07: подвкладка «4. Инженерия (справка)» (вердикт 07 §4) ===
     # СПРАВОЧНЫЙ просмотр: итоги фита (ft_summary_label, энергобаланс,
@@ -13324,6 +13424,268 @@ class MainWindow(QMainWindow):
         except OSError as exc:
             log.warning("engineering_show_mods: не удалось сохранить: %s", exc)
         self._populate_eng_table()
+
+    # === N6: подвкладка «5. Инженерия-расчёт [ОЦЕНКА]» ===
+    # ОТДЕЛЬНЫЙ слой «оценка по данным справочника» (app/engineering_calc.py)
+    # поверх базового фита: итоги fit_engine НЕ пересчитываются (вердикт
+    # 07 §1.2 binding) — экраны фита остаются стоковыми. Показ — ДИАПАЗОНЫ
+    # (quality-ролл случаен); отсутствие данных — честный пропуск/fallback.
+
+    _ENG_CALC_FALLBACK_DATASET = (
+        "Инженерия-расчёт недоступен: файл инженерных данных не найден или "
+        "повреждён. Остальные экраны фита не меняются — базовый расчёт "
+        "инженерные модификации не моделирует; подробнее: «Помощь», тема "
+        "«Инженерия…».")
+    _ENG_CALC_FALLBACK_TAXONOMY = (
+        "Инженерия-расчёт недоступен: файл семантики применения модификаций "
+        "не найден или повреждён. Остальные экраны фита не меняются; "
+        "справочный просмотр — подвкладка «4. Инженерия (справка)».")
+
+    def _refresh_eng_calc(self, *_args):
+        """Плашка-источник + комбо модулей + заполнение экрана расчёта.
+        Датасет/таксономия отсутствуют или битые — честный fallback
+        (мягкое чтение, исключение НЕ пробрасываем)."""
+        if not hasattr(self, "ft_eng_calc_table"):
+            return
+        try:
+            dataset = engineering_lookup.load_dataset()
+        except Exception:  # noqa: BLE001 — мягкое чтение (прецедент i18n)
+            dataset = None
+        try:
+            taxonomy = engineering_calc.load_taxonomy()
+        except Exception:  # noqa: BLE001 — мягкое чтение таксономии
+            taxonomy = None
+        self._eng_calc_dataset = dataset
+        self._eng_calc_taxonomy = taxonomy
+        combos = (self.ft_eng_calc_module_combo, self.ft_eng_calc_mod_combo,
+                  self.ft_eng_calc_grade_combo)
+        ok, reason = engineering_calc.calc_status(dataset, taxonomy)
+        if not ok:
+            self.ft_eng_calc_source_label.setText(
+                self._ENG_CALC_FALLBACK_DATASET
+                if reason == "dataset_missing"
+                else self._ENG_CALC_FALLBACK_TAXONOMY)
+            for combo in combos:
+                combo.blockSignals(True)
+                combo.clear()
+                combo.setEnabled(False)
+                combo.blockSignals(False)
+            self._eng_calc_selections = []
+            self.ft_eng_calc_table.setRowCount(0)
+            self.ft_eng_calc_summary_label.setText("")
+            self.ft_eng_calc_notes_label.setText("")
+            return
+        for combo in combos:
+            combo.setEnabled(True)
+        meta = dataset.get("meta") if isinstance(dataset.get("meta"), dict) else {}
+        date = str(meta.get("dataset_date") or "—")
+        sha = str(meta.get("commit_sha") or "")
+        short_sha = sha[:7] if sha else "—"
+        self.ft_eng_calc_source_label.setText(
+            "Данные: снимок датасета от %s, коммит %s (coriolis-data; данные "
+            "— IP Frontier Developments, личное использование). %s"
+            % (date, short_sha, engineering_calc.CALC_SOURCE_LABEL))
+        fit = getattr(self, "_fit_result", None)
+        try:
+            bh = self._ft_selected_bulkhead()
+        except Exception:  # noqa: BLE001 — комбо брони может быть не готово
+            bh = None
+        try:
+            self._eng_calc_selections = engineering_calc.build_selections(
+                dataset, taxonomy, fit, bh)
+        except Exception:  # noqa: BLE001 — битый датасет не роняет окно
+            self._eng_calc_selections = []
+        combo = self.ft_eng_calc_module_combo
+        cur = combo.currentData()
+        combo.blockSignals(True)
+        combo.clear()
+        if not self._eng_calc_selections:
+            combo.addItem("— (в текущем фите нет позиций с подходящими "
+                          "модификациями)", None)
+        else:
+            for s in self._eng_calc_selections:
+                combo.addItem(s["label"], s["key"])
+        idx = -1 if cur is None else combo.findData(cur)
+        combo.setCurrentIndex(idx if idx >= 0 else 0)
+        combo.blockSignals(False)
+        self._populate_eng_calc()
+
+    def _on_eng_calc_module_changed(self, *_args):
+        self._populate_eng_calc()
+
+    def _on_eng_calc_mod_changed(self, *_args):
+        self._populate_eng_calc()
+
+    def _on_eng_calc_grade_changed(self, *_args):
+        self._populate_eng_calc()
+
+    def _current_eng_calc_selection(self):
+        key = self.ft_eng_calc_module_combo.currentData()
+        return next((s for s in self._eng_calc_selections
+                     if s.get("key") == key), None)
+
+    def _populate_eng_calc(self):
+        """Таблица «до/после» + итоги + допущения для текущего выбора
+        (модуль × модификация × ступень). Исключений наружу НЕ бросается:
+        выбора нет — честное сообщение."""
+        if not hasattr(self, "ft_eng_calc_table"):
+            return
+        t = self.ft_eng_calc_table
+        sel = self._current_eng_calc_selection()
+        # Комбо «Модификация» (выбор сохраняется по fdname при смене модуля).
+        mod_combo = self.ft_eng_calc_mod_combo
+        prev_fd = None
+        if mod_combo.currentData() is not None:
+            bps_old = (sel or {}).get("blueprints") or []
+            i_cur = int(mod_combo.currentData())
+            if 0 <= i_cur < len(bps_old):
+                prev_fd = bps_old[i_cur].get("fdname")
+        mod_combo.blockSignals(True)
+        mod_combo.clear()
+        if sel:
+            for i, bp in enumerate(sel["blueprints"]):
+                mod_combo.addItem(bp["label"], i)
+        else:
+            mod_combo.addItem("—", None)
+        target = 0
+        if sel and prev_fd:
+            for i in range(mod_combo.count()):
+                if sel["blueprints"][i].get("fdname") == prev_fd:
+                    target = i
+                    break
+        mod_combo.setCurrentIndex(target)
+        mod_combo.blockSignals(False)
+        # Комбо «Ступень» (по умолчанию — высшая ступень выбранной модификации).
+        grade_combo = self.ft_eng_calc_grade_combo
+        bp_index = mod_combo.currentData()
+        grades = {}
+        if sel and isinstance(bp_index, int) \
+                and 0 <= bp_index < len(sel["blueprints"]):
+            grades = sel["blueprints"][bp_index].get("grades") or {}
+        prev_grade = grade_combo.currentData()
+        grade_combo.blockSignals(True)
+        grade_combo.clear()
+        for gk in sorted(grades, key=engineering_lookup._grade_sort_key):
+            grade_combo.addItem("G%s" % gk, gk)
+        idx = -1 if prev_grade is None else grade_combo.findData(prev_grade)
+        if idx < 0 and grade_combo.count():
+            idx = grade_combo.count() - 1
+        grade_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        grade_combo.blockSignals(False)
+        # Расчёт «до/после».
+        if sel is None or not isinstance(bp_index, int) \
+                or grade_combo.currentData() is None \
+                or not isinstance(self._eng_calc_dataset, dict) \
+                or not isinstance(self._eng_calc_taxonomy, dict):
+            t.setRowCount(0)
+            self.ft_eng_calc_summary_label.setText(
+                "— Выберите модуль, модификацию и ступень (в текущем фите "
+                "нет позиций с подходящими модификациями).")
+            self.ft_eng_calc_notes_label.setText("")
+            return
+        ship = self._ft_selected_ship() or {}
+        base_armour = ship.get("base_armour")
+        base_armour = float(base_armour) if isinstance(
+            base_armour, (int, float)) else None
+        try:
+            bh = self._ft_selected_bulkhead()
+        except Exception:  # noqa: BLE001
+            bh = None
+        try:
+            res = engineering_calc.evaluate_selection(
+                getattr(self, "_fit_result", None), bh, base_armour, sel,
+                bp_index, str(grade_combo.currentData()),
+                self._eng_calc_dataset, self._eng_calc_taxonomy)
+        except Exception as exc:  # noqa: BLE001 — сбой расчёта не роняет окно
+            t.setRowCount(0)
+            self.ft_eng_calc_summary_label.setText(
+                "Инженерия-расчёт: ошибка расчёта — %s" % exc)
+            self.ft_eng_calc_notes_label.setText("")
+            return
+        rows = res.get("rows") or []
+        t.setRowCount(len(rows))
+        for i, row in enumerate(rows):
+            base_txt = "—" if row.get("base") is None \
+                else "%g" % row["base"]
+            if row.get("low") is None:
+                rng_txt = "пропуск"
+            else:
+                rng_txt = "[%g, %g]" % (row["low"], row["high"])
+            vals = [row.get("feature_ru") or row.get("feature") or "—",
+                    base_txt, rng_txt, row.get("method") or "—",
+                    row.get("note") or ""]
+            for c, val in enumerate(vals):
+                it = QTableWidgetItem(str(val))
+                set_item_tooltip(it, str(val))
+                t.setItem(i, c, it)
+        self.ft_eng_calc_summary_label.setText(
+            self._eng_calc_summary_text(res.get("summary") or {}))
+        notes_parts = [engineering_calc.COVERAGE_NOTE,
+                       engineering_calc.PRICE_NOTE]
+        notes_parts.extend(str(a) for a in res.get("assumptions") or [])
+        notes_parts.extend(str(n) for n in res.get("notes") or [])
+        self.ft_eng_calc_notes_label.setText(
+            "\n".join("— " + n for n in notes_parts if n))
+
+    def _eng_calc_summary_text(self, s: dict) -> str:
+        """Блок итогов «до/после» (масса/энергобаланс/прыжок/броня/цена);
+        отсутствующие величины — честные строки, числа не выдумываются."""
+        tag = engineering_calc.ESTIMATE_TAG
+        lines = []
+        mass_total = s.get("mass_total_t")
+        mass_range = s.get("mass_range")
+        if isinstance(mass_total, (int, float)):
+            if isinstance(mass_range, (list, tuple)) and len(mass_range) == 2:
+                lines.append("Масса фита: %g т (база) → [%g, %g] т с выбранной "
+                             "модификацией %s."
+                             % (mass_total, mass_range[0], mass_range[1], tag))
+            else:
+                lines.append("Масса фита: %g т (база) — диапазон не построен "
+                             "(данных нет)." % mass_total)
+        balance = s.get("balance_mw")
+        balance_range = s.get("balance_range")
+        if isinstance(balance, (int, float)):
+            if isinstance(balance_range, (list, tuple)) and len(balance_range) == 2:
+                lines.append("Энергобаланс: %g МВт (база) → [%g, %g] МВт %s."
+                             % (balance, balance_range[0], balance_range[1],
+                                tag))
+            else:
+                lines.append("Энергобаланс: %g МВт (база) — диапазон не "
+                             "построен (данных нет)." % balance)
+        jump_base = s.get("jump_ly_base")
+        jump_range = s.get("jump_range")
+        if isinstance(jump_base, (int, float)):
+            if isinstance(jump_range, (list, tuple)) and len(jump_range) == 2:
+                lines.append("Прыжок: %g ly (база) → [%g, %g] ly %s — формула "
+                             "EDCD/coriolis, сухая масса раскладки (без "
+                             "топлива и покупных лимпетов)."
+                             % (jump_base, jump_range[0], jump_range[1], tag))
+            else:
+                lines.append("Прыжок: %g ly (база) — диапазон не построен "
+                             "(данных нет)." % jump_base)
+        armor_base = s.get("armor_base")
+        armor_range = s.get("armor_range")
+        if isinstance(armor_base, (int, float)):
+            if isinstance(armor_range, (list, tuple)) and len(armor_range) == 2:
+                lines.append("Броня: %g (база) → [%g, %g] %s — формула "
+                             "EDCD/coriolis (Calculations.js:616); игровая "
+                             "сверка не выполнена."
+                             % (armor_base, armor_range[0], armor_range[1],
+                                tag))
+            else:
+                lines.append("Броня: %g (база) — модификация не меняет "
+                             "усиление корпуса (см. таблицу)." % armor_base)
+        cost = s.get("cost_total_cr")
+        if isinstance(cost, int):
+            materials = s.get("materials") or {}
+            mat_txt = ", ".join("%s ×%s" % (k, v)
+                                for k, v in materials.items()) or "—"
+            lines.append("Цена: каталожная %s CR (инженерия стоимость покупки "
+                         "не меняет). Материалы: %s."
+                         % (self._fmt_cr(cost), mat_txt))
+        if not lines:
+            return "— Итоги не построены (нет фита или данных)."
+        return "\n".join(lines)
 
     def _on_ft_pp_rating_changed(self, *_args):
         self._guide_cache_key = None
@@ -15409,7 +15771,11 @@ class MainWindow(QMainWindow):
             "добавляет к справочной таблице лишь дополнительную колонку "
             "значений и ничего в расчётах фита не меняет.\n"
             "7. Если файл данных отсутствует — подвкладка честно об этом "
-            "сообщает, экраны фита работают как прежде."
+            "сообщает, экраны фита работают как прежде.\n"
+            "8. Расчёт «до/после»: на подвкладке «5. Инженерия-расчёт "
+            "[ОЦЕНКА]» — ОТДЕЛЬНАЯ оценка для ОДНОЙ выбранной модификации "
+            "(значения — диапазоны, quality-ролл случаен); итоги фита на "
+            "соседних подвкладках не меняются."
         ))
         # Тема №37 (фича F1, пакет фич 2026-12-29) — в КОНЕЦ списка.
         self._help_topics.append((

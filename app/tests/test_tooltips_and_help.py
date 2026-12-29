@@ -664,7 +664,8 @@ def test_tab_tooltips():
             if name in _TAB_TIPS_VERDICT:
                 check(tip == _TAB_TIPS_VERDICT[name],
                       "тултип вкладки «%s» дословно: %r" % (name, tip))
-        check(win.ft_subtabs.count() == 4, "fit-подвкладок 4")
+        # N6 (вечерний batch 2026-12-29): 5-я подвкладка «Инженерия-расчёт».
+        check(win.ft_subtabs.count() == 5, "fit-подвкладок 5")
         for i in range(win.ft_subtabs.count()):
             name = win.ft_subtabs.tabText(i)
             tip = win.ft_subtabs.tabToolTip(i)

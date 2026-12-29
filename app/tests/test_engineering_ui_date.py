@@ -89,10 +89,14 @@ def test_subtab_created_and_topic36():
     _help_topics с дословным заголовком (§4.5); 36 в _HELP_SECTIONS."""
     win = _make_window()
     try:
-        check(win.ft_subtabs.count() == 4,
-              "ft_subtabs: 4 подвкладки (получено %d)" % win.ft_subtabs.count())
+        # N6 (вечерний batch 2026-12-29): добавлена 5-я подвкладка
+        # «5. Инженерия-расчёт [ОЦЕНКА]» — имена 1-4 НЕ сдвинуты.
+        check(win.ft_subtabs.count() == 5,
+              "ft_subtabs: 5 подвкладок (получено %d)" % win.ft_subtabs.count())
         check(win.ft_subtabs.tabText(3) == "4. Инженерия (справка)",
               "имя 4-й подвкладки дословно: %r" % win.ft_subtabs.tabText(3))
+        check(win.ft_subtabs.tabText(4) == "5. Инженерия-расчёт [ОЦЕНКА]",
+              "имя 5-й подвкладки дословно (N6): %r" % win.ft_subtabs.tabText(4))
         titles = [t for t, _x in win._help_topics]
         t36 = [t for t in titles if t.startswith("36.")]
         check(len(t36) == 1, "тема №36 ровно одна: %s" % t36)
