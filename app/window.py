@@ -918,11 +918,23 @@ def _styled_text_edit(parent, object_name: str) -> QTextEdit:
 
 
 def _dialog_close_btn(parent) -> QPushButton:
-    """Кнопка «Закрыть» диалога с единым stylesheet (две копии :585/:4501)."""
+    """Кнопка «Закрыть» диалога с единым stylesheet (две копии :585/:4501).
+    Тултип по умолчанию — UX-29 N4 (UX-1 §2): v1-модалка деталей переопределяет
+    его своим текстом, остальные диалоги получают базовый."""
     btn = QPushButton("Закрыть")
     btn.setObjectName("dialogCloseBtn")
     btn.setStyleSheet(_DIALOG_CLOSE_QSS)
+    btn.setToolTip("Закрыть это окно.")
     return btn
+
+
+def _flash_copy_feedback(btn: "QPushButton") -> None:
+    """UX-29 N4 (UX-2 Р-2.1): обратная связь копирования В ОКНЕ — кнопка на
+    2.5 с показывает «Скопировано ✓». Без трея region_tray_message остаётся
+    без получателя (main.py: tray=None) и копирование проходило молча."""
+    old = btn.text()
+    btn.setText("Скопировано ✓")
+    QTimer.singleShot(2500, lambda: btn.setText(old))
 
 
 _MARKET_STORE_MOD = None
@@ -990,6 +1002,7 @@ def _show_text_dialog(parent, title: str, text: str, copy_route: bool = False,
                 fn(text, "Маршрут скопирован в буфер обмена.")
             else:
                 QGuiApplication.clipboard().setText(text)
+            _flash_copy_feedback(copy_btn)
 
         copy_btn.clicked.connect(_do_copy)
         bar = QHBoxLayout()
@@ -2759,9 +2772,11 @@ class MainWindow(QMainWindow):
         # «всегда пусто» было недостижимо из UI)
         self.reset_filters_btn = QPushButton("Сбросить фильтры")
         self.reset_filters_btn.setToolTip(
-            "Снять строгие фильтры («Только в наличии», «Строгий спрос») и "
-            "запустить поиск заново в текущем режиме. «Сбросить к настройкам» "
-            "возвращает значения полей к вкладке «Настройки».")
+            "Снять все активные фильтры выдачи: «Только в наличии»,\n"
+            "«Строгий спрос», категорию товара («Любая») и строгую палу\n"
+            "корабля — и запустить поиск заново в текущем режиме.\n"
+            "«Сбросить к настройкам» возвращает значения полей к\n"
+            "вкладке «Настройки».")
         self.reset_filters_btn.clicked.connect(self._reset_strict_filters)
 
         # Вариант A (UX-ревизия 2026-12-27): одна общая группа полей, действующих
@@ -2966,13 +2981,14 @@ class MainWindow(QMainWindow):
         self.region_only_anchor_chk = QCheckBox("Только система якоря")
         # Этап 08 (U4-1, арбитраж 1): значение зеркалируется на вкладку
         # «Синхронизация» (имя контрола поиска сохранено по консенсусу)
+        # UX-29 N4 (UX-1 §5): строки ≤78 зн. (явные переносы).
         self.region_only_anchor_chk.setToolTip(
-            "Синхронизировать и искать строго внутри одной системы-якоря, без "
-            "соседних систем (сфера не запрашивается). Кэш хранится отдельно — "
-            "общий регион не затирается. Значение зеркалируется на вкладку "
-            "«Синхронизация». Поле «Радиус» гаснет в охватах «Покупка в "
-            "системе-якоре» и «В текущей системе»; в охватах «В радиусе» и "
-            "«В пределах N прыжков» радиус остаётся активен.")
+            "Синхронизировать и искать строго внутри одной системы-якоря,\n"
+            "без соседних систем (сфера не запрашивается). Кэш хранится\n"
+            "отдельно — общий регион не затирается. Значение зеркалируется\n"
+            "на вкладку «Синхронизация». Поле «Радиус» гаснет в охватах\n"
+            "«Покупка в системе-якоре» и «В текущей системе»; в охватах\n"
+            "«В радиусе» и «В пределах N прыжков» радиус остаётся активен.")
         self.region_only_anchor_chk.toggled.connect(
             self._on_search_only_anchor_toggled)
         reg_info = QHBoxLayout()
@@ -3505,10 +3521,18 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _reset_strict_filters(self):
-        """Этап 08 (U4-2): «Сбросить фильтры» — снимает две строгие галочки
-        и перезапускает поиск в текущем режиме."""
+        """Этап 08 (U4-2) + UX-29 N4 (Р-3.2/UX-1 #2): «Сбросить фильтры»
+        снимает ВСЕ сужающие фильтры, которые перечисляет строка
+        «Активные фильтры»: две строгие галочки, категорию товара (F8 —
+        в «Любая») и строгую палу (F8 — выкл), затем перезапускает поиск
+        в текущем режиме."""
         self.strict_stock_chk.setChecked(False)
         self.strict_demand_chk.setChecked(False)
+        combo = getattr(self, "search_category_combo", None)
+        if combo is not None and combo.currentIndex() != 0:
+            combo.setCurrentIndex(0)  # «Любая» (data=None)
+        if getattr(self, "strict_landing_chk", None) is not None:
+            self.strict_landing_chk.setChecked(False)
         if self.search_mode_region_rb.isChecked():
             self.run_region_search()
         else:
@@ -3525,13 +3549,23 @@ class MainWindow(QMainWindow):
             parts.append("только в наличии")
         if self.strict_demand_chk.isChecked():
             parts.append("строгий спрос")
-        # Фича F8: активный фильтр категории / строгая пала корабля
+        # Фича F8: активный фильтр категории / строгая пала корабля.
+        # UX-29 N4 (Р-4/UX-1 #4): категория — русским именем (i18n-цепочка
+        # та же, что в комбо: «Металлы (Metals)»), а не сырым кодом.
         cat_sel = (self.search_category_combo.currentData()
                    if hasattr(self, "search_category_combo") else None)
         if cat_sel:
-            parts.append("категория: %s" % cat_sel)
+            ru = i18n.category_ru(str(cat_sel))
+            name = ("%s (%s)" % (ru, cat_sel)) if ru and ru != str(cat_sel) \
+                else str(cat_sel)
+            parts.append("категория: %s" % name)
+        # UX-29 N4 (UX-2 С3/Р-3.3): в режиме «От текущей точки (по региону)»
+        # чекбокс строгой палы ни на что не влияет (движок палы проверяет
+        # ВСЕГДА) — в строку активных фильтров он не выводится.
+        region_mode = (getattr(self, "search_mode_region_rb", None) is not None
+                       and self.search_mode_region_rb.isChecked())
         if (getattr(self, "strict_landing_chk", None) is not None
-                and self.strict_landing_chk.isChecked()):
+                and self.strict_landing_chk.isChecked() and not region_mode):
             parts.append("только палы моего корабля")
         if parts:
             lbl.setText("Активные фильтры: %s" % "; ".join(parts))
@@ -5527,6 +5561,12 @@ class MainWindow(QMainWindow):
         menu = QMenu(self)
         act_details = menu.addAction("Детали расчёта…")
         act_copy = menu.addAction("Копировать маршрут (текстом)")
+        # UX-29 N4 (UX-2 Р-2.2): состав короткой строки отличается от полного
+        # текста модалки «Копировать маршрут» — поясняем в тултипе пункта.
+        act_copy.setToolTip(
+            "Короткий текст: станция → система, товар, объём (без цен).\n"
+            "Полный текст деталей — кнопка «Копировать маршрут»\n"
+            "в «Деталях расчёта».")
         act_chain = menu.addAction("Построить сложный маршрут…")
         # Скрытая фильтром строка (только видимость, индексы целы) — пункт
         # трекера не предлагается (вердикт 03 §4.4 + §2.5).
@@ -5678,14 +5718,17 @@ class MainWindow(QMainWindow):
         # без сырого ISO с T/Z.
         date_txt = fmt_data_date(data_date) if data_date else "нет данных"
         self.disclaimer.setText(
-            "Данные от %s. Цены в игре могут отличаться от показанных. "
-            "«Вся вселенная» = синхронизированные системы (%s). "
-            "Расчёт времени — модель [ОЦЕНКА], настраивается в «Настройках». "
+            # UX-29 N4 (UX-1 §3 №10): плашка о природе «контрактов» — ПЕРВАЯ
+            # фраза дисклеймера (ключевая для новичка: само название вкладки
+            # «Поиск контрактов» вводит в заблуждение).
             # Фича F8 (пакет 2026-12-29, п. «в»): честная плашка о природе
             # «контрактов» — игровых заданий (миссий) в данных программы нет
             "Контракты программы — торговые маршруты «купить → продать», а не "
             "игровые задания: заданий (bounty/passenger/exploration и т.п.) "
             "в данных программы нет. "
+            "Данные от %s. Цены в игре могут отличаться от показанных. "
+            "«Вся вселенная» = синхронизированные системы (%s). "
+            "Расчёт времени — модель [ОЦЕНКА], настраивается в «Настройках». "
             # M3-пробел + Permit-ветвь B (вердикт 03 §7.2 правка 1): данных о
             # permits/репутации в проекте НЕТ — честно говорим об этом и
             # отправляем сверять доступ в карту галактики игры.
@@ -5881,6 +5924,9 @@ class MainWindow(QMainWindow):
         self._apply_search_ui_mode_visibility()
         # F-TR-6 (волна 3): метка стартового режима следует за radio-кнопкой
         self._update_mode_note()
+        # UX-29 N4 (UX-2 С3): строка активных фильтров зависит от режима
+        # (строгая пала выводится только в обычном режиме поиска).
+        self._update_active_filters_label()
         is_reg = self.search_mode_region_rb.isChecked()
         self._settings.search_ui_mode = "region" if is_reg else "system"
         if not getattr(self, "_loading_filters", False):
@@ -6704,6 +6750,11 @@ class MainWindow(QMainWindow):
         menu = QMenu(self)
         act_details = menu.addAction("Детали расчёта…")
         act_copy = menu.addAction("Копировать маршрут (текстом)")
+        # UX-29 N4 (UX-2 Р-2.2): состав короткой строки — в тултипе пункта.
+        act_copy.setToolTip(
+            "Короткий текст: станция → система, товар, объём (без цен).\n"
+            "Полный текст деталей — «Детали расчёта…» →\n"
+            "«Копировать маршрут».")
         act_chain = menu.addAction("Построить сложный маршрут…")
         # Скрытая фильтром строка — пункт трекера не предлагается.
         act_tracker = None
@@ -6836,6 +6887,7 @@ class MainWindow(QMainWindow):
                 fn(detail_text, "Маршрут скопирован в буфер обмена.")
             else:
                 QGuiApplication.clipboard().setText(detail_text)
+            _flash_copy_feedback(copy_btn)
 
         copy_btn.clicked.connect(_do_copy)
         bar = QHBoxLayout()
@@ -6885,10 +6937,16 @@ class MainWindow(QMainWindow):
         vbox.addWidget(title)
         row = QHBoxLayout()
         combo = QComboBox()
-        for sys_name, st_name in stations:
+        # UX-29 N4 (UX-1 §4 №9 / UX-2 Р-4.4): роль станции в метке —
+        # иначе покупка и сбыт на ОДНОЙ станции дают два одинаковых пункта.
+        roles = ("покупка", "сбыт")
+        for i, (sys_name, st_name) in enumerate(stations):
             label = st_name or "—"
             if sys_name:
                 label = "%s (%s)" % (st_name, sys_name)
+            if len(stations) > 1:
+                label = "%s — %s" % (label, roles[i] if i < len(roles)
+                                     else "точка %d" % (i + 1))
             combo.addItem(label)
         chart = PriceHistoryChart()
 
@@ -7997,10 +8055,11 @@ class MainWindow(QMainWindow):
         # (консенсус §4, T5).
         self.sync_region_only_anchor_chk = QCheckBox(
             "Синхронизировать только система-якорь")
+        # UX-29 N4 (UX-1 §5): строки ≤78 зн. (явные переносы).
         self.sync_region_only_anchor_chk.setToolTip(
-            "Загрузить станции и цены только выбранной системы-якоря, без "
-            "соседних систем (радиус не влияет; кэш отдельный). Значение "
-            "зеркалируется на вкладку «Поиск контрактов».")
+            "Загрузить станции и цены только выбранной системы-якоря,\n"
+            "без соседних систем (радиус не влияет; кэш отдельный).\n"
+            "Значение зеркалируется на вкладку «Поиск контрактов».")
         self.sync_region_only_anchor_chk.toggled.connect(
             self._on_sync_only_anchor_toggled)
         # Этап 08 (U4-1): зеркалирование радиуса между вкладками (только
@@ -8856,6 +8915,15 @@ class MainWindow(QMainWindow):
             self.bg_status_label.setText("Фоновая синхронизация: ошибка "
                                          "проверки (%s)." % exc)
             return
+        # UX-29 N4 (UX-2 С5/Р-5.1): в offline-режиме фоновый таймер
+        # заблокирован гейтом main.py ВСЕГДА — «следующая через <12 ч»
+        # было бы нечестной обещацией. Говорим правду о приостановке.
+        if self._economy_mode() == "offline":
+            self.bg_status_label.setText(
+                "Фоновая синхронизация экономики приостановлена: режим "
+                "«%s» (интернет не используется)."
+                % self._economy_mode_title())
+            return
         # D6/U4: без ссылок на внутренние документы; пользовательская суть
         due_txt = "требуется: скоро начнётся (интервал ~12 ч)" if info["due"] \
             else "не требуется: следующая через <12 ч"
@@ -9504,6 +9572,8 @@ class MainWindow(QMainWindow):
         self._update_chain_refresh_btn()
         # Вердикт 05 §4.3 п.3: явные сетевые кнопки — под offline-гейт
         self._update_network_buttons_enabled()
+        # UX-29 N4 (UX-2 С5): статус фонового синка зависит от режима.
+        self._update_bg_status()
         self.settings_status.setText(
             "Режим экономики сохранён: %s." % self._economy_mode_title())
         log.info("Режим экономики: %s", s.economy_mode)
@@ -14113,10 +14183,14 @@ class MainWindow(QMainWindow):
         # строка состояния адреса проверок (settings.update_check_url).
         upd_row = QHBoxLayout()
         self.update_check_btn = QPushButton("Проверить обновления")
+        # UX-29 N4 (UX-2 Р-1.4): кнопка активна и в offline-режиме —
+        # говорим об этом прямо (единственное сетевое действие по кнопке).
         self.update_check_btn.setToolTip(
             "Сверить версию программы с последней опубликованной.\n"
             "Если адрес проверок не задан — программа честно скажет\n"
-            "об этом и как его задать. Сеть — только для этой проверки.")
+            "об этом и как его задать. Сеть — только для этой проверки;\n"
+            "кнопка работает даже в режиме «Только сохранённые\n"
+            "данные (без сети)» — это единственное исключение.")
         self.update_check_btn.clicked.connect(self._on_update_check_clicked)
         self.update_check_status = QLabel("")
         self.update_check_status.setWordWrap(True)
@@ -14224,7 +14298,9 @@ class MainWindow(QMainWindow):
                 "панели поиска (и на панели добычи). В настройках важна только ДАЛЬНОСТЬ прыжка корабля в ly — "
                 "по ней программа переводит расстояние в прыжки. Меняя лимит прыжков на панели, в Настройки идти не надо.\n\n"
                 "«Только система якоря» — сужает кэш и поиск строго до одной системы без соседей (синхронизируется "
-                "быстро — одна система вместо сферы).\n"
+                "быстро — одна система вместо сферы). При этой галочке спин «Радиус» ВЫКЛЮЧЕН в охватах «Покупка в "
+                "системе-якоре» и «В текущей системе» (радиус не нужен — поиск и так строго в одной системе); "
+                "в охватах «В радиусе» и «В пределах N прыжков от точки» радиус остаётся активен.\n"
                 "Радиус — это дистанция по прямой, а не прыжки: сфера 20 ly при дальности прыжка 8 ly содержит "
                 "системы и в 1 прыжке (8 ly), и в 3 прыжках (20 ly). Поэтому фильтр прыжков полезен дополнительно к радиусу.\n\n"
                 "Программа не знает ваши полученные разрешения (permits) на вход в системы и не имеет проверенного "
@@ -14770,7 +14846,11 @@ class MainWindow(QMainWindow):
             "синхронизация региона не требуется.\n"
             "   • «Только сохранённые данные (без сети)» — интернет не "
             "используется вовсе; возраст данных показывается в результатах и "
-            "на вкладке «Синхронизация». Чтобы обновить цены, нажмите "
+            "на вкладке «Синхронизация». В этом режиме цены НЕ обновляются: "
+            "кнопки синхронизации задизейблены, фоновая синхронизация "
+            "приостановлена. Чтобы обновить цены, сначала переключите режим "
+            "экономики в «Настройки» → «Поиск маршрутов» (например, в "
+            "«Быстрый» или «Полная синхронизация региона»), затем нажмите "
             "«Синхронизировать регион» на вкладке «Синхронизация».\n"
             "   • «Сначала полная синхронизация региона (долго, но самые "
             "полные данные)» — текущее историческое поведение: перед поиском "
@@ -15268,8 +15348,10 @@ class MainWindow(QMainWindow):
             "региона. Глубина хранения — 14 последних снимков по каждой "
             "паре система — станция — товар и не старше 30 дней (снимки "
             "старше отсекаются при синхронизациях). "
-            "Пока снимков меньше двух, блок честно пишет: «истории пока "
-            "нет, накапливается с следующих синхронизаций» — это НЕ ошибка.\n\n"
+            "Пока снимков меньше двух, блок честно пишет: «Истории цен "
+            "пока нет — она накапливается с следующих синхронизаций "
+            "региона. График появится после второго снимка цен этой "
+            "станции» — это НЕ ошибка.\n\n"
             "График — только просмотр цен из уже сохранённых данных; "
             "сеть для него не вызывается."
         ))
@@ -15370,9 +15452,11 @@ class MainWindow(QMainWindow):
         if url:
             lbl.setText("Адрес проверок обновлений задан: %s" % url)
         else:
-            lbl.setText("Адрес проверок обновлений не задан (поле "
-                        "update_check_url в settings.json) — подробности в "
-                        "теме «37. Проверка обновлений».")
+            # UX-29 N4 (UX-1 §1): без внутренних имён полей/файлов в
+            # пользовательской строке — инструкция вынесена в тему 37.
+            lbl.setText("Адрес проверок обновлений не задан — кнопка честно "
+                        "об этом скажет; как задать — в теме «37. Проверка "
+                        "обновлений».")
 
     @Slot()
     def _on_update_check_clicked(self):
@@ -15386,6 +15470,10 @@ class MainWindow(QMainWindow):
             return
         self._update_check_running = True
         self.update_check_btn.setEnabled(False)
+        # UX-29 N4 (UX-2 Р-1.2/С1): до ~20 с проверки единственный признак
+        # была погасшая кнопка — добавляем видимый индикатор в текст кнопки.
+        self._update_check_btn_saved_text = self.update_check_btn.text()
+        self.update_check_btn.setText("Идёт проверка…")
         worker = UpdateCheckWorker(url, APP_VERSION)
         self._active_workers.append(worker)
         worker.finished.connect(
@@ -15400,6 +15488,9 @@ class MainWindow(QMainWindow):
         btn = getattr(self, "update_check_btn", None)
         if btn is not None:
             btn.setEnabled(True)
+            saved = getattr(self, "_update_check_btn_saved_text", "")
+            if saved:
+                btn.setText(saved)
         self._update_check_status_label()
         if getattr(res, "status", "") == update_check.STATUS_ERROR:
             QMessageBox.warning(self, "Проверка обновлений",

@@ -24,6 +24,8 @@ from PySide6.QtCore import QPoint, QPointF, Qt
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QLabel, QToolTip, QVBoxLayout, QWidget
 
+from app.tooltip_utils import set_widget_tooltip
+
 PLACEHOLDER_TEXT = (
     "Истории цен пока нет — она накапливается с следующих синхронизаций "
     "региона. График появится после второго снимка цен этой станции."
@@ -104,11 +106,19 @@ def _axis_ticks(points, height: int) -> list[tuple[str, float]]:
     lo, hi = _axis_values(points)
     plot_h = max(1, height - _MARGIN_T - _MARGIN_B)
     mid = (lo + hi) / 2.0
+    # Единица измерения — у min/max (UX-29 N4, Р-4.3): «CR».
     return [
-        ("%d" % round(hi), _MARGIN_T),
+        ("%d CR" % round(hi), _MARGIN_T),
         ("%d" % round(mid), _MARGIN_T + plot_h / 2.0),
-        ("%d" % round(lo), _MARGIN_T + plot_h),
+        ("%d CR" % round(lo), _MARGIN_T + plot_h),
     ]
+
+
+def _x_label_x(cx: int, w: int, width: int = 80) -> int:
+    """Левый край прямоугольника подписи даты по X: центр `cx`, ширина
+    `width`, кламнится по границам виджета [0, w-width] — иначе первая/
+    последняя дата обрезаются краем (UX-29 N4, UX-2 Р-4.1)."""
+    return min(max(int(cx) - width // 2, 0), max(0, w - width))
 
 
 def _nearest_point(scaled: list[dict], pos: QPoint, radius: float = 8.0):
@@ -132,10 +142,12 @@ class PriceHistoryChart(QWidget):
         self.setMaximumHeight(200)
         self.setMinimumWidth(480)
         self.setMouseTracking(True)
-        self.setToolTip(
-            "История цен товара по сохранённым снимкам синхронизаций "
-            "(локальный склад, без сети). Наведите курсор на точку — "
-            "дата и цены.")
+        # Стандарт тултипов проекта (этап 08 §2, UX-29 N4): строки ≤78 зн.,
+        # нормализация — через set_widget_tooltip (идемпотентна).
+        set_widget_tooltip(self,
+            "История цен товара по сохранённым снимкам синхронизаций\n"
+            "(локальный склад, без сети). Наведите курсор на точку —\n"
+            "дата и цены покупки/сбыта.")
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         self._placeholder = QLabel(PLACEHOLDER_TEXT)
@@ -171,14 +183,15 @@ class PriceHistoryChart(QWidget):
             painter.setFont(font)
             painter.setPen(QPen(_TEXT_COLOR))
             for label, y in _axis_ticks(self._points, h):
-                painter.drawText(2, int(y) - 6, _MARGIN_L - 6, 12,
+                painter.drawText(0, int(y) - 6, _MARGIN_L - 2, 12,
                                  Qt.AlignmentFlag.AlignRight, label)
             # подписи X: первая/средняя/последняя дата
             n = len(scaled)
             for idx in sorted({0, n // 2, n - 1}):
                 ts = scaled[idx]["ts"]
+                x_rect = _x_label_x(int(scaled[idx]["pos"].x()), w)
                 painter.drawText(
-                    int(scaled[idx]["pos"].x()) - 40, h - _MARGIN_B + 4,
+                    x_rect, h - _MARGIN_B + 4,
                     80, 14, Qt.AlignmentFlag.AlignCenter,
                     ts.strftime("%d.%m.%y"))
             # линии buy/sell (пропуски None — разрывы линии)

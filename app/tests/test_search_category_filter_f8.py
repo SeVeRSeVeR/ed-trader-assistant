@@ -135,17 +135,28 @@ def test_persist_and_active_filters_label():
         check(win._settings.search_categories == ["Metals"],
               "персист settings.search_categories: %s"
               % win._settings.search_categories)
-        check("категория: Metals" in win.active_filters_label.text(),
-              "строка активных фильтров: %s" % win.active_filters_label.text())
+        # UX-29 N4 (UX-1 #4): строка показывает RU-имя + код пункта комбо.
+        check("категория: Металлы (Metals)" in win.active_filters_label.text(),
+              "строка активных фильтров (RU-имя категории): %s"
+              % win.active_filters_label.text())
         check(win.active_filters_label.isVisible()
               or win.active_filters_label.text() != "",
               "строка фильтров показана")
         win.strict_landing_chk.setChecked(True)
         check(win._settings.ship_strict_landing is True,
               "персист settings.ship_strict_landing")
-        check("только палы моего корабля" in win.active_filters_label.text(),
-              "чекбокс отражён в строке фильтров: %s"
+        # UX-29 N4 (UX-2 С3/Р-3.3): в режиме «От текущей точки (по региону)»
+        # чекбокс строгой палы ни на что не влияет (движок палы проверяет
+        # ВСЕГДА) — в строку активных фильтров он НЕ выводится.
+        check("только палы моего корабля" not in win.active_filters_label.text(),
+              "region-режим: пала НЕ в строке активных фильтров: %s"
               % win.active_filters_label.text())
+        # В обычном режиме поиска (v1) чекбокс влияет — строка его показывает.
+        win.search_mode_v1_rb.setChecked(True)
+        check("только палы моего корабля" in win.active_filters_label.text(),
+              "обычный режим: чекбокс отражён в строке фильтров: %s"
+              % win.active_filters_label.text())
+        win.search_mode_region_rb.setChecked(True)
         # «Любая» — фильтр выключен, персист пустеет
         _select_category(win, None)
         check(win._settings.search_categories == [],

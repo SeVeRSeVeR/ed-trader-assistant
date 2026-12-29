@@ -91,8 +91,13 @@ def test_not_configured():
     check(res.status == STATUS_NOT_CONFIGURED, "пустой URL -> not_configured")
     check("не настроен" in res.message, "сообщение «не настроен»: %s"
           % res.message[:80])
-    check("update_check_url" in res.message,
-          "сообщение объясняет, где задать адрес")
+    # UX-29 N4: в popup — отсылка к теме 37, без репозиторных путей/жаргона.
+    check("37. Проверка обновлений" in res.message,
+          "сообщение отправляет за инструкцией в тему 37")
+    check("LOCALAPPDATA" not in res.message
+          and "tools/publish" not in res.message
+          and "settings.json" not in res.message,
+          "сообщение без внутреннего жаргона (пути/файлы)")
     check("1.1.0" in res.message, "сообщение называет текущую версию")
 
 
