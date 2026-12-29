@@ -562,6 +562,37 @@ def test_help_quote_crosscheck():
         win.close()
 
 
+def test_topic8_checkbox_quote_verbatim():
+    """FIX-09-2 (ревью night29-09): цитата темы №8 ДОСЛОВНО равна реальной
+    подписи чекбокса continue_best_check (ChainDialog). Диалог создаётся ПО
+    ТРЕБОВАНИЮ — findChildren(MainWindow) его не видит (обоснование белой
+    записи в _QUOTE_WHITELIST), поэтому подпись берётся из офлайн-ИНСТАНСА
+    диалога. Сравнение дословное (регистрозависимое): после FIX-09-2 цитата
+    повторяет подпись точно; регистронезависимая ветка белого списка в
+    test_help_quote_crosscheck сохранена без изменений (не ослабляется)."""
+    win, app = _make_win()
+    try:
+        from app.window import ChainDialog
+        dlg = ChainDialog(None, "HIP 97950", "Dreher Dock", 15.0, 30.0,
+                          "Type-8 (Large)", "1 000 000 000 cr")
+        try:
+            real = dlg.continue_best_check.text().strip()
+        finally:
+            dlg.deleteLater()
+        check(bool(real), "подпись чекбокса continue_best_check непустая")
+        title8, body8 = win._help_topics[7]
+        check(title8.startswith("8."), "тема №8: %r" % title8[:40])
+        m = re.search("галочка «([^»\\n]{2,80})»", body8)
+        check(m is not None,
+              "тема №8: цитата чекбокса после слова «галочка» присутствует")
+        quoted = m.group(1).strip() if m else ""
+        check(quoted == real,
+              "цитата темы №8 дословно равна подписи чекбокса: %r vs %r"
+              % (quoted, real))
+    finally:
+        win.close()
+
+
 # ------------------------------------------- §6 (f): целостность _HELP_SECTIONS
 
 _EXPECTED_SECTIONS = (
@@ -1421,6 +1452,7 @@ def main():
     test_tooltip_lengths_and_numbers()
     test_jargon_scan()
     test_help_quote_crosscheck()
+    test_topic8_checkbox_quote_verbatim()
     test_help_sections_integrity()
     test_tab_tooltips()
     test_settings_saves_notes()
