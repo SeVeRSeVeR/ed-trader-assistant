@@ -21,3 +21,14 @@ logs/
 # рантайм-кэш региона (пересоздаётся sync-ом, TTL 6 ч; решение ГА 2026-12-27)
 data/economy/region_*.json
 _scratch/
+
+# Ночная сессия 2026-12-30, этап 01b (поручение пользователя 30.12.2026):
+# служебные артефакты сессий/агентов исключены из репозитория и из истории
+instructions/
+reports/
+_expert_reports/
+.kimi-code/
+.github/ISSUE_TEMPLATE/
+data/
+knowledge/ed.db
+.pytest_cache/
