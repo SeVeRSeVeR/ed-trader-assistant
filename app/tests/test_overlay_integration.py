@@ -121,6 +121,43 @@ def _eco_offer():
         data_age_h=5.0)
 
 
+def _route_state(**over):
+    """Валидное состояние active_route (форма — вердикт §4.8, образец
+    test_route_tracker._state); дата журнала в имени файла >= started_ts —
+    восстановление при старте подтверждено (P4, гарантия G1)."""
+    s = {
+        "version": 1, "started_ts": "2026-12-29T12:00:00Z",
+        "symbol": "lepidolite", "commodity_name": "Лепидолит",
+        "buy_station": "Hausdorff Holdings", "buy_system": "HIP 97950",
+        "buy_market_id": 111,
+        "sell_station": "Chamberlain's Rest", "sell_system": "Alpha Centauri",
+        "sell_market_id": 222,
+        "planned_t": 12, "step": 1, "status": "active",
+        "bought_t": 0, "spent_cr": 0, "sold_t": 0, "revenue_cr": 0,
+    }
+    s.update(over)
+    return s
+
+
+def _journal_with_route_date():
+    """Каталог журнала с Journal.2026-12-29T120000.01.log (пустой файл:
+    дата в ИМЕНИ файла подтверждает восстановление маршрута)."""
+    jd = _fresh_journal_dir()
+    (jd / "Journal.2026-12-29T120000.01.log").write_text("", encoding="utf-8")
+    return jd
+
+
+class _CoordsDataLayer:
+    """Duck-typed DataLayer: get_systems с КООРДИНАТАМИ для дистанции цели
+    оверлея (P4: кэш _system_xyz делает РОВНО ОДИН вызов за окно)."""
+
+    def __init__(self, systems):
+        self._systems = systems
+
+    def get_systems(self):
+        return self._systems
+
+
 # =========================================================================
 # 1. Единственный экземпляр + контракт имён моста трея
 # =========================================================================
@@ -631,6 +668,20 @@ def test_help_topic_contains_real_ui_strings():
         check("может быть скрыт." not in text,
               "N-3: «может быть скрыт.» отсутствует")
 
+        # P4 (EXEC-P4, ГЧ 9): тема 35 дополнена строкой «следующая цель» —
+        # лексики из РЕАЛЬНЫХ строк UI (единый источник GOAL_UNMATCHED_HINT
+        # route_tracker), названия чекбоксов идентичны UI (G7).
+        from app.overlay_window import GOAL_UNMATCHED_LINE
+        route_chk_label = win.set_overlay_show_route_chk.text()
+        check(route_chk_label == "Показывать на оверлее маршрут и план"
+              and route_chk_label in text,
+              "P4: чекбокс «%s» назван идентично UI" % route_chk_label)
+        check(GOAL_UNMATCHED_LINE in text,
+              "P4: формулировка «не засчитан» идентична строке цели оверлея")
+        check("Дальше: " in text, "P4: префикс «Дальше: » есть в теме")
+        check("Дальше" in win.set_overlay_show_route_chk.toolTip(),
+              "P4: тултип чекбокса маршрутного блока упоминает «Дальше»")
+
         # Тема доступна в оглавлении через фильтр (не вне карты).
         win.help_filter_edit.setText("оверлей")
         titles = [win.help_list.item(i).text()
@@ -734,6 +785,151 @@ def test_overlay_view_controls_apply_and_save():
             Qt.WidgetAttribute.WA_TransparentForMouseEvents),
               "click-through: WA_TransparentForMouseEvents выставлен")
         ov.deleteLater()
+
+
+# =========================================================================
+# 10. P4 «следующая цель» (EXEC-P4): G1/G2b/G3/G5 рантайм + билдер
+# =========================================================================
+
+def test_g1_clean_start_with_restored_route():
+    """G1: persisted overlay_enabled=True + валидный active_route -> после
+    конструктора: оверлей НЕ создан, рантайм-копия False, settings НЕ
+    перезаписан, трекер восстановлен (критичная связка EXEC-P4 ГЧ 8)."""
+    from app.settings import default_settings
+    s = default_settings()
+    s.overlay_enabled = True
+    s.active_route = _route_state()
+    _journal_with_route_date()
+    with _Ctx() as c:
+        win = c._make_window(settings=s)
+        try:
+            check(win._overlay is None,
+                  "G1: оверлей при старте НЕ создан (ленивое включение "
+                  "даже с восстановленным маршрутом)")
+            check(s.overlay_enabled is False,
+                  "G1: рантайм-копия overlay_enabled сброшена в False "
+                  "(«чистый старт»)")
+            check(c.saved == [],
+                  "G1: settings.json при старте НЕ перезаписан "
+                  "(save_settings не вызывался)")
+            check(win._route_tracker is not None,
+                  "G1: трекер восстановлен (журнал >= started_ts)")
+        finally:
+            win.close()
+
+
+def test_g2_runtime_enable_creates_visible_overlay():
+    """G2b (рантайм): явное включение обработчиком-инициатором создаёт
+    единственный оверлей и показывает его; выключение скрывает (активация
+    только существующими путями — чекбокс/трей; статическая часть G2a —
+    test_overlay_next_goal.py)."""
+    with _Ctx() as c:
+        win = c.win
+        check(win._overlay is None,
+              "G2: до включения оверлей не создан")
+        win._toggle_overlay_enabled(True)
+        check(win._overlay is not None and win._overlay.isVisible(),
+              "G2: явное включение -> оверлей создан и видим")
+        check(win._settings.overlay_enabled is True,
+              "G2: обработчик записал overlay_enabled=True")
+        win._toggle_overlay_enabled(False)
+        check(not win._overlay.isVisible(),
+              "G2: явное выключение -> оверлей скрыт")
+        win._overlay.deleteLater()
+
+
+def test_g3_hide_stops_repaint_timer_and_push_noop():
+    """G3 (рантайм): после hide_overlay repaint-таймер остановлен; пуш
+    снимка при скрытом оверлее — no-op (новых таймеров P4 не добавил —
+    статическая часть в test_overlay_next_goal.py)."""
+    with _Ctx() as c:
+        win = c.win
+        win._toggle_overlay_enabled(True)
+        ov = win._overlay
+        check(ov._repaint_timer.isActive(),
+              "G3: repaint-таймер активен при видимом оверлее")
+        win.hide_overlay()
+        check(not ov._repaint_timer.isActive(),
+              "G3: hide_overlay остановил repaint-таймер")
+        pushed = []
+        ov.refresh_from_snapshot = lambda snap: pushed.append(snap)
+        win._push_overlay_snapshot()
+        check(pushed == [], "G3: пуш no-op при isVisible=False")
+        ov.deleteLater()
+
+
+def test_g5_overlay_not_built_when_disabled():
+    """G5: overlay_enabled=False (даже с active_route) — оверлей НЕ
+    создан, пуш no-op (регресс ленивого _ensure_overlay)."""
+    from app.settings import default_settings
+    s = default_settings()
+    s.overlay_enabled = False
+    s.active_route = _route_state()
+    _journal_with_route_date()
+    with _Ctx() as c:
+        win = c._make_window(settings=s)
+        try:
+            check(win._overlay is None,
+                  "G5: оверлей не создан при overlay_enabled=False")
+            check(win._route_tracker is not None,
+                  "G5: трекер восстановлен независимо от оверлея")
+            win._push_overlay_snapshot()   # не должен создавать и бросать
+            check(win._overlay is None,
+                  "G5: пуш no-op и оверлей не создан")
+        finally:
+            win.close()
+
+
+def test_p4_builder_fills_goal_fields_and_distance():
+    """P4 билдер: _build_overlay_snapshot заполняет goal-поля из
+    route_tracker.next_goal; дистанция/оценка прыжков — только при
+    координатах обеих систем (кэш _system_xyz: один вызов get_systems());
+    координат нет — сегмент опущен (честная деградация, план P4 §2.4)."""
+    from app.data_layer import SystemInfo
+    from app.route_tracker import RouteTracker
+    with _Ctx() as c:
+        win = c.win
+        tr = RouteTracker(_route_state(step=2, bought_t=5.0))
+        tr.position = {"system": "HIP 97950", "station": None,
+                       "docked": False, "market_id": None}
+        win._route_tracker = tr
+        snap = win._build_overlay_snapshot()
+        check(snap.goal_phase == "sell_travel" and snap.goal_action == "продать",
+              "билдер: фаза sell_travel")
+        check(snap.goal_remaining_t == 5.0
+              and snap.goal_station == "Chamberlain's Rest",
+              "билдер: остаток 5 т, целевая станция")
+        check(snap.goal_distance_ly is None and snap.goal_jumps_est is None,
+              "билдер: координат нет — дистанция опущена (None)")
+        # Стаб DataLayer с координатами: HIP 97950 (0,0,0) ->
+        # Alpha Centauri (3,4,0) = 5.0 ly; jump_range_ly дефолт 15 ->
+        # прыжков = ceil(5/15) = 1.
+        win._data = _CoordsDataLayer([
+            SystemInfo(id64=1, name="HIP 97950", x=0.0, y=0.0, z=0.0,
+                       security="Low Security", data_date="2026-12-29",
+                       source="test", verified_at="2026-12-29"),
+            SystemInfo(id64=2, name="Alpha Centauri", x=3.0, y=4.0, z=0.0,
+                       security="Low Security", data_date="2026-12-29",
+                       source="test", verified_at="2026-12-29"),
+        ])
+        win._system_xyz_cache = None
+        snap2 = win._build_overlay_snapshot()
+        check(snap2.goal_distance_ly == 5.0,
+              "билдер: дистанция 5.0 ly (координаты обеих систем), got %r"
+              % snap2.goal_distance_ly)
+        check(snap2.goal_jumps_est == 1,
+              "билдер: оценка прыжков ceil(5/15)=1, got %r"
+              % snap2.goal_jumps_est)
+        # at_target (стыковка на целевой станции) — дистанция НЕ нужна:
+        # статус позиции уже несут сегменты строки цели.
+        tr.position = {"system": "Alpha Centauri",
+                       "station": "Chamberlain's Rest", "docked": True,
+                       "market_id": 222}
+        snap3 = win._build_overlay_snapshot()
+        check(snap3.goal_phase == "sell_docked"
+              and snap3.goal_at_target is True
+              and snap3.goal_distance_ly is None,
+              "билдер: at_target — дистанция не вычисляется")
 
 
 def main():

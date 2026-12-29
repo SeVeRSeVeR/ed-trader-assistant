@@ -37,7 +37,7 @@ from app.age_scale import (AGE_LABELS, FLAG_UNKNOWN, SOURCE_KINDS,
                            SOURCE_OFFER_DATA_DATE, age_text, age_tooltip,
                            fmt_data_date)
 from app.equipment_engine import format_age_ru
-from app.route_tracker import STALE_MINUTES
+from app.route_tracker import GOAL_UNMATCHED_HINT, STALE_MINUTES
 
 # ---------------------------------------------------------------- константы
 # Палитра вердикта §9.3 (единый источник для теста контраста).
@@ -79,6 +79,14 @@ HINT_CLICK_THROUGH = "клик сквозь — скрыть: меню трея"
 CLOSE_BTN_TOOLTIP = "Скрыть оверлей — вернуть можно из трея или «Настроек»"
 CLOSE_BTN_GLYPH = "×"
 STALE_HINT = " данные могут быть устарели"   # порог STALE_MINUTES (§8 п.4)
+# P4 «следующая цель» (batch 2026-12-29-major, EXEC-P4): строка «Дальше: …»
+# СРАЗУ после B1 (B2 НЕ скрывается — UX-контракт major-ux-1 предл. 1, Q3);
+# формулировка «не засчитан» — ЕДИНЫЙ источник route_tracker.GOAL_UNMATCHED_HINT
+# (решения ГЧ 6-7 EXEC-P4: строка цели И фикс B1 при unmatched).
+GOAL_PREFIX = "Дальше: "
+GOAL_UNMATCHED_LINE = GOAL_PREFIX + GOAL_UNMATCHED_HINT
+GOAL_UNMATCHED_B1 = (GOAL_UNMATCHED_HINT[:1].upper()
+                     + GOAL_UNMATCHED_HINT[1:])
 
 
 def alpha_for_pct(pct: int) -> int:
@@ -244,6 +252,21 @@ class OverlaySnapshot:
     #     econ_data_date; деградация честная (§7.3). ---
     econ_age_flag: str | None = None       # 'fresh'|'aged'|'stale'|'unknown'|None
     econ_data_age_h: float | None = None   # возраст данных оффера, часы
+    # --- P4 «следующая цель» (addition-only, план major-p4-analysis §2.1):
+    #     производный view route_tracker.next_goal — окно заполняет, оверлей
+    #     только рендерит. None/False — маршрута или данных нет (деградация
+    #     честная, выдумки нет). Дистанция/прыжки — только при координатах
+    #     обеих систем (их ищет окно; нет координат — сегмент опущен). ---
+    goal_phase: str | None = None             # GOAL_PHASES | None
+    goal_action: str | None = None            # "купить"|"продать"|None
+    goal_commodity: str | None = None
+    goal_station: str | None = None           # станция ТЕКУЩЕЙ фазы
+    goal_system: str | None = None
+    goal_remaining_t: float | None = None     # остаток тонн — факт журнала
+    goal_at_target: bool = False              # стыковка на целевой станции
+    goal_position_status: str | None = None   # "на станции"|"в системе"|None
+    goal_distance_ly: float | None = None     # координаты обеих систем
+    goal_jumps_est: int | None = None         # [ОЦЕНКА] — только тултип
 
     def free_cargo_t(self) -> float | None:
         if self.cargo_capacity_t is None or self.cargo_used_t is None:
@@ -346,6 +369,11 @@ class OverlayWindow(QWidget):
         self._step_label.setWordWrap(True)
         self._step_label.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._layout.addWidget(self._step_label)
+        # P4 «следующая цель» — ОДНА строка СРАЗУ после B1 (B2 НЕ скрывается —
+        # UX-контракт major-ux-1 предл. 1, Q3): строгая одна строка + эллипс +
+        # тултип — та же механика, что у остальных меток (_line_label,
+        # _set_line/_elide_labels); новый таймер/подписка НЕ создаются.
+        self._goal_label = _line_label()             # B1.5 «Дальше: …»
         self._buy_label = _line_label()              # B2 покупка
         self._sell_label = _line_label()             # B2 продажа
         self._plan_label = _line_label()             # B3
@@ -353,7 +381,8 @@ class OverlayWindow(QWidget):
         self._status_label = _line_label()           # B5
         self._position_label = _line_label()         # B6
         self._age_label = _line_label()              # B7
-        self._line_labels = (self._buy_label, self._sell_label, self._plan_label,
+        self._line_labels = (self._goal_label, self._buy_label,
+                             self._sell_label, self._plan_label,
                              self._cargo_label, self._status_label,
                              self._position_label, self._age_label)
         # K-A (план 06 §1): TEXT_RGB — ЕДИНСТВЕННЫЙ цвет ВСЕХ меток оверлея
@@ -491,6 +520,10 @@ class OverlayWindow(QWidget):
         self._title_label.setFont(bold)
         for lbl in self._line_labels:
             lbl.setFont(base)
+        # P4: строка цели — bold (UX-контракт major-ux-1 предл. 2: K-A запрещает
+        # ВТОРОЙ ЦВЕТ, не начертание; прецедент — B0-заголовок). Эллипс считает
+        # ширину по fontMetrics конкретной метки — bold учтётся автоматически.
+        self._goal_label.setFont(bold)
         self._step_label.setFont(base)
         fm = QFontMetrics(base)
         # B1 — максимум 2 строки (§10.3) + ЗАПАС высоты (план 06 N-6):
@@ -804,6 +837,14 @@ class OverlayWindow(QWidget):
         else:
             self._step_label.setVisible(False)
 
+        # P4 «следующая цель» (гейт route_on — тот же overlay_show_route +
+        # route_active, решение ГЧ 1 EXEC-P4; done — строка СКРЫТА: B1 уже
+        # «Маршрут выполнен», UX-контракт major-ux-1 предл. 11). Time-строк в
+        # цели НЕТ (anti-flicker, предл. 9): возраст события — работа блока B6.
+        goal_txt, goal_tip = self._goal_text(snap)
+        self._set_line(self._goal_label, goal_txt,
+                       route_on and bool(goal_txt), tooltip=goal_tip)
+
         # B2 — товар и станции покупки/продажи.
         if route_on and snap.commodity_name:
             buy = None
@@ -874,6 +915,11 @@ class OverlayWindow(QWidget):
     def _step_text(self, snap: OverlaySnapshot) -> str:
         if snap.route_status == "done":
             return "Маршрут выполнен"
+        # P4 фикс (решение ГЧ 6 EXEC-P4): при статусе unmatched B1 НЕ рисует
+        # «Шаг i/2 — …» (вводило в заблуждение: шаг показан, хотя маршрут не
+        # засчитан) — честная строка из ЕДИНОГО источника GOAL_UNMATCHED_HINT.
+        if snap.route_status == "unmatched":
+            return GOAL_UNMATCHED_B1
         if snap.route_step == 2:
             parts = ["Шаг 2/2 — продать до %s т" % _fmt_t(snap.planned_t)]
             if snap.sell_station:
@@ -893,6 +939,50 @@ class OverlayWindow(QWidget):
                     " (%s)" % snap.buy_system if snap.buy_system else "")
             return parts[0]
         return ""
+
+    def _goal_text(self, snap: OverlaySnapshot):
+        """Строка «Дальше: …» — следующая цель маршрута (P4, UX-контракт
+        major-ux-1 предл. 1-6). ОДНА строка; полный текст — в тултип +
+        «≈N прыжков [ОЦЕНКА]», если прыжки вычислены (предл. 5, Q10: возраст
+        события в тултип цели НЕ дублировать — есть в B6).
+
+        Порядок склейки задаёт порядок обрезки при эллипсе (предл. 6):
+        действие+товар+остаток — первыми (тоннаж режется в последнюю
+        очередь), хвосты «, N ly», «(система)», «на «станция»» уходят при
+        нехватке ширины первыми (ElideRight режет хвост).
+
+        Возврат (текст, тултип|None): пустой текст — строка СКРЫТА (нет
+        маршрута / фаза done / выключен гейт route_on)."""
+        phase = snap.goal_phase
+        if not phase or phase == "done":
+            return "", None
+        if phase == "unmatched":
+            return GOAL_UNMATCHED_LINE, GOAL_UNMATCHED_LINE
+        line = GOAL_PREFIX + (snap.goal_action or "действие")
+        if snap.goal_commodity:
+            line += " «%s»" % snap.goal_commodity
+        if snap.goal_remaining_t is not None:
+            line += " — осталось %s т" % _fmt_t(snap.goal_remaining_t)
+        if snap.goal_at_target or snap.goal_position_status == "на станции":
+            # Стыковка на целевой станции: адрес цели не дублируем — станции
+            # и системы обеих точек маршрута называет B2 ниже.
+            line += " — на станции"
+        else:
+            if snap.goal_position_status == "в системе":
+                line += " — в системе"
+                if snap.goal_station:
+                    line += ", на «%s»" % snap.goal_station
+            else:
+                if snap.goal_station:
+                    line += " — на «%s»" % snap.goal_station
+                if snap.goal_system:
+                    line += " (%s)" % snap.goal_system
+                if snap.goal_distance_ly is not None:
+                    line += ", %s ly" % _fmt_t(snap.goal_distance_ly)
+        tip = line
+        if snap.goal_jumps_est:
+            tip += "\n≈%d прыжков [ОЦЕНКА]" % snap.goal_jumps_est
+        return line, tip
 
     def _plan_text(self, snap: OverlaySnapshot, now: datetime):
         """B3: план (если есть захват Q5) иначе трекер-факты; якорь возраста

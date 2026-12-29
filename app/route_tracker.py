@@ -34,6 +34,11 @@ settings.json; поле читается вызывающей стороной �
 to_dict/from_dict и явный API с путём, переданным вызывающей стороной:
 load_route_state(path)/save_route_state(path, state).
 
+Производный view «следующая цель» для оверлея (batch 2026-12-29-major,
+EXEC-P4) — ЧИСТАЯ функция next_goal(state, position, now=None): машину шагов
+RouteTracker не дублирует, читает состояние и позицию как факт журнала
+(план _expert_reports/major-p4-analysis.md §2).
+
 Timestamp-правило (вердикт §4.8): событие засчитывается в план ТОЛЬКО если
 timestamp события >= started_ts (момент взятия маршрута, UTC ISO); события до
 старта — «история» (закрывает вчерашний хвост журнала и перезапуск в середине
@@ -141,6 +146,137 @@ def _now_utc() -> datetime:
 def _step2_plan(state: dict) -> float:
     """План шага 2 = min(план, куплено) (вердикт §4.7)."""
     return min(state["planned_t"], state["bought_t"])
+
+
+# --------------------------------------------------------------------------
+# next_goal — производный view «следующая цель» для оверлея (batch
+# 2026-12-29-major, EXEC-P4; план _expert_reports/major-p4-analysis.md §2,
+# UX-контракт _expert_reports/major-ux-1.md). ЧИСТАЯ функция — конвенция
+# модуля: без Qt, без сети, без файлового ввода-вывода; машину шагов
+# RouteTracker НЕ дублирует.
+# --------------------------------------------------------------------------
+# Фазы «следующей цели» (план §2.1): действие × позиция + терминальные.
+GOAL_PHASES = ("buy_travel", "buy_docked", "sell_travel", "sell_docked",
+               "done", "unmatched")
+# Честная формулировка «маршрут не засчитан» — ЕДИНЫЙ источник для строки
+# цели оверлея, строки B1 и темы помощи (сверено со status_text: «Маршрут не
+# засчитан: … сбросьте маршрут или начните заново»; UX-контракт
+# major-ux-1 предл. 11, решение ГЧ 6-7 EXEC-P4).
+GOAL_UNMATCHED_HINT = "маршрут не засчитан — сбросьте или начните заново"
+
+
+def _goal_num(state: dict, key: str) -> float:
+    """Числовое поле состояния как float; отсутствие/мусор — 0.0 (оборона:
+    next_goal вызывается и «сырыми» dict из тестов, валидированная форма —
+    обычай модуля)."""
+    v = _num(state.get(key))
+    return 0.0 if v is None else v
+
+
+def next_goal(state, position, now=None):
+    """Следующая цель маршрута — ПРОИЗВОДНЫЙ view (state, position), а не
+    новая машина шагов (план P4 §2.1): цель меняется только вместе с
+    фактами журнала, которые уже ведёт RouteTracker.
+
+    Аргументы:
+    - state: dict маршрута (RouteTracker.state / to_dict()) или None;
+    - position: позиция журнала {"system", "station", "docked", ...} | None;
+    - now: aware-datetime для признака stale; по умолчанию — текущее время.
+
+    Возврат: плоский dict либо None (state не dict / статус вне
+    VALID_STATUSES — «цели нет», честно). Поля (план §2.1):
+    - phase: "buy_travel" | "buy_docked" | "sell_travel" | "sell_docked" |
+      "done" | "unmatched" (GOAL_PHASES);
+    - action: "купить" | "продать" (None у done/unmatched);
+    - commodity: commodity_name или symbol (None у done/unmatched);
+    - station / system: целевая станция и система ТЕКУЩЕЙ фазы (None у
+      done/unmatched);
+    - remaining_t: остаток тонн — ФАКТ журнала: шаг 1 planned_t - bought_t,
+      шаг 2 min(planned_t, bought_t) - sold_t (та же формула, что
+      _step2_plan, вердикт §4.7); у done/unmatched — None;
+    - at_target: bool — стыковка (docked) на целевой станции фазы; ключ
+      сопоставления — normalize_name пара (станция, система), тот же, что у
+      _is_buy_station/_is_sell_station (одиноимые станции в разных системах
+      не путаются);
+    - in_same_system: bool — система позиции совпадает с системой цели;
+    - position_status: "на станции" (at_target) | "в системе" | None —
+      короткий сегмент статуса позиции для строки оверлея (UX-контракт
+      major-ux-1 предл. 4); None = в другой системе ИЛИ позиция неизвестна
+      — сегмент опущен, «вы рядом» НЕ утверждаем (принцип честности:
+      «сейчас на станции» пишется только как следствие события Docked);
+    - stale: bool — возраст timestamp позиции >= STALE_MINUTES (если
+      timestamp у позиции есть; позиция трекера его не несёт — False).
+      Оверлей строку цели по stale НЕ рисует (anti-flicker, UX-контракт
+      major-ux-1 предл. 9): возраст события — работа блока B6.
+
+    Дистанция (distance_ly) и оценка прыжков (jumps_est) ЗДЕСЬ НЕ
+    вычисляются: журнал даёт только имена систем, координаты — в ed.db/
+    кэше окна; их ищет ОКНО (честная деградация: нет координат — сегмент
+    дистанции опущен, план §2.4).
+    """
+    if not isinstance(state, dict):
+        return None
+    status = state.get("status")
+    if status not in VALID_STATUSES:
+        return None
+    commodity = (_clean_str(state.get("commodity_name"))
+                 or _clean_str(state.get("symbol")))
+    if status == "done":
+        return {"phase": "done", "action": None, "commodity": None,
+                "station": None, "system": None, "remaining_t": None,
+                "at_target": False, "in_same_system": False,
+                "position_status": None, "stale": False}
+    if status == "unmatched":
+        return {"phase": "unmatched", "action": None, "commodity": commodity,
+                "station": None, "system": None, "remaining_t": None,
+                "at_target": False, "in_same_system": False,
+                "position_status": None, "stale": False}
+    planned = _goal_num(state, "planned_t")
+    bought = _goal_num(state, "bought_t")
+    sold = _goal_num(state, "sold_t")
+    if state.get("step") == 2:
+        action = "продать"
+        station = _clean_str(state.get("sell_station"))
+        system = _clean_str(state.get("sell_system"))
+        remaining = min(planned, bought) - sold
+    else:
+        action = "купить"
+        station = _clean_str(state.get("buy_station"))
+        system = _clean_str(state.get("buy_system"))
+        remaining = planned - bought
+    if remaining < 0:
+        remaining = 0.0
+    pos = position if isinstance(position, dict) else None
+    at_target = False
+    in_same_system = False
+    if pos:
+        at_target = (bool(pos.get("docked"))
+                     and normalize_name(pos.get("station"))
+                     == normalize_name(station)
+                     and normalize_name(pos.get("system"))
+                     == normalize_name(system))
+        in_same_system = (normalize_name(pos.get("system"))
+                          == normalize_name(system))
+    if at_target:
+        position_status = "на станции"
+    elif in_same_system:
+        position_status = "в системе"
+    else:
+        position_status = None
+    stale = False
+    if pos is not None:
+        ts = _parse_ts(pos.get("timestamp"))
+        if ts is not None:
+            now_dt = now if isinstance(now, datetime) else _now_utc()
+            stale = (now_dt - ts).total_seconds() >= STALE_MINUTES * 60
+    if state.get("step") == 2:
+        phase = "sell_docked" if at_target else "sell_travel"
+    else:
+        phase = "buy_docked" if at_target else "buy_travel"
+    return {"phase": phase, "action": action, "commodity": commodity,
+            "station": station, "system": system, "remaining_t": remaining,
+            "at_target": at_target, "in_same_system": in_same_system,
+            "position_status": position_status, "stale": stale}
 
 
 # --------------------------------------------------------------------------

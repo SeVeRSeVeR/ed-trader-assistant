@@ -54,9 +54,9 @@ from app.data_layer import DataLayerError
 from app.mining_engine import (MiningConfig, evaluate_res_sites, evaluate_sites,
                                mining_offer_details_text)
 from app.paths import project_root, user_data_root
-from app.route_tracker import (RouteTracker, begin_route, resolve_buy_station,
-                               restore_state, save_route_state,
-                               take_from_offer)
+from app.route_tracker import (RouteTracker, begin_route, next_goal,
+                               resolve_buy_station, restore_state,
+                               save_route_state, take_from_offer)
 from app.settings import (AppSettings, apply_overlay_clean_start,
                           effective_jump_range_ly, load_settings,
                           save_settings, to_trade_config)
@@ -2906,6 +2906,11 @@ class MainWindow(QMainWindow):
         # обновляется ТОЛЬКО существующим тиком _poll_journal_location —
         # билдер снимка нового файлового I/O не делает.
         self._journal_loc = None
+        # P4: кэш координат систем «lower-имя -> (x, y, z)» из ed.db для
+        # дистанции строки цели оверлея — ОДИН вызов get_systems() за
+        # жизненный цикл окна (координаты звёзд статичны между синками);
+        # билдер снимка нового файлового I/O на тик не делает (§7.3).
+        self._system_xyz_cache = None
         self._journal_timer = QTimer(self)
         self._journal_timer.setInterval(15_000)
         self._journal_timer.timeout.connect(self._poll_journal_location)
@@ -10708,7 +10713,8 @@ class MainWindow(QMainWindow):
         self.set_overlay_show_route_chk.setChecked(
             bool(getattr(self._settings, "overlay_show_route", True)))
         self.set_overlay_show_route_chk.setToolTip(
-            "Заголовок, текущий шаг, товар и станции покупки/продажи, плановая "
+            "Заголовок, текущий шаг, строка следующей цели маршрута "
+            "(«Дальше: …»), товар и станции покупки/продажи, плановая "
             "маржа или фактический прогресс маршрута.")
         self.set_overlay_show_route_chk.toggled.connect(
             self._overlay_block_toggled)
@@ -11715,6 +11721,47 @@ class MainWindow(QMainWindow):
         if overlay is not None:
             overlay.apply_settings(self._settings)
 
+    def _system_xyz(self, name):
+        """Координаты системы по имени из ed.db (econ_systems), КЭШ на
+        жизненный цикл окна: один вызов get_systems() заполняет карту
+        «lower-имя -> (x, y, z)» (координаты звёзд статичны между
+        синками). Отказ/отсутствие данных — пустая карта: дистанция
+        честно None (сегмент в строке цели опущен). Файлового I/O на
+        каждый тик НЕТ (кэш; контракт билдера §7.3). Никогда не бросает."""
+        key = str(name or "").strip().lower()
+        if not key:
+            return None
+        cache = self._system_xyz_cache
+        if cache is None and self._data is not None:
+            cache = {}
+            self._system_xyz_cache = cache
+            try:
+                for s in self._data.get_systems():
+                    if (getattr(s, "x", None) is not None
+                            and getattr(s, "y", None) is not None
+                            and getattr(s, "z", None) is not None):
+                        cache[str(s.name).strip().lower()] = (
+                            float(s.x), float(s.y), float(s.z))
+            except Exception:  # noqa: BLE001 — справочник может быть недоступен
+                pass
+        if cache is None:
+            return None
+        return cache.get(key)
+
+    def _goal_distance_ly(self, from_name, to_name):
+        """Дистанция между системами (ly, округление до 0,1) для строки
+        цели оверлея (P4, план major-p4-analysis §2.4): только при
+        координатах ОБЕИХ систем (_system_xyz); иначе None — выдумки нет,
+        сегмент в строке цели опущен. Никогда не бросает."""
+        a = self._system_xyz(from_name)
+        b = self._system_xyz(to_name)
+        if a is None or b is None:
+            return None
+        dist = math.sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2
+                         + (a[2] - b[2]) ** 2)
+        rounded = round(dist, 1)
+        return rounded if rounded > 0 else None
+
     def _build_overlay_snapshot(self, now=None) -> OverlaySnapshot:
         """ЧИСТЫЙ билдер среза данных оверлея (вердикт 06 §7.3–7.4): читает
         только уже посчитанные атрибуты окна (_route_tracker,
@@ -11722,7 +11769,11 @@ class MainWindow(QMainWindow):
         тика, _settings). Сети НЕТ; файлового I/O сверх существующего тика
         только чтение Cargo.json для блока B4 (дефолт ВЫКЛ) — через
         разрешённый read-only слой game_session, и лишь когда пуш реально
-        вызван (оверлей видим). now — для тестов."""
+        вызван (оверлей видим). P4 (EXEC-P4): строка «следующая цель» —
+        производный view route_tracker.next_goal (чистая функция);
+        дистанция — из КЭША координат _system_xyz (ОДИН вызов
+        get_systems() за жизненный цикл окна, координаты звёзд статичны
+        между синками — на каждый тик I/O НЕТ). now — для тестов."""
         def _num(value):
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 return None
@@ -11760,6 +11811,24 @@ class MainWindow(QMainWindow):
         extras = getattr(self, "_status_extras", None)
         if not isinstance(extras, dict):
             extras = {}
+
+        # P4 «следующая цель»: производный view поверх (state, position) —
+        # ЧИСТАЯ функция route_tracker.next_goal, машина шагов НЕ
+        # дублируется. Дистанция/оценка прыжков — только при координатах
+        # обеих систем (кэш _system_xyz: один вызов get_systems() за окно)
+        # И когда позиция в ДРУГОЙ системе (position_status None —
+        # «на станции»/«в системе» уже несут статус позиции); координат нет
+        # — сегмент опущен (честная деградация, план P4 §2.4).
+        goal = next_goal(state, position) if state else None
+        goal_distance = None
+        goal_jumps = None
+        if goal is not None and goal.get("position_status") is None:
+            cur_sys = position.get("system") if position else None
+            goal_distance = self._goal_distance_ly(cur_sys, goal.get("system"))
+            if goal_distance is not None:
+                jr = _num(getattr(self._settings, "jump_range_ly", None))
+                if jr and jr > 0:
+                    goal_jumps = max(1, math.ceil(goal_distance / jr))
 
         route_lines = ()
         if tr is not None and state:
@@ -11819,6 +11888,20 @@ class MainWindow(QMainWindow):
             position_station=_str(position.get("station")) if position else None,
             last_event=_str(last_event.get("event")) if last_event else None,
             last_event_ts=_str(last_event.get("timestamp")) if last_event else None,
+            # P4 «следующая цель» (addition-only): производный view
+            # route_tracker.next_goal; дистанция/прыжки — только при
+            # координатах обеих систем (иначе None — сегмент опущен).
+            goal_phase=goal.get("phase") if goal else None,
+            goal_action=goal.get("action") if goal else None,
+            goal_commodity=_str(goal.get("commodity")) if goal else None,
+            goal_station=_str(goal.get("station")) if goal else None,
+            goal_system=_str(goal.get("system")) if goal else None,
+            goal_remaining_t=_num(goal.get("remaining_t")) if goal else None,
+            goal_at_target=bool(goal.get("at_target")) if goal else False,
+            goal_position_status=_str(goal.get("position_status")) \
+                if goal else None,
+            goal_distance_ly=goal_distance,
+            goal_jumps_est=goal_jumps,
         )
 
     def _prime_overlay_snapshot(self):
@@ -16917,6 +17000,19 @@ class MainWindow(QMainWindow):
             "план маржи — с датой снимка цен. Обновление — на существующих "
             "тиках программы (примерно раз в 15 секунд), оверлей сам ничего не "
             "запрашивает.\n\n"
+            "СТРОКА «ДАЛЬШЕ: …» — СЛЕДУЮЩАЯ ЦЕЛЬ МАРШРУТА.\n"
+            "При взятом маршруте и галочке «Показывать на оверлее маршрут и "
+            "план» оверлей показывает, что делать дальше: купить или продать "
+            "товар и сколько тонн осталось (факт из журнала игры); статус "
+            "позиции — «— на станции» (стыковка на целевой станции) или "
+            "«— в системе»; при координатах обеих систем добавляется "
+            "расстояние «, N ly», а в тултипе строки — «≈N прыжков "
+            "[ОЦЕНКА]». Маршрут выполнен — строка скрывается; маршрут не "
+            "засчитан — строка сообщает честно: «Дальше: маршрут не засчитан "
+            "— сбросьте или начните заново». Координат систем нет — "
+            "расстояние не показывается (выдумки нет). Обновление строки — на "
+            "существующих тиках программы (примерно раз в 15 секунд), новый "
+            "таймер оверлей не заводит.\n\n"
             "Почему оверлей может быть не виден поверх игры.\n"
             "Оверлей — обычное окно программы-помощника; Windows отображает его "
             "поверх других окон средствами своего композитора (Desktop Window "
