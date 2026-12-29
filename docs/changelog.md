@@ -1021,3 +1021,16 @@
   docs/sources.md +8 (№48–55), knowledge/GAPS.md +2 (ED-RU-TERMS,
   ED-JOURNAL-POLICY). Личный прогон ГЧ: run_all RC=0/93, CJK=0.
   Сводка: `instructions/2026-12-29/reports/06-summary.md`.
+- 2026-12-29 (ночная сессия, этап 07 — инженерия): вердикт панели P1–P5
+  «ВЕТВЬ A (СПРАВОЧНИК)» — CONSENSUS_REACHED + 5 подписей (`c9a6ba0`);
+  реализация (`d4f5d2c`): детерминистичный сборщик + датасет
+  `data/engineering/engineering_modifications.json` (81 blueprint, coriolis commit
+  25e0355, personal use only — НЕ в публичном dist: ignore-паттерн make_dist +
+  тест-ловушка, ED-32), `app/engineering_lookup.py` (категорийный join, сырые пары
+  без конвертации, quality-ролл-пометка), подвкладка «4. Инженерия (справка)»
+  (ft_eng_table/ft_eng_apply_chk/ft_eng_source_label + fallback), тема помощи №36,
+  `engineering_show_mods=False` (settings.py), RELEASE_NOTES +3 (версия 1.0.0 не
+  менялась), 5 новых тестов + фикстура + фикс регрессии 35→36. QA-круг 1:
+  «НЕТ»×2 + кросс-чеки×2 с первой итерации. Источники: sources.md №56,
+  GAPS ED-32 + ED-17(а), CLIENT_CHECKS C-14. Личный прогон ГЧ: run_all RC=0/98.
+  Сводка: `instructions/2026-12-29/reports/07-summary.md`.
