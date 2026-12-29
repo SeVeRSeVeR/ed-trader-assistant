@@ -62,10 +62,31 @@ python tools/build/make_installer.py # dist/installer/
 |---|---|
 | `app/` | приложение (PySide6), торговый движок, проверка обновлений |
 | `tools/sync/` | скрипты синхронизации (EDSM, Spansh, EDCommons, EDDN) |
-| `knowledge/` | MD-источники истины + `ed.db` (производный кэш; пересборка — `tools/knowledge/build_db.py`) |
-| `data/` | снимки датасетов и состояние синхронизаций |
+| `knowledge/` | MD-источники истины (`ed.db` в репозитории не хранится — производный кэш; пересборка — `tools/knowledge/build_db.py`) |
+| `data/` | в репозитории не хранится (производные снимки сторонних источников); восстановление — см. ниже |
 | `docs/` | changelog, журнал решений, документация MCP и БД |
 | `guide/` | гайд новичка (HTML) |
+
+### Развёртывание из чистого клона
+
+Данные не входят в репозиторий (производные и лицензионные оговорки источников —
+`knowledge/GAPS.md` ED-6/ED-8). После `git clone` выполните:
+
+1. `python tools/sync/run_all.py` — снимки ships/modules/economy в `data/` и
+   пересборка `knowledge/ed.db`.
+2. `python tools/knowledge/build_module_ru.py --input <russian_ru.json>` —
+   RU-справочник модулей `data/fdevids/module_ru.json` (источник:
+   `Cybertveu/ed-localization-fix`, тег v1.2.1, `extracted/russian_ru.json`,
+   лицензия GPL-3.0).
+3. Инженерный датасет — `tools/build/build_engineering_dataset.py` и
+   `tools/build/build_engineering_taxonomy.py` (вход — сырой снимок
+   coriolis-data `modifications/`, параметры commit/даты — явные CLI-параметры;
+   спецификация — вердикт 07 §3.3).
+
+Снимки экономики (`data/economy/snapshots/`) и справочник символов
+`data/fdevids/commodity_ru.json` — закреплённые локальные наборы: штатных
+генераторов в проекте нет, они восстанавливаются из рабочего дерева
+разработчика (см. журнал решений от 2026-12-30).
 
 ## Источники данных и лицензии
 

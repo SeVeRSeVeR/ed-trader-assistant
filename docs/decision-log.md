@@ -1963,3 +1963,59 @@ GE-1 K-1 подтверждён reconcile GE-2 эмпирически (window.py
   установленная у пользователей сборка уже содержала формулировку с
   «ёлочками» — на работу программы не влияет, косметика темы «О программе»
   обновится в 1.5.3.
+- 2026-12-30 (ночная сессия 2026-12-30/31, этап 01b — ГИГИАНА РЕПОЗИТОРИЯ И
+  ОЧИСТКА ИСТОРИИ): поручение пользователя 30.12.2026 дословно — «включение в
+  исключение всех инструкций сессий, репортов, .kimi-code, .github/ISSUE_TEMPLATE,
+  .playwright-mcp, _expert_reports, _scratch и вообще всех папок которых не
+  должно быть на github, также очистить надо всю историю по файлам которые ты
+  добавишь в исключение». ИСКЛЮЧЕНО из индекса и из ВСЕЙ истории git
+  (filter-repo --invert-paths): instructions/, reports/, _expert_reports/,
+  _scratch/, .kimi-code/, .playwright-mcp/, .github/ISSUE_TEMPLATE/, data/,
+  knowledge/ed.db. Основания data/ + ed.db: производные и пересобираемы штатными
+  инструментами (tools/sync/run_all.py, tools/knowledge/build_db.py) +
+  лицензионные красные линии (ED-6 coriolis NOASSERTION; ED-32/вердикт 07 §3.3 —
+  публичная выкладка чисел coriolis запрещена; docs/sources.md: публичная
+  выкладка installer/репозитория с data/coriolis + ed.db запрещена до закрытия
+  ED-6); knowledge/*.md (MD-источники истины) оставлены в репозитории.
+  .github/ISSUE_TEMPLATE — решение пользователя 30.12 (файлы остаются ЛОКАЛЬНО,
+  untracked). ХОД: HYGIENE_COMMIT 773baf2 (rm -r --cached 1226 путей + .gitignore
+  дополнён блоком 01b; файлы на диске сохранены — проверено); очистка истории →
+  HEAD 5b6880f; бэкап-бандл _scratch/night30-backup/repo-before-purge.bundle
+  (57 288 928 байт, --all, тегов в нём 0 — тегов локально не было); reflog expire
+  --expire=now --all + gc --prune=now --aggressive; count-objects до 4434 объектов /
+  121.87 MiB → после 0 loose / 6.01 MiB pack; git ls-files и git log --all
+  --name-only по исключённым путям ПУСТЫ; git status --short пуст; remote origin
+  восстановлен (URL сверен с бэкапом). FORCE-PUSH origin main ОТЛОЖЕН: вызов
+  Bash отклонён правилом разрешений (повтор без изменения и обход запрещены);
+  выполнение по 00 §10(a) при первой возможности — хеши будут в 06-final-report.
+  СТРАХОВКА ЧИСТЫЙ КЛОН (_scratch/night30-hygiene-clone, клон из очищенного
+  репозитория): прогон 1 — 40/121 падений (исключительно отсутствие data/ и
+  ed.db: FileNotFoundError data/coriolis/ships/python.json, DataLayerError
+  «База данных не найдена … knowledge/ed.db», WARNING fdevids); прогон 2 после
+  штатного bootstrap tools/sync/run_all.py (RC=0, ed.db sha256 978ed882…) —
+  14/121 (нет module_ru.json/commodity_ru.json/data/engineering; live-снимок
+  Spansh не совпал с закреплёнными эталонами цен); генераторы:
+  build_module_ru.py (источник russian_ru.json, Cybertveu/ed-localization-fix
+  v1.2.1 extracted/, GPL-3.0) → sha256 e3174f31… == мастер байт-в-байт;
+  build_engineering_dataset.py (вход blueprints.json sha cba5a11f… из
+  _scratch/night29-07-data/, --commit-sha 25e03553ca3b3f565859afd1cd7c03227793b170,
+  --fetched-at 2026-12-29) → f9174780… == мастер; build_engineering_taxonomy.py
+  (--commit-sha 0db9234b5b, --generated-at 2026-12-29) → b3fed130… == мастер;
+  commodity_ru.json — ГЕНЕРАТОРА В ПРОЕКТЕ НЕТ (fetch_eddn только читает его как
+  справочник CamelCase-символов из игрового Market.json) — ПРОБЕЛ: скопирован из
+  рабочего дерева ГЧ для bootstrap (предложение в 06: генератор/проVENANCE-
+  документация/фикстура); экономика — тесты закреплены за конкретным снимком
+  (Silver@Galileo buy 34476/supply 104611, «сверено 06a §0»), live-снимок не
+  подходит → data/economy скопирован из рабочего дерева + build_db --skip-fetch
+  → 3/121 (только test_guide_night29); test_guide_night29.py проверяет наличие
+  АРТЕФАКТА СЕССИИ instructions/2026-12-29/reports/10-guide-income-calc.md —
+  файл скопирован в клон для bootstrap; ДЕФЕКТ ТЕСТА (зависимость отслеживаемого
+  теста от артефакта сессии) — фикс в этапе 04/05 (перевести на фикстуру/
+  отслеживаемый источник); прогон 5 (итог) — RESULT: OK, 121/121, RC=0
+  (_expert_reports/night30-01b-clone-runall5.log). README: таблица «Структура
+  проекта» приведена к новому составу + раздел «Развёртывание из чистого клона»
+  (этот коммит). ФАКТ УДАЛЁННОГО РЕПОЗИТОРИЯ (read-only gh, до force-push):
+  релизы v1.5.1 (1 ассет) и v1.5.2 (1 ассет EDTraderAssistant-Setup-1.5.2.exe)
+  ЦЕЛЫ; релиза v1.5.0 НА GITHUB НЕТ («release not found», тегов v1.5.0 нет) —
+  исходное состояние, НЕ следствие 01b; создание новых релизов запрещено 00 §10.
+  Удалённые теги v1.5.1/v1.5.2 ссылаются на коммиты старой истории — не трогать.
