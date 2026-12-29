@@ -5192,17 +5192,42 @@ class MainWindow(QMainWindow):
                 self._quick_last = {
                     "loops_items": loops_items,
                     "prohibited_map": summary.get("prohibited_map") or {},
-                    "anchor_coords": self._quick_anchor_coords}
-                if rows:
-                    self._region_offers = rows
-                    self._region_sort_col = None
-                    self._region_sort_order = Qt.DescendingOrder
-                    self._populate_region_results(rows)
+                    "anchor_coords": self._quick_anchor_coords,
+                    "rows": rows, "out": out}
+                # FIX (2026-12-29): охват «В текущей системе» — петли
+                # сервера МЕЖЗВЁЗДНЫЕ; заменять ими таблицу фазы 0 (сделки
+                # текущей системы) НЕЛЬЗЯ — пользователь выбрал охват, а
+                # заметка фазы 0 при этом осталась бы неправдой (скриншот
+                # 2026-12-29). Плашка + кнопка «Показать петли сервера».
+                anchor_txt = (self.region_anchor_combo.currentText()
+                              or "").strip()
+                # getattr: атрибут ставит _on_fast_local_finished; если фаза
+                # 0 НЕ запускалась (кэш=None — FastLocalWorker не стартовал),
+                # атрибута нет — охват по умолчанию как в комбо («anchor»).
+                area_mode_p2 = getattr(self, "_region_area_mode", "anchor")
+                offers_p2 = getattr(self, "_region_offers", None)
+                if area_mode_p2 == "system" and rows and offers_p2:
+                    self._hide_quick_plate()
+                    self._show_quick_plate(
+                        "ok",
+                        "Онлайн-проверка нашла %s в пределах радиуса %g ly "
+                        "от «%s» — это межзвёздные маршруты (петли). "
+                        "Таблица оставлена по выбранному охвату «В текущей "
+                        "системе»." % (
+                            plural(len(rows), "петля", "петли", "петель"),
+                            radius, anchor_txt),
+                        buttons=[("Показать петли сервера",
+                                  self._quick_show_loops_clicked,
+                                  "Заменить таблицу на лучшие петли, "
+                                  "найденные онлайн-проверкой (межзвёздные "
+                                  "маршруты в пределах радиуса).")])
                     rendered = True
-                    self.region_note_label.setText(
-                        self._quick_loops_note(out))
-                    self.region_note_label.setVisible(True)
-                    self.states.setCurrentWidget(self._region_results_page)
+                elif rows:
+                    # Таблица фазы 0 пуста (или охват не системный) — петли
+                    # как лучшая доступная выдача; честная заметка источника.
+                    self._render_quick_loops_table(rows, out, anchor_txt,
+                                                   radius)
+                    rendered = True
         if not rendered:
             # Плашка 3 (правка B, QA-plan-r1 §2): thin-выдача — онлайн не дал
             # петель; показаны результаты сохранённых данных + реальные действия
@@ -5300,6 +5325,39 @@ class MainWindow(QMainWindow):
                          % plural(out["unknown_prohibited"], "лег", "леги",
                                   "лег"))
         return "\n".join(lines)
+
+    def _render_quick_loops_table(self, rows: list, out: dict,
+                                  anchor_txt: str, radius: float):
+        """Рендер таблицы петель сервера (фаза 2 / кнопка «Показать петли
+        сервера») + честная заметка источника. FIX (2026-12-29): заметки
+        фазы 0 про охват («сделки в текущей системе…») при таблице петель
+        НЕВЕРНЫ — петли межзвёздные; источник замещается."""
+        self._region_offers = rows
+        self._region_sort_col = None
+        self._region_sort_order = Qt.DescendingOrder
+        self._populate_region_results(rows)
+        self.region_note_label.setText(self._quick_loops_note(out))
+        self.region_note_label.setVisible(True)
+        self._set_search_notes([
+            "Таблица — лучшие петли, найденные онлайн-проверкой: "
+            "межзвёздные маршруты в пределах радиуса %g ly от «%s». "
+            "Охват «В текущей системе» к петлям не применяется."
+            % (radius, anchor_txt)])
+        self.states.setCurrentWidget(self._region_results_page)
+
+    @Slot()
+    def _quick_show_loops_clicked(self):
+        """Кнопка плашки (охват «В текущей системе»): показать петли
+        сервера вместо таблицы фазы 0 — явный клик игрока."""
+        last = self._quick_last or {}
+        rows = last.get("rows") or []
+        out = last.get("out")
+        if not rows or not isinstance(out, dict):
+            return
+        self._hide_quick_plate()
+        anchor_txt = (self.region_anchor_combo.currentText() or "").strip()
+        self._render_quick_loops_table(
+            rows, out, anchor_txt, float(self.region_radius_spin.value()))
 
     @Slot()
     def _quick_retry_clicked(self):

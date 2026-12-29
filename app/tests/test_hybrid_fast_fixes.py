@@ -330,6 +330,124 @@ def test_hybrid_phase0_empty_shows_searching_state():
         win.close()
 
 
+def _fake_offer(symbol: str = "Gold", buy_sys: str = "Vafthruva",
+                sell_sys: str = "Wailtsu"):
+    class _O:
+        pass
+
+    o = _O()
+    o.commodity_name = symbol
+    o.symbol = symbol
+    o.category = "Metals"
+    o.contraband = "ok"
+    o.buy_system_name = buy_sys
+    o.buy_station_name = "Gentle Platform"
+    o.sell_system_name = sell_sys
+    o.sell_station_name = "Barreiros Depot"
+    o.margin_pct = 30.0
+    o.volume_t = 2
+    o.profit_cr = 1000
+    o.hops = 1
+    o.distance_ly = 2.6
+    o.time_min = 5.0
+    o.cr_per_h = 12000.0
+    o.data_age_h = 1.0
+    o.age_flag = "fresh"
+    return o
+
+
+def _phase2_state(win, area_mode: str, phase0_rows: list):
+    """Состояние перед фазой 2: seq совпадает, режим не менялся, токен
+    свежий (уведомление молчит), таблица/страницы по ситуации фазы 0."""
+    from app.window import _RegionRow
+    win._quick_mode_snapshot = win._economy_mode()
+    win._quick_seq = 1
+    win._quick_token = win._search_token
+    win._search_t0 = None
+    win._region_area_mode = area_mode
+    win._region_offers = list(phase0_rows)
+    if phase0_rows:
+        win._populate_region_results(phase0_rows)
+        win.states.setCurrentWidget(win._region_results_page)
+    else:
+        win.states.setCurrentWidget(win._empty_page)
+    return _RegionRow
+
+
+def test_phase2_system_coverage_keeps_phase0_table():
+    """FIX 2026-12-29 (скриншот пользователя): охват «В текущей системе» +
+    петли сервера (межзвёздные) — таблица фазы 0 НЕ заменяется автоматически:
+    плашка + кнопка «Показать петли сервера»; по клику таблица заменяется
+    и заметка источника становится честной («лучшие петли… межзвёздные»,
+    а не «сделки в текущей системе»)."""
+    import app.window as wm
+    win, app = _make_win()
+    try:
+        _RegionRow = _phase2_state(win, "system", [])
+        row0 = _RegionRow(_fake_offer("Silver"), 34000, 49000)
+        win._region_offers = [row0]
+        win._populate_region_results([row0])
+        win.states.setCurrentWidget(win._region_results_page)
+        loop_offer = _fake_offer("Gold")
+        with mock.patch.object(
+                wm.quick_check, "normalize_loops",
+                lambda items, cfg, **kw: {
+                    "loops": [], "rows": [(loop_offer, 46000, 56000)]}):
+            win._on_quick_check_finished(
+                {"seq": 1, "status": "ok", "loops_items": [{}],
+                 "detail": ""})
+        app.processEvents()
+        check("межзвёздные" in win.quick_plate_label.text(),
+              "плашка о межзвёздных петлях: %r" % win.quick_plate_label.text())
+        check(win.quick_plate_btns.count() == 1,
+              "кнопка «Показать петли сервера» на плашке")
+        check(len(win._region_offers) == 1
+              and win._region_offers[0] is row0,
+              "таблица фазы 0 НЕ заменена петлями")
+        check(win.states.currentWidget() is win._region_results_page,
+              "остались на странице результатов")
+        # Явный клик — петЛИ показываются, заметка честная.
+        win._quick_show_loops_clicked()
+        app.processEvents()
+        check(len(win._region_offers) == 1
+              and win._region_offers[0] is not row0,
+              "по клику таблица заменена петлями")
+        notes = win.search_notes_label.text()
+        check("лучшие петли" in notes and "межзвёздные" in notes,
+              "заметка источника про петли: %r" % notes)
+        check("в текущей системе «" not in notes,
+              "старая заметка фазы 0 про охват НЕ осталась")
+    finally:
+        win.close()
+
+
+def test_phase2_system_coverage_empty_phase0_renders_loops():
+    """Охват «В текущей системе», фаза 0 пуста (нет систем якоря в кэше) —
+    петли сервера рендерятся как лучшая выдача, но заметка честно говорит
+    «лучшие петли… межзвёздные», а не «сделки в текущей системе»."""
+    import app.window as wm
+    win, app = _make_win()
+    try:
+        _RegionRow = _phase2_state(win, "system", [])
+        loop_offer = _fake_offer("Gold")
+        with mock.patch.object(
+                wm.quick_check, "normalize_loops",
+                lambda items, cfg, **kw: {
+                    "loops": [], "rows": [(loop_offer, 46000, 56000)]}):
+            win._on_quick_check_finished(
+                {"seq": 1, "status": "ok", "loops_items": [{}],
+                 "detail": ""})
+        app.processEvents()
+        check(len(win._region_offers) == 1, "петли отрендерены")
+        check(win.states.currentWidget() is win._region_results_page,
+              "страница результатов")
+        notes = win.search_notes_label.text()
+        check("лучшие петли" in notes and "межзвёздные" in notes,
+              "честная заметка источника: %r" % notes)
+    finally:
+        win.close()
+
+
 def test_stale_finish_respects_owner():
     """P1 ревью: устаревший финал НЕ снимает флаг занятости, если фазу 1
     уже зарегистрировал НОВЫЙ поиск (owner != stale_seq) — иначе guard
@@ -383,6 +501,8 @@ def main() -> int:
     test_hybrid_fallback_note()
     test_stale_finish_respects_owner()
     test_hybrid_phase0_empty_shows_searching_state()
+    test_phase2_system_coverage_keeps_phase0_table()
+    test_phase2_system_coverage_empty_phase0_renders_loops()
     import test_quick_activity_pairing as _nbr
     print("OK test_hybrid_fast_fixes: %d checks" % _nbr.CHECKS)
     return 0
