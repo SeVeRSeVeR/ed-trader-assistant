@@ -1207,4 +1207,11 @@
   латентный AttributeError: `_region_area_mode`/`_region_offers` не
   существуют, если фаза 0 не запускалась (кэш=None) — getattr с дефолтом.
   Тесты: `test_hybrid_fast_fixes.py` +2 сценария (всего 52 проверки);
-  run_all RC=0/120.
+  run_all RC=0/120.- 2026-12-29: подъём версии 1.4.0→1.5.0 синхронно (app/version_info.py
+  APP_VERSION + tools/build/installer/EDTraderAssistant.iss MyAppVersion +
+  тест-ассерты test_build_info.py/test_guide_night29.py), RELEASE_NOTES
+  1.5.0 (пять пунктов: честный fallback быстрого режима, честные причины
+  сбоя онлайн-проверки, guard двойного запуска, промежуточное состояние
+  «идёт онлайн-проверка», охват «В текущей системе» × петли сервера) в
+  конец списка; гайд: diag v1.5.0.zip. Пересобраны dist и инсталлятор
+  (EDTraderAssistant-Setup-1.5.0.exe).
