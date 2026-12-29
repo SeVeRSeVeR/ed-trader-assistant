@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Расчёт доходов для гайда (ночная сессия 2026-12-28, этап 09).
+"""Расчёт доходов для гайда (ночная сессия 2026-12-29, этап 10).
 
 Stdlib-only, ed.db строго mode=ro, сеть не используется. Считает для
 предпочтительных способов этапов заработка (Этап 0..4) реальный трюм через
@@ -7,13 +7,16 @@ Stdlib-only, ed.db строго mode=ro, сеть не используется.
 в ed.db, время цикла — по модели app.trade_engine.estimate_time_min (дефолтные
 константы [ОЦЕНКА]: t_intra_min=3, t_dock_min=3 на станцию).
 
-Вывод: markdown-отчёт instructions/2026-12-28/reports/09-guide-income-calc.md
-(расчётная выжимка + допущения) + печать ключевых чисел в stdout.
+Вывод: markdown-отчёт instructions/2026-12-29/reports/10-guide-income-calc.md
+(расчётная выжимка + допущения + время запуска/хеш ed.db) + печать ключевых
+чисел в stdout.
 
 Запуск: python tools/knowledge/calc_guide_economy.py  (из корня проекта)
 """
 from __future__ import annotations
 
+import datetime
+import hashlib
 import os
 import sqlite3
 import sys
@@ -35,7 +38,7 @@ from app.fit_engine import build_fit          # noqa: E402
 from app.trade_engine import TradeConfig, estimate_time_min  # noqa: E402
 
 DB_URI = "file:" + str(ROOT / "knowledge" / "ed.db") + "?mode=ro"
-REPORT_PATH = ROOT / "instructions" / "2026-12-28" / "reports" / "09-guide-income-calc.md"
+REPORT_PATH = ROOT / "instructions" / "2026-12-29" / "reports" / "10-guide-income-calc.md"
 
 # Время цикла петли A→B→A внутри одной системы по модели приложения [ОЦЕНКА]:
 # 2 плеча × t_intra_min(3) + 2 станции × t_dock_min(3) = 12 мин => 5 циклов/ч.
@@ -285,7 +288,12 @@ def main() -> int:
     cobra6 = calc_stage(db, cat, "Этап 1 (альтернатива) — Type-6 Transporter в Sol",
                         "type_6_transporter", "Sol", 8_000_000)
     results.append(cobra6)
-    # Этап 2: Type-7 в Sol (платина/серебро), капитал до 40 млн.
+    # Этап 2: вход этапа Keelback (M-пад), затем Type-7 (L-пад), капитал до 40 млн.
+    results.append(calc_stage(
+        db, cat, "Этап 2 (вход этапа) — Keelback в Sol",
+        "keelback", "Sol", 8_000_000,
+        note="Вход этапа ~8 млн: M-пад и FIT-трюм меньше, чем у Type-7 — "
+             "станций сбыта доступно больше."))
     results.append(calc_stage(
         db, cat, "Этап 2 — торговая петля Type-7 Transporter в Sol",
         "type_7_transport", "Sol", 40_000_000,
@@ -311,14 +319,25 @@ def main() -> int:
                               "anaconda2", "Sol", 500_000_000))
 
     # Сборка отчёта.
+    db_path = ROOT / "knowledge" / "ed.db"
+    db_sha = hashlib.sha256(db_path.read_bytes()).hexdigest()
+    now = datetime.datetime.now()
     out = []
-    out.append("# Расчёт доходов для гайда (этап 09, r=1)\n")
+    out.append("# Расчёт доходов для гайда (этап 10, r=1)\n")
     out.append("Скрипт: `tools/knowledge/calc_guide_economy.py` (stdlib-only, "
-               "ed.db mode=ro, без сети). Дата расчёта: 2026-12-28.\n")
+               "ed.db mode=ro, без сети).\n")
+    out.append("- Дата/время запуска расчёта: %s (локальное время).\n"
+               % now.strftime("%Y-%m-%d %H:%M:%S"))
+    out.append("- Хеш `knowledge/ed.db` (sha256): `%s`.\n" % db_sha)
+    out.append("- Ценовые снимки в ed.db: `econ_commodities.data_date` — см. "
+               "даты по каждому этапу ниже (снимок Spansh, рынок плавает).\n")
     out.append("## Общие допущения\n")
-    out.append("- Цены: `econ_commodities` ed.db, свежие снимки 2026-12-26/27 "
-               "(системы Sol и HIP 97950); рынок плавает на BGS-тике ~24 ч и "
-               "микро-тиках спроса — числа гайда «на дату снимка».\n")
+    dmin, dmax = db.execute(
+        "SELECT MIN(data_date), MAX(data_date) FROM econ_commodities").fetchone()
+    out.append("- Цены: `econ_commodities` ed.db (системы Sol и HIP 97950); "
+               "диапазон `data_date` всего снимка: %s … %s; рынок плавает на "
+               "BGS-тике ~24 ч и микро-тиках спроса — числа гайда «на дату "
+               "снимка».\n" % ((dmin or "?")[:19], (dmax or "?")[:19]))
     out.append("- Трюм: реальный трюм торгового фита через слоты/модули "
                "`app.fit_engine.build_fit('trade')` (Cargo Racks), а не "
                "`cargo_max_t` корпуса.\n")
@@ -361,6 +380,7 @@ def main() -> int:
     REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
     REPORT_PATH.write_text("\n".join(out), encoding="utf-8")
     print("report written:", REPORT_PATH)
+    print("run_at=%s ed.db sha256=%s" % (now.strftime("%Y-%m-%d %H:%M:%S"), db_sha))
     print("cycle_min=%.0f cycles/h=%.1f contrast_fails=%d" % (CYCLE_MIN, CYCLES_PER_H, fails))
     for res in results:
         if not res.get("error"):
