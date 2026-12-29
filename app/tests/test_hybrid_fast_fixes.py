@@ -1,0 +1,350 @@
+"""app/tests/test_hybrid_fast_fixes.py — фиксы быстрого режима 2026-12-29.
+
+Покрывает три блока фиксов (window.py):
+  (1) _quick_fail_reason — честный маппинг причины плашки: WinError 10060
+      (таймаут соединения подпроцесса) -> «таймаут»; guard sync_service
+      («быстрый запрос экономики уже идёт») -> «проверка уже идёт»;
+      detail про MarketID -> «MarketID станции не задан». Раньше все три
+      попадали в общий fallback «ошибка сервера».
+  (2) _cache_covers_anchor + fallback ветки «fast» RegionCacheReadWorker:
+      fast-кэш БЕЗ систем якоря (таймауты верификации не донесли станции
+      HIP 97950) -> подстановка region-кэша того же якоря/радиуса + флаг
+      fast_fallback_region; если region-кэш тоже не покрывает якорь —
+      fast-кэш остаётся, флаг НЕ ставится.
+  (3) UI-guard фазы 1: пока ПРЕДЫДУЩАЯ онлайн-проверка идёт
+      (_quick_running=True), новый поиск НЕ запускает второй подпроцесс
+      (раньше guard sync_service вернул error — в UI это выглядело
+      плашкой «ошибка сервера»); вместо этого честная заметка +
+      разблокировка кнопки (инвариант 6). Устаревший финал старого
+      поиска сбрасывает _quick_running (иначе guard блокировал бы все
+      последующие поиски вечно).
+
+Изоляция: офлайн, без сети и реальных потоков; ED_TRADER_USER_DATA —
+временный каталог (локальная БД отсутствует -> fast_overall_age_h =
+(None, 0), TTL-шлюз пропускается при ttl_s=None). Хелнеры окна — из
+test_quick_activity_pairing (_make_win/_FakeWorker/_start_hybrid_phase1).
+
+Запуск из корня проекта:
+    QT_QPA_PLATFORM=offscreen python app/tests/test_hybrid_fast_fixes.py
+"""
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+from unittest import mock
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+_UD = tempfile.mkdtemp(prefix="ed_hybrid_fixes_ud_")
+os.environ.setdefault("ED_TRADER_USER_DATA", _UD)
+_JD = os.path.join(_UD, "empty_journal")
+os.makedirs(_JD, exist_ok=True)
+os.environ.setdefault("ED_JOURNAL_DIR", _JD)
+
+from pathlib import Path  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "app" / "tests"))
+
+from test_quick_activity_pairing import (  # noqa: E402
+    _FakeWorker, _make_win, _start_hybrid_phase1, check)
+
+
+def _qapp():
+    from PySide6.QtWidgets import QApplication
+    return QApplication.instance() or QApplication([])
+
+
+def _cache(systems: list) -> dict:
+    return {"meta": {"anchor": "x", "radius_ly": None, "generated_at": "",
+                     "source": "test", "stats": {}},
+            "anchor": {"name": "x"}, "systems": systems}
+
+
+def _sys(name: str, stations: list) -> dict:
+    return {"name": name, "id64": None, "coords": None,
+            "stations": stations}
+
+
+def _st(name: str) -> dict:
+    return {"id": 1, "name": name, "type": None, "landing_pads": None,
+            "market_update_time": None, "data_date": None,
+            "prohibited_commodities": None, "commodities": [
+                {"symbol": "Gold", "name": "Gold", "category": "",
+                 "buy_price": 40000, "sell_price": 44000,
+                 "demand": 100, "supply": 0}]}
+
+
+# ------------------------------------------------- (1) маппинг причины
+
+def test_quick_fail_reason_mapping():
+    """FIX 2026-12-29: таймаут соединения / guard двойного запуска /
+    MarketID — НЕ «ошибка сервера»."""
+    from app.window import _quick_fail_reason
+    check(_quick_fail_reason(
+        "URLError: <urlopen error [WinError 10060]>") == "таймаут",
+        "WinError 10060 -> таймаут")
+    check(_quick_fail_reason("subprocess timed out after 30 s") == "таймаут",
+          "timed out -> таймаут")
+    check(_quick_fail_reason("быстрый запрос экономики уже идёт — "
+                             "дождитесь завершения") == "проверка уже идёт",
+          "guard sync_service -> «проверка уже идёт»")
+    check(_quick_fail_reason("MarketID станции игрока не задан — сядьте на "
+                             "станцию") == "MarketID станции не задан или "
+                                          "некорректен",
+          "MarketID detail -> конфигурация, не сервер")
+    check(_quick_fail_reason("near_market_id не является корректным "
+                             "MarketID: None") == "MarketID станции не задан "
+                                                  "или некорректен",
+          "некорректный MarketID — тот же честный маппинг (P5 ревью)")
+    check(_quick_fail_reason("URLError: <urlopen error [WinError 10061] "
+                             "connection refused>") == "нет сети",
+          "WinError 10061 -> нет сети")
+    check(_quick_fail_reason("подпроцесс завершился с rc=3") == "ошибка "
+                             "сервера",
+          "неизвестная причина -> ошибка сервера (fallback сохранён)")
+    check(_quick_fail_reason("") == "ошибка сервера", "пустой detail")
+
+
+# ------------------------------------- (2) _cache_covers_anchor + fallback
+
+def test_cache_covers_anchor():
+    from app.window import _cache_covers_anchor
+    cache = _cache([_sys("HIP 97950", [_st("Chamberlain's Rest")])])
+    check(_cache_covers_anchor(cache, "HIP 97950") is True, "якорь есть")
+    check(_cache_covers_anchor(cache, "hip 97950") is True,
+          "регистронезависимо")
+    check(_cache_covers_anchor(cache, "Vafthruva") is False,
+          "другой системы нет")
+    check(_cache_covers_anchor(
+        _cache([_sys("HIP 97950", [])]), "HIP 97950") is False,
+        "станций нет -> не покрывает")
+    check(_cache_covers_anchor(None, "HIP 97950") is False, "кэш None")
+    check(_cache_covers_anchor(cache, "") is False, "пустой якорь")
+
+
+def test_worker_fast_fallback_region():
+    """fast-кэш без якоря + region-кэш с якорем -> подстановка + флаг."""
+    import app.window as wm
+    fast = _cache([_sys("Vafthruva", [_st("Some Port")])])
+    region = _cache([_sys("HIP 97950", [_st("Chamberlain's Rest")])])
+    worker = wm.RegionCacheReadWorker("fast", "HIP 97950", 10.0,
+                                      ttl_s=None)
+    got = []
+    worker.finished.connect(lambda b: got.append(b))
+    with mock.patch.object(wm.quick_check, "load_fast_region_cache",
+                           lambda *a, **kw: fast), \
+            mock.patch.object(wm.sync_service, "load_region_cache_any",
+                              lambda *a, **kw: region):
+        worker.run()
+    check(len(got) == 1, "сигнал finished доставлен")
+    base = got[0]
+    check(base.get("fast_fallback_region") is True, "флаг fallback")
+    check(base["cache"] is region, "кэш заменён на region-кэш")
+
+
+def test_worker_fast_keeps_cache_when_no_better():
+    """region-кэш тоже не покрывает якорь -> fast-кэш остаётся, флага нет."""
+    import app.window as wm
+    fast = _cache([_sys("Vafthruva", [_st("Some Port")])])
+    other = _cache([_sys("Wailtsu", [_st("Other Port")])])
+    worker = wm.RegionCacheReadWorker("fast", "HIP 97950", 10.0,
+                                      ttl_s=None)
+    got = []
+    worker.finished.connect(lambda b: got.append(b))
+    with mock.patch.object(wm.quick_check, "load_fast_region_cache",
+                           lambda *a, **kw: fast), \
+            mock.patch.object(wm.sync_service, "load_region_cache_any",
+                              lambda *a, **kw: other):
+        worker.run()
+    base = got[0]
+    check("fast_fallback_region" not in base, "флаг fallback НЕ поставлен")
+    check(base["cache"] is fast, "fast-кэш сохранён")
+
+
+def test_worker_fast_keeps_cache_when_anchor_covered():
+    """fast-кэш ПОКРЫВАЕТ якорь -> region-кэш НЕ читается (вызов бы
+    сломал тест через счётчик)."""
+    import app.window as wm
+    fast = _cache([_sys("HIP 97950", [_st("Chamberlain's Rest")])])
+    calls = []
+    worker = wm.RegionCacheReadWorker("fast", "HIP 97950", 10.0,
+                                      ttl_s=None)
+    got = []
+    worker.finished.connect(lambda b: got.append(b))
+
+    def _boom(*a, **kw):
+        calls.append(1)
+        return None
+
+    with mock.patch.object(wm.quick_check, "load_fast_region_cache",
+                           lambda *a, **kw: fast), \
+            mock.patch.object(wm.sync_service, "load_region_cache_any",
+                              _boom):
+        worker.run()
+    base = got[0]
+    check(not calls, "region-кэш при покрытом якоре НЕ читается")
+    check("fast_fallback_region" not in base, "флага нет")
+    check(base["cache"] is fast, "fast-кэш сохранён")
+
+
+# ------------------------------------------------- (3) UI-guard фазы 1
+
+def test_phase1_guard_blocks_double_launch():
+    """Пока предыдущая онлайн-проверка идёт, новый поиск НЕ регистрирует
+    фазу 1 (второй подпроцесс не запускается): честная заметка + кнопка
+    разблокирована. Устаревший финал старого поиска сбрасывает флаг —
+    следующий поиск может запустить фазу 1."""
+    import app.window as wm
+    win, app = _make_win()
+    fake = _FakeWorker.make()
+    with mock.patch.object(wm, "RegionCacheReadWorker", fake), \
+            mock.patch.object(wm, "QuickCheckWorker", fake):
+        try:
+            _start_hybrid_phase1(win, seq=1)   # _quick_running=True, owner=1
+            check(win._quick_running is True, "преусловие: фаза 1 идёт")
+            # Повторный вход во время проверки (реальный UI-путь):
+            win.search_mode_region_rb.setChecked(True)
+            app.processEvents()
+            win._reset_strict_filters()        # _quick_seq -> 2
+            app.processEvents()
+            check(win._quick_seq == 2, "_quick_seq == 2 после повторного "
+                                       "входа")
+            win.region_search_btn.setEnabled(False)  # как в _proceed_*
+            # Фаза 0 поиска №2 (cache=None — пустое состояние N-12):
+            win._on_hybrid_cache_read(
+                {"seq": win._quick_seq, "cache": None, "age_h": None,
+                 "unknown_n": 0, "fresh": None})
+            app.processEvents()
+            check(getattr(win, "_quick_activity_seq", None) == 1,
+                  "guard: фаза 1 нового поиска НЕ зарегистрирована "
+                  "(владелец остался seq=1)")
+            check(win.region_search_btn.isEnabled(),
+                  "инвариант 6: кнопка поиска разблокирована")
+            check("уже идёт" in win.region_note_label.text(),
+                  "честная заметка о идущей проверке: %r"
+                  % win.region_note_label.text())
+            # Старый quick-воркер (seq=1) завершился — устарел:
+            win._on_quick_check_finished(
+                {"seq": 1, "status": "ok", "stations_ok": 0, "detail": ""})
+            app.processEvents()
+            check(win._quick_running is False,
+                  "устаревший финал сбросил _quick_running (иначе guard "
+                  "блокировал бы поиски вечно)")
+            # Следующий поиск может запустить фазу 1 штатно (фаза 0 поиска
+            # №2 эмулированно завершена — busy-guard _region_running снят):
+            win._region_running = False
+            win._reset_strict_filters()        # _quick_seq -> 3
+            app.processEvents()
+            check(win._quick_seq == 3, "_quick_seq == 3 перед третьим входом")
+            win._on_hybrid_cache_read(
+                {"seq": win._quick_seq, "cache": None, "age_h": None,
+                 "unknown_n": 0, "fresh": None})
+            app.processEvents()
+            check(getattr(win, "_quick_activity_seq", None) == 3,
+                  "после сброса флага новый поиск регистрирует фазу 1")
+            check(win._quick_running is True, "фаза 1 запущена")
+        finally:
+            win.close()
+
+
+def test_hybrid_fallback_note():
+    """fast_fallback_region в результате чтения -> честная заметка о
+    источнике данных фазы 0 (region-кэш вместо fast-кэша) + TTL-пропуск
+    НЕ применяется даже при свежем fast-TTL (P6 ревью: fresh=не-None —
+    без фикса 4б ttl_skip_online True и фаза 1 НЕ запускалась бы)."""
+    import app.window as wm
+    from datetime import datetime, timezone
+    win, app = _make_win()
+    fake = _FakeWorker.make()
+    with mock.patch.object(wm, "RegionCacheReadWorker", fake), \
+            mock.patch.object(wm, "QuickCheckWorker", fake):
+        try:
+            region = _cache([_sys("HIP 97950", [_st("Chamberlain's Rest")])])
+            win._quick_seq = 1
+            win._hybrid_read_ctx = {"anchor": "HIP 97950", "radius": 10.0,
+                                    "only_anchor": False,
+                                    "cfg": win._v2_cfg_from_form(10.0),
+                                    "area_mode": "system", "area_jumps": 3,
+                                    "ttl_s": 600.0,
+                                    "token": win._search_token}
+            win._quick_running = False
+            win._on_hybrid_cache_read(
+                {"seq": 1, "cache": region, "age_h": None, "unknown_n": 0,
+                 "fresh": {"fetched_at":
+                           datetime.now(timezone.utc).isoformat()},
+                 "fast_fallback_region": True})
+            app.processEvents()
+            note = win._quick_age_note or ""
+            check("кэш региона" in note,
+                  "заметка о fallback на region-кэш: %r" % note)
+            check("Без сети: онлайн-проверка выполнялась" not in note,
+                  "TTL-заметка о пропуске НЕ добавлена (fallback отключает "
+                  "TTL-пропуск)")
+            check(win._quick_running is True,
+                  "при fallback TTL-пропуск НЕ применяется — фаза 1 "
+                  "запущена (онлайн-обновление цен)")
+        finally:
+            win.close()
+
+
+def test_stale_finish_respects_owner():
+    """P1 ревью: устаревший финал НЕ снимает флаг занятости, если фазу 1
+    уже зарегистрировал НОВЫЙ поиск (owner != stale_seq) — иначе guard
+    двойного запуска обходился и третий поиск стартовал бы второй
+    QuickCheckWorker при идущем первом."""
+    import app.window as wm
+    win, app = _make_win()
+    try:
+        # Фаза 1 НОВОГО поиска (owner=2) идёт; запоздал финал seq=1.
+        win._activity_start("quick", "Быстрая проверка цен «HIP 97950»")
+        win._quick_seq = 2
+        win._quick_activity_seq = 2
+        win._quick_running = True
+        win._on_quick_check_finished(
+            {"seq": 1, "status": "ok", "stations_ok": 0, "detail": ""})
+        app.processEvents()
+        check(win._quick_running is True,
+              "флаг принадлежит новому поиску (owner=2) — НЕ снят")
+        check(win._quick_activity_seq == 2, "владелец owner=2 не тронут")
+        # Финал от СОБСТВЕННОГО владельца (owner=1 при seq=2) — снимает.
+        win._quick_activity_seq = 1
+        win._on_quick_check_finished(
+            {"seq": 1, "status": "ok", "stations_ok": 0, "detail": ""})
+        app.processEvents()
+        check(win._quick_running is False,
+              "финал владельца снял флаг (иначе guard блокировал бы "
+              "поиски вечно)")
+        check(win._quick_activity_seq is None, "владелец сброшен")
+    finally:
+        win.close()
+
+
+try:  # pytest-запуск
+    import pytest
+
+    @pytest.fixture(autouse=True)
+    def _qt_app():
+        _qapp()
+except ImportError:
+    pass
+
+
+def main() -> int:
+    _qapp()
+    test_quick_fail_reason_mapping()
+    test_cache_covers_anchor()
+    test_worker_fast_fallback_region()
+    test_worker_fast_keeps_cache_when_no_better()
+    test_worker_fast_keeps_cache_when_anchor_covered()
+    test_phase1_guard_blocks_double_launch()
+    test_hybrid_fallback_note()
+    test_stale_finish_respects_owner()
+    import test_quick_activity_pairing as _nbr
+    print("OK test_hybrid_fast_fixes: %d checks" % _nbr.CHECKS)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

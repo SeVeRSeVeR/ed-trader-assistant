@@ -149,14 +149,48 @@ def _ov_num(v) -> str:
 
 
 def _quick_fail_reason(detail: str) -> str:
-    """§1.7 плашка 1: <причина> — таймаут / нет сети / ошибка сервера."""
+    """§1.7 плашка 1: <причина> — таймаут / нет сети / проверка уже идёт /
+    ошибка сервера."""
     d = (detail or "").lower()
-    if "таймаут" in d or "timeout" in d:
+    # FIX (2026-12-29): таймаут соединения Windows (WinError 10060 в stderr
+    # подпроцесса) — это таймаут сети, а не «ошибка сервера»; раньше такой
+    # detail попадал в общий fallback.
+    if any(w in d for w in ("таймаут", "timeout", "timed out",
+                            "winerror 10060")):
         return "таймаут"
+    # FIX (2026-12-29): guard двойного запуска fast-экономики (sync_service
+    # «быстрый запрос экономики уже идёт») — это НЕ ошибка сервера.
+    if "уже идёт" in d or "дождитесь завершения" in d:
+        return "проверка уже идёт"
+    # FIX (2026-12-29): MarketID станции игрока не задан/некорректен —
+    # конфигурация, а не сбой сервера (run_quick_check/fetch_economy_fast
+    # возвращают такой detail до сетевого вызова).
+    if "marketid" in d:
+        return "MarketID станции не задан или некорректен"
     if any(w in d for w in ("сеть", "network", "dns", "connection",
-                            "соединени", "интернет", "internet")):
+                            "соединени", "интернет", "internet",
+                            "winerror 10051", "winerror 10053",
+                            "winerror 10054", "winerror 10061",
+                            "refused", "unreachable", "getaddrinfo")):
         return "нет сети"
     return "ошибка сервера"
+
+
+def _cache_covers_anchor(cache, anchor: str) -> bool:
+    """True если кэш (схема region/fast) содержит систему якоря с
+    непустым списком станций. FIX (2026-12-29): fallback фазы 0 hybrid —
+    fast-кэш без систем якоря не годится для поиска по якорю."""
+    if not isinstance(cache, dict):
+        return False
+    a = str(anchor or "").strip().lower()
+    if not a:
+        return False
+    for s in (cache.get("systems") or []):
+        if not isinstance(s, dict):
+            continue
+        if str(s.get("name") or "").strip().lower() == a and s.get("stations"):
+            return True
+    return False
 
 
 def _plate_btn_tooltip(text: str) -> str:
@@ -1891,6 +1925,23 @@ class RegionCacheReadWorker(QRunnable, QObject):
                 log.warning("RegionCacheReadWorker: чтение fast-кэша "
                             "не удалось: %s", exc)
                 base["error"] = str(exc)
+            # FIX (2026-12-29): если fast-кэш НЕ покрывает систему якоря
+            # (таймауты верификации не донесли её станции) — fallback на
+            # свежий region-кэш того же якоря/радиуса (та же схема данных).
+            try:
+                if not _cache_covers_anchor(base["cache"], self.anchor):
+                    rcache = sync_service.load_region_cache_any(
+                        self.anchor, self.radius_ly,
+                        only_anchor=self.only_anchor)
+                    if _cache_covers_anchor(rcache, self.anchor):
+                        base["cache"] = rcache
+                        base["fast_fallback_region"] = True
+                        log.info("RegionCacheReadWorker: в fast-кэше нет "
+                                 "системы якоря «%s» — использован кэш "
+                                 "региона", self.anchor)
+            except Exception as exc:  # noqa: BLE001 — fallback не критичен
+                log.warning("RegionCacheReadWorker: region-кэш как fallback "
+                            "не удалось прочитать: %s", exc)
             # Возраст считается НЕЗАВИСИМО от результата чтения кэша
             try:
                 age_h, unknown_n = quick_check.fast_overall_age_h()
@@ -4797,9 +4848,30 @@ class MainWindow(QMainWindow):
         unknown_n = int(result.get("unknown_n") or 0)
         self._quick_age_note = self._fast_age_note_text(overall_age_h,
                                                         unknown_n)
-        # FIX-1: TTL-шлюз — свежесть fast-данных по якорю (fetched_at <= TTL)
+        # FIX (2026-12-29): fallback на region-кэш — честная заметка,
+        # откуда данные фазы 0. P2 ревью: возраст берётся ИЗ region-кэша
+        # (fast-возраст описывает ДРУГОЙ источник — инвариант 4).
+        if result.get("fast_fallback_region"):
+            age_part = ""
+            try:
+                rc_age = sync_service.region_cache_age_hours(
+                    anchor, radius, only_anchor)
+                if rc_age is not None:
+                    age_part = " (возраст до %s)" % _fmt_age_hours(rc_age)
+            except Exception:  # noqa: BLE001 — возраст не критичен
+                log.exception("Hybrid: возраст region-кэша не определён")
+            self._quick_age_note = (
+                "В fast-кэше нет систем якоря в охвате — показан кэш "
+                "региона%s; онлайн-проверка обновит цены." % age_part
+                + (("\n" + self._quick_age_note) if self._quick_age_note
+                   else ""))
+        # FIX-1: TTL-шлюз — свежесть fast-данных по якорю (fetched_at <= TTL).
+        # FIX (2026-12-29): при fallback на region-кэш TTL-пропуск НЕ
+        # применяется — онлайн-проверка обязательна (данные фазы 0 не из
+        # fast-кэша).
         fresh = result.get("fresh")
-        ttl_skip_online = cache is not None and fresh is not None
+        ttl_skip_online = (cache is not None and fresh is not None
+                           and not result.get("fast_fallback_region"))
         if ttl_skip_online:
             ttl_min = max(1, int(round(ttl_s / 60.0)))
             due_txt = "—"
@@ -4849,12 +4921,40 @@ class MainWindow(QMainWindow):
         # FIX-1: в пределах TTL с данными на руках — подпроцесс НЕ
         # запускается (0 сетевых вызовов, §1.9).
         if ttl_skip_online:
-            self._quick_running = False
+            # FIX (2026-12-29, P1 ревью): флаг занятости снимается, только
+            # если фазу 1 НЕ зарегистрировал другой (ещё идущий) поиск —
+            # иначе guard двойного запуска обходился бы через TTL-ветку.
+            _owner = getattr(self, "_quick_activity_seq", None)
+            if _owner is None or _owner == self._quick_seq:
+                self._quick_running = False
             log.info("Hybrid «%s»: TTL-шлюз — онлайн-пропуск (данные свежи "
                      "<= %g c), поиск по сохранённым данным", anchor, ttl_s)
             self._notify_long_search_finished(
                 "Поиск завершён (сохранённые данные)",
                 token=ctx.get("token"))
+            return
+        # FIX (2026-12-29): guard двойного запуска фазы 1 — если предыдущая
+        # онлайн-проверка ещё идёт, ВТОРОЙ подпроцесс не запускается (guard
+        # sync_service вернул бы error — раньше это выглядело плашкой
+        # «ошибка сервера»). Сохранённые данные фазы 0 уже отрендерены;
+        # честная заметка + разблокировка кнопки (инвариант 6).
+        if self._quick_running:
+            guard_txt = ("Онлайн-проверка уже идёт — дождитесь её "
+                         "завершения; показаны сохранённые данные. "
+                         "Повторите поиск после завершения проверки.")
+            self.region_note_label.setText(guard_txt)
+            self.region_note_label.setVisible(True)
+            # P3 ревью: продублировать в _quick_age_note — иначе рендер
+            # фазы 0 (_on_fast_local_finished) затрёт заметку и инструкция
+            # «повторите поиск» потеряется.
+            self._quick_age_note = (
+                (self._quick_age_note + "\n" + guard_txt).strip())
+            self.region_search_btn.setEnabled(True)
+            self._notify_long_search_finished(
+                "Показаны сохранённые данные (онлайн-проверка уже идёт)",
+                token=ctx.get("token"))
+            log.info("Hybrid «%s»: фаза 1 пропущена — предыдущая "
+                     "онлайн-проверка ещё идёт", anchor)
             return
         self._quick_running = True
         self._activity_start("quick",
@@ -4989,6 +5089,19 @@ class MainWindow(QMainWindow):
             if owner is None or owner == stale_seq:
                 self._activity_finish("quick")
                 self._quick_activity_seq = None
+                # FIX (2026-12-29, P1 ревью): флаг занятости снимает ТОЛЬКО
+                # владелец фазы 1 (owner == stale_seq) либо его нет. Если фазу
+                # 1 уже зарегистрировал НОВЫЙ поиск (owner != stale_seq) —
+                # флаг ЕГО, безусловный сброс открывал бы guard двойного
+                # запуска для третьего поиска при идущем втором. Сброс внутри
+                # owner-блока.
+                self._quick_running = False
+                # P4 ревью: снять «залипшую» блокировку кнопки — но ТОЛЬКО
+                # если новый поиск НЕ в фазе 0 (иначе R2: устаревший финал
+                # не трогает состояние нового поиска; кнопку разблокирует
+                # _on_fast_local_finished).
+                if not self._region_running:
+                    self.region_search_btn.setEnabled(True)
             return
         # Токен-фикс (вердикт 03 §5.2 п.7): побочные эффекты ПОСЛЕ seq-guard —
         # устаревший quick-check чужого поиска не трогает состояние НОВОГО.

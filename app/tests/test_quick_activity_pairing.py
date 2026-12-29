@@ -196,7 +196,12 @@ def test_stale_finish_keeps_new_search_indicator():
 
             # Фаза 0 поиска №2 завершилась (реальный обработчик): cache=None —
             # пустое состояние N-12, затем фаза 1 регистрирует «quick»
-            # с владельцем seq=2 (window.py:3958-3974 + FIX-09-1).
+            # с владельцем seq=2 (window.py + FIX-09-1).
+            # Guard фазы 1 (фикс 2026-12-29): пока ПРЕДЫДУЩАЯ онлайн-
+            # проверка идёт (_quick_running=True), фаза 1 нового поиска НЕ
+            # запускается. Здесь эмулируем, что предыдущая проверка
+            # завершилась (флаг сброшен) — новый поиск регистрирует фазу 1.
+            win._quick_running = False
             win._on_hybrid_cache_read(
                 {"seq": win._quick_seq, "cache": None, "age_h": None,
                  "unknown_n": 0, "fresh": None})
@@ -215,6 +220,10 @@ def test_stale_finish_keeps_new_search_indicator():
                   "поиска (seq=2) — ключ-владелец с seq")
             check(win._activity_timer.isActive(),
                   "таймер активен — новая быстрая проверка ещё идёт")
+            # P7 ревью: устаревший финал (owner=2 != stale_seq=1) НЕ снимает
+            # флаг занятости — он принадлежит фазе 1 нового поиска.
+            check(win._quick_running is True,
+                  "устаревший финал не снял _quick_running нового поиска")
         finally:
             win.close()
 
