@@ -1385,4 +1385,16 @@ GE-1 K-1 подтверждён reconcile GE-2 эмпирически (window.py
   плану (включая усиление слабой проверки :140); QA-1A — 35/35 итераций
   фикса, run_all RC=0/110, продакшн-код фиксом не тронут. Личная проверка
   ГЧ: маркеры и CJK=0 во всех четырёх отчётах. QA-цикл пакета F1–F9 закрыт;
-  переход к финалу (bump 1.2.0, RELEASE_NOTES, пересборка dist+инсталлятора).
+  переход к финалу (bump 1.2.0, RELEASE_NOTES, пересборка dist+инсталлятора).- 2026-12-29 (пакет F1–F9, ФИНАЛ — bump версии 1.2.0): APP_VERSION
+  `app/version_info.py:23` и `#define MyAppVersion` в
+  `tools/build/installer/EDTraderAssistant.iss:7` подняты синхронно
+  1.1.0→1.2.0 (OutputBaseFilename → EDTraderAssistant-Setup-1.2.0.exe).
+  RELEASE_NOTES: новый tuple ("1.2.0", "29.12.2026", 9 пунктов) ДОБАВЛЕН В
+  КОНЕЦ списка (старые записи первыми) — convention подтверждена фактом:
+  `tools/publish/publish_update_meta.py:50` берёт RELEASE_NOTES[-1] как
+  последнюю версию, а test_app_extras :247/:286 опираются на RELEASE_NOTES[0].
+  Пункты пользовательским языком по всем F1–F9. Синхронно обновлены ассерты
+  версии (test_build_info.py:13/:81, test_guide_night29.py:23/:284) и пример
+  имени диагностического архива в гайде (v1.1.0→v1.2.0; тесты имени
+  используют APP_VERSION динамически). Личная проверка ГЧ до коммита:
+  run_all RC=0/110, CJK=0 изменённых файлов.
