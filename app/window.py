@@ -5278,6 +5278,10 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Синхронизация региона", msg)
             return
         self._schedule_db_rebuild("sync_region")
+        # EXEC-P3 (major batch 2026-12-29): догрузка цен EDDN после успешной
+        # синки региона (настройка eddn_auto_sync). Исключение внутри метода
+        # перехватывается — хвост обработчика НЕ роняется.
+        self._maybe_trigger_eddn_auto_sync(status)
         if auto:
             # Авто-запуск — ровно ОДИН баллун на событие (вердикт 03 §3.4):
             # обычные cache_hit/ok баллуны пропускаются (дублей нет).
@@ -5343,6 +5347,40 @@ class MainWindow(QMainWindow):
             params = self._pending_chain
             self._pending_chain = None
             self._start_chain_build(params)
+
+    def _maybe_trigger_eddn_auto_sync(self, status: str) -> None:
+        """Триггер догрузки цен EDDN (EXEC-P3, major batch 2026-12-29):
+        настройка eddn_auto_sync + успешный статус региона (ok/partial;
+        cache_hit — не прогон) + НЕ offline + bridge свободен ->
+        bridge.sync('eddn_prices', background=True). Busy — ПРОПУСК без
+        очереди (повтор на следующей успешной синке региона). Offline-гейт
+        самого fetch_eddn (skipped) НЕ дублируется — здесь только дешёвая
+        проверка режима (конвенция всех точек запуска сети). Любое
+        исключение перехватывается: триггер НЕ роняет хвост
+        _on_region_sync_finished."""
+        try:
+            if status not in ("ok", "partial"):
+                return
+            if not getattr(self._settings, "eddn_auto_sync", False):
+                return
+            if self._economy_mode() == "offline":
+                log.info("Догрузка EDDN: пропуск — режим «Только сохранённые "
+                         "данные» (без сети)")
+                return
+            bridge = getattr(self, "_bridge", None)
+            if bridge is None:
+                return
+            if getattr(bridge, "is_busy", False):
+                log.info("Догрузка EDDN: пропуск — идёт другая "
+                         "синхронизация (без очереди)")
+                return
+            if bridge.sync("eddn_prices", background=True):
+                log.info("Догрузка EDDN: запущена после успешной синки "
+                         "региона")
+            else:
+                log.info("Догрузка EDDN: пропуск — синхронизация уже идёт")
+        except Exception:  # noqa: BLE001 — триггер не роняет основную синку
+            log.exception("Догрузка EDDN: запуск не удался (не критично)")
 
     def _schedule_db_rebuild(self, reason: str) -> bool:
         """Запуск фоновой пересборки ed.db с региональными кэшами. Для
@@ -9369,6 +9407,24 @@ class MainWindow(QMainWindow):
         self._autosync_saves_note.setWordWrap(True)
         self._autosync_saves_note.setStyleSheet(_muted_style())
         form_economy.addRow(self._autosync_saves_note)
+        # EXEC-P3 (major batch 2026-12-29): догрузка цен EDDN по расписанию —
+        # после каждой успешной синки региона (триггер в
+        # _on_region_sync_finished). Дефолт ВЫКЛ; сохранение НЕМЕДЛЕННОЕ
+        # (образец _on_region_auto_sync_changed).
+        self.set_eddn_auto_sync_chk = QCheckBox(
+            "Догружать цены EDDN по расписанию")
+        self.set_eddn_auto_sync_chk.setToolTip(
+            "После каждой успешной синхронизации региона догружаются в "
+            "историю цен свежие сообщения EDDN из стороннего "
+            "community-архива (edgalaxydata.space) — до 25 станций за "
+            "прогон. Срабатывает после любой успешной синки региона: по "
+            "расписанию или после ручной. В режиме «Только сохранённые "
+            "данные» не выполняется. Покрытие неравномерное: если свежих "
+            "сообщений нет — это НЕ ошибка. Основную синку региона EDDN не "
+            "заменяет.")
+        self.set_eddn_auto_sync_chk.toggled.connect(
+            self._on_eddn_auto_changed)
+        form_economy.addRow(self.set_eddn_auto_sync_chk)
         self.region_auto_sync_next_label = QLabel("")
         self.region_auto_sync_next_label.setWordWrap(True)
         self.region_auto_sync_next_label.setStyleSheet(_muted_style())
@@ -9860,6 +9916,27 @@ class MainWindow(QMainWindow):
         log.info("Авто-синхронизация региона: интервал %d ч", interval)
         self._push_region_planner_context()
         self._update_region_auto_sync_label()
+
+    def _on_eddn_auto_changed(self, checked: bool):
+        """Смена настройки «Догружать цены EDDN по расписанию» (EXEC-P3,
+        major batch 2026-12-29): запись в настройки + НЕМЕДЛЕННОЕ сохранение
+        (образец _on_region_auto_sync_changed). Программная установка в
+        _load_settings_tab заблокирована blockSignals."""
+        if getattr(self, "_loading_filters", False):
+            return
+        self._settings.eddn_auto_sync = bool(checked)
+        try:
+            save_settings(self._settings)
+        except OSError as exc:
+            self.settings_status.setText(
+                "Не удалось сохранить настройку догрузки EDDN: %s" % exc)
+            log.warning("eddn_auto_sync: не сохранён: %s", exc)
+            return
+        self.settings_status.setText(
+            "Догрузка цен EDDN по расписанию: %s"
+            % ("включена" if checked else "выключена"))
+        log.info("Догрузка цен EDDN по расписанию: %s",
+                 "включена" if checked else "выключена")
 
     def _update_economy_combo_tooltip(self, _index: int = -1):
         """Тултип комбо режима = описание ТЕКУЩЕГО пункта (PySide6 6.12 не
@@ -15040,7 +15117,11 @@ class MainWindow(QMainWindow):
                 "(6 ч), синк пропускается — свежие данные уже на диске. В режиме «Только сохранённые данные (без "
                 "сети)» авто-синк не выполняется: ноль сетевых вызовов при любом возрасте кэша. Компьютерная задача "
                 "планировщика Windows не используется — авто-синк работает, пока программа запущена (в том числе "
-                "свёрнутой в трей), и завершение приходит ровно одним баллуном трея.\n\n"
+                "свёрнутой в трей), и завершение приходит ровно одним баллуном трея. При включённой настройке "
+                "«Догружать цены EDDN по расписанию» после каждой успешной синхронизации региона дополнительно "
+                "догружаются свежие сообщения EDDN из стороннего community-архива (edgalaxydata.space, до 25 "
+                "станций за прогон): для тихих станций свежих сообщений может не быть — это не ошибка; в режиме "
+                "«Только сохранённые данные (без сети)» не выполняется.\n\n"
                 "Что показывает строка прогресса внизу окна: название операции, прошедшее время, примерная "
                 "оценка; «+N» — другие операции."
             )),
@@ -15908,7 +15989,12 @@ class MainWindow(QMainWindow):
             "сообщения EDDN из community-архива (edgalaxydata.space) для "
             "станций синхронизированного региона. Покрытие архива "
             "неравномерное: для тихих станций свежих сообщений может не "
-            "быть — это не ошибка; основная синка региона EDDN не заменяет."
+            "быть — это не ошибка; основная синка региона EDDN не заменяет. "
+            "Есть также настройка «Догружать цены EDDN по расписанию» на "
+            "вкладке «Настройки» (по умолчанию выключена): после каждой "
+            "успешной синки региона — по расписанию авто-синхронизации или "
+            "после ручной — свежие сообщения EDDN догружаются автоматически "
+            "(до 25 станций за прогон)."
             "\n\n"
             "График — только просмотр цен из уже сохранённых данных; "
             "сеть для него не вызывается."
@@ -16938,6 +17024,14 @@ class MainWindow(QMainWindow):
                 auto_idx if auto_idx >= 0 else 0)
             self.set_region_auto_sync_combo.blockSignals(False)
             self._update_region_auto_sync_label()
+        # Догрузка EDDN (EXEC-P3, major batch 2026-12-29): программная
+        # установка под blockSignals — обработчик _on_eddn_auto_changed не
+        # срабатывает (сохранение не дублируется).
+        if hasattr(self, "set_eddn_auto_sync_chk"):
+            self.set_eddn_auto_sync_chk.blockSignals(True)
+            self.set_eddn_auto_sync_chk.setChecked(
+                bool(getattr(s, "eddn_auto_sync", False)))
+            self.set_eddn_auto_sync_chk.blockSignals(False)
         self._refresh_station_combo(s.player_station_id)
 
     @Slot()

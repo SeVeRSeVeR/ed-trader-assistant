@@ -58,6 +58,12 @@ class AppSettings:
     # старые settings.json без поля получают 0), иначе 1..72 ч. Валидация —
     # _validate_values (вне допустимого -> дефолт 0 + warning, не raise).
     region_auto_sync_interval_h: int = 0
+    # Догрузка цен EDDN по расписанию (EXEC-P3, major batch 2026-12-29): после
+    # КАЖДОЙ успешной синки региона (ok/partial) запускать модуль eddn_prices.
+    # Дефолт ВЫКЛ (старые settings.json без поля получают False). Работает
+    # только вне offline-режима; busy — пропуск без очереди. Валидация —
+    # _validate_values (не-bool -> False + warning, не raise).
+    eddn_auto_sync: bool = False
     # Активный маршрут трекера (вердикт 03 §4.8): dict | None. Структура
     # проверяется в _validate_values; битый dict -> None + warning (авто-очистка
     # молча не допускается). None — зарегистрирован в _NULLABLE_FIELDS.
@@ -364,6 +370,13 @@ def _validate_values(s: AppSettings, warnings: list) -> None:
             "settings.json: ship_strict_landing=%r не bool — взят default "
             "False" % (s.ship_strict_landing,))
         s.ship_strict_landing = False
+    # EXEC-P3 (major batch 2026-12-29): eddn_auto_sync — только bool;
+    # не-bool -> False + warning (по образцу ship_strict_landing; не raise).
+    if not isinstance(s.eddn_auto_sync, bool):
+        warnings.append(
+            "settings.json: eddn_auto_sync=%r не bool — взят default "
+            "False" % (s.eddn_auto_sync,))
+        s.eddn_auto_sync = False
 
 
 def _validate_active_route(route, warnings: list):
