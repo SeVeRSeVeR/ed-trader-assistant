@@ -47,6 +47,9 @@ from app import (age_scale, autostart, cache_db, engineering_calc,
                  update_check)
 from app.version_info import (APP_VERSION, RELEASE_NOTES, read_build_info)
 from app.chain_engine import ChainConfig, build_chains
+from app.session_planner import (BUDGET_LAST_OVER, BUDGET_NO_PLAN,
+                                 TRANSITION_STYKOVKA, SessionPlanConfig,
+                                 build_session_plan)
 from app.data_layer import DataLayerError
 from app.mining_engine import (MiningConfig, evaluate_res_sites, evaluate_sites,
                                mining_offer_details_text)
@@ -245,6 +248,29 @@ def _chain_clipboard_text(chain) -> str:
     else:
         lines.append("Топливо всего: %.2f т [ОЦЕНКА] (масса internal-модулей "
                      "не учитывается — расход занижен)." % total_fuel)
+    return "\n".join(lines)
+
+
+def _plan_clipboard_text(plan) -> str:
+    """EXEC-P1: текст плана сессии для буфера обмена (шаги, стыковки,
+    товары, объёмы; топливо [ОЦЕНКА], «н/д» — данных корабля нет)."""
+    lines = ["План сессии (система продажи шага N — вход шага N+1):"]
+    for s in plan.steps:
+        trans = "старт" if s.index == 1 else "стыковка"
+        lines.append(
+            "%d. [%s] купить «%s» %s т: %s / %s -> продать %s / %s"
+            % (s.index, trans, s.commodity_name, ("%g" % s.volume_t),
+               s.buy_system_name, s.buy_station_name,
+               s.sell_system_name, s.sell_station_name))
+        if s.note:
+            lines.append("   Пометка шага: %s" % s.note)
+    lines.append("Итого: %s CR, %.0f мин [ОЦЕНКА], прыжков: %d."
+                 % (_fmt_cr(plan.total_profit_cr), plan.total_time_min,
+                    plan.total_jumps))
+    if plan.total_fuel_t is None:
+        lines.append("Топливо: н/д (данные корабля недоступны).")
+    else:
+        lines.append("Топливо: %.2f т [ОЦЕНКА]." % plan.total_fuel_t)
     return "\n".join(lines)
 
 
@@ -713,6 +739,32 @@ CHAIN_FUEL_TIP = (
     "расход занижен.\n"
     "Суперкруз и полёт внутри системы топливо не моделируют.\n"
     "«н/д» — данные корабля недоступны; «—» — лега внутри системы.")
+
+# EXEC-P1 (major batch 2026-12-29): «План сессии» — кнопка вкладки
+# «Сложные маршруты», колонки таблицы шагов и тултипы (стандарт этапа 08:
+# строки ≤85 симв., неразрывные токены ≤41, тело тултипов виджетов ≤450).
+PLAN_BTN_TIP = (
+    "Собрать план сессии: последовательность торговых шагов в пределах "
+    "бюджета времени.\n"
+    "Старт — система игрока из настроек.\n"
+    "Система продажи шага N — вход шага N+1 (стыковка, 0 прыжков).\n"
+    "Для каждого шага: товар, станции покупки/продажи, объём, прибыль,\n"
+    "CR/час [ОЦЕНКА], прыжки, топливо [ОЦЕНКА], возраст данных, уровень "
+    "закона.\n"
+    "Нужен кэш региона «От текущей точки» (вкладка «Поиск контрактов»)."
+)
+PLAN_COLUMNS = ("Шаг", "Переход", "Товар", "Покупка", "Продажа", "Объём, т",
+                "Прибыль, CR", "CR/час [ОЦЕНКА]", "Прыжки",
+                "Топливо, т [ОЦЕНКА]", "Возраст", "Риск")
+PLAN_COL_WIDTHS = {0: 50, 1: 90, 2: 130, 3: 200, 4: 200, 5: 80, 6: 110,
+                   7: 110, 8: 70, 9: 110, 10: 130, 11: 90}
+# Топливо шага — та же оговорка честности, что у леги цепочек (N5).
+PLAN_FUEL_TIP = CHAIN_FUEL_TIP
+PLAN_STYKOVKA_TIP = (
+    "Стыковка: покупка выполняется в станции\n"
+    "продажи предыдущего шага (0 прыжков,\n"
+    "топливо перехода не начисляется)."
+)
 
 # Статусы синхронизации — человеческий вид (U10); внутренние значения
 # (ok/partial/error) остаются в коде и логах. Цвета — theme-aware
@@ -2228,6 +2280,37 @@ class ChainWorker(QRunnable, QObject):
             self._emit([], str(exc))
 
 
+class SessionPlanWorker(QRunnable, QObject):
+    """EXEC-P1 (major batch 2026-12-29): построение плана сессии
+    (session_planner.build_session_plan) в пуле потоков (образец
+    ChainWorker — UI-поток не блокируется). security_map строится в
+    UI-потоке: {имя системы (lower) -> токен уровня закона или None}.
+    Сигнал — dict {"plan": SessionPlan|None, "error", "params"}."""
+
+    finished = Signal(object)
+
+    def __init__(self, cache: dict, cfg: SessionPlanConfig,
+                 security_map: dict, params: dict):
+        super().__init__()
+        QObject.__init__(self)
+        self._cache = cache
+        self._cfg = cfg
+        self._security_map = security_map
+        self._params = params
+
+    def run(self):
+        try:
+            plan = build_session_plan(self._cache, self._cfg,
+                                      datetime.now(timezone.utc),
+                                      security_map=self._security_map)
+            self.finished.emit({"plan": plan, "error": "",
+                                "params": self._params})
+        except Exception as exc:  # noqa: BLE001
+            log.exception("SessionPlanWorker: ошибка планирования сессии")
+            self.finished.emit({"plan": None, "error": str(exc),
+                                "params": self._params})
+
+
 class RouteRefreshWorker(QRunnable, QObject):
     """Точечное обновление цен лег маршрута (refresh_service.perform_route_refresh,
     карточка A4/N4-4 этапа 06B).
@@ -2447,6 +2530,132 @@ class ChainDialog(QDialog):
         }
 
 
+class SessionPlanDialog(QDialog):
+    """«План сессии…» (EXEC-P1, major batch 2026-12-29): параметры вечера —
+    стартовая станция, бюджет времени, число шагов, фильтры (возраст данных,
+    уровень закона, чёрный рынок). Образец ChainDialog; расчёт —
+    SessionPlanWorker (UI-поток не блокируется). Дефолты: бюджет 120 мин,
+    12 шагов, фильтр возраста 6 ч ВКЛ (контракт SessionPlanConfig), уровень
+    закона «Не важно», чёрный рынок ВЫКЛ."""
+
+    def __init__(self, parent, anchor_system: str, stations, ship_label: str,
+                 capital_label: str, default_station: str | None = None):
+        super().__init__(parent)
+        self.setWindowTitle("План сессии")
+        layout = QVBoxLayout(self)
+        start = QLabel(
+            "Начало: система «%s».\n"
+            "План — последовательность торговых шагов в пределах бюджета "
+            "времени; система продажи шага N — вход шага N+1."
+            % anchor_system)
+        start.setWordWrap(True)
+        layout.addWidget(start)
+
+        form = QFormLayout()
+        self.station_combo = QComboBox()
+        for name, sid in stations:
+            self.station_combo.addItem(str(name), sid)
+        if default_station:
+            idx = self.station_combo.findText(str(default_station))
+            if idx >= 0:
+                self.station_combo.setCurrentIndex(idx)
+        form.addRow("Стартовая станция", self.station_combo)
+
+        self.budget_spin = QSpinBox()
+        self.budget_spin.setRange(5, 100_000)
+        self.budget_spin.setValue(120)
+        self.budget_spin.setSingleStep(10)
+        self.budget_spin.setSuffix(" мин")
+        self.budget_spin.setToolTip(
+            "Бюджет времени вечера: шаги добавляются, пока укладываются\n"
+            "в бюджет. Если следующий шаг не влезает в остаток — он\n"
+            "добавляется последним с пометкой «время вышло».")
+        form.addRow("Бюджет времени", self.budget_spin)
+
+        self.steps_spin = QSpinBox()
+        self.steps_spin.setRange(1, 50)
+        self.steps_spin.setValue(12)
+        self.steps_spin.setToolTip(
+            "Максимум шагов плана. Обход останавливается раньше — когда\n"
+            "выгодных продолжений нет или бюджет времени исчерпан.")
+        form.addRow("Число шагов (максимум)", self.steps_spin)
+
+        self.pad_combo = QComboBox()
+        self.pad_combo.addItem("любая", None)
+        self.pad_combo.addItem("Small (S)", "S")
+        self.pad_combo.addItem("Medium (M)", "M")
+        self.pad_combo.addItem("Large (L)", "L")
+        form.addRow("Класс палы станций", self.pad_combo)
+
+        self.age_check = QCheckBox("фильтровать по возрасту данных")
+        self.age_check.setChecked(True)
+        self.age_spin = QSpinBox()
+        self.age_spin.setRange(1, 168)
+        self.age_spin.setValue(6)
+        self.age_spin.setSuffix(" ч")
+        age_row = QHBoxLayout()
+        age_row.addWidget(self.age_check)
+        age_row.addWidget(self.age_spin)
+        form.addRow("Макс. возраст данных", age_row)
+
+        self.security_combo = QComboBox()
+        for _label, _data in risk.SECURITY_FILTER_OPTIONS:
+            self.security_combo.addItem(_label, _data)
+        self.security_combo.setToolTip(
+            "Уровень закона системы ПРОДАЖИ шага — фильтр выдачи.\n"
+            "«Не важно» — фильтр выключен (по умолчанию). Системы БЕЗ\n"
+            "данных о законе (н/д) фильтром НЕ исключаются.")
+        form.addRow("Уровень закона", self.security_combo)
+
+        self.prohibited_check = QCheckBox(
+            "Разрешить запрещённые товары (чёрный рынок)")
+        self.prohibited_check.setChecked(False)
+        self.prohibited_check.setToolTip(
+            "По умолчанию товары из запрещённых станции продажи отсеиваются.\n"
+            "Включение оставляет такие шаги с явной пометкой «контрабанда».")
+        form.addRow(self.prohibited_check)
+
+        form.addRow("Корабль/трюм", QLabel(ship_label))
+        form.addRow("Капитал", QLabel(capital_label))
+        layout.addLayout(form)
+
+        fuel_note = QLabel(
+            "Топливо считается в тоннах [ОЦЕНКА]; стоимость в CR — только по "
+            "явно заданной цене (источника цены топлива в данных проекта нет).")
+        fuel_note.setWordWrap(True)
+        fuel_note.setStyleSheet(_muted_style())
+        layout.addWidget(fuel_note)
+
+        btns = QHBoxLayout()
+        btns.addStretch()
+        ok = QPushButton("Построить план")
+        ok.setToolTip("Запустить построение плана сессии с указанными "
+                      "параметрами.")
+        ok.clicked.connect(self.accept)
+        cancel = QPushButton("Отмена")
+        cancel.setToolTip("Закрыть диалог, ничего не строя и не сохраняя "
+                          "изменений.")
+        cancel.clicked.connect(self.reject)
+        btns.addWidget(ok)
+        btns.addWidget(cancel)
+        layout.addLayout(btns)
+
+    def plan_params(self) -> dict:
+        """Параметры диалога -> dict для SessionPlanConfig/UI-слоя
+        (JSON-безопасный, образец ChainDialog.chain_params)."""
+        return {
+            "station_name": self.station_combo.currentText(),
+            "station_id": self.station_combo.currentData(),
+            "budget_min": float(self.budget_spin.value()),
+            "max_steps": self.steps_spin.value(),
+            "pad_size": self.pad_combo.currentData(),
+            "age_h": (float(self.age_spin.value())
+                      if self.age_check.isChecked() else None),
+            "security_min": str(self.security_combo.currentData() or ""),
+            "allow_prohibited": self.prohibited_check.isChecked(),
+        }
+
+
 class SyncDialog(QDialog):
     """Диалог выбора модулей синхронизации (меню трея «Синхронизировать…»
     и вкладка «Синхронизация»): ships / modules / economy (+ coords) +
@@ -2615,6 +2824,10 @@ class MainWindow(QMainWindow):
         # A4 (волна 3): точечное обновление цен маршрута
         self._last_chain_cfg = None            # ChainConfig последнего построения
         self._route_refresh_running = False    # guard двойного запуска
+        # «План сессии» (EXEC-P1, major batch 2026-12-29)
+        self._plan_running = False             # guard двойного запуска
+        self._session_plan = None              # SessionPlan последнего расчёта
+        self._last_plan_params: dict | None = None
         # «Свежесть экономики» (interstellar-spec §6, night-18)
         self._coverage_running = False       # зонд покрытия радиуса идёт
         self._coverage_for_search = False    # зонд запущен из кнопки поиска
@@ -7665,6 +7878,12 @@ class MainWindow(QMainWindow):
                             "маршрута (якорь, число лег, тип, критерий)")
         save_btn.clicked.connect(self._save_chain_template)
         tpl_row.addWidget(save_btn)
+        # EXEC-P1 (major batch 2026-12-29): «План сессии…» — план вечера из
+        # НЕСКОЛЬКИХ шагов (система продажи шага N — вход шага N+1).
+        self.session_plan_btn = QPushButton("План сессии…")
+        set_widget_tooltip(self.session_plan_btn, PLAN_BTN_TIP)
+        self.session_plan_btn.clicked.connect(self._open_session_plan_dialog)
+        tpl_row.addWidget(self.session_plan_btn)
         tpl_row.addStretch()
         root.addLayout(tpl_row)
 
@@ -7808,10 +8027,77 @@ class MainWindow(QMainWindow):
         rl.addWidget(self.chain_disclaimer)
         self._chain_results_page = res
 
+        # EXEC-P1 (major batch 2026-12-29): «План сессии» — свои страницы в
+        # том же стеке (busy + результаты). Ошибки плана — статус-строка/лог/
+        # баллун + переиспользование error-страницы вкладки (БЕЗ модалок).
+        plan_busy = QWidget()
+        pbl = QVBoxLayout(plan_busy)
+        pbl.addStretch()
+        plan_busy_label = QLabel("Собираем план сессии…")
+        plan_busy_label.setAlignment(Qt.AlignCenter)
+        pbl.addWidget(plan_busy_label)
+        pbl.addStretch()
+        self._plan_busy_page = plan_busy
+
+        plan_res = QWidget()
+        pl = QVBoxLayout(plan_res)
+        self.plan_summary = QLabel("")
+        self.plan_summary.setWordWrap(True)
+        self.plan_summary.setToolTip(
+            "Итоги плана: прибыль, время [ОЦЕНКА] модели, CR/час [ОЦЕНКА],\n"
+            "прыжки, топливо [ОЦЕНКА]. Ограничения и оговорки — дислеймерами\n"
+            "под таблицей.")
+        pl.addWidget(self.plan_summary)
+        self.plan_budget_label = QLabel("")
+        self.plan_budget_label.setWordWrap(True)
+        self.plan_budget_label.setStyleSheet(_amber_note_style())
+        self.plan_budget_label.setVisible(False)
+        pl.addWidget(self.plan_budget_label)
+        self.plan_table = QTableWidget(0, len(PLAN_COLUMNS))
+        _set_left_headers(self.plan_table, PLAN_COLUMNS, {
+            1: "Старт — стартовая станция системы-якоря.\n"
+               "«Стыковка» — покупка в станции продажи предыдущего шага "
+               "(0 прыжков).",
+            7: "Прибыль шага в час: модель времени [ОЦЕНКА] "
+               "(перелёт + посадка).",
+            9: PLAN_FUEL_TIP,
+            10: "Возраст данных шага: сколько времени прошло с обновления "
+                "цен рынка.\n%s" % AGE_TIP_MARKET,
+            11: ("Уровень закона системы продажи шага: токен игры "
+                 "(High/Medium/Low/Criminal/Un-Policed) или «н/д».\n%s"
+                 % RISK_SOURCE_NOTE),
+        })
+        pchdr = self.plan_table.horizontalHeader()
+        pchdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        pchdr.setStretchLastSection(False)
+        pchdr.setMinimumSectionSize(48)
+        for col, width in PLAN_COL_WIDTHS.items():
+            self.plan_table.setColumnWidth(col, width)
+        self.plan_table.verticalHeader().setVisible(False)
+        self.plan_table.setSelectionBehavior(
+            QTableWidget.SelectionBehavior.SelectRows)
+        self.plan_table.setEditTriggers(
+            QTableWidget.EditTrigger.NoEditTriggers)
+        pl.addWidget(self.plan_table, 1)
+        self.plan_copy_btn = QPushButton("Копировать план (текстом)")
+        self.plan_copy_btn.setEnabled(False)
+        self.plan_copy_btn.setToolTip(
+            "Скопировать в буфер обмена шаги плана сессии: системы, станции, "
+            "товары и объёмы")
+        self.plan_copy_btn.clicked.connect(self._copy_session_plan)
+        pl.addWidget(self.plan_copy_btn, 0, Qt.AlignmentFlag.AlignLeft)
+        self.plan_disclaimer = QLabel("")
+        self.plan_disclaimer.setWordWrap(True)
+        self.plan_disclaimer.setStyleSheet(_muted_style())
+        pl.addWidget(self.plan_disclaimer)
+        self._plan_results_page = plan_res
+
         self.chain_states.addWidget(busy)
         self.chain_states.addWidget(err)
         self.chain_states.addWidget(empty)
         self.chain_states.addWidget(res)
+        self.chain_states.addWidget(plan_busy)
+        self.chain_states.addWidget(plan_res)
         root.addWidget(self.chain_states, 1)
         # BD-3 (ревью night-16): начальное состояние — НЕЙТРАЛЬНОЕ (empty с
         # подсказкой); busy «Строим цепочку лег…» показывается только во время
@@ -7992,6 +8278,309 @@ class MainWindow(QMainWindow):
         """Кнопка error-состояния цепочек: синк региона на вкладке поиска."""
         self.tabs.setCurrentWidget(self.search_tab)
         self.run_region_search()
+
+    # ------------------------------------------ EXEC-P1: план сессии
+
+    def _plan_region_cache(self):
+        """Кэш региона для плана сессии — тот же источник и те же проверки,
+        что у цепочек (_start_chain_build): in-memory кэш с TTL 6 ч, затем
+        disk-fallback с лёгкой проверкой головы (region_cache_fresh)."""
+        cache = None
+        if self._last_region:
+            cand = self._last_region.get("cache") or {}
+            if str((cand.get("meta") or {}).get("source") or "") != "fast":
+                cache = self._last_region.get("cache")
+                if cache is not None and not _region_cache_fresh(cache):
+                    log.info("Кэш региона в памяти устарел (TTL 6 ч) — не "
+                             "используется для плана сессии")
+                    cache = None
+        if cache is None and self._last_region_params \
+                and sync_service.region_cache_fresh(*self._last_region_params):
+            cache = sync_service.load_region_cache(*self._last_region_params)
+        return cache
+
+    def _session_plan_error(self, message: str):
+        """ОШИБКА плана сессии — БЕЗ модалок (паттерн P3): лог + баллун
+        трея + текст на error-странице вкладки «Сложные маршруты»."""
+        log.error("План сессии: %s", message)
+        self.region_tray_message.emit("План сессии", message)
+        self._chain_error_label.setText("План сессии не построен:\n%s"
+                                        % message)
+        self.chain_states.setCurrentWidget(self._chain_error_page)
+
+    def _plan_default_station(self, sysrec, forbidden) -> str | None:
+        """Станция по умолчанию для диалога: ПЕРВАЯ станция системы (по
+        имени) с товаром для покупки (buy_price > 0, без forbidden-списка);
+        если таких нет — первая станция по имени (честный no_plan выдаст
+        планировщик)."""
+        fallback = None
+        for st in sorted(sysrec.get("stations") or [],
+                         key=lambda s: str(s.get("name") or "")):
+            if not isinstance(st, dict) or not st.get("name"):
+                continue
+            if fallback is None:
+                fallback = str(st["name"])
+            for c in st.get("commodities") or []:
+                if not isinstance(c, dict):
+                    continue
+                symbol = str(c.get("symbol") or c.get("name") or "")
+                if int(c.get("buy_price") or 0) > 0 \
+                        and symbol not in forbidden:
+                    return str(st["name"])
+        return fallback
+
+    @Slot()
+    def _open_session_plan_dialog(self):
+        """Кнопка «План сессии…» (EXEC-P1, major batch 2026-12-29): кэш
+        региона — тот же источник, что у цепочек; стартовая система —
+        settings.player_system; ошибки — статус-строка/лог/баллун, БЕЗ
+        модалок (паттерн P3)."""
+        cache = self._plan_region_cache()
+        if cache is None:
+            self._session_plan_error(
+                "Нет данных региона: кэш «От текущей точки» отсутствует или "
+                "устарел (хранится 6 ч). Синхронизируйте регион — план "
+                "сессии строится по синхронизированным системам.")
+            return
+        anchor = str(self._settings.player_system or "").strip()
+        if not anchor:
+            self._session_plan_error(
+                "Система игрока не задана: укажите её в «Настройках», либо "
+                "выполните поиск «От текущей точки» и синхронизируйте регион.")
+            return
+        want = anchor.lower()
+        sysrec = None
+        for rec in cache.get("systems") or []:
+            if isinstance(rec, dict) \
+                    and str(rec.get("name") or "").strip().lower() == want:
+                sysrec = rec
+                break
+        if sysrec is None:
+            self._session_plan_error(
+                "Система «%s» не входит в синхронизированный регион (кэш "
+                "«От текущей точки»). Синхронизируйте регион, покрывающий "
+                "её." % anchor)
+            return
+        stations = []
+        for st in sysrec.get("stations") or []:
+            if isinstance(st, dict) and st.get("name"):
+                sid = st.get("id")
+                stations.append((str(st["name"]),
+                                 sid if isinstance(sid, int) else None))
+        if not stations:
+            self._session_plan_error(
+                "В системе «%s» (кэш региона) нет станций." % anchor)
+            return
+        stations.sort(key=lambda p: p[0].lower())
+        ship = None
+        try:
+            ship = self.ship_combo.currentData()
+        except RuntimeError:
+            ship = None
+        cargo_t = int(self.search_cargo_spin.value())
+        ship_label = ("%s (трюм %s т)" % (ship.name, cargo_t)
+                      if ship is not None
+                      else str(self._settings.ship_name
+                               or "корабль не выбран"))
+        capital_cr = int(self.capital_edit.text() or self._settings.capital_cr)
+        capital_label = "{:,} CR".format(capital_cr).replace(",", " ")
+        default_station = self._plan_default_station(
+            sysrec, frozenset(self._settings.forbidden_commodities))
+        dlg = SessionPlanDialog(self, anchor, stations, ship_label,
+                                capital_label, default_station)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        params = dlg.plan_params()
+        params["anchor_system"] = anchor
+        params["cargo_max_t"] = cargo_t
+        params["capital_cr"] = capital_cr
+        self._start_session_plan(cache, params)
+
+    def _start_session_plan(self, cache: dict, params: dict):
+        """Воркер SessionPlanWorker (QThreadPool) поверх кэша региона —
+        образцом _start_chain_build: дальность прыжка — по кораблю (честный
+        фолбэк — настройка), капитал/трюм — из полей поиска/настроек."""
+        if getattr(self, "_plan_running", False):
+            return
+        s = self._settings
+        ship_name, mass_empty_t = self._chain_ship_identity(s)
+        jump_range_ly = effective_jump_range_ly(s)
+        range_note = None
+        if ship_name:
+            try:
+                jr = jump_range.compute_jump_range(
+                    ship_name, mass_override_t=mass_empty_t)
+                jump_range_ly = float(jr.jump_range_ly)
+                if mass_empty_t is not None:
+                    range_note = (
+                        "Дальность прыжка: %.1f ly по кораблю «%s» "
+                        "(масса фита %.1f т)." % (jump_range_ly, ship_name,
+                                                 mass_empty_t))
+                else:
+                    range_note = (
+                        "Дальность прыжка: %.1f ly по кораблю «%s» "
+                        "[ОЦЕНКА — internal-модули не учтены]."
+                        % (jump_range_ly, ship_name))
+            except Exception:  # noqa: BLE001 — честный фолбэк на настройку
+                range_note = (
+                    "Дальность прыжка: %.1f ly по настройке — данные "
+                    "корабля «%s» недоступны [ОЦЕНКА]."
+                    % (jump_range_ly, ship_name))
+        params = dict(params)
+        params["range_note"] = range_note
+        cfg = SessionPlanConfig(
+            ship=ship_name,
+            mass_empty_t=mass_empty_t,
+            cargo_max_t=float(params.get("cargo_max_t") or 30),
+            capital_cr=float(params.get("capital_cr") or s.capital_cr),
+            pad_size=params.get("pad_size"),
+            time_budget_h=float(params.get("budget_min") or 120) / 60.0,
+            anchor_system=str(params.get("anchor_system")
+                              or s.player_system or ""),
+            anchor_station_id=params.get("station_id"),
+            max_price_age_h=params.get("age_h"),
+            allow_prohibited=bool(params.get("allow_prohibited")),
+            forbidden_symbols=frozenset(s.forbidden_commodities),
+            min_profit_cr=float(s.min_profit_cr),
+            security_min=str(params.get("security_min") or ""),
+            jump_range_ly=jump_range_ly,
+            t_jump_min=float(s.t_jump_min),
+            t_intra_min=float(s.t_intra_min),
+            t_dock_min=float(s.t_dock_min),
+            strict_stock=self.strict_stock_chk.isChecked(),
+            strict_demand=self.strict_demand_chk.isChecked(),
+            top_n_steps=int(params.get("max_steps") or 12),
+        )
+        smap = {str(k): getattr(v, "security", None)
+                for k, v in self._security_map().items()}
+        self._last_plan_params = params
+        self._plan_running = True
+        self.chain_states.setCurrentWidget(self._plan_busy_page)
+        self._activity_start("session_plan", "Построение плана сессии…")
+        worker = SessionPlanWorker(cache, cfg, smap, params)
+        worker.finished.connect(self._on_session_plan_finished)
+        self._active_workers.append(worker)
+        worker.finished.connect(lambda *a: self._active_workers.remove(worker))
+        from PySide6.QtCore import QThreadPool
+        QThreadPool.globalInstance().start(worker)
+
+    @Slot(object)
+    def _on_session_plan_finished(self, res):
+        self._activity_finish("session_plan")
+        self._plan_running = False
+        error = str(res.get("error") or "")
+        if error:
+            self._session_plan_error(error)
+            return
+        plan = res.get("plan")
+        if plan is None:
+            self._session_plan_error("расчёт вернул пустой результат")
+            return
+        self._session_plan = plan
+        if plan.budget_status == BUDGET_NO_PLAN or not plan.steps:
+            self._chain_empty_label.setText(
+                "План сессии не построен: %s"
+                % (plan.budget_note or "нет выгодных шагов"))
+            self.chain_states.setCurrentWidget(self._chain_empty_page)
+            return
+        self._populate_session_plan()
+        self.chain_states.setCurrentWidget(self._plan_results_page)
+        log.info("План сессии от «%s»: %d шагов, %s CR",
+                 plan.anchor_system, len(plan.steps),
+                 plan.total_profit_cr)
+
+    def _populate_session_plan(self):
+        """Сводка + таблица шагов плана (образец _populate_chains): возраст —
+        AGE_COLORS, «Риск» — тултип источника уровня закона, топливо —
+        честные «—»/«н/д»."""
+        plan = self._session_plan
+        params = getattr(self, "_last_plan_params", None) or {}
+        lines = [
+            "План сессии: %s; старт — система «%s»."
+            % (plural(len(plan.steps), "шаг", "шага", "шагов"),
+               plan.anchor_system),
+            "Суммарная прибыль: %s CR" % _fmt_cr(plan.total_profit_cr),
+            "Общее время: %.0f мин [ОЦЕНКА]" % plan.total_time_min,
+            "CR/час плана: %s [ОЦЕНКА]" % _fmt_cr(plan.cr_per_h),
+            "Всего прыжков: %d" % plan.total_jumps,
+        ]
+        range_note = params.get("range_note")
+        if range_note:
+            lines.append(str(range_note))
+        if plan.total_fuel_t is None:
+            lines.append("Топливо всего: н/д — данные корабля недоступны "
+                         "(оценка топлива невозможна).")
+        else:
+            lines.append("Топливо всего: %.2f т [ОЦЕНКА] — инверсия "
+                         "формулы дальности прыжка; массы internal-модулей "
+                         "не учитываются (расход занижен)."
+                         % plan.total_fuel_t)
+        if plan.fuel_cost_cr is not None:
+            lines.append("Стоимость топлива: %s CR — цена топлива "
+                         "пользовательская оценка."
+                         % _fmt_cr(plan.fuel_cost_cr))
+        self.plan_summary.setText("\n".join(lines))
+        if plan.budget_status == BUDGET_LAST_OVER and plan.budget_note:
+            self.plan_budget_label.setText(plan.budget_note)
+            self.plan_budget_label.setVisible(True)
+        else:
+            self.plan_budget_label.setText("")
+            self.plan_budget_label.setVisible(False)
+        self.plan_disclaimer.setText("\n".join(plan.disclaimers))
+        # Таблица шагов
+        dash = "—"
+        table = self.plan_table
+        table.setRowCount(len(plan.steps))
+        for r, s in enumerate(plan.steps):
+            step_txt = str(s.index)
+            if s.note:
+                step_txt += " ★"
+            transition = ("старт" if s.index == 1
+                          else TRANSITION_STYKOVKA)
+            cmark = _contraband_mark(getattr(s, "contraband", ""))
+            commodity_txt = s.commodity_name or dash
+            if cmark:
+                commodity_txt += " — %s" % cmark
+            if s.distance_ly is None:
+                fuel_txt = dash          # лега внутри системы — перелёта нет
+            elif s.fuel_t is None:
+                fuel_txt = "н/д"         # данных корабля нет (не ноль)
+            else:
+                fuel_txt = "%.2f" % s.fuel_t
+            age_txt = age_flag_label(s.data_age_h, s.age_flag)
+            risk_txt = s.security_label or "н/д"
+            row = (step_txt, transition, commodity_txt,
+                   "%s — %s" % (s.buy_station_name, s.buy_system_name),
+                   "%s — %s" % (s.sell_station_name, s.sell_system_name),
+                   "%g" % s.volume_t, _fmt_cr(s.profit_cr),
+                   _fmt_cr(s.cr_per_h), str(s.hops), fuel_txt,
+                   age_txt, risk_txt)
+            for c, text in enumerate(row):
+                table.setItem(r, c, QTableWidgetItem(text))
+            flag = s.age_flag
+            table.item(r, 10).setForeground(
+                QColor(AGE_COLORS.get(flag, AGE_COLORS["unknown"])))
+            if flag == "unknown":
+                set_item_tooltip(table.item(r, 10),
+                                 "%s\n%s" % (age_txt, AGE_UNKNOWN_TIP))
+            set_item_tooltip(table.item(r, 9), PLAN_FUEL_TIP)
+            if transition == TRANSITION_STYKOVKA:
+                set_item_tooltip(table.item(r, 1), PLAN_STYKOVKA_TIP)
+            set_item_tooltip(table.item(r, 11),
+                             "Уровень закона системы продажи «%s»: %s\n%s"
+                             % (s.sell_system_name, risk_txt,
+                                RISK_SOURCE_NOTE))
+            if s.note:
+                set_item_tooltip(table.item(r, 0), s.note)
+        self.plan_copy_btn.setEnabled(True)
+
+    @Slot()
+    def _copy_session_plan(self):
+        if not self._session_plan:
+            return
+        # Этап 08 (U4-3): буфер + баллун-подтверждение
+        self._copy_route_text(_plan_clipboard_text(self._session_plan),
+                              "План сессии скопирован в буфер обмена.")
 
     def _copy_best_chain(self):
         if not self._chains:
@@ -16713,8 +17302,8 @@ class MainWindow(QMainWindow):
     # ------------------------------------ layout, автопересчёт, факты игры
 
     _LAYOUT_TABLES = ("results_table", "region_table", "chain_table",
-                      "sync_table", "mining_table", "eq_table", "ft_table",
-                      "ft_plan_table", "ft_guide_table")
+                      "plan_table", "sync_table", "mining_table", "eq_table",
+                      "ft_table", "ft_plan_table", "ft_guide_table")
 
     def _collect_layout_to_settings(self):
         s = self._settings
