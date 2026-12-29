@@ -252,14 +252,15 @@ def test_help_topic_and_version():
         # Обобщённая нумерация (вердикт 03 §8.8): темы №33/№34 дописаны В
         # КОНЕЦ списка в том же коммите — прежняя проверка
         # «_help_topics[-1] == тема №32» ЗАМЕНЕНА полной проверкой
-        # нумерации без ослабления: номера 1..35 последовательны и уникальны,
-        # объединение _HELP_SECTIONS == {1..35}, тема №32 цела (версия +
+        # нумерации без ослабления: номера 1..36 последовательны и уникальны,
+        # объединение _HELP_SECTIONS == {1..36}, тема №32 цела (версия +
         # список изменений + привязка к секции), темы 28-31 на местах.
         # Тема №35 «Оверлей поверх игры» дописана в КОНЕЦ (вердикт 06 §15.3,
-        # OX-3) — номера 1-34 не сдвинуты.
+        # OX-3) — номера 1-34 не сдвинуты. Тема №36 «Инженерия (справка)»
+        # дописана в КОНЕЦ (вердикт 07 §4.5) — номера 1-35 не сдвинуты.
         topics = win._help_topics
-        check(len(topics) == 35,
-              "число тем == 35 (получено %d)" % len(topics))
+        check(len(topics) == 36,
+              "число тем == 36 (получено %d)" % len(topics))
         for i, (title, _text) in enumerate(topics):
             head = title.split(".", 1)[0]
             check(head.isdigit() and int(head) == i + 1,
@@ -267,8 +268,8 @@ def test_help_topic_and_version():
                   % (i + 1, title[:48]))
         sec_nums = dict(win._HELP_SECTIONS)
         union = {n for nums in sec_nums.values() for n in nums}
-        check(union == set(range(1, 36)),
-              "объединение _HELP_SECTIONS == {1..35}")
+        check(union == set(range(1, 37)),
+              "объединение _HELP_SECTIONS == {1..36}")
         check(all(nums for nums in sec_nums.values()),
               "каждая секция непуста")
         check(28 in sec_nums.get("Сессии и разное", ()),

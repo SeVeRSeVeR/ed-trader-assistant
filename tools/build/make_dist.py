@@ -241,9 +241,13 @@ def main() -> int:
         if dst.exists():
             shutil.rmtree(dst)
         shutil.copytree(src, dst, ignore=shutil.ignore_patterns(
-            "__pycache__", "*.pyc", "ed.db", "region_*.json"))
+            "__pycache__", "*.pyc", "ed.db", "region_*.json", "engineering"))
             # region_*.json — рантайм-кэш региона (TTL 6 ч, .gitignore): в дистрибутив
             # не включаем; регион синхронизируется при первом запуске (зонд покрытия)
+            # engineering — data/engineering/ (справочник инженерных модификаций,
+            # данные IP Frontier Developments, GAPS ED-32): в публичный бандл НЕ
+            # включаем (вердикт 07 §2.2 мера 2; регрессия —
+            # app/tests/test_engineering_dist_exclusion.py)
         print("ok: скопирован %s/" % rel)
     # (6) вердикт 03 §8.1 Г: покрытие ed.db — победитель копируется в бандл;
     # содержимое БД руками не редактируется (только ro-статистика выше).

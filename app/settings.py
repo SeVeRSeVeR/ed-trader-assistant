@@ -113,6 +113,13 @@ class AppSettings:
     overlay_y: int | None = None
     overlay_font_scale_pct: int = 100
     overlay_transparency_pct: int = 0
+    # Этап 07: справочник инженерии, подвкладка «4. Инженерия (справка)»
+    # (вердикт 07-engineering-consensus §4.3): чекбокс «Показывать
+    # «с инженерией» в таблице [ОЦЕНКА]» — дополнительная колонка значений
+    # СПРАВОЧНОЙ таблицы; на расчёт фита НЕ влияет (OI-6). По умолчанию
+    # снят. НЕ nullable — в _NULLABLE_FIELDS не входит; валидация типа —
+    # _validate_values (не-bool -> False + warning, не raise).
+    engineering_show_mods: bool = False
     # Автозапуск вместе с Windows (HKCU\...\CurrentVersion\Run,
     # app/autostart.py). False по умолчанию — включение только чекбоксом
     # на вкладке «Настройки».
@@ -329,6 +336,13 @@ def _validate_values(s: AppSettings, warnings: list) -> None:
             "settings.json: overlay_transparency_pct=%r вне диапазона %d–%d — "
             "взят default 0" % (v, lo, hi))
         s.overlay_transparency_pct = 0
+    # Этап 07 §4.3: engineering_show_mods — только bool; не-bool -> False +
+    # warning (по образцу region_auto_sync_interval_h; не raise).
+    if not isinstance(s.engineering_show_mods, bool):
+        warnings.append(
+            "settings.json: engineering_show_mods=%r не bool — взят default "
+            "False" % (s.engineering_show_mods,))
+        s.engineering_show_mods = False
 
 
 def _validate_active_route(route, warnings: list):

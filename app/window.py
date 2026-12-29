@@ -37,11 +37,11 @@ from PySide6.QtWidgets import (
     QTextEdit, QVBoxLayout, QWidget,
 )
 
-from app import (age_scale, autostart, cache_db, equipment_engine, fit_engine,
-                 game_session, hull_armor, i18n, journal_tracker, jump_range,
-                 loadout_fit, market_import, mining_trade_bridge,
-                 profile_transfer, quick_check, refresh_service, ship_guide,
-                 sync_service)
+from app import (age_scale, autostart, cache_db, engineering_lookup,
+                 equipment_engine, fit_engine, game_session, hull_armor, i18n,
+                 journal_tracker, jump_range, loadout_fit, market_import,
+                 mining_trade_bridge, profile_transfer, quick_check,
+                 refresh_service, ship_guide, sync_service)
 from app.version_info import (APP_VERSION, RELEASE_NOTES, read_build_info)
 from app.chain_engine import ChainConfig, build_chains
 from app.data_layer import DataLayerError
@@ -11606,6 +11606,81 @@ class MainWindow(QMainWindow):
         self.ft_guide_table.cellDoubleClicked.connect(lambda row, _c: self.show_guide_details(row))
         v3.addWidget(self.ft_guide_table, 1)
         self.ft_subtabs.addTab(p3, "3. Корабли под метод")
+        # Этап 07 (вердикт 07-engineering-consensus §4.1-4.4): подвкладка
+        # «4. Инженерия (справка)» — СПРАВОЧНЫЙ просмотр инженерных
+        # модификаций. БЕЗ пересчёта фита: итоги (масса, трюм, цена, прыжок,
+        # энергобаланс, живучесть) не меняются (OI-6). Датасет отсутствует/
+        # битый — честный fallback-текст плашки, исключение не пробрасываем.
+        p4 = QWidget()
+        v4 = QVBoxLayout(p4)
+        v4.setContentsMargins(6, 6, 6, 6)
+        v4.setSpacing(5)
+        self.ft_eng_source_label = QLabel("")
+        self.ft_eng_source_label.setWordWrap(True)
+        self.ft_eng_source_label.setStyleSheet(_muted_style())
+        self.ft_eng_source_label.setToolTip(
+            "Справочные данные инженерных модификаций: источник и дата "
+            "снимка — строкой сверху. На итоги фита не влияет.")
+        v4.addWidget(self.ft_eng_source_label)
+        fe_row = QHBoxLayout()
+        self.ft_eng_search_edit = QLineEdit()
+        self.ft_eng_search_edit.setPlaceholderText("Поиск по названию…")
+        self.ft_eng_search_edit.setClearButtonEnabled(True)
+        self.ft_eng_search_edit.setToolTip(
+            "Фильтр справочной таблицы по имени эффекта/модификации и типу "
+            "модуля. На расчёт фита не влияет — это только просмотр.")
+        self.ft_eng_search_edit.textChanged.connect(
+            lambda *_a: self._apply_eng_filter())
+        fe_row.addWidget(self.ft_eng_search_edit, 1)
+        fe_row.addWidget(QLabel("Группа модулей:"))
+        self.ft_eng_group_combo = QComboBox()
+        self.ft_eng_group_combo.setToolTip(
+            "Фильтр справочной таблицы по нормализованной категории модулей "
+            "(join категорийный, ed.db modules.name; «Все группы» — без "
+            "фильтра). На расчёт фита не влияет.")
+        self.ft_eng_group_combo.currentIndexChanged.connect(
+            lambda *_a: self._apply_eng_filter())
+        fe_row.addWidget(self.ft_eng_group_combo)
+        # Чекбокс §4.3: дополнительная колонка значений справочной таблицы;
+        # состояние — AppSettings.engineering_show_mods (по умолчанию снят).
+        self.ft_eng_apply_chk = QCheckBox(
+            "Показывать «с инженерией» в таблице [ОЦЕНКА]")
+        self.ft_eng_apply_chk.setChecked(
+            bool(getattr(self._settings, "engineering_show_mods", False)))
+        self.ft_eng_apply_chk.setToolTip(
+            "Добавляет к справочной таблице дополнительную колонку «С "
+            "инженерией (значения по grade)» с сырыми диапазонами датасета. "
+            "НИЧЕГО в расчётах фита не меняет: это второй срез справочной "
+            "таблицы, а не пересчёт фита.")
+        self.ft_eng_apply_chk.toggled.connect(self._on_ft_eng_apply_toggled)
+        fe_row.addWidget(self.ft_eng_apply_chk)
+        v4.addLayout(fe_row)
+        # Колонки и ширины — дословно из вердикта 07 §4.1 (P4 r2).
+        self.ft_eng_table = self._eq_make_table(
+            ["Модуль (EN)", "Название RU", "Эффект (EN)", "Суть (RU)",
+             "Значения", "Заметка"],
+            [220, 200, 180, 340, 200, 300])
+        self.ft_eng_table.setToolTip(
+            "Справочник инженерных модификаций: сырые значения по ступеням "
+            "Improvement (G1–G5). Клик по заголовку сортирует по колонке. "
+            "На итоги фита не влияет.")
+        self.ft_eng_table.horizontalHeader().sectionClicked.connect(
+            self._on_eng_header_clicked)
+        v4.addWidget(self.ft_eng_table, 1)
+        # Пометки обязательны в каждом справочном показе (§3.1, §7 п.4):
+        # семантика диапазонов + quality-ролл.
+        self.ft_eng_note_label = QLabel(
+            engineering_lookup.SEMANTICS_NOTE + " "
+            + engineering_lookup.QUALITY_ROLL_NOTE)
+        self.ft_eng_note_label.setWordWrap(True)
+        self.ft_eng_note_label.setStyleSheet(_muted_style())
+        v4.addWidget(self.ft_eng_note_label)
+        self._eng_all_rows = []
+        self._eng_filtered_rows = []
+        self._eng_sort_col = None
+        self._eng_sort_reverse = False
+        self._refresh_eng_table()
+        self.ft_subtabs.addTab(p4, "4. Инженерия (справка)")
         self.ft_subtabs.currentChanged.connect(self._on_fit_subtab_changed)
 
         self.ft_guide_only_rec_chk.toggled.connect(lambda *_a: self._apply_guide_filter())
@@ -12274,6 +12349,149 @@ class MainWindow(QMainWindow):
     def _on_fit_subtab_changed(self, index: int):
         if index == 2:
             self._refresh_ship_guide()
+        elif index == 3:
+            # Этап 07: справочник инженерии перечитывается при входе на
+            # подвкладку (датасет мог появиться между запусками окна).
+            self._refresh_eng_table()
+
+    # === Этап 07: подвкладка «4. Инженерия (справка)» (вердикт 07 §4) ===
+    # СПРАВОЧНЫЙ просмотр: итоги фита (ft_summary_label, энергобаланс,
+    # живучесть, прыжок) НЕ пересчитываются и не меняются (OI-6).
+
+    _ENG_PLATE_FALLBACK = (
+        "Справочник инженерии недоступен: файл данных не найден или "
+        "повреждён. Инженерные модификации в расчётах фита не моделируются — "
+        "подробнее: «Помощь», тема «Инженерия…». Остальные экраны фита не "
+        "меняются.")
+
+    def _refresh_eng_table(self):
+        """Плашка-источник + строки справочной таблицы (§4.4). Датасет
+        отсутствует/битый — честный fallback; исключение НЕ пробрасываем."""
+        if not hasattr(self, "ft_eng_table"):
+            return
+        try:
+            dataset = engineering_lookup.load_dataset()
+        except Exception:  # noqa: BLE001 — мягкое чтение (прецедент i18n)
+            dataset = None
+        if dataset is None:
+            self.ft_eng_source_label.setText(self._ENG_PLATE_FALLBACK)
+            self.ft_eng_apply_chk.setVisible(False)
+            self._eng_all_rows = []
+        else:
+            meta = dataset.get("meta")
+            meta = meta if isinstance(meta, dict) else {}
+            date = str(meta.get("dataset_date") or "—")
+            sha = str(meta.get("commit_sha") or "")
+            short_sha = sha[:7] if sha else "—"
+            # Дословный шаблон плашки — вердикт 07 §4.4.
+            self.ft_eng_source_label.setText(
+                "Данные инженерии: источник от %s, коммит %s (coriolis-data "
+                "blueprints; данные — IP Frontier Developments, личное "
+                "справочное извлечение). Значения справочные [ОЦЕНКА], "
+                "односторонний справочник; на итоги фита не влияют."
+                % (date, short_sha))
+            self.ft_eng_apply_chk.setVisible(True)
+            try:
+                self._eng_all_rows = engineering_lookup.build_rows(dataset)
+            except Exception:  # noqa: BLE001 — битый датасет не роняет окно
+                self._eng_all_rows = []
+        # Комбо «Группа модулей:» (нормализованные категории, §4.1).
+        combo = self.ft_eng_group_combo
+        cur = combo.currentData()
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem("Все группы", None)
+        for cat in engineering_lookup.categories_from_rows(self._eng_all_rows):
+            combo.addItem(cat, cat)
+        idx = combo.findData(cur)
+        combo.setCurrentIndex(idx if idx >= 0 else 0)
+        combo.blockSignals(False)
+        self._apply_eng_filter()
+
+    def _apply_eng_filter(self):
+        """Фильтры справочной таблицы: поиск по имени + комбо групп (§4.1)."""
+        if not hasattr(self, "ft_eng_table"):
+            return
+        q = (self.ft_eng_search_edit.text() or "").strip().lower()
+        grp = self.ft_eng_group_combo.currentData()
+        rows = []
+        for r in self._eng_all_rows:
+            if grp and r.get("category_en") != grp:
+                continue
+            if q:
+                hay = " ".join((str(r.get(k) or "") for k in
+                                ("category_en", "name_ru", "fdname",
+                                 "effect_name", "gist_ru"))).lower()
+                if q not in hay:
+                    continue
+            rows.append(r)
+        self._eng_filtered_rows = rows
+        self._sort_eng_filtered()
+        self._populate_eng_table()
+
+    def _on_eng_header_clicked(self, col: int):
+        if col == self._eng_sort_col:
+            self._eng_sort_reverse = not self._eng_sort_reverse
+        else:
+            self._eng_sort_col = col
+            self._eng_sort_reverse = False
+        self._sort_eng_filtered()
+        self._populate_eng_table()
+
+    def _sort_eng_filtered(self):
+        keys = ("category_en", "name_ru", "fdname", "gist_ru", "values",
+                "note", "values_full")
+        col = self._eng_sort_col
+        if col is None or col >= len(keys):
+            return
+        key = keys[col]
+        self._eng_filtered_rows.sort(
+            key=lambda r: str(r.get(key) or ""),
+            reverse=self._eng_sort_reverse)
+
+    def _populate_eng_table(self):
+        if not hasattr(self, "ft_eng_table"):
+            return
+        t = self.ft_eng_table
+        # isHidden() (а не isVisible()): чекбокс скрывается при отсутствии
+        # датасета setVisible(False); в тестах окно может быть не показано.
+        show_mods = bool(self.ft_eng_apply_chk.isChecked()
+                         and not self.ft_eng_apply_chk.isHidden()
+                         and self._eng_all_rows)
+        headers = ["Модуль (EN)", "Название RU", "Эффект (EN)", "Суть (RU)",
+                   "Значения", "Заметка"]
+        if show_mods:
+            headers = headers + ["С инженерией (значения по grade)"]
+        if t.columnCount() != len(headers):
+            t.setColumnCount(len(headers))
+            t.setHorizontalHeaderLabels(headers)
+            if show_mods:
+                t.setColumnWidth(6, 280)
+        rows = self._eng_filtered_rows
+        t.setRowCount(len(rows))
+        for i, r in enumerate(rows):
+            vals = [r.get("category_en") or "—", r.get("name_ru") or "—",
+                    r.get("fdname") or "—", r.get("gist_ru") or "—",
+                    r.get("values") or "—", r.get("note") or "—"]
+            if show_mods:
+                vals.append(r.get("values_full") or "—")
+            for c, val in enumerate(vals):
+                it = QTableWidgetItem(str(val))
+                it.setToolTip(str(val))
+                if c == 2 and r.get("effect_name"):
+                    it.setToolTip("%s — %s" % (r.get("fdname") or "",
+                                               r.get("effect_name")))
+                t.setItem(i, c, it)
+
+    def _on_ft_eng_apply_toggled(self, checked: bool):
+        """Чекбокс §4.3: состояние в AppSettings.engineering_show_mods; на
+        расчёт фита НЕ влияет — только колонка справочной таблицы."""
+        self._settings.engineering_show_mods = bool(checked)
+        try:
+            save_settings(self._settings)
+        except OSError as exc:
+            log.warning("engineering_show_mods: не удалось сохранить: %s", exc)
+        self._populate_eng_table()
 
     def _on_ft_pp_rating_changed(self, *_args):
         self._guide_cache_key = None
@@ -13778,7 +13996,7 @@ class MainWindow(QMainWindow):
             "Restricted-слоты кораблей (military, ship-specific майнинг-хардпоинты Type-11, отсеки лимпетов/истребителей) "
             "учитываются: в них ставится только допустимая группа модуля (данные slot_meta из локальных coriolis-файлов; "
             "Cargo Rack в military-слоты не ставится), а о пустых ограниченных слотах и о «маленьком классе в большой "
-            "слот» есть честные заметки. Не моделируются инженерия и питание/тепло в бою. Цена и масса — каталожные из "
+            "слот» есть честные заметки. Не моделируются инженерия и питание/тепло в бою. Справочный просмотр инженерных модификаций (БЕЗ влияния на итоги фита) — подвкладка «4. Инженерия (справка)», подробности — «Помощь», тема №36. Цена и масса — каталожные из "
             "ed.db; лимпеты (по 101 CR и 1 т трюма каждый) в стоимость модулей не включены — для пресетов с "
             "лимпет-контроллерами в сводке есть заметка «покупные лимпеты занимают трюм: 1 лимпет = 1 т».\n\n"
             "3) СВЕРКА С ВАШИМ КОРАБЛЕМ: программа читает последнее событие Loadout из хвоста вашего журнала (без сети). "
@@ -14267,6 +14485,36 @@ class MainWindow(QMainWindow):
             "(EN) — русское написание пунктов в интерфейсе игры может "
             "отличаться."
         ))
+        # Тема №36 (вердикт 07-engineering-consensus §4.5) — в КОНЕЦ списка;
+        # заголовок и 7 тезисов дословно из вердикта.
+        self._help_topics.append((
+            "36. «Инженерия (справка)» — что показывает подвкладка и почему "
+            "итоги фита не меняются",
+            "1. Где: вкладка «Оснащение (фит)» → подвкладка «4. Инженерия "
+            "(справка)».\n"
+            "2. Что в таблице: инженерные модификации по типам модулей — "
+            "эффект (EN как в источнике), суть (RU-пояснение проекта, не "
+            "официальный перевод), сырые значения по ступеням Improvement "
+            "(G1–G5).\n"
+            "3. Это СПРАВОЧНИК: инженерные модификации НЕ применяются в "
+            "расчётах фита — масса, трюм, цена, прыжок, энергобаланс и "
+            "живучесть остаются базовыми и сопоставимы с прошлыми снимками "
+            "программы.\n"
+            "4. Существующие оговорки дополняются, а не заменяются: "
+            "«Инженерия и питание/тепло в бою не моделируются» (заметка "
+            "пересборки фита) и допущения расчёта энергоблока остаются в "
+            "силе; дальность прыжка тоже считается без инженерных "
+            "множителей (решение night-11 D1.4).\n"
+            "5. Данные: источник и дата снимка — строкой сверху таблицы; "
+            "справочник односторонний (независимый второй источник не "
+            "подтверждён), значения — [ОЦЕНКА], сверяйтесь с игрой перед "
+            "покупкой модов.\n"
+            "6. Галочка «Показывать «с инженерией» в таблице [ОЦЕНКА]» "
+            "добавляет к справочной таблице лишь дополнительную колонку "
+            "значений и ничего в расчётах фита не меняет.\n"
+            "7. Если файл данных отсутствует — подвкладка честно об этом "
+            "сообщает, экраны фита работают как прежде."
+        ))
         self.help_list.currentRowChanged.connect(self._show_help_row)
         self.help_tab = page
         self.tabs.addTab(page, "Помощь")
@@ -14281,7 +14529,9 @@ class MainWindow(QMainWindow):
         ("Синхронизация и данные", (10, 11, 17, 21)),
         ("Маршруты и цепочки", (8, 20)),
         ("Добыча", (9, 19)),
-        ("Оснащение и закупка", (15, 16, 18, 22, 23, 24, 25, 26, 30, 31)),
+        # Тема №36 «Инженерия (справка)» (вердикт 07 §4.5) — в кортеж
+        # «Оснащение и закупка» (дословно из вердикта).
+        ("Оснащение и закупка", (15, 16, 18, 22, 23, 24, 25, 26, 30, 31, 36)),
         # Темы №33/№34 дописаны в конец (вердикт 03 §8.8) — номера 1-32 не
         # сдвинуты; тема №32 «О программе» остаётся в прежней секции.
         # Тема №35 «Оверлей поверх игры» (вердикт 06 §15.3) — в конец списка.
