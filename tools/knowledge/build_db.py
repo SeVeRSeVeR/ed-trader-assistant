@@ -5,13 +5,20 @@
   fetch_economy (скачивание в data/).
   BUILD: knowledge/ed.db.tmp -> схема -> вставки -> PRAGMA foreign_key_check
   -> acceptance (fail-fast) -> VACUUM -> os.replace -> knowledge/ed.db.
+  LOCKS (ED-33): вся пересборка обёрнута в межпроцессный lockfile
+  knowledge/ed.db.lock (os.open O_CREAT|O_EXCL + JSON {pid, token, started_at};
+  stale-detection по возрасту >LOCK_MAX_AGE_S или мёртвому PID). Busy: до
+  LOCK_WAIT_S секунд повтор, затем DbLockBusyError (rc=1, понятный текст) —
+  гонка двух пересборок (sync-автопересборка / DbRebuildWorker / run_all)
+  исключена: os.replace атомарен, но параллельная запись ed.db.tmp — нет.
 
 Правила: docs/db-rules.md — MD-источник истины, БД производный кэш; provenance
 (source/verified_at) в каждой строке; пересборка идемпотентна; проза в БД не тащится
 (правило 4: описательные поля ukDiscript/info из датасетов отбрасываются).
 verified_at: для статики — дата последней синхронизации источника (data/sync_state.json);
 для экономики — поле date дампа Spansh (не дата запуска).
-Stdlib only. Коды возврата: 0 — успех; 1 — сбой синхронизации или acceptance.
+Stdlib only. Коды возврата: 0 — успех; 1 — сбой синхронизации, acceptance или
+лок занят другим процессом (DbLockBusyError).
 """
 import argparse
 import csv
@@ -20,7 +27,9 @@ import json
 import os
 import sqlite3
 import sys
+import time
 import zlib
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -871,64 +880,201 @@ def acceptance(conn):
         raise RuntimeError("acceptance провален:\n  - " + "\n  - ".join(fails))
 
 
+# --- ED-33: межпроцессный lock пересборки ed.db -------------------------------
+# Три пути вызова (sync-автопересборка и DbRebuildWorker — subprocess через
+# sync_service.rebuild_db; tools/sync/run_all.py — модульно build_db.build)
+# могли наложить фиксированный ed.db.tmp. Лок: lockfile knowledge/ed.db.lock,
+# атомарное создание os.open(O_CREAT|O_EXCL) (Windows и POSIX), внутри —
+# JSON {pid, token, started_at}. Освобождение — только со своим token
+# (лок, перехваченный после stale-вытеснения, не удаляем).
+LOCK_FILE = KNOWLEDGE / "ed.db.lock"
+LOCK_WAIT_S = 10.0        # сколько ждать освобождения (секунды, не минуты)
+LOCK_RETRY_S = 0.5        # период повторов
+LOCK_MAX_AGE_S = 3600.0   # выше — лок считаем stale по возрасту
+
+
+class DbLockBusyError(RuntimeError):
+    """Пересборка ed.db уже идёт в другом процессе и ожидание истекло."""
+
+
+def _read_lock_info(path):
+    try:
+        info = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return info if isinstance(info, dict) else {}
+
+
+def _pid_alive(pid):
+    """Существует ли процесс с таким PID (stdlib only; при сомнении — True)."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return True
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            kernel32 = ctypes.windll.kernel32
+            # PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            handle = kernel32.OpenProcess(0x1000, False, pid)
+            if not handle:
+                # 87 (ERROR_INVALID_PARAMETER) — процесса нет; прочие коды
+                # (например 5 ACCESS_DENIED) — процесс существует
+                return kernel32.GetLastError() != 87
+            try:
+                code = ctypes.c_ulong()
+                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return True
+                return code.value == 259  # STILL_ACTIVE
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _lock_is_stale(path):
+    """Лок захвачен умершим процессом либо устарел по возрасту (краш без
+    освобождения: PID проверить нельзя, возраст — запасной критерий)."""
+    try:
+        age = time.time() - Path(path).stat().st_mtime
+    except OSError:
+        return True  # файл исчез между проверками — место свободно
+    if age > LOCK_MAX_AGE_S:
+        return True
+    pid = _read_lock_info(path).get("pid")
+    if isinstance(pid, int) and not _pid_alive(pid):
+        return True
+    return False
+
+
+def _busy_message(path, wait_s):
+    info = _read_lock_info(path)
+    return ("Пересборка knowledge/ed.db уже выполняется другим процессом "
+            "(PID=%s, старт %s); ожидание %.0f с истекло — повторите после "
+            "завершения текущей пересборки."
+            % (info.get("pid", "?"), info.get("started_at", "?"), wait_s))
+
+
+def acquire_db_lock(lock_path=LOCK_FILE, wait_s=LOCK_WAIT_S,
+                    retry_s=LOCK_RETRY_S):
+    """Занять lockfile; вернуть token (для release). Busy — DbLockBusyError
+    после wait_s секунд повторов; stale-лок вытесняется немедленно."""
+    path = Path(lock_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + max(0.0, float(wait_s))
+    while True:
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            if _lock_is_stale(path):
+                try:
+                    path.unlink()
+                    continue
+                except OSError:
+                    pass
+            if time.monotonic() >= deadline:
+                raise DbLockBusyError(_busy_message(path, wait_s))
+            time.sleep(retry_s)
+            continue
+        token = os.urandom(8).hex()
+        payload = json.dumps({"pid": os.getpid(), "token": token,
+                              "started_at": datetime.now(timezone.utc)
+                              .isoformat(timespec="seconds")})
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(payload)
+        return token
+
+
+def release_db_lock(lock_path, token):
+    """Удалить lockfile только если он всё ещё наш (token совпал)."""
+    path = Path(lock_path)
+    if _read_lock_info(path).get("token") != token:
+        return
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+
+
+@contextmanager
+def db_lock(lock_path=LOCK_FILE, wait_s=LOCK_WAIT_S, retry_s=LOCK_RETRY_S):
+    token = acquire_db_lock(lock_path, wait_s=wait_s, retry_s=retry_s)
+    try:
+        yield token
+    finally:
+        release_db_lock(lock_path, token)
+
+
 def build(skip_fetch=False):
     """Полная пересборка БД. Бросает исключение при любом сбое; ed.db не трогается."""
     sc.log(SOURCE_TAG, "start (skip_fetch=%s)" % skip_fetch)
-    if not skip_fetch:
-        run_sync()
-
     KNOWLEDGE.mkdir(parents=True, exist_ok=True)
-    if DB_TMP.exists():
-        DB_TMP.unlink()
+    # ED-33: весь конвейер (включая запись ed.db.tmp и os.replace) под лок —
+    # параллельная запись фиксированного tmp двумя пересборками недопустима.
+    with db_lock():
+        if not skip_fetch:
+            run_sync()
 
-    ships = load_ships()
-    bulkheads = load_ship_bulkheads()
-    cross_validate_hulls()
-    modules = load_modules()
-    ship_slots = load_ship_slots()
-    fdev_outfitting = load_fdev_csv("outfitting.csv",
-                                    ["id", "symbol", "category", "name", "mount",
-                                     "guidance", "ship", "class", "rating", "entitlement"])
-    fdev_shipyard = load_fdev_csv("shipyard.csv", ["id", "symbol", "name", "entitlement"])
-    fdev_commodity = load_fdev_csv("commodity.csv", ["id", "symbol", "category", "name"])
-    fdev_economy = load_fdev_csv("economy.csv", ["id", "name"])
-    econ_systems, econ_factions, econ_markets, econ_commodities = load_economy(load_economy_dumps())
-    econ_systems, econ_markets, econ_commodities = merge_region_caches(
-        econ_systems, econ_markets, econ_commodities)
+        if DB_TMP.exists():
+            DB_TMP.unlink()
 
-    conn = sqlite3.connect(DB_TMP)
-    try:
-        conn.execute("PRAGMA foreign_keys=ON")
-        conn.executescript(SCHEMA)
-        insert_all(conn, [ships, bulkheads, modules, ship_slots,
-                          fdev_outfitting, fdev_shipyard, fdev_commodity, fdev_economy,
-                          econ_systems, econ_factions, econ_markets, econ_commodities])
-        conn.commit()
-        # P2 (вердикт 01 §12, решение ГЧ OI-10): явный 0.0 массы вместо NULL у
-        # grp rf/fs (замеры 2026-12-29: fs 40/40 + rf 20/20 = 60 строк; NULL-масса
-        # ОСТАЛЬНЫХ grp не тронута — всего NULL-масс 110: rf/fs 60 + прочие 50).
-        # Численно нейтрально: массу читают как float(mass or 0.0) (data_layer.py:705,
-        # fit_engine: масса позиции и расчёт) — NULL и 0.0 неразличимы (аудит 04 §5
-        # P2, арбитраж №3). WHERE строго ограничен grp IN ('rf','fs').
-        n_p2 = conn.execute("UPDATE modules SET mass=0.0 "
-                            "WHERE mass IS NULL AND grp IN ('rf','fs')").rowcount
-        conn.commit()  # иначе VACUUM падает: UPDATE держит неявную транзакцию
-        sc.log(SOURCE_TAG, "P2: modules mass NULL->0.0 (grp rf/fs): %d строк" % n_p2)
-        acceptance(conn)
-        conn.execute("VACUUM")
-        conn.commit()
-    finally:
-        conn.close()
+        ships = load_ships()
+        bulkheads = load_ship_bulkheads()
+        cross_validate_hulls()
+        modules = load_modules()
+        ship_slots = load_ship_slots()
+        fdev_outfitting = load_fdev_csv("outfitting.csv",
+                                        ["id", "symbol", "category", "name", "mount",
+                                         "guidance", "ship", "class", "rating", "entitlement"])
+        fdev_shipyard = load_fdev_csv("shipyard.csv", ["id", "symbol", "name", "entitlement"])
+        fdev_commodity = load_fdev_csv("commodity.csv", ["id", "symbol", "category", "name"])
+        fdev_economy = load_fdev_csv("economy.csv", ["id", "name"])
+        econ_systems, econ_factions, econ_markets, econ_commodities = load_economy(load_economy_dumps())
+        econ_systems, econ_markets, econ_commodities = merge_region_caches(
+            econ_systems, econ_markets, econ_commodities)
 
-    os.replace(DB_TMP, DB)
-    sha = hashlib.sha256(DB.read_bytes()).hexdigest()
-    sc.mark(SOURCE_TAG, "ok", path=str(_rel(DB)), sha256=sha,
-            rows={"ships": len(ships), "ship_bulkheads": len(bulkheads),
-                  "modules": len(modules), "ship_slots": len(ship_slots),
-                  "fdev_outfitting": len(fdev_outfitting), "econ_systems": len(econ_systems),
-                  "econ_markets": len(econ_markets), "econ_commodities": len(econ_commodities)})
-    sc.log(SOURCE_TAG, "ok: %s пересобран, sha256=%s" % (_rel(DB), sha))
-    return sha
+        conn = sqlite3.connect(DB_TMP)
+        try:
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.executescript(SCHEMA)
+            insert_all(conn, [ships, bulkheads, modules, ship_slots,
+                              fdev_outfitting, fdev_shipyard, fdev_commodity, fdev_economy,
+                              econ_systems, econ_factions, econ_markets, econ_commodities])
+            conn.commit()
+            # P2 (вердикт 01 §12, решение ГЧ OI-10): явный 0.0 массы вместо NULL у
+            # grp rf/fs (замеры 2026-12-29: fs 40/40 + rf 20/20 = 60 строк; NULL-масса
+            # ОСТАЛЬНЫХ grp не тронута — всего NULL-масс 110: rf/fs 60 + прочие 50).
+            # Численно нейтрально: массу читают как float(mass or 0.0) (data_layer.py:705,
+            # fit_engine: масса позиции и расчёт) — NULL и 0.0 неразличимы (аудит 04 §5
+            # P2, арбитраж №3). WHERE строго ограничен grp IN ('rf','fs').
+            n_p2 = conn.execute("UPDATE modules SET mass=0.0 "
+                                "WHERE mass IS NULL AND grp IN ('rf','fs')").rowcount
+            conn.commit()  # иначе VACUUM падает: UPDATE держит неявную транзакцию
+            sc.log(SOURCE_TAG, "P2: modules mass NULL->0.0 (grp rf/fs): %d строк" % n_p2)
+            acceptance(conn)
+            conn.execute("VACUUM")
+            conn.commit()
+        finally:
+            conn.close()
+
+        os.replace(DB_TMP, DB)
+        sha = hashlib.sha256(DB.read_bytes()).hexdigest()
+        sc.mark(SOURCE_TAG, "ok", path=str(_rel(DB)), sha256=sha,
+                rows={"ships": len(ships), "ship_bulkheads": len(bulkheads),
+                      "modules": len(modules), "ship_slots": len(ship_slots),
+                      "fdev_outfitting": len(fdev_outfitting), "econ_systems": len(econ_systems),
+                      "econ_markets": len(econ_markets), "econ_commodities": len(econ_commodities)})
+        sc.log(SOURCE_TAG, "ok: %s пересобран, sha256=%s" % (_rel(DB), sha))
+        return sha
 
 
 def main(argv=None):

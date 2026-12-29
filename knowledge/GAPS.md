@@ -365,7 +365,7 @@
   (как ED-6) либо полный отказ от датасета (ветвь B). Смежное: ED-6 (корпусные
   данные), ED-23 (данные Spansh), ED-27 (RU-локализация), ED-17 (CR-цены/grade
   материалов).
-- ED-33 (открыт, night29-09 этап 09 ревью 2026-12-29 — R9-1/N-2, вердикт ГЧ
+- ED-33 (закрыт 2026-12-29, пакет F1–F9 волна 1; был открыт night29-09 этап 09 ревью 2026-12-29 — R9-1/N-2, вердикт ГЧ
   `_expert_reports/night29-09-main-review-verdicts.md`) Параллельные пересборки
   `knowledge/ed.db` разными путями без межпроцессной блокировки: `build_db.py`
   использует фиксированный `ed.db.tmp` + `os.replace`; авто-пересборка после
@@ -373,20 +373,34 @@
   (`app/window.py`) могут наложиться (узкое окно; паттерн существовал до среза
   night29). Защита есть: acceptance fail-fast до публикации tmp, худший исход —
   ложный error в логе + отложенная повторная пересборка. Предложение: lockfile
-  build_db или window-level guard, общий для обоих путей.
+  build_db или window-level guard, общий для обоих путей. ЗАКРЫТ 2026-12-29
+  (пакет F1–F9, волна 1, agent-306): межпроцессный lockfile реализован в
+  `tools/knowledge/build_db.py` (stdlib: O_CREAT|O_EXCL, JSON {pid,token,started_at},
+  stale-detection по PID (Win32 OpenProcess/GetExitCodeProcess / POSIX os.kill) и
+  возрасту >3600с, DbLockBusyError, весь build() под `with db_lock():`); тест
+  `app/tests/test_build_db_lock.py` (24 проверки); `knowledge/ed.db.lock` добавлен
+  в `.gitignore`. Отчёт: `_expert_reports/feat-f5-db-lock.md`.
 - ED-34 (открыт, night29-09 ревью 2026-12-29 — R9-2/N-1) `choose_eddb`
   (`tools/build/make_dist.py:109-133`) выбирает ed.db только по
   (COUNT(econ_markets), MAX(data_date)) — без сверки схемы (ship_bulkheads/
   heat_capacity). Текущее состояние безопасно (корень и dist идентичны). Критерий
   подписан вердиктом 03 §8.1 Г — правка (схема как тай-брейк 2-го уровня) только
   через шаг D (00-rules §6 п.4).
-- ED-35 (открыт, night29-09 ревью 2026-12-29 — R9-2/N-2) Дубль fdname
+- ED-35 (закрыт 2026-12-29, пакет F1–F9 волна 1; был открыт night29-09 ревью 2026-12-29 — R9-2/N-2) Дубль fdname
   `Weapon_Overcharged` в `data/engineering/engineering_modifications.json`
   (81 blueprint, 80 уникальных fdname; отличие — фича "clip"; uuid разные). В
   `meta.known_discrepancies` дубль не отражён; UI-справка покажет обе записи.
   Правка датасета изменила бы sha256, зафиксированный на этапе 07 — дедупликация
   или запись в known_discrepancies при следующем пересчёте через
-  `tools/build/build_engineering_dataset.py`.
+  `tools/build/build_engineering_dataset.py`. ЗАКРЫТ 2026-12-29 (пакет F1–F9,
+  волна 1, agent-305): дедуп отклонён по фактам — coriolis-датасет содержит ДВЕ
+  разные модификации с fdname `Weapon_Overcharged` (MC_Overcharged Multi-cannon
+  с clip-штрафом и каноническую); сверка с EDCommons подтвердила clip только у
+  Multi-cannon. Решение: явная запись в `meta.known_discrepancies` + лог дублей в
+  `tools/build/build_engineering_dataset.py`; датасет пересобран, sha256
+  `f91747808511afb96831049444350a18fd0ee1cc724429c680edc4f58c424048`; тест
+  `test_engineering_dataset_integrity.py` расширен (38/0).
+  Отчёт: `_expert_reports/feat-f3-dedup.md`.
 - ED-36 (открыт, night29-09 ревью 2026-12-29 — R9-3/N-3) Спин «Радиус»
   задизейблен галочкой «Только система якоря» безусловно
   (`window.py:_on_search_only_anchor_toggled`), в том числе в режимах

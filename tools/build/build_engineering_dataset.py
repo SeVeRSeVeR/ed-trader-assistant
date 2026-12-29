@@ -29,6 +29,14 @@ mode=ro и закрывается). Special-case (вердикт §3.1, binding)
     «grp существует в modules.grp ЛИБО запись помечена универсальной»).
 Значения features копируются из источника ДОСЛОВНО, без конвертации
 (вердикт §3.1 OI-3); порядок границ пар НЕ min/max — НЕ сортируется.
+
+ED-35 (GAPS, решение EXEC-F3 2026-12-29): дубль fdname Weapon_Overcharged
+в источнике (ключи MC_Overcharged id 88 и Weapon_Overcharged id 103) НЕ
+дедуплицируется — это ДВЕ РАЗНЫЕ игровые модификации с общим journal-
+символом: Multi-cannon-вариант имеет штраф Clip Size (-0.03..-0.15 g1-g5),
+общий вариант — нет; сверка EDCommons (файл meta.cross_check, in-game
+4.5.x): Clip Size только у Multi-cannon из 7 типов оружия. Задокументировано
+в meta.known_discrepancies; сборщик печатает INFO о дублях fdname в stdout.
 """
 from __future__ import annotations
 
@@ -91,6 +99,26 @@ KNOWN_DISCREPANCIES = [
                   "All Resistances округлены вверх"),
         "status": ("unresolved; в UI по этой модификации обязательна пометка "
                    "расхождения (OI-2)"),
+    },
+    {
+        "blueprint": "Weapon_Overcharged",
+        "issue": ("дубль fdname в источнике coriolis-data — СОЗНАТЕЛЬНО "
+                  "сохранён, НЕ дедуплицирован (GAPS ED-35, решение EXEC-F3 "
+                  "2026-12-29): это ДВЕ РАЗНЫЕ игровые модификации с общим "
+                  "journal-символом. Запись с ключом источника "
+                  "MC_Overcharged (id 88) — вариант Multi-cannon со "
+                  "штрафом Clip Size (coriolis clip -0.03..-0.15, g1-g5); "
+                  "запись с ключом Weapon_Overcharged (id 103) — общий "
+                  "вариант без clip. Сверка EDCommons (файл meta.cross_check, "
+                  "in-game 4.5.x, 2026-12-21): 7 записей оружия с символом "
+                  "Weapon_Overcharged, Clip Size только у Multi-cannon "
+                  "(-3%..-15%); остальные поля (damage/distdraw/thermload/"
+                  "components) двух записей coriolis идентичны. "
+                  "Дедупликация потеряла бы один из реальных вариантов или "
+                  "неверно применила clip ко всему оружию."),
+        "status": ("сохранено дословно (вердикт 07 §3.1 «данные НЕ правим»); "
+                   "UI-справка показывает обе записи — это два разных "
+                   "варианта модификации, а не ошибка датасета"),
     },
     {
         "blueprint": "*",
@@ -263,6 +291,16 @@ def build_dataset(input_dir: Path, commit_sha: str, fetched_at: str,
         "generated_at": fetched_at,
     }
     print("blueprints: %d (generic_weapon: %d)" % (len(out_blueprints), n_generic))
+    fd_counts: dict = {}
+    for item in out_blueprints:
+        fd = str(item.get("fdname") or "")
+        fd_counts[fd] = fd_counts.get(fd, 0) + 1
+    dups = sorted(k for k, v in fd_counts.items() if v > 1)
+    if dups:
+        print("INFO: дубль fdname (%s) — сохранён СОЗНАТЕЛЬНО: две разные "
+              "игровые модификации с общим journal-символом (Multi-cannon с "
+              "clip vs общий вариант), см. meta.known_discrepancies "
+              "(GAPS ED-35, EXEC-F3)" % ", ".join(dups))
     if all_unmapped:
         print("WARN: unmapped modulename (нет в ed.db modules, P1 r1 §4.1/GAPS-7): %s"
               % ", ".join(sorted(all_unmapped)))

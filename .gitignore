@@ -13,6 +13,7 @@ kimi-file-history/
 .playwright-mcp/
 
 .app.lock
+knowledge/ed.db.lock
 app/settings.json
 logs/
 /dist/

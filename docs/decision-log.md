@@ -1325,3 +1325,15 @@ GE-1 K-1 подтверждён reconcile GE-2 эмпирически (window.py
   ec9801e5…749237) залит на OneDrivepersonal (папка EDTraderAssistant);
   старый файл 1.0.0 удалён по команде пользователя; новая публичная ссылка
   создана с правом «только просмотр» (проверена анонимно, HTTP 200).
+- 2026-12-29 (пакет F1–F9, волна 1: F3 ED-35 + F5 ED-33 закрыты): F3 — дедуп
+  `Weapon_Overcharged` отклонён по фактам: coriolis-датасет содержит ДВЕ разные
+  модификации с этим fdname (MC_Overcharged Multi-cannon с clip-штрафом и
+  каноническую), EDCommons подтвердил clip только у Multi-cannon; принято явное
+  отображение расхождения — запись в `meta.known_discrepancies` + лог дублей в
+  `build_engineering_dataset.py`; датасет пересобран (sha256 f9174780…4048,
+  81/80/387, детерминизм подтверждён). F5 — межпроцессный lockfile
+  `tools/knowledge/build_db.py` (stdlib O_CREAT|O_EXCL, JSON {pid,token,
+  started_at}, stale-detection по PID/возрасту>3600с, DbLockBusyError, build()
+  целиком под `with db_lock():`); тест test_build_db_lock.py (24 проверки);
+  `knowledge/ed.db.lock` в .gitignore. Отчёты: _expert_reports/feat-f3-dedup.md,
+  feat-f5-db-lock.md; GAPS ED-33/ED-35 закрыты. run_all RC=0/103, CJK=0.

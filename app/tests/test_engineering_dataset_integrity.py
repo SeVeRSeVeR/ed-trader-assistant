@@ -9,7 +9,10 @@
   - grade — целое 1-5; «нет дублей (symbol, grade)» из вердикта реализовано
     как уникальность триплета (fdname, grade, uuid) — аномалии источника
     (дубль fdname Weapon_Overcharged, переиспользование uuid у родственных
-    blueprint'ов) сохранены дословно и задокументированы в отчёте;
+    blueprint'ов) сохранены дословно; дубль Weapon_Overcharged задокументирован
+    в meta.known_discrepancies (GAPS ED-35, решение EXEC-F3 2026-12-29: две
+    РАЗНЫЕ игровые модификации — Multi-cannon с clip vs общий вариант, сверка
+    EDCommons meta.cross_check; дедупликация отклонена как потеря данных);
   - CJK-скан [\\u3400-\\u9fff] датасета;
   - presence provenance-метаданных (meta по схеме вердикта §3).
 
@@ -92,6 +95,17 @@ def main() -> int:
           isinstance(kd, list) and any(
               isinstance(e, dict) and e.get("blueprint") == "ShieldGenerator_Reinforced"
               for e in kd))
+    # ED-35 (EXEC-F3 2026-12-29): дубль fdname Weapon_Overcharged — решение
+    # «запись в known_discrepancies, БЕЗ дедупликации»: источник содержит две
+    # разные игровые модификации с общим journal-символом (MC_Overcharged id 88
+    # — Multi-cannon с clip -0.03..-0.15; Weapon_Overcharged id 103 — общий
+    # вариант без clip; сверка EDCommons: Clip Size только у Multi-cannon).
+    check("meta.known_discrepancies содержит Weapon_Overcharged (ED-35: дубль "
+          "fdname сохранён намеренно, дедупликация отклонена)",
+          isinstance(kd, list) and any(
+              isinstance(e, dict) and e.get("blueprint") == "Weapon_Overcharged"
+              and isinstance(e.get("issue"), str) and e.get("issue").strip()
+              for e in kd))
 
     # 2. CJK-скан датасета (иероглифы запрещены, сессионное правило).
     m = CJK_RE.search(raw)
@@ -118,7 +132,10 @@ def main() -> int:
 
     # Аномалия ИСТОЧНИКА (замер 2026-12-29): ключ MC_Overcharged (id 88) имеет
     # поле fdname "Weapon_Overcharged" — дословно сохранено (§3.1 «не
-    # исправлять в данных»). Проверка «нет дублей (symbol, grade)» из §5.1
+    # исправлять в данных») и задокументировано в meta.known_discrepancies
+    # (ED-35 / EXEC-F3: две РАЗНЫЕ игровые модификации с общим journal-символом,
+    # дедупликация отклонена — потеряла бы Multi-cannon clip или навязала бы
+    # его всему оружию). Проверка «нет дублей (symbol, grade)» из §5.1
     # реализована как «нет дублей (fdname, grade, uuid) и нет дублей uuid»:
     # это ловит настоящие дубли, не падая на аномалии источника.
     seen_triples = set()
@@ -188,13 +205,15 @@ def main() -> int:
           str(nonfinite[:5]))
     # Аномалии источника (замер 2026-12-29, сохранены дословно — §3.1):
     # 1) дубль fdname: ключ MC_Overcharged (id 88) имеет поле fdname
-    #    "Weapon_Overcharged" (второй record, id 103);
+    #    "Weapon_Overcharged" (второй record, id 103) — НАМЕРЕННО сохранён,
+    #    запись в meta.known_discrepancies проверена выше (ED-35/EXEC-F3);
     # 2) uuid грейдов переиспользуются между родственных blueprint'ов
     #    (12 групп, напр. все *_LightWeight g1-g5) — поэтому uuid НЕ
     #    проверяется на глобальную уникальность, уникален триплет
     #    (fdname, grade, uuid).
     dup_fd = {k: v for k, v in fd_counts.items() if v > 1}
-    print("  INFO дубли fdname в источнике (сохранены дословно): %r" % dup_fd)
+    print("  INFO дубли fdname (сохранены дословно, задокументированы в "
+          "meta.known_discrepancies): %r" % dup_fd)
     print("  INFO uuid во всём датасете: %d уникальных из %d грейд-записей "
           "(переиспользование — норма источника)"
           % (len(seen_uuids), sum(len(bp.get("grades", {})) for bp in bps
