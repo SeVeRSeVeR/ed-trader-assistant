@@ -1392,6 +1392,30 @@ def test_round15_tooltip_and_topic():
         win.close()
 
 
+def test_topic32_oi8_disclaimer():
+    """Раунд 1.6 (хвост этапа 02, OI-8 — night29-01-h3-r2 п.3): тема №32
+    «О программе — версия и список изменений» содержит оговорку ДОСЛОВНО —
+    паттерн-ассерты (без хрупкой привязки к полным абзацам); оговорка —
+    отдельный абзац в КОНЦЕ текста темы."""
+    win, app = _make_win()
+    try:
+        title, body = win._help_topics[31]
+        check(title.startswith("32."), "тема №32: %r" % title[:40])
+        check("не аффилирована и не одобрена Frontier Developments" in body,
+              "тема №32: «не аффилирована и не одобрена Frontier "
+              "Developments» дословно")
+        check("товарный знак Frontier Developments plc" in body,
+              "тема №32: «товарный знак Frontier Developments plc» дословно")
+        check("игровая статистика, собранная сообществом из файлов игры "
+              "и открытых community-датасетов (EDCD/coriolis-data, "
+              "EDCommons)" in body,
+              "тема №32: источник данных дословно")
+        check(body.rstrip().endswith("Frontier Developments plc."),
+              "оговорка OI-8 — последний абзац темы №32")
+    finally:
+        win.close()
+
+
 def main():
     test_widget_and_cell_sweep()
     test_tooltip_lengths_and_numbers()
@@ -1421,6 +1445,7 @@ def main():
     test_k2new_source_literals()
     test_round14_source_literals()
     test_round15_tooltip_and_topic()
+    test_topic32_oi8_disclaimer()
     print("OK test_tooltips_and_help: %d checks" % CHECKS)
     return 0
 
