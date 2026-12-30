@@ -60,7 +60,8 @@ def snapshot_id64(name):
     EDSM api-v1/system id64 не отдаёт (сверено 2026-12-27); снимки fetch_economy
     его содержат — офлайн-перекрёстный источник без лишних сетевых вызовов.
     """
-    snaps = sorted((sc.DATA / "economy" / "snapshots").glob("*/*.json"), reverse=True)
+    snaps = sorted(sc.data_read_path("economy/snapshots").glob("*/*.json"),
+                   reverse=True)
     for f in snaps:
         try:
             sysd = json.loads(f.read_text(encoding="utf-8")).get("system") or {}

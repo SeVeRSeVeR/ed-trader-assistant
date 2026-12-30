@@ -165,6 +165,25 @@ def main():
           "resolve_sync_module(None/'') != None")
 
     # --- 7. status ---
+    # W1-F (вердикт 04 §2.2, контракт W1-B): под изоляцией get_status() читает
+    # ТОЛЬКО профильный STATE_FILE — repo-fallback рантайм-состояния убран
+    # (репозиторный data/sync_state.json — не источник рантайм-состояния).
+    # Посев профиля копией репозиторного sync_state.json (репозиторий —
+    # только чтение) выполняется, если профильное состояние отсутствует/пусто;
+    # чужие записи профиля (run_all: общий профиль) НЕ перезаписываются.
+    _repo_state = ROOT / "data" / "sync_state.json"
+    _profile_state = (Path(os.environ["ED_TRADER_USER_DATA"])
+                      / "data" / "sync_state.json")
+    if _repo_state.is_file():
+        _cur = None
+        if _profile_state.is_file():
+            try:
+                _cur = json.loads(_profile_state.read_text(encoding="utf-8"))
+            except Exception:
+                _cur = None
+        if not (isinstance(_cur, dict) and _cur):
+            _profile_state.parent.mkdir(parents=True, exist_ok=True)
+            _profile_state.write_bytes(_repo_state.read_bytes())
     rc_expected = expected_status_rc()
     proc = run_cli("status", expect=rc_expected)
     check("экономика (Spansh)" in proc.stdout, "status: нет модуля экономики")

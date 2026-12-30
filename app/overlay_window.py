@@ -38,6 +38,7 @@ from app.age_scale import (AGE_LABELS, FLAG_UNKNOWN, SOURCE_KINDS,
                            fmt_data_date)
 from app.equipment_engine import format_age_ru
 from app.route_tracker import GOAL_UNMATCHED_HINT, STALE_MINUTES
+from app.ui_format import fmt_cr, fmt_sig
 
 # ---------------------------------------------------------------- константы
 # Палитра вердикта §9.3 (единый источник для теста контраста).
@@ -115,22 +116,22 @@ def _parse_iso(ts):
     return dt.astimezone(timezone.utc)
 
 
+# DEF-011 (вердикт 04 §3/§5 п.5): тонкие обёртки над единым форматтером
+# app/ui_format (канон: ЗАПЯТАЯ + тысячи ПРОБЕЛОМ); точность оверлея
+# (значащие цифры без хвостовых нулей; целые CR) сохранена — parity-доказательство
+# в _scratch/night30-lab/w1d/parity_check.py; call-site НЕ меняются.
 def _fmt_t(value) -> str:
-    if value is None:
-        return "—"
-    return ("%g" % value).replace(".", ",")
+    return fmt_sig(value)
 
 
 def _fmt_cr(value) -> str:
     if value is None:
         return "—"
-    return "%s CR" % format(int(round(value)), ",d").replace(",", " ")
+    return "%s CR" % fmt_cr(value)
 
 
 def _fmt_pct(value) -> str:
-    if value is None:
-        return "—"
-    return ("%g" % value).replace(".", ",")
+    return fmt_sig(value)
 
 
 def _age_str_sec(age_sec: float) -> str:

@@ -122,7 +122,7 @@ def _symbol_map():
     if _SYM_MAP is not None:
         return _SYM_MAP
     out: dict = {}
-    ru_path = sc.DATA / "fdevids" / "commodity_ru.json"
+    ru_path = sc.data_read_path("fdevids/commodity_ru.json")
     try:
         data = json.loads(ru_path.read_text(encoding="utf-8"))
         if isinstance(data, dict):
@@ -132,7 +132,7 @@ def _symbol_map():
     except (OSError, ValueError) as exc:
         sc.log(SOURCE, "WARNING: commodity_ru.json не прочитан (%s) — "
                "symbol-карта неполная" % exc, "WARNING")
-    csv_path = sc.DATA / "fdevids" / "commodity.csv"
+    csv_path = sc.data_read_path("fdevids/commodity.csv")
     try:
         import csv as _csv
         with open(csv_path, encoding="utf-8", newline="") as fh:

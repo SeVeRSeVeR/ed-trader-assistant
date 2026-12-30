@@ -21,12 +21,6 @@ for _stdio in (sys.stdout, sys.stderr):
         pass
 
 ROOT = Path(__file__).resolve().parents[2]
-DATA = ROOT / "data"
-LOGS = ROOT / "logs"
-STATE_FILE = DATA / "sync_state.json"
-LOG_FILE = LOGS / "sync.log"
-UA = "EliteDangerous-project-sync/1.0"
-_MIGRATED_REGION_DIRS: set[str] = set()
 
 
 def user_data_root() -> Path:
@@ -38,6 +32,39 @@ def user_data_root() -> Path:
     lad = os.environ.get("LOCALAPPDATA")
     base = Path(lad) if lad else (Path.home() / "AppData" / "Local")
     return base / "EDTraderAssistant"
+
+
+# Контракт изоляции (вердикт 04 W1-B, инцидент [35]): при заданном
+# ED_TRADER_USER_DATA ВСЕ рантайм-записи (sync_state.json, логи, выходные
+# fetch-скриптов) — под профилем; репозиторий только чтение. Env не задан
+# (продакшн/дистрибутив) — поведение без изменений: пути репозиторные.
+# Дatasets-источники читаются из репозиторного data/ (data_read_path:
+# «сначала профиль, репозиторий-fallback»; те же резолверы в build_db.py);
+# миграционную копию «репозиторий->профиль» region_cache_dir() сохранить
+# (репозиторий — read-only источник).
+ISOLATION_ACTIVE = bool(os.environ.get("ED_TRADER_USER_DATA"))
+_RUNTIME_ROOT = user_data_root() if ISOLATION_ACTIVE else ROOT
+DATA = _RUNTIME_ROOT / "data"
+LOGS = _RUNTIME_ROOT / "logs"
+STATE_FILE = DATA / "sync_state.json"
+LOG_FILE = LOGS / "sync.log"
+UA = "EliteDangerous-project-sync/1.0"
+_MIGRATED_REGION_DIRS: set[str] = set()
+
+
+def data_read_path(rel) -> Path:
+    """Путь ЧТЕНИЯ датасета (контракт W1-B): профиль первым, репозиторий-
+    fallback. Под env DATA указывает в профиль (туда fetch-скрипты пишут
+    выгрузки); файла/каталога в профиле нет — читается репозиторный data/
+    (канонический источник датасетов, только чтение). Без env DATA — сам
+    репозиторий (поведение не меняется). Подмена DATA в тестах уважается."""
+    p = DATA / rel
+    if p.exists():
+        return p
+    repo_p = ROOT / "data" / rel
+    if repo_p.exists():
+        return repo_p
+    return p
 
 
 def region_cache_dir() -> Path:
@@ -82,8 +109,20 @@ def flat(text, limit: int = 300) -> str:
     return " ".join(str(text or "").split())[:limit]
 
 
+_isolation_logged = False
+
+
 def log(source, msg, level="INFO"):
+    global _isolation_logged
     LOGS.mkdir(parents=True, exist_ok=True)
+    # Контракт W1-B: при активном изоляции — одна строка в лог за процесс.
+    if ISOLATION_ACTIVE and not _isolation_logged:
+        _isolation_logged = True
+        iso_line = "%s [INFO] [isolation] Изоляция профиля активна: записи " \
+                   "sync/rebuild — в %s" % (now_iso(), _RUNTIME_ROOT)
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(iso_line + "\n")
+        print(iso_line)
     line = "%s [%s] [%s] %s" % (now_iso(), level, source, msg)
     with open(LOG_FILE, "a", encoding="utf-8") as f:
         f.write(line + "\n")

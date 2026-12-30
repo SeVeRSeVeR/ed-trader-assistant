@@ -476,7 +476,7 @@ def _fd_category_map() -> dict:
         return _FDEV_CAT_MAP
     import csv as _csv
     out = {}
-    p = sc.DATA / "fdevids" / "commodity.csv"
+    p = sc.data_read_path("fdevids/commodity.csv")
     try:
         with open(p, encoding="utf-8", newline="") as fh:
             for r in _csv.DictReader(fh):

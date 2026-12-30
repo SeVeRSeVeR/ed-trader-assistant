@@ -100,9 +100,20 @@ class TrayController:
         log.info("Трей создан (иконка сгенерирована в runtime)")
 
     def _on_tray_activated(self, reason):
-        """Активация значка: двойной клик — показать окно."""
-        if int(reason) == int(QSystemTrayIcon.ActivationReason.DoubleClick):
+        """Активация значка: двойной клик — показать окно.
+
+        DEF-014: сигнал исторически мог нести и enum-член, и raw int —
+        reason нормализуется: сравнение enum-члена ИЛИ raw int с guard
+        (int(None)/int(enum) не падает наружу)."""
+        dc = QSystemTrayIcon.ActivationReason.DoubleClick
+        if reason == dc:
             self._show_window()
+            return
+        try:
+            if int(reason) == int(dc.value):
+                self._show_window()
+        except (TypeError, ValueError):
+            pass
 
     # ----------------------------------------------------------------- menu
 

@@ -780,6 +780,11 @@ def find_area_offers(region_cache: dict, cfg: TradeConfig,
       - 'radius' — в радиусе cfg.horizon_radius_ly от якоря (любые станции);
       - 'jumps' — в пределах area_jumps прыжков от якоря (ceil(d_якорь / jump_range)).
 
+    cfg.home_station_id (DEF-001): сужает ТОЛЬКО сторону покупки — точка
+    ЗАКУПКИ (контракт §8.2 «Закупка только на …»); sells_by_sym строится по
+    полному охвату — сторона продажи НЕ сужается. Промаш id — warning +
+    покупка из всех станций охвата (как find_interstellar_offers).
+
     Рейс ОДНОСТОРОННИЙ «купил в A → продал в B» (legs=1), без выдуманного
     обратного плеча: time_min = estimate_time_min([dist_AB или None], 2, cfg)
     (перелёт плеча + 2×t_dock_min на закупку и посадку/продажу; [ОЦЕНКА]).
@@ -858,6 +863,21 @@ def find_area_offers(region_cache: dict, cfg: TradeConfig,
             stations_area.append((sysrec, info, coms, _prohibited_set(st)))
     if len(stations_area) < 2:
         return []
+    # DEF-001: сужение ТОЛЬКО стороны покупки по cfg.home_station_id
+    # (контракт §8.2 «Закупка только на …» — точка ЗАКУПКИ); sells_by_sym
+    # строится по ПОЛНОМУ stations_area — сторона продажи НЕ сужается.
+    # Промаш id (станция в кэше-резолве, но вне текущего охвата — edge
+    # §8.4.4) — warning + покупка из всех станций охвата (консистентно с
+    # промах-контрактом find_interstellar_offers).
+    buy_stations_area = stations_area
+    if cfg.home_station_id is not None:
+        picked = [t for t in stations_area
+                  if t[1].station_id == cfg.home_station_id]
+        if picked:
+            buy_stations_area = picked
+        else:
+            warn("домашняя станция id=%s не найдена в охватах — покупка из "
+                 "всех станций охвата" % cfg.home_station_id)
     sells_by_sym: dict[str, list[tuple]] = {}
     max_sell_by_sym: dict[str, int] = {}
     for sysrec, info, coms, prov in stations_area:
@@ -885,7 +905,7 @@ def find_area_offers(region_cache: dict, cfg: TradeConfig,
 
     offers: list[InterstellarOffer] = []
     dist_cache: dict = {}
-    for b_sys, b_info, b_coms, _b_prov in stations_area:
+    for b_sys, b_info, b_coms, _b_prov in buy_stations_area:
         good_buys = []
         for symbol, bc in b_coms.items():
             buy_p = int(bc.get("buy_price") or 0)

@@ -5,8 +5,12 @@
   fetch_economy (скачивание в data/).
   BUILD: knowledge/ed.db.tmp -> схема -> вставки -> PRAGMA foreign_key_check
   -> acceptance (fail-fast) -> VACUUM -> os.replace -> knowledge/ed.db.
+  Изоляция (вердикт 04 W1-B): при заданном ED_TRADER_USER_DATA выходы
+  (ed.db/ed.db.tmp/лок) — под профилем (<user_data_root>/knowledge); датасеты и
+  снимки читаются «сначала профиль, репозиторий-fallback» (_data_path/
+  _snapshots_dir); env не задан — всё репозиторное, как прежде.
   LOCKS (ED-33): вся пересборка обёрнута в межпроцессный lockfile
-  knowledge/ed.db.lock (os.open O_CREAT|O_EXCL + JSON {pid, token, started_at};
+  <KNOWLEDGE>/ed.db.lock (os.open O_CREAT|O_EXCL + JSON {pid, token, started_at};
   stale-detection по возрасту >LOCK_MAX_AGE_S или мёртвому PID). Busy: до
   LOCK_WAIT_S секунд повтор, затем DbLockBusyError (rc=1, понятный текст) —
   гонка двух пересборок (sync-автопересборка / DbRebuildWorker / run_all)
@@ -38,10 +42,37 @@ sys.path.insert(0, str(ROOT / "tools" / "sync"))
 import sync_common as sc
 
 SOURCE_TAG = "ed_db"
-KNOWLEDGE = ROOT / "knowledge"
+# Контракт изоляции (вердикт 04 W1-B, инцидент [35]): при заданном
+# ED_TRADER_USER_DATA выходы пересборки (ed.db, ed.db.tmp, lockfile) — под
+# профилем; репозиторий только чтение. Env не задан (продакшн/дистрибутив) —
+# поведение без изменений (всё репозиторное). Дatasets и снимки экономики
+# читаются «сначала профиль, репозиторий-fallback» (_data_path/_snapshots_dir):
+# канонический источник остаётся репозиторным data/; подпроцессы fetch пишут
+# свои выгрузки в профиль (sc.DATA под env — профильный).
+KNOWLEDGE = (sc.user_data_root() / "knowledge" if sc.ISOLATION_ACTIVE
+             else ROOT / "knowledge")
 DB = KNOWLEDGE / "ed.db"
 DB_TMP = KNOWLEDGE / "ed.db.tmp"
 SNAPSHOTS = sc.DATA / "economy" / "snapshots"
+
+
+def _data_path(rel):
+    """Путь чтения датасета: sc.data_read_path — «сначала профиль,
+    репозиторий-fallback» (контракт W1-B; канонический источник датасетов —
+    репозиторный data/; под env профильный DATA уважает и подмену в тестах)."""
+    return sc.data_read_path(rel)
+
+
+def _snapshots_dir():
+    """Каталог чтения снимков Spansh: SNAPSHOTS (под env — профильный, туда
+    fetch_economy пишет снимки) первым; пустой/отсутствующий профильный —
+    репозиторные снимки (канонический источник)."""
+    if SNAPSHOTS.is_dir() and any(SNAPSHOTS.glob("*/*.json")):
+        return SNAPSHOTS
+    repo_snap = ROOT / "data" / "economy" / "snapshots"
+    if repo_snap.is_dir():
+        return repo_snap
+    return SNAPSHOTS
 
 # Ключи варианта модуля coriolis, у которых есть собственные колонки;
 # остальные поля уходят в extra_json.
@@ -293,7 +324,14 @@ def _file_date(path):
 
 
 def _rel(path):
-    return Path(path).relative_to(ROOT).as_posix()
+    """Относительный путь проекта для provenance; пути ВНЕ репозитория
+    (профиль при изоляции W1-B) — абсолютный posix-путь. ValueError здесь
+    недопустим: под env выходы пересборки и снимки живут в профиле."""
+    p = Path(path)
+    try:
+        return p.relative_to(ROOT).as_posix()
+    except ValueError:
+        return p.as_posix()
 
 
 def _j(value):
@@ -325,7 +363,7 @@ def run_sync():
 
 
 def load_ships():
-    path = sc.DATA / "ed_commons" / "ships.json"
+    path = _data_path("ed_commons/ships.json")
     ships = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(ships, list) or not ships:
         raise ValueError("data/ed_commons/ships.json: ожидался непустой список")
@@ -358,7 +396,7 @@ def _coriolis_ship_files():
     исключён; ключ обёртки верхнего уровня == ships.id (49/49); сопоставление
     НИКОГДА не по имени файла (вердикт 01 §6: у 3 файлов ключ != stem файла —
     cobramkv/diamondback/panthermkii)."""
-    root = sc.DATA / "coriolis" / "ships"
+    root = _data_path("coriolis/ships")
     if not root.is_dir():
         raise ValueError("нет каталога кораблей coriolis: %s" % _rel(root))
     out = []
@@ -385,7 +423,7 @@ def load_ship_bulkheads():
     Нормализация eddbID == 0 -> NULL (0 не валидный EDDB id); Lightweight
     mass=0/cost=0 — НОЛЬ, не NULL; source — относительный путь проекта;
     verified_at — дата синка coriolis-датасета, НЕ дата запуска сборки."""
-    root = sc.DATA / "coriolis" / "ships"
+    root = _data_path("coriolis/ships")
     verified = _state_date("coriolis_modules") or _file_date(root)
     rows = []
     seen = set()
@@ -420,7 +458,7 @@ def cross_validate_hulls():
     сборка идёт; ЛЮБОЕ расхождение — сборка падает с отчётом; канонические
     значения EDCommons сохраняются (молчаливая замена coriolis-значениями
     запрещена). Ключи сопоставляются по обёртке == ships.id, не по имени файла."""
-    edc_path = sc.DATA / "ed_commons" / "ships.json"
+    edc_path = _data_path("ed_commons/ships.json")
     edc = json.loads(edc_path.read_text(encoding="utf-8"))
     cor = {}
     for f, key, ship in _coriolis_ship_files():
@@ -459,7 +497,7 @@ def cross_validate_hulls():
 
 def _fdev_symbol_names():
     """symbol -> name из outfitting.csv (для заполнения modules.name)."""
-    path = sc.DATA / "fdevids" / "outfitting.csv"
+    path = _data_path("fdevids/outfitting.csv")
     names = {}
     if path.exists():
         with open(path, encoding="utf-8-sig", newline="") as fh:
@@ -470,7 +508,7 @@ def _fdev_symbol_names():
 
 
 def load_modules():
-    root = sc.DATA / "coriolis" / "modules"
+    root = _data_path("coriolis/modules")
     name_map = _fdev_symbol_names()
     verified = _state_date("coriolis_modules") or _file_date(root)
     rows = []
@@ -514,7 +552,7 @@ def load_modules():
 
 
 def load_ship_slots():
-    path = sc.DATA / "coriolis" / "ships" / "ship-slots.json"
+    path = _data_path("coriolis/ships/ship-slots.json")
     data = json.loads(path.read_text(encoding="utf-8"))
     verified = _state_date("coriolis_modules") or _file_date(path)
     src = _rel(path)
@@ -533,7 +571,7 @@ def load_ship_slots():
 
 
 def load_fdev_csv(filename, columns):
-    path = sc.DATA / "fdevids" / filename
+    path = _data_path("fdevids/" + filename)
     verified = _state_date("fdevids_csv") or _file_date(path)
     src = _rel(path)
     rows = []
@@ -546,9 +584,10 @@ def load_fdev_csv(filename, columns):
 def load_economy_dumps():
     """Самый свежий дамп на систему: name -> (data_date, path, system)."""
     best = {}
-    if not SNAPSHOTS.is_dir():
+    dumps_dir = _snapshots_dir()
+    if not dumps_dir.is_dir():
         return {}
-    for f in sorted(SNAPSHOTS.glob("*/*.json")):
+    for f in sorted(dumps_dir.glob("*/*.json")):
         try:
             system = json.loads(f.read_text(encoding="utf-8")).get("system") or {}
         except Exception as e:
@@ -883,7 +922,8 @@ def acceptance(conn):
 # --- ED-33: межпроцессный lock пересборки ed.db -------------------------------
 # Три пути вызова (sync-автопересборка и DbRebuildWorker — subprocess через
 # sync_service.rebuild_db; tools/sync/run_all.py — модульно build_db.build)
-# могли наложить фиксированный ed.db.tmp. Лок: lockfile knowledge/ed.db.lock,
+# могли наложить фиксированный ed.db.tmp. Лок: lockfile KNOWLEDGE/ed.db.lock
+# (под env — в профиле, контракт W1-B; без env — knowledge/ed.db.lock),
 # атомарное создание os.open(O_CREAT|O_EXCL) (Windows и POSIX), внутри —
 # JSON {pid, token, started_at}. Освобождение — только со своим token
 # (лок, перехваченный после stale-вытеснения, не удаляем).

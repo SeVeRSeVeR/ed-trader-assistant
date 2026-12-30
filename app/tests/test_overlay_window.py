@@ -1287,8 +1287,8 @@ def test_module_source_has_no_network_or_window_import():
         elif isinstance(node, ast.ImportFrom) and node.module:
             mods.add(node.module)
     allowed_prefixes = ("PySide6", "app.age_scale", "app.equipment_engine",
-                        "app.route_tracker", "__future__", "dataclasses",
-                        "datetime", "logging")
+                        "app.route_tracker", "app.ui_format", "__future__",
+                        "dataclasses", "datetime", "logging")
     for m in mods:
         check(any(m == p or m.startswith(p + ".") for p in allowed_prefixes),
               "импорт модуля %r в допустимом наборе" % m)

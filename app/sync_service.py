@@ -8,6 +8,13 @@
 Статусы (ok/partial/error, last_sync) читаются из data/sync_state.json — его пишут
 сами fetch_*-скрипты через sync_common.mark. Лог приложения — logs/app.log
 (формат как sync_common: ISO [LEVEL] [модуль] сообщение); logs/sync.log не трогается.
+Изоляция (вердикт 04 W1-B, фикс W1-F): при заданном ED_TRADER_USER_DATA
+STATE_FILE/APP_LOG — под профилем (корень проекта ROOT остаётся
+репозиторием — пути скриптов и cwd); get_status() читает ТОЛЬКО профильный
+STATE_FILE (рантайм-состояние репозитория в изоляции НЕ читается — репо
+предназначен для чтения канонических ДАТАСЕТОВ, не рантайм-состояния),
+запись — всегда в STATE_FILE. Env не задан (продакшн/дистрибутив) —
+поведение без изменений: репозиторный STATE_FILE (+ repo-fallback).
 
 Правило night-01c: после economy-синка (или run_all) БД ПЕРЕСОБИРАЕТСЯ автоматически
 (`tools/knowledge/build_db.py --skip-fetch`) — иначе ed.db и снимки рассинхронизированы.
@@ -32,8 +39,19 @@ import hashlib
 
 ROOT = project_root()
 _ORIG_ROOT = ROOT
-STATE_FILE = ROOT / "data" / "sync_state.json"
-APP_LOG = ROOT / "logs" / "app.log"
+# Контракт изоляции (вердикт 04 W1-B, инцидент [35]): при заданном
+# ED_TRADER_USER_DATA рантайм-записи приложения (sync_state.json, logs/app.log)
+# — под профилем; ROOT остаётся репозиторием (пути скриптов tools/ и cwd
+# подпроцессов). Env не задан (продакшн/дистрибутив) — поведение без
+# изменений: пути репозиторные. Флаг — зеркало sync_common.ISOLATION_ACTIVE
+# (вычисляется ДО резолва _RUNTIME_ROOT/STATE_FILE на уровне модуля).
+ISOLATION_ACTIVE = bool(os.environ.get("ED_TRADER_USER_DATA"))
+if ISOLATION_ACTIVE:
+    _RUNTIME_ROOT = user_data_root()
+else:
+    _RUNTIME_ROOT = ROOT
+STATE_FILE = _RUNTIME_ROOT / "data" / "sync_state.json"
+APP_LOG = _RUNTIME_ROOT / "logs" / "app.log"
 SYNC_DIR = ROOT / "tools" / "sync"
 BUILD_DB = ROOT / "tools" / "knowledge" / "build_db.py"
 
@@ -150,18 +168,45 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _state_candidates() -> list[Path]:
+    """Кандидаты ЧТЕНИЯ sync_state.json (изоляция W1-B, фикс W1-F).
+
+    STATE_FILE (под env — профильный, записи своего рантайма) первым.
+    Репозиторный data/sync_state.json — fallback ТОЛЬКО когда изоляция НЕ
+    активна: при заданном ED_TRADER_USER_DATA репозиторий хранит рантайм-
+    записи живого приложения (fast_economy, ed_db-марки и т.п.) и читать их
+    в изолированном режиме запрещено контрактом W1-B («репозиторий только
+    чтение»; вердикт 04 §2.2) — иначе repo-fallback просачивал это
+    рантайм-состояние в изолированные тесты/UI при пустом профильном
+    STATE_FILE. Канонические ДАТАСЕТЫ из репозитория читаются отдельными
+    хелперами W1-B (data_read_path и т.п.), не здесь. ЗАПИСЬ всегда в
+    STATE_FILE (под env — профиль; репозиторий только чтение)."""
+    paths = [STATE_FILE]
+    if not ISOLATION_ACTIVE:
+        repo = _ORIG_ROOT / "data" / "sync_state.json"
+        if repo not in paths:
+            paths.append(repo)
+    return paths
+
+
 def get_status() -> dict:
-    """Содержимое data/sync_state.json; {} при отсутствии/битом файле.
+    """Содержимое sync_state.json (изоляция активна — только профильный
+    STATE_FILE; без env — профиль-путь с repo-fallback, см. _state_candidates);
+    {} если ничего не найдено/прочитано.
 
     Ключи: ed_commons_ships, coriolis_modules, fdevids_csv, spansh_economy,
     ed_db (+ system_coords после fetch_coords). У каждого — last_sync/status/...
     """
-    if not STATE_FILE.exists():
-        return {}
-    try:
-        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
+    for path in _state_candidates():
+        if not path.exists():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data:
+                return data
+        except Exception:
+            continue
+    return {}
 
 
 def _parse_iso(ts: str | None) -> datetime | None:
@@ -1444,16 +1489,56 @@ def stations_from_region_caches(system_name: str,
     return list((_REGION_STATIONS_CACHE["by_sys"].get(name) or {}).values())
 
 
+def _read_region_cache_file(path: Path) -> dict | None:
+    """Полное чтение снимка region-кэша через local_cache.db (единый путь
+    чтения; при сбое БД — None с warning)."""
+    try:
+        return cache_db.load_region(local_cache_db_path(), path.name, path)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("local_cache.db: чтение кэша региона %s: %s", path.name, exc)
+        return None
+
+
+def _load_anchor_import_fallback(anchor: str, radius_ly: float) -> dict | None:
+    """DEF-017 (вердикт 04, волна W1-E): fallback ЧТЕНИЯ anchor-кэша — когда
+    r-ключ региона ОТСУТСТВУЕТ, источником поиска становится only-anchor кэш
+    системы region_<slug>_anchor.json («Рынок из игры» — market_import.py;
+    либо синк региона --only-anchor). Возвращает КОПИЮ с явным маркером
+    meta["fallback_source"]="anchor_import": все читатели единой точки (TTL-
+    шлюз, offline-воркер, покрытие, резолв цепочек, refresh) видят импорт
+    как отдельный источник, а не как радиус-кэш. Контракт ключей r/anchor
+    сохраняется: маркер обязателен, подменить r-ключ импорт не может.
+    None — anchor-файла нет/битый/чужой."""
+    apath = region_cache_path(anchor, radius_ly, only_anchor=True)
+    cache = _read_region_cache_file(apath)
+    if cache is None:
+        return None
+    meta = cache.get("meta") or {}
+    if meta.get("anchor") != anchor or not meta.get("only_anchor"):
+        return None
+    out = dict(cache)
+    meta = dict(meta)
+    meta["fallback_source"] = "anchor_import"
+    out["meta"] = meta
+    return out
+
+
 def load_region_cache_any(anchor: str, radius_ly: float,
                          only_anchor: bool = False) -> dict | None:
     """Кэш региона того же якоря/радиуса (или only_anchor-кэш якоря, для
-    которого радиус не важен) ЛЮБОГО возраста; None — файла нет/битый/чужой."""
+    которого радиус не важен) ЛЮБОГО возраста; None — файла нет/битый/чужой.
+
+    DEF-017 (вердикт 04): при only_anchor=False и ОТСУТСТВУЮЩЕМ r-ключе
+    region_<slug>_<radius>.json источником становится anchor-кэш системы с
+    маркером meta["fallback_source"]="anchor_import" — ЕДИНАЯ точка чтения
+    для всех потребителей. Существующий r-ключ (даже чужой/битый) fallback
+    НЕ подменяет — расхождение ключа называет UI."""
     path = region_cache_path(anchor, radius_ly, only_anchor=only_anchor)
-    try:
-        cache = cache_db.load_region(local_cache_db_path(), path.name, path)
-    except Exception as exc:  # noqa: BLE001
-        log.warning("local_cache.db: чтение кэша региона %s: %s", path.name, exc)
-        cache = None
+    cache = _read_region_cache_file(path)
+    if cache is None and not only_anchor and not path.is_file():
+        cache = _load_anchor_import_fallback(anchor, radius_ly)
+        if cache is not None:
+            return cache    # валидация anchor/only_anchor выполнена внутри
     if cache is None:
         return None
     meta = cache.get("meta") or {}
@@ -1754,6 +1839,19 @@ def fetch_region_data(anchor: str, radius_ly: float,
     if not refresh and not force:
         cached = load_region_cache(anchor, radius_ly, only_anchor=only_anchor)
         if cached is not None:
+            # DEF-017: источник виден по маркеру fallback — честный detail
+            # называет импорт рынка из игры и его ключ (не «синхронизация
+            # Spansh»; вердикт 04 §6.6, требование D3)
+            if (cached.get("meta") or {}).get("fallback_source") == "anchor_import":
+                anchor_key = region_cache_path(anchor, radius_ly,
+                                               only_anchor=True).name
+                log.info("fetch_region_data: r-ключ региона '%s' r=%g "
+                         "отсутствует — источник импорт рынка из игры (%s), "
+                         "без сети", anchor, radius_ly, anchor_key)
+                return {"status": "cache_hit", "cache": cached,
+                        "duration_s": 0.0,
+                        "detail": "использован импорт рынка из игры (только "
+                                  "система якоря): ключ %s" % anchor_key}
             log.info("fetch_region_data: кэш региона '%s' r=%g свежий — без сети",
                      anchor, radius_ly)
             return {"status": "cache_hit", "cache": cached, "duration_s": 0.0,

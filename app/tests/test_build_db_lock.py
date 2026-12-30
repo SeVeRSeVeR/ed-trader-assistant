@@ -195,8 +195,17 @@ def main() -> int:
            "os.replace внутри лок-области build()")
         ok("        os.replace(DB_TMP, DB)" in src,
            "тело build() (включая запись ed.db.tmp) в области лока")
-        ok(mod.LOCK_FILE == ROOT / "knowledge" / "ed.db.lock",
-           "LOCK_FILE = knowledge/ed.db.lock: %s" % mod.LOCK_FILE)
+        # Санкция ГЧ 2026-12-30 (волна W1-B, изоляция репозиторных путей):
+        # при заданном ED_TRADER_USER_DATA лок — под профилем
+        # (<user_data_root>/knowledge/ed.db.lock), иначе — репозиторный
+        # канон. ED-33-гейты «лок обёрнут в build()» (:193-197) — дословно.
+        _udd = os.environ.get("ED_TRADER_USER_DATA")
+        if _udd:
+            _expected_lock = Path(_udd) / "knowledge" / "ed.db.lock"
+        else:
+            _expected_lock = ROOT / "knowledge" / "ed.db.lock"
+        ok(mod.LOCK_FILE == _expected_lock,
+           "LOCK_FILE = %s: %s" % (_expected_lock, mod.LOCK_FILE))
         ok(mod.LOCK_WAIT_S <= 30, "LOCK_WAIT_S мал (%.0f с)" % mod.LOCK_WAIT_S)
     finally:
         shutil.rmtree(td, ignore_errors=True)

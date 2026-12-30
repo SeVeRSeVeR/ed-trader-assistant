@@ -22,15 +22,29 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from app.paths import project_root
+from app.paths import project_root, user_data_root
 
 ROOT: Path = project_root()
+
+
+def _default_runtime_path(repo_rel: Path) -> Path:
+    """Дефолтный путь при изоляции (вердикт 04 W1-B, инцидент [35]): при
+    заданном ED_TRADER_USER_DATA — «сначала профиль, репозиторий-fallback»
+    (профильного ed.db/state нет — читается репозиторный канон); без env —
+    репозиторий (поведение без изменений). Явно переданные db_path/state_path
+    приоритетнее всегда (решение вызывающего кода)."""
+    if os.environ.get("ED_TRADER_USER_DATA"):
+        profile = user_data_root() / repo_rel
+        if profile.exists():
+            return profile
+    return ROOT / repo_rel
 
 # --- валидация market_update_time ---
 UPDATE_TIME_MIN = datetime(2015, 1, 1, tzinfo=timezone.utc)
@@ -183,9 +197,14 @@ class DataLayer:
 
     def __init__(self, db_path: Path | str | None = None,
                  state_path: Path | str | None = None) -> None:
-        self.db_path = Path(db_path) if db_path else ROOT / "knowledge" / "ed.db"
+        # Дефолты — изоляция W1-B: «сначала профиль, репозиторий-fallback»
+        # (_default_runtime_path); явные пути приоритетнее.
+        self.db_path = (Path(db_path) if db_path
+                        else _default_runtime_path(
+                            Path("knowledge") / "ed.db"))
         self.state_path = (Path(state_path) if state_path
-                           else ROOT / "data" / "sync_state.json")
+                           else _default_runtime_path(
+                               Path("data") / "sync_state.json"))
         self._lock = threading.RLock()
         self._cache: dict = {}
         self._conn: sqlite3.Connection | None = None
