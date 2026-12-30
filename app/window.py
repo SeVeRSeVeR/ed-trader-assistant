@@ -4569,16 +4569,22 @@ class MainWindow(QMainWindow):
         return max(1, min(int(sync_service.REGION_MAX_RADIUS_LY), int(value)))
 
     def _update_region_hint(self, _=None):
-        """Подсказка «≈ N прыжков» при текущем радиусе и дальности прыжка."""
-        jr = float(self._settings.jump_range_ly)
+        """Подсказка «≈ N прыжков» при текущем радиусе и ЭФФЕКТИВНОЙ
+        дальности прыжка (R3-4, контракт 04 :31): запас дальности под груз
+        учитывается; хвост «(с запасом N % под груз)» добавляется только
+        при запасе > 0, при запасе 0 текст не меняется."""
+        jr = effective_jump_range_ly(self._settings)
         r = float(self.region_radius_spin.value())
         if jr <= 0:
             self.region_radius_hint.setText("")
             return
         hops = math.ceil(r / jr)
-        self.region_radius_hint.setText(
-            "≈ %s при дальности прыжка %.1f ly"
-            % (plural(hops, "прыжок", "прыжка", "прыжков"), jr))
+        text = "≈ %s при дальности прыжка %.1f ly" % (
+            plural(hops, "прыжок", "прыжка", "прыжков"), jr)
+        pct = float(self._settings.jump_range_reserve_pct or 0.0)
+        if pct > 0:
+            text += " (с запасом %g %% под груз)" % pct
+        self.region_radius_hint.setText(text)
 
     @Slot(int)
     def _persist_region_radius(self, value: int):
@@ -12319,10 +12325,21 @@ class MainWindow(QMainWindow):
                 applied.append("Снимок фита корабля взят из журнала %s (событие %s)"
                                % (ship_file, ship_info.get("timestamp") or "—"))
         else:
-            applied.append(
-                "Данные корабля, трюма и дальности прыжка в журнале пока не найдены "
-                "(событие Loadout не появилось) — оставлены прежние значения в "
-                "настройках. Зайдите в игру на корабле и повторите.")
+            ship_raw = (snap or {}).get("ship")
+            if isinstance(ship_raw, dict) and ship_raw:
+                # P2-2 (QA-план 04): событие Loadout ПРОЧИТАНО, но данных
+                # корабля нет — формулировка не утверждает отсутствие события
+                applied.append(
+                    "Событие Loadout в журнале прочитано, но подставить из него "
+                    "нечего: корабль вне каталога или не указан, CargoCapacity "
+                    "и MaxJumpRange отсутствуют — оставлены прежние значения в "
+                    "настройках; ложной подстановки нет. Зайдите в игру на "
+                    "корабле и повторите.")
+            else:
+                applied.append(
+                    "Данные корабля, трюма и дальности прыжка в журнале пока не найдены "
+                    "(событие Loadout не появилось) — оставлены прежние значения в "
+                    "настройках. Зайдите в игру на корабле и повторите.")
         return replaced
 
     def _apply_ship_from_journal(self) -> None:
