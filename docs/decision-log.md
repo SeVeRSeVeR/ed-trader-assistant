@@ -2237,3 +2237,32 @@ count=4; run_all #2 — RC=0 «RESULT: OK — все тесты зелёные (
   Контрольный пример контракта: 1 100 000 CR при 20,0 ly и доле 100 % →
   2 прыжка, 22,0 мин, 3 000 000 CR/ч (100 000 CR — это дефолт спинбокса).
   run_all: RC=0 «153 файлов» (`_expert_reports/night30-wm3a-runall.log`).
+- 2026-12-31 (WM4-B, гайд): `guide/beginner-guide.html` дополнен подразделами
+  17.16 «Помощник по игровым заданиям», 17.17 «Корабль из игры и честный отчёт
+  журнала», 17.18 «Честный отбор покупки и источник/возраст рынка»; строка таблицы
+  17.1, перекрёстные ссылки в 17.13 и 18.1, пункт 19.1 «чего гайд сознательно
+  НЕ обещает». Нумерация этапов (5–6 глав) сохранена, diag-версия и
+  `APP_VERSION` не менялись (бамп — этап 05). CJK = 0. Прогоны:
+  `test_guide_night29.py` RESULT: OK (скриптовый тест), `test_guide_html.py`
+  RESULT: OK, `test_tooltips_and_help.py` 30 passed.
+- 2026-12-31 (WM3-B, реестр/матрица/инварианты): `controls` 247 → 264 (+17),
+  `covered_total` 305 → 322, `meta.total` 327 → 341 (+14 `M6-*`), p0/p1/p2
+  119/139/69 → 121/147/73, правил 243 → 252. Генератор реестра
+  `_scratch/night30-m2/add_missions_registry.py`; попутно исправлен дефект
+  генератора (базовое `enabled` бралось из ПОСЛЕДНЕГО `setEnabled` по AST —
+  `C227 missions_target_btn` получал `true` вместо `false`). Гейты:
+  `check_coverage.py` RESULT: OK, `check_invariant.py --selftest` fails=0,
+  `final_check.py` ALL OK, идемпотентность регенерации доказана.
+- 2026-12-31 (WM3-C/WM3-D, SANCTION ГЧ): ожидание `r10_none` в
+  `_scratch/night30-lab/verify_lab_fixtures.py` написано по поведению
+  `load_region_cache_any` ДО DEF-017 (замер «167/167» — 30.12 07:38; DEF-017 —
+  коммит `1252363` 30.12 15:21; docstring чекера `:31` ссылается на
+  `sync_service.py:1447-1467` файла до DEF-017). Ветка fallback в коде не
+  менялась tonight (в `6fe09a1` строки дословно те же), ветка WM2-C защищена
+  `if not only_anchor`. Санкция ГЧ: заменить `r10_none: True` на усиленную
+  проверку `r10_fallback` (fallback_source, radius_ly, only_anchor, отсутствие
+  radius-ключа, состав станций; для `market_json_actual` — source/market_source/
+  stations). Ослабление прочих ожиданий запрещено. DEFECT-КАНДИДАТ этапа 05:
+  сценарий `M4-MARKET-003` (P0) описывает додеф-017 поведение и ссылается на
+  строки 1465-1466 файла до DEF-017 — на повторном проигрывании закрыть через
+  `contract_source` (DEF-017), а не молчаливой правкой expected.
