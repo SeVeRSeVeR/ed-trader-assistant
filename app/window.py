@@ -1060,6 +1060,80 @@ def economy_age_level(age_h: float | None) -> str | None:
     return "warning"
 
 
+def _source_human_name(source_tag, region_context: bool = False) -> str:
+    """DEF-025 (контракт 04 §3, R1-3): человеческое имя источника цены для
+    деталей предложения вместо сырого тега. Известные боевые теги r-кэша,
+    игрового импорта и дампов канон-экономики отображаются в понятные русские
+    названия; пути дампов — техническая деталь и пользователю не показываются.
+    Неизвестный короткий тег сохраняется в скобках вызывающим кодом
+    (_source_display_name) — строка остаётся читабельной."""
+    tag = str(source_tag or "").strip()
+    if not tag:
+        return "источник данных не указан"
+    low = tag.lower()
+    if low.startswith("region:"):
+        return {
+            "spansh": "региональный кэш (цены Spansh)",
+            "edsm": "региональный кэш (цены EDSM)",
+            "game": "рынок из игры (Market.json)",
+            "cache": "сохранённый региональный кэш",
+        }.get(low.split(":", 1)[1], "сохранённый региональный кэш")
+    if low in ("game", "game_market.json"):
+        return "рынок из игры (Market.json)"
+    if "/" in tag or "\\" in tag:
+        return "локальная база данных программы (канонические цены станций)"
+    if region_context:
+        return "сохранённый региональный кэш"
+    return "локальная база данных программы (канонические цены станций)"
+
+
+def _source_display_name(source_tag, region_context: bool = False) -> str:
+    """Человеческое имя источника + сырой тег в скобках ТОЛЬКО для неизвестного
+    короткого тега (техническая деталь диагностики; длинные пути дампов не
+    показываются). Пользовательская строка всегда начинается с понятного
+    имени источника."""
+    tag = str(source_tag or "").strip()
+    human = _source_human_name(tag, region_context=region_context)
+    low = tag.lower()
+    known = (low.startswith("region:") or low in ("game", "game_market.json")
+             or "/" in tag or "\\" in tag)
+    if tag and not known and len(tag) <= 40:
+        return "%s (технический тег: %s)" % (human, tag)
+    return human
+
+
+def _market_age_hours(ts) -> float | None:
+    """Возраст рынка станции в часах по метке market_update_time; None —
+    метка отсутствует или не парсится (честно «неизвестен», не ноль)."""
+    dt = _parse_iso(ts if isinstance(ts, str) else None)
+    if dt is None:
+        return None
+    return max(0.0, (datetime.now(timezone.utc) - dt).total_seconds() / 3600.0)
+
+
+def _market_age_text(ts) -> str:
+    """Относительный возраст рынка станции покупки с порогом свежести 6 ч
+    (FRESH_LIMIT_H) и 24 ч (STALE_LIMIT_H) — trade_engine, единый источник."""
+    age_h = _market_age_hours(ts)
+    if age_h is None:
+        return "неизвестен (метка рынка отсутствует или повреждена)"
+    if age_h < FRESH_LIMIT_H:
+        flag = "fresh"
+    elif age_h <= STALE_LIMIT_H:
+        flag = "aged"
+    else:
+        flag = "stale"
+    return "%s ч (%s; порог свежести %s ч)" % (
+        fmt_dec(age_h), AGE_LABELS[flag], fmt_dec(FRESH_LIMIT_H))
+
+
+_SOURCE_HINT_LINES = (
+    "  подсказка: если данные рынка устарели — откройте рынок в игре и",
+    "  нажмите «Рынок из игры» (вкладка «Поиск контрактов») — точные цены",
+    "  и остаток вашей станции.",
+)
+
+
 def _parse_iso(ts: str | None) -> datetime | None:
     """ISO-метка -> aware datetime; naive-метка (без Z) считается UTC (CR-10) —
     иначе вычитание aware-now − naive бросает TypeError (третьё/tray/status)."""
@@ -7181,7 +7255,7 @@ class MainWindow(QMainWindow):
                 o.profit_cr, fmt_dec(o.time_min), fmt_cr(o.cr_per_h)),
             "",
             "Источник и свежесть данных:",
-            "  источник: %s" % o.source,
+            "  источник: %s" % _source_display_name(o.source, region_context=True),
         ]
         upd_buy = extra.get("buy_updated") or extra.get("buy_data_date") or o.data_date
         upd_sell = extra.get("sell_updated") or extra.get("sell_data_date")
@@ -7192,6 +7266,11 @@ class MainWindow(QMainWindow):
             lines.append("  рынок продажи обновлён (дата цен): %s" % fmt_data_date(upd_buy))
         lines.append("  возраст пары — берётся СТАРШИЙ из двух рынков: %s ч (%s)" % (
             fmt_dec(o.data_age_h), AGE_LABELS.get(o.age_flag, o.age_flag)))
+        # DEF-025 (контракт 04 §3, R1-3): возраст рынка станции покупки с
+        # порогом свежести 6 ч + подсказка с реальной кнопкой «Рынок из игры»
+        lines.append("  возраст рынка станции покупки: %s" % _market_age_text(
+            extra.get("buy_updated")))
+        lines += list(_SOURCE_HINT_LINES)
         lines.append(
             ("  прыжков на плече покупка → продажа: %d (не от якоря)" % o.hops)
             if extra.get("area_mode", "anchor") != "anchor"
@@ -8428,6 +8507,17 @@ class MainWindow(QMainWindow):
         text.setReadOnly(True)
         text.setFont(QFont("Consolas"))
         d_extra = self._v1_body_extra(o)
+        # DEF-025 (контракт 04 §3, R1-3): метка рынка станции покупки для
+        # деталей (econ_markets.market_update_time) — возраст с порогом 6 ч
+        if getattr(o, "buy_system_id64", None) is not None:
+            try:
+                for st in (self._data.get_stations(o.buy_system_id64) or []):
+                    if str(st.station_name).lower() == \
+                            str(getattr(o, "buy_station_name", "") or "").lower():
+                        d_extra["buy_market_updated"] = st.market_update_time
+                        break
+            except Exception:  # noqa: BLE001 — детали полезны и без обогащения
+                pass
         d_extra["status_footer"] = self._status_footer_text(o.sell_station_name)
         # EXEC-P2 (major batch 2026-12-29): блок «Риск и закон» — уровень
         # закона систем маршрута (v1: покупка/продажа в одной системе);
@@ -8693,13 +8783,18 @@ class MainWindow(QMainWindow):
             % (o.profit_cr, fmt_dec(o.time_min), fmt_cr(o.cr_per_h)),
             "",
             "Источник данных:",
-            "  источник: %s" % o.source,
+            "  источник: %s" % _source_display_name(o.source),
             "  дата данных: %s" % fmt_data_date(o.data_date),
             "  возраст данных: %s ч (%s)" % (
                 fmt_dec(o.data_age_h),
                 AGE_LABELS.get(o.age_flag, o.age_flag)),
-            "  переходов: %d; дистанция: %s" % (o.hops, dist_txt),
+            # DEF-025 (контракт 04 §3, R1-3): возраст рынка станции покупки
+            # с порогом свежести 6 ч + подсказка с реальной кнопкой
+            "  возраст рынка станции покупки: %s" % _market_age_text(
+                extra.get("buy_market_updated")),
         ]
+        lines += list(_SOURCE_HINT_LINES)
+        lines.append("  переходов: %d; дистанция: %s" % (o.hops, dist_txt))
         # EXEC-P2 (major batch 2026-12-29): блок «Риск и закон»
         if extra.get("risk_block"):
             lines += [""] + list(extra["risk_block"])

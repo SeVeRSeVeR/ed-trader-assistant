@@ -2282,3 +2282,26 @@ count=4; run_all #2 — RC=0 «RESULT: OK — все тесты зелёные (
   `app/window.py:7184` и `:8696` печатают сырой `o.source` (вида `region:spansh`).
   Волны WM1…WM4-B этот пункт не закрывали. Назначена волна WM4-C; до её
   закрытия утверждение гайда 17.18 о «человеческом имени» не соответствует коду.
+- 2026-12-31 (WM4-C, DEF-025/R1-3 закрыт): в деталях предложения вместо сырого
+  тега показывается человеческое имя источника (`app/window.py` хелперы
+  `_source_human_name`, `_source_display_name`, `_market_age_hours`,
+  `_market_age_text`, `_SOURCE_HINT_LINES` ~:1063-1136); построители деталей
+  (`_region_offer_details_text` ~:7258 и `_offer_details_text` ~:8786) дополнены
+  «возрастом рынка станции покупки» (порог `FRESH_LIMIT_H` = 6 ч — единый источник
+  `trade_engine`) и подсказкой с реальной кнопкой «Рынок из игры»;
+  `_open_details` (~:8510) обогащает `buy_market_updated` из
+  `econ_markets.market_update_time`. НОВЫХ КОЛОНК нет: `REGION_COLUMNS` = 15
+  (0..14), `RESULT_COLUMNS` = 11 — пинится тестом. Сырой тег пользователю не
+  показывается; paths дампов никогда не показываются. Новый тест
+  `app/tests/test_source_human_name.py` (6 тестов, 43 проверки, красный 5/6 FAIL →
+  зелёный). Расширенная регрессия green: `test_risk` 149, `test_market_and_i18n` 15,
+  `test_mining` 38, `test_window_trust_fixes` 71, `test_session_and_cargo` 32,
+  `test_route_copy_button` 80, `test_guide_night29` OK. Теперь утверждение гайда
+  17.18 соответствует коду.
+- 2026-12-31 (QA_FREEZE_COMMIT этапа 04): все волны WM1…WM4-C smrещены; полный
+  `run_all.py` — RC=0, «RESULT: OK — все тесты зелёные (154 файлов)»
+  (`_expert_reports/night30-wm4c-runall.log`); `sha256 knowledge/ed.db` =
+  `cf867dc989f7f1869eefe0e9ae4a68afd8c1da9ac24e9f5baf6e488665a0aaa8`; гейты
+  `check_coverage` 264/264 + 58/58 + 322, `check_invariant --selftest` fails=0,
+  `final_check` ALL OK, `verify_lab_fixtures` 167/167. Код заморожен, начинается
+  пара QA-04A/QA-04B.
