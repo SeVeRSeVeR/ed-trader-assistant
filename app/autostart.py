@@ -41,13 +41,23 @@ def _command_line() -> str:
 def enable(reg=None, run_key=None, value_name=None) -> bool:
     """Добавить (или перезаписать) значение автозапуска. Бросает OSError
     при отказе реестра — обработчик в окне показывает ошибку и откатывает
-    чекбокс."""
+    чекбокс.
+
+    Ключ создаётся через winreg.CreateKeyEx(key, sub_key, reserved=0,
+    access=…): ровно четыре аргумента, как в реальной сигнатуре.
+    Урок WM6-A (P0 «тихая ложь»): раньше здесь вызывался
+    CreateKey с пятью аргументами при реальной сигнатуре
+    `(key, sub_key, /)`, из-за чего любой enable() падал с TypeError, а
+    тесты оставались зелёными — фейковый реестр был написан под ту же
+    ошибку. Фейк/шпион в тестах обязан повторять НАСТОЯЩУЮ сигнатуру
+    winreg (см. app/tests/test_wm6_autostart_sig.py — Spy сверяет
+    аргументы через inspect.signature(winreg.<имя>).bind)."""
     import winreg
     reg = reg if reg is not None else winreg
     run_key = run_key or RUN_KEY
     value_name = value_name or VALUE_NAME
-    key = reg.CreateKey(reg.HKEY_CURRENT_USER, run_key, 0,
-                        reg.KEY_SET_VALUE, 0)
+    key = reg.CreateKeyEx(reg.HKEY_CURRENT_USER, run_key, 0,
+                          reg.KEY_SET_VALUE)
     try:
         reg.SetValueEx(key, value_name, 0, reg.REG_SZ, _command_line())
     finally:

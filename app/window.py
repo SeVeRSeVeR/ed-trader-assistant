@@ -3076,6 +3076,11 @@ class MainWindow(QMainWindow):
         self._quick_anchor_coords: dict | None = None  # координаты якоря (ed.db)
         self._chain_recalc = False     # §1.8 п.3: метка после автопересчёта цепочек
         self._empty_mode = "v1"                # диспетч кнопки пустого состояния
+        # WM6-B (находка 1): явный признак «на пустой странице показан текст
+        # ожидания онлайн-проверки» (ставят _show_region_searching_empty и
+        # N-12-ветка _on_hybrid_cache_read; снимается финализацией проверки).
+        # Финал замены текста НЕ парсит собственный текст на «автоматически».
+        self._empty_check_awaiting = False
         # «Сложные маршруты» (complex-routes-spec §2–§3)
         self._chain_running = False
         self._chains: list = []                # list[ChainOffer] (ранжир)
@@ -4873,7 +4878,13 @@ class MainWindow(QMainWindow):
                             unknown_n: int) -> str:
         """§1.7 фаза 0 — серая метка «Сохранённые данные, возраст до X ч»
         (возраст по ЧЕСТНОМУ price_ts рынка, инвариант 4)."""
-        base = "Сохранённые данные, возраст до %s" % _fmt_age_hours(max_age_h)
+        # WM6-B (находка 4): при неизвестном возрасте — БЕЗ висячего
+        # предлога «до» (канон «возраст неизвестен», ср. _offline_age_note).
+        if max_age_h is None:
+            base = "Сохранённые данные: возраст неизвестен"
+        else:
+            base = "Сохранённые данные, возраст до %s" % _fmt_age_hours(
+                max_age_h)
         if unknown_n:
             base += ("; у %s время рынка неизвестно"
                      % plural(unknown_n, "станция", "станции", "станций"))
@@ -5248,6 +5259,9 @@ class MainWindow(QMainWindow):
             # кнопка-мост «искать в офлайн-режиме» (автосмена режима
             # ЗАПРЕЩЕНА, только явный клик).
             self._empty_mode = "region_thin"
+            # WM6-B (находка 1B): текст — ожидание онлайн-проверки; признак
+            # ставится ЯВНО (финал заменит текст без поиска «автоматически»).
+            self._empty_check_awaiting = True
             self._empty_label.setText(
                 "Сохранённых данных нет — синхронизируйте регион или "
                 "дождитесь онлайн-проверки (быстрый режим через несколько "
@@ -5483,6 +5497,11 @@ class MainWindow(QMainWindow):
         # цены онлайн…» снимается ОДИН РАЗ для всех терминальных веток
         # (error/thin/scope_keep/успех) — до разбора статусов.
         self._finalize_quick_note()
+        # WM6-B (находка 1): признак ожидания снимается ЗДЕСЬ (результат
+        # применён) и запоминается для веток терминала — условие замены
+        # текста пустой страницы не зависит от его содержания.
+        was_awaiting = bool(getattr(self, "_empty_check_awaiting", False))
+        self._empty_check_awaiting = False
         status = str(summary.get("status") or "error")
         detail = str(summary.get("detail") or "")
         loops_items = [l for l in (summary.get("loops_items") or [])
@@ -5500,13 +5519,17 @@ class MainWindow(QMainWindow):
         radius = float(self.region_radius_spin.value())
         overall_age_h, unknown_n = quick_check.fast_overall_age_h()
         age_txt = _fmt_age_hours(overall_age_h)
+        # WM6-B (находка 4): при неизвестном возрасте — «возраст
+        # неизвестен» БЕЗ висячего предлога «до».
+        age_upto = ("возраст до %s" % age_txt if overall_age_h is not None
+                    else "возраст неизвестен")
         on_results_page = (self.states.currentWidget()
                            is self._region_results_page)
         # Плашка 1 (жёлтая): fallback — сохранённые данные остаются на экране
         if status in ("error", "offline"):
             text = ("Онлайн-проверка не удалась (%s). Показаны сохранённые "
-                    "данные — возраст до %s."
-                    % (_quick_fail_reason(detail), age_txt))
+                    "данные — %s."
+                    % (_quick_fail_reason(detail), age_upto))
             if on_results_page and self._region_offers:
                 self._show_quick_plate(
                     "warn", text,
@@ -5709,7 +5732,7 @@ class MainWindow(QMainWindow):
             n_total = attempted or requested or stations_ok
             partial_text = (
                 "Цены обновлены в %d из %d станций. Остальные — из базы "
-                "(возраст до %s)." % (stations_ok, n_total, age_txt))
+                "(%s)." % (stations_ok, n_total, age_upto))
             if guard_note:
                 partial_text += " %s" % guard_note
             elif budget_cut:
@@ -5729,17 +5752,37 @@ class MainWindow(QMainWindow):
                 self._show_quick_plate("ok", final_plate, buttons=[loops_btn])
             else:
                 self._hide_quick_plate()
-                # HON-002: пустая страница НЕ оставляет обещание «результат
-                # появится автоматически» после завершения проверки.
+                # HON-002 + WM6-B (находка 1): пустая страница НЕ оставляет
+                # обещание «результат появится автоматически» после завершения
+                # проверки. Условие — явный флаг ожидания
+                # (_empty_check_awaiting), а не поиск слова «автоматически»
+                # в собственном тексте: текст N-12 («…дождитесь
+                # онлайн-проверки…») тоже ЗАМЕНЯЕТСЯ. Текст описывает
+                # ТЕКУЩЕЕ состояние (проверка завершена; число петель найдено
+                # вне охвата); исполнимого пути к петлям на пустой странице
+                # нет (кнопка плашки — над таблицей сделок), поэтому о пути
+                # сообщается честно.
                 if (self.states.currentWidget() is self._empty_page
-                        and "автоматически" in self._empty_label.text()):
+                        and was_awaiting):
+                    if rows_p2:
+                        loops_part = (
+                            "Найдено %s сервера вне выбранного охвата "
+                            "(межзвёздные маршруты в пределах радиуса)."
+                            % plural(len(rows_p2), "петля", "петли",
+                                     "петель"))
+                    else:
+                        loops_part = (
+                            "Найдено %s сервера, но ни одна не прошла "
+                            "фильтры поиска."
+                            % plural(len(loops_items), "петля", "петли",
+                                     "петель"))
                     self._empty_label.setText(
                         "Онлайн-проверка завершена: по выбранному охвту "
-                        "сделок не найдено; найдено %s сервера вне выбранного "
-                        "охвата. Синхронизируйте регион или попробуйте "
-                        "позже."
-                        % plural(len(rows_p2) or len(loops_items),
-                                 "петля", "петли", "петель"))
+                        "сделок не найдено. %s Показать петли в этом "
+                        "состоянии нельзя: кнопка «Показать петли сервера» "
+                        "заменяет таблицу сделок, а сделок по охвату нет. "
+                        "Синхронизируйте регион или попробуйте позже."
+                        % loops_part)
             self._start_phase0_price_refresh(
                 summary, final_plate if self._region_offers else "")
             return
@@ -5822,8 +5865,10 @@ class MainWindow(QMainWindow):
             return
         age_h = result.get("age_h")
         unknown_n = int(result.get("unknown_n") or 0)
-        note = ("Цены обновлены онлайн-проверкой: возраст рынков до %s"
-                % _fmt_age_hours(age_h))
+        # WM6-B (находка 4): при неизвестном возрасте — БЕЗ висячего «до».
+        note = ("Цены обновлены онлайн-проверкой: %s"
+                % ("возраст рынков до %s" % _fmt_age_hours(age_h)
+                   if age_h is not None else "возраст рынков неизвестен"))
         if unknown_n:
             note += ("; у %s время рынка неизвестно"
                      % plural(unknown_n, "станция", "станции", "станций"))
@@ -6465,6 +6510,8 @@ class MainWindow(QMainWindow):
         """Пустой межзвёздный результат: причина + действие (по образцу v1/U8)."""
         self._update_scope_mode_label()  # DEF-019: пустая страница — тоже «страница выдачи»
         self._empty_mode = "region"
+        # WM6-B (находка 1): это НЕ ожидание онлайн-проверки — признак снят.
+        self._empty_check_awaiting = False
         only_a = bool(result.get("only_anchor"))
         amode = result.get("area_mode") or "anchor"
         if amode != "anchor":
@@ -6526,6 +6573,9 @@ class MainWindow(QMainWindow):
         (поиск не завершён). Режим диспетчера — «region» (кнопка «Повторить
         поиск» работает как обычно, видимость кнопок не менялась)."""
         self._empty_mode = "region"
+        # WM6-B (находка 1): на пустой странице показан текст ОЖИДАНИЯ
+        # онлайн-проверки — явный признак для финальной замены.
+        self._empty_check_awaiting = True
         self._empty_label.setText(
             "По охвату «%s» в сохранённых данных сделок нет — идёт "
             "онлайн-проверка свежих цен (до 30 сек).\nРезультат появится "
@@ -6986,10 +7036,16 @@ class MainWindow(QMainWindow):
                 fresh = sum(1 for a in best.values() if a < FRESH_LIMIT_H)
                 total = len(best)
                 older = total - fresh
-                text = ("Покрытие текущей выдачи: %s из %s %s со свежими "
-                        "ценами (<%.0f ч)" % (fresh, total,
-                                              plural(total, "система",
-                                                     "системы", "систем"),
+                # WM6-B (находка 2): plural() УЖЕ содержит число — «%s из
+                # %s» + plural(total) давал дубль («0 из 1 1 система»,
+                # скриншот 30.12). Числа — голые; существительное после
+                # «из N» согласуется с N (1/21 — «системы», 2-4/5+ —
+                # «систем»). Хвост «; N … старее» — plural() без числа
+                # слева, дубля нет.
+                sys_noun = ("системы" if total % 10 == 1 and total % 100 != 11
+                            else "систем")
+                text = ("Покрытие текущей выдачи: %d из %d %s со свежими "
+                        "ценами (<%.0f ч)" % (fresh, total, sys_noun,
                                               FRESH_LIMIT_H))
                 if older:
                     text += "; %s старее" % plural(
@@ -8128,10 +8184,13 @@ class MainWindow(QMainWindow):
             "min_profit": self.min_profit_edit.value(),
             "min_margin": self.min_margin_edit.value(),
             "mode": self._economy_mode(),
-            "source_note": ("Источник: локальная база данных — %d %s"
-                            % (len(stations),
-                               plural(len(stations), "станция", "станции",
-                                      "станций"))),
+            # WM6-B (находка 3): ПЯТЫЙ call-site семьи фикса bec9d2f —
+            # plural() УЖЕ содержит число («5 станций»), лишний «%d» давал
+            # «5 5 станций» (фикс bec9d2f починил четыре ветки
+            # _source_note_for_cache — эта ветка v1/eddb была пропущена).
+            "source_note": ("Источник: локальная база данных — %s"
+                            % plural(len(stations), "станция", "станции",
+                                     "станций")),
         }
         self._set_search_notes([])
         self.search_btn.setEnabled(False)
@@ -13069,11 +13128,15 @@ class MainWindow(QMainWindow):
         DEF-015 (вердикт 04 §3): порядок вызовов НЕ меняется (память -> файл
         -> реестр); обе ветки сбоя откатывают память+чекбокс симметрично,
         а ветка реестра — ещё и компенсный save файла на старое значение
-        (диск консистентен с памятью; инварианты M4-AUTO-002/M5-SET-010)."""
+        (диск консистентен с памятью; инварианты M4-AUTO-002/M5-SET-010).
+        WM6-B (жёсткое правило 7, вторая половина P0): ветки сбоя —
+        except Exception (не только OSError): ЛЮБОЙ сбой (реестра/файла)
+        откатывается и показывает предупреждение — тихой лжи нет;
+        порядок вызовов НЕ переворачивается."""
         self._settings.autostart_with_windows = bool(checked)
         try:
             save_settings(self._settings)
-        except OSError as exc:
+        except Exception as exc:  # noqa: BLE001 — WM6-B: любой сбой save откатывается
             self.settings_status.setText("Не удалось сохранить: %s" % exc)
             # Отказ САМОГО save: файл остался старым — симметричный откат
             # памяти+чекбокса (иначе рассинхрон диска и памяти).
@@ -13087,14 +13150,14 @@ class MainWindow(QMainWindow):
                 autostart.enable()
             else:
                 autostart.disable()
-        except OSError as exc:
+        except Exception as exc:  # noqa: BLE001 — WM6-B: любой сбой реестра откатывается
             self.set_autostart_chk.blockSignals(True)
             self.set_autostart_chk.setChecked(not checked)
             self.set_autostart_chk.blockSignals(False)
             self._settings.autostart_with_windows = not checked
             try:
                 save_settings(self._settings)   # откат файла на старое значение
-            except OSError as exc2:
+            except Exception as exc2:  # noqa: BLE001 — WM6-B: и сбой отката честен
                 self.settings_status.setText(
                     "Не удалось откатить сохранение настроек: %s" % exc2)
             QMessageBox.warning(

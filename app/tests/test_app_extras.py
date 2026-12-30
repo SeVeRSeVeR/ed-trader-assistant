@@ -65,7 +65,13 @@ class FakeReg:
         self.store = {}
         self.closed = 0
 
-    def CreateKey(self, root, path, _reserved, _access, _options):
+    # Реальная сигнатура winreg.CreateKeyEx — (key, sub_key, reserved=0,
+    # access=131078): ровно четыре параметра. Фейк обязан повторять
+    # НАСТОЯЩУЮ сигнатуру, иначе тест «соглашается» с неверным вызовом
+    # (урок WM6-A / P0: раньше здесь был CreateKey с пятью параметрами —
+    # под ту же ошибку, что была в production-коде). Сверка с реальностью:
+    # app/tests/test_wm6_autostart_sig.py.
+    def CreateKeyEx(self, root, path, reserved=0, access=131078):
         return self.store.setdefault((root, path), {})
 
     def OpenKey(self, root, path, _reserved, _access):
@@ -109,6 +115,10 @@ def test_autostart_enable_disable():
     check(autostart.disable(reg=FakeReg()) is False,
           "disable без ключа — False, без ошибки")
     check(fake.closed >= 5, "все ключи закрыты")
+    check(hasattr(fake, "CreateKeyEx") and not hasattr(fake, "CreateKey"),
+          "фейк повторяет НАСТОЯЩУЮ сигнатуру winreg (CreateKeyEx, не "
+          "устаревший 5-аргументный CreateKey); сверка с реальностью — "
+          "app/tests/test_wm6_autostart_sig.py")
     check(autostart.is_available() == (sys.platform == "win32"),
           "is_available соответствует платформе")
 
@@ -116,7 +126,17 @@ def test_autostart_enable_disable():
 # ------------------------------------------------- 2-4. окно: closeEvent, настройки, поиск
 
 
+def _ensure_qapp():
+    """QApplication должен существовать до любого QMainWindow: без него
+    создание QWidget роняет процесс (Qt abort, код 127) вместо падения
+    теста. В dual-режиме его уже создаёт main(); под `pytest <файл>`
+    обёртки нет — создаём здесь (идемпотентно)."""
+    from PySide6.QtWidgets import QApplication
+    return QApplication.instance() or QApplication([])
+
+
 def _make_window():
+    _ensure_qapp()
     from app.settings import default_settings
     from app.window import MainWindow
     from test_ui_smoke import FakeDataLayer
