@@ -2214,3 +2214,26 @@ count=4; run_all #2 — RC=0 «RESULT: OK — все тесты зелёные (
   (по `MarketID` нельзя: `market_import.py:125-126` даёт `id = 0`), палы и
   identity-поля станции сохранены. Новый `test_sync_region_cache_freshness.py`
   (Т1-Т5), красный 3 failed → зелёный 5 passed. Блокирующей коллизии нет.
+- 2026-12-31 (WM3-A, блок «Помощник по игровым заданиям»): складная checkable
+  `QGroupBox` `missions_group` СВЁРНУТА по умолчанию, вставлена в `root` вкладки
+  «Поиск контрактов» после `grp_region` — новая верхнеуровневая вкладка и новая
+  подвкладка `ft_subtabs` НЕ создавались (сохранены ассерты
+  `test_area_position_help.py:243`, `test_mining.py:267`, `test_tooltips_and_help.py:664`,
+  `test_ui_equipment.py:91`, `test_ui_smoke.py:257`, `test_tooltips_and_help.py:676`,
+  `test_engineering_calc_ui.py:131`, `test_engineering_ui_date.py:94`).
+  Виджеты: `missions_board_note_label` (BOARD_NOTE целиком), `missions_refresh_btn`,
+  `missions_filter_edit`, `missions_table`, `missions_summary_label`,
+  `missions_target_btn`, `missions_fit_source_label`, `missions_types_table`,
+  `missions_fit_recalc_btn`, `missions_only_fit_chk`, `missions_reward_spin`,
+  `missions_cargo_spin`, `missions_target_combo`, `missions_dist_spin`,
+  `missions_backtrack_spin`, `missions_calc_btn`, `missions_result_label`.
+  Чтение журнала — через фоновый `MissionsWorker(QRunnable)`; блок офлайн,
+  кнопки отсутствуют в `_network_btns`, настройки не пишутся.
+  Тема 12 «Помощи» дополнена абзацем честности; нумерация 40 тем не сдвинута.
+  Новый тест `test_missions_panel_ui.py` (12 проверок, красный 12 failed →
+  зелёный 12/12). NOTE: свёрнутая checkable-группа делает дочерние кнопки
+  `isEnabled() == False`, поэтому интерактивные части теста раскрывают группу
+  через `missions_group.setChecked(True)` — код под тесты не менялся.
+  Контрольный пример контракта: 1 100 000 CR при 20,0 ly и доле 100 % →
+  2 прыжка, 22,0 мин, 3 000 000 CR/ч (100 000 CR — это дефолт спинбокса).
+  run_all: RC=0 «153 файлов» (`_expert_reports/night30-wm3a-runall.log`).

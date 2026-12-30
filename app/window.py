@@ -44,7 +44,8 @@ from app import (age_scale, autostart, cache_db, engineering_calc,
                  engineering_lookup, equipment_engine, fit_engine,
                  game_session, hull_armor, i18n,
                  journal_tracker, jump_range, loadout_fit, market_import,
-                 mining_trade_bridge, profile_transfer, quick_check,
+                 mining_trade_bridge, missions_helper, profile_transfer,
+                 quick_check,
                  refresh_service, risk, ship_guide, sync_service,
                  update_check)
 from app.version_info import (APP_VERSION, RELEASE_NOTES, read_build_info)
@@ -1889,6 +1890,28 @@ class RegionWorker(QRunnable, QObject):
         except Exception as exc:  # noqa: BLE001 — любая ошибка -> состояние error
             log.exception("RegionWorker: ошибка межзвёздного поиска")
             self._emit(error=str(exc))
+
+
+class MissionsWorker(QRunnable, QObject):
+    """WM3-A (контракт 04 §6): перечитывание принятых заданий из журнала игры
+    в фоновом потоке — отрисовка UI не блокируется. Чистая функция
+    missions_helper.read_active_missions остаётся синхронной; сети НЕТ."""
+
+    finished = Signal(object)
+
+    def __init__(self, journal_dir=None):
+        super().__init__()
+        QObject.__init__(self)  # PySide6 6.12: база QObject инициализировать явно
+        self._journal_dir = journal_dir
+
+    def run(self):
+        try:
+            res = missions_helper.read_active_missions(self._journal_dir)
+        except Exception as exc:  # noqa: BLE001 — отказ журнала не фатален
+            res = {"missions": [], "files_read": 0, "files_total": 0,
+                   "bytes_read": 0, "read_ms": 0.0, "snapshot_seen": False,
+                   "journal_dir": None, "status": "", "error": str(exc)}
+        self.finished.emit(res)
 
 
 class FastLocalWorker(QRunnable, QObject):
@@ -3748,6 +3771,9 @@ class MainWindow(QMainWindow):
         reg.setVerticalSpacing(4)
         self.grp_region_group = grp_region
         root.addWidget(grp_region)
+        # WM3-A (контракт 04 §6): «Помощник по игровым заданиям» — складная
+        # группа после панели «От текущей точки» (внутри скролл-области вкладки)
+        root.addWidget(self._build_missions_group())
         self._apply_search_ui_mode_visibility()
         # Пункт 14 (волна 4): комбо «Продать товар» наполняется из источников
         self._refresh_sell_commodities()
@@ -7274,6 +7300,17 @@ class MainWindow(QMainWindow):
         player_sys = (self._settings.player_system or "").strip()
         if player_sys and self.region_anchor_combo.findText(player_sys) < 0:
             self.region_anchor_combo.insertItem(0, player_sys)
+        # WM3-A (контракт 04 §6): комбо «Система назначения» — ТОТ ЖЕ источник
+        # систем, что у region_anchor_combo (параллельного сетевого запроса нет)
+        if hasattr(self, "missions_target_combo"):
+            cur_dest = self.missions_target_combo.currentText()
+            self.missions_target_combo.clear()
+            self.missions_target_combo.addItems(
+                [sys_info.name for sys_info in systems])
+            if cur_dest and self.missions_target_combo.findText(cur_dest) < 0:
+                self.missions_target_combo.addItem(cur_dest)
+            if cur_dest:
+                self.missions_target_combo.setCurrentText(cur_dest)
         try:
             ships = self._data.get_ships()
         except DataLayerError:
@@ -16926,6 +16963,460 @@ class MainWindow(QMainWindow):
             "Это нормально для запуска из репозитория; в собранной программе "
             "метка есть.\n\n")
 
+    # ---------------- WM3-A (контракт 04 §6): «Помощник по игровым заданиям»
+
+    def _build_missions_group(self) -> QGroupBox:
+        """Складная группа «Помощник по игровым заданиям» (checkable, по
+        умолчанию СВЁРНУТА): разделы Б (принятые задания), А1 (пригодность
+        типов), А2 (калькулятор выгоды). Всё офлайн; настройки НЕ записываются
+        (значения калькулятора живут в виджетах сессии)."""
+        grp = QGroupBox("Помощник по игровым заданиям")
+        grp.setCheckable(True)
+        grp.setChecked(False)
+        grp.setToolTip(
+            "Принятые задания из журнала игры, пригодность типов заданий под ваш корабль\n"
+            "и калькулятор выгоды по цифрам с доски заданий в игре.\n"
+            "Доски заданий в игре и сети не читает — работает только с принятыми заданиями.")
+        self.missions_group = grp
+        v = QVBoxLayout(grp)
+        body = QWidget()
+        self.missions_body = body
+        bv = QVBoxLayout(body)
+        bv.setContentsMargins(0, 0, 0, 0)
+
+        # Железное правило честности (контракт 04 §6) — BOARD_NOTE ЦЕЛИКОМ
+        self.missions_board_note_label = QLabel(missions_helper.BOARD_NOTE)
+        self.missions_board_note_label.setWordWrap(True)
+        self.missions_board_note_label.setStyleSheet(_muted_style())
+        bv.addWidget(self.missions_board_note_label)
+
+        # Раздел Б — «Мои принятые задания»
+        bv.addWidget(QLabel("Мои принятые задания"))
+        b_row = QHBoxLayout()
+        self.missions_refresh_btn = QPushButton("Обновить из журнала")
+        self.missions_refresh_btn.setToolTip(
+            "Перечитать журнал игры заново и обновить список принятых заданий.\n"
+            "Только чтение файлов игры — без сети.")
+        self.missions_refresh_btn.clicked.connect(self._missions_refresh_clicked)
+        b_row.addWidget(self.missions_refresh_btn)
+        b_row.addWidget(QLabel("Фильтр:"))
+        self.missions_filter_edit = QLineEdit()
+        self.missions_filter_edit.setToolTip(
+            "Фильтр списка принятых заданий по названию, системе назначения или товару.\n"
+            "Пусто — показывать все принятые задания.")
+        self.missions_filter_edit.textChanged.connect(
+            self._populate_missions_table)
+        b_row.addWidget(self.missions_filter_edit, 1)
+        bv.addLayout(b_row)
+
+        self.missions_table = QTableWidget(0, 6)
+        _set_left_headers(self.missions_table, (
+            "Задание", "Куда", "Награда, CR", "Срок", "Груз, т",
+            "Прыжки до цели [ОЦЕНКА]"))
+        self.missions_table.setMaximumHeight(220)
+        self.missions_table.itemSelectionChanged.connect(
+            self._update_missions_target_btn)
+        bv.addWidget(self.missions_table)
+
+        self.missions_summary_label = QLabel("")
+        self.missions_summary_label.setWordWrap(True)
+        self.missions_summary_label.setStyleSheet(_muted_style())
+        self.missions_summary_label.setToolTip(
+            "Сводка: сколько заданий принято, сколько с истекающим сроком, общий объём\n"
+            "груза и сравнение с трюмом. Трюм берётся из настроек поиска — источник\n"
+            "подписан на экране.")
+        bv.addWidget(self.missions_summary_label)
+
+        self.missions_target_btn = QPushButton("Показать маршруты до системы цели")
+        self.missions_target_btn.setToolTip(
+            "Поставить систему назначения выбранного задания в систему-якорь поиска\n"
+            "«От текущей точки». Остальные настройки не меняет.\n"
+            "Если система назначения не выбрана — кнопка неактивна.")
+        self.missions_target_btn.clicked.connect(self._missions_target_to_anchor)
+        self.missions_target_btn.setEnabled(False)
+        t_row = QHBoxLayout()
+        t_row.addStretch()
+        t_row.addWidget(self.missions_target_btn)
+        bv.addLayout(t_row)
+
+        # Раздел А1 — «Пригодность типов заданий»
+        bv.addWidget(QLabel("Пригодность типов заданий"))
+        self.missions_fit_source_label = QLabel("")
+        self.missions_fit_source_label.setWordWrap(True)
+        self.missions_fit_source_label.setStyleSheet(_muted_style())
+        self.missions_fit_source_label.setToolTip(
+            "Какие данные используются для проверки типов заданий: модули фита\n"
+            "корабля с вкладки «Оснащение (фит)» и трюм из настроек поиска.\n"
+            "Источник цифр виден на экране.")
+        bv.addWidget(self.missions_fit_source_label)
+
+        self.missions_types_table = QTableWidget(0, 4)
+        _set_left_headers(self.missions_types_table, (
+            "Тип задания", "Пригодность", "Причина / чего не хватает",
+            "Что докупить"))
+        self.missions_types_table.setMaximumHeight(200)
+        bv.addWidget(self.missions_types_table)
+
+        a1_row = QHBoxLayout()
+        self.missions_fit_recalc_btn = QPushButton("Пересчитать под текущий фит")
+        self.missions_fit_recalc_btn.setToolTip(
+            "Пересчитать пригодность типов заданий под текущий корабль\n"
+            "и его модули. По таймеру не пересчитывается — только по кнопке.")
+        self.missions_fit_recalc_btn.clicked.connect(
+            self._populate_missions_types_table)
+        a1_row.addWidget(self.missions_fit_recalc_btn)
+        self.missions_only_fit_chk = QCheckBox("Показывать только подходящие")
+        self.missions_only_fit_chk.setChecked(False)
+        self.missions_only_fit_chk.setToolTip(
+            "Скрывать типы заданий, которым оснащение не подходит.\n"
+            "Выключено — видны все типы и причины, почему задание\n"
+            "может не подойти.")
+        self.missions_only_fit_chk.toggled.connect(
+            lambda _on: self._populate_missions_types_table())
+        a1_row.addWidget(self.missions_only_fit_chk)
+        a1_row.addStretch()
+        bv.addLayout(a1_row)
+
+        # Раздел А2 — «Калькулятор выгоды задания»
+        bv.addWidget(QLabel("Калькулятор выгоды задания"))
+        c_row = QHBoxLayout()
+        c_row.addWidget(QLabel("Награда, CR"))
+        self.missions_reward_spin = QDoubleSpinBox()
+        self.missions_reward_spin.setRange(0.0, 1000000000.0)
+        self.missions_reward_spin.setDecimals(0)
+        self.missions_reward_spin.setSingleStep(10000.0)
+        self.missions_reward_spin.setValue(100000.0)
+        if hasattr(self.missions_reward_spin, "setGroupSeparatorShown"):
+            self.missions_reward_spin.setGroupSeparatorShown(True)
+        self.missions_reward_spin.setToolTip(
+            "Награда за задание с экрана доски в игре, CR.\n"
+            "Введите число, которое видите в игре: программа\n"
+            "сама посчитает выгоду рейса.")
+        c_row.addWidget(self.missions_reward_spin)
+        c_row.addWidget(QLabel("Объём груза задания, т"))
+        self.missions_cargo_spin = QDoubleSpinBox()
+        self.missions_cargo_spin.setRange(0.0, 2000.0)
+        self.missions_cargo_spin.setDecimals(1)
+        self.missions_cargo_spin.setSingleStep(1.0)
+        self.missions_cargo_spin.setValue(0.0)
+        self.missions_cargo_spin.setToolTip(
+            "Сколько тонн груза нужно перевезти по заданию.\n"
+            "0 — если груза нет (курьерское, пассажирское или боевое):\n"
+            "тогда кредиты за тонну не считаются.")
+        c_row.addWidget(self.missions_cargo_spin)
+        c_row.addStretch()
+        bv.addLayout(c_row)
+
+        d_row = QHBoxLayout()
+        d_row.addWidget(QLabel("Система назначения"))
+        self.missions_target_combo = QComboBox()
+        self.missions_target_combo.setEditable(True)
+        self.missions_target_combo.setToolTip(
+            "Система назначения из уже синхронизированных систем, без сети.\n"
+            "Если системы нет в списке — укажите расстояние\n"
+            "до цели вручную в поле ниже.")
+        self.missions_target_combo.currentTextChanged.connect(
+            self._missions_target_combo_changed)
+        d_row.addWidget(self.missions_target_combo, 1)
+        d_row.addWidget(QLabel("Расстояние до цели, св. г."))
+        self.missions_dist_spin = QDoubleSpinBox()
+        self.missions_dist_spin.setRange(0.0, 100000.0)
+        self.missions_dist_spin.setDecimals(1)
+        self.missions_dist_spin.setSingleStep(0.5)
+        self.missions_dist_spin.setSpecialValueText("не задано")
+        self.missions_dist_spin.setValue(0.0)
+        self.missions_dist_spin.setToolTip(
+            "Расстояние до цели можно взять прямо с доски заданий в игре.\n"
+            "0 — расстояние не задано: число прыжков не считается,\n"
+            "время берётся без межзвёздного плеча (оценка).")
+        d_row.addWidget(self.missions_dist_spin)
+        d_row.addWidget(QLabel("Доля обратного плеча без задания, %"))
+        self.missions_backtrack_spin = QSpinBox()
+        self.missions_backtrack_spin.setRange(0, 100)
+        self.missions_backtrack_spin.setSingleStep(5)
+        self.missions_backtrack_spin.setSuffix(" %")
+        self.missions_backtrack_spin.setValue(100)
+        self.missions_backtrack_spin.setToolTip(
+            "Сколько времени обратного пути считается потраченным впустую.\n"
+            "100 % — обратный путь целиком пустой, как в торговых петлях\n"
+            "программы; поставьте меньше, если следующее задание берёте по пути.")
+        d_row.addWidget(self.missions_backtrack_spin)
+        bv.addLayout(d_row)
+
+        btn2_row = QHBoxLayout()
+        self.missions_calc_btn = QPushButton("Рассчитать выгоду")
+        self.missions_calc_btn.setToolTip(
+            "Посчитать выгоду задания по цифрам с экрана доски в игре: награда,\n"
+            "объём груза, расстояние и доля обратного плеча.\n"
+            "Время и кредиты в час — оценка.")
+        self.missions_calc_btn.clicked.connect(self._missions_calc_clicked)
+        btn2_row.addWidget(self.missions_calc_btn)
+        btn2_row.addStretch()
+        bv.addLayout(btn2_row)
+
+        self.missions_result_label = QLabel("")
+        self.missions_result_label.setWordWrap(True)
+        self.missions_result_label.setToolTip(
+            "Результат расчёта выгоды задания: награда за рейс, кредиты за тонну,\n"
+            "число прыжков, время цикла и кредиты в час. Всё, что связано\n"
+            "со временем, — оценка. Рядом — сравнение с лучшей торговлей.")
+        bv.addWidget(self.missions_result_label)
+
+        v.addWidget(body)
+        # QGroupBox сам детей не скрывает — тело сворачивается явно
+        self._missions_busy = False
+        self._missions_data: list = []
+        self._missions_rows: list = []
+        grp.toggled.connect(self._on_missions_group_toggled)
+        body.setVisible(False)
+        self._populate_missions_types_table()
+        return grp
+
+    def _on_missions_group_toggled(self, checked: bool):
+        self.missions_body.setVisible(bool(checked))
+
+    def _missions_refresh_clicked(self):
+        """Чтение журнала — в фоновом воркере (UI не блокируется); сеть не
+        используется."""
+        if self._missions_busy:
+            return
+        self._missions_busy = True
+        self.missions_summary_label.setText("Читаем журнал игры…")
+        worker = MissionsWorker()
+        worker.finished.connect(self._missions_worker_done)
+        from PySide6.QtCore import QThreadPool
+        QThreadPool.globalInstance().start(worker)
+
+    def _missions_worker_done(self, res):
+        self._missions_busy = False
+        self._missions_data = list(res.get("missions") or [])
+        s = self._settings
+        cap = float(s.cargo_capacity_t) if s.cargo_capacity_t else None
+        summ = missions_helper.summarize_missions(
+            self._missions_data, cargo_capacity_t=cap,
+            cargo_source="settings" if cap else None)
+        count = summ.get("count", 0)
+        if res.get("error"):
+            line = str(res["error"])
+        elif count == 0:
+            line = (res.get("status")
+                    or "Принятых заданий в журнале не найдено.")
+        else:
+            line = "Активных заданий: %d; с истекающим сроком: %d" % (
+                count, summ.get("expiring_soon", 0))
+            total = summ.get("total_cargo_t") or 0.0
+            note = summ.get("note") or ""
+            if note:
+                line += "\n" + note
+            elif total > 0:
+                line += "; всего груза: %s т" % fmt_sig(total)
+            if not res.get("snapshot_seen") and res.get("status"):
+                line += "\n" + res["status"]
+        self.missions_summary_label.setText(line)
+        self._populate_missions_table()
+        self._update_missions_target_btn()
+
+    def _missions_deadline_cell(self, m):
+        """Срок — по-человечески; пометка «скоро истекает» (EXPIRY_WARN_H)
+        или честная оговорка про истёкший срок записи журнала."""
+        dl = m.get("deadline_utc")
+        if not isinstance(dl, datetime):
+            return "—", ""
+        left_min = (dl - datetime.now(timezone.utc)).total_seconds() / 60.0
+        raw = "Срок (журнал): %s UTC" % dl.strftime("%Y-%m-%d %H:%M")
+        if left_min <= 0:
+            return "срок истёк по записи журнала — сверьте с игрой", raw
+        human = "осталось ~%d ч %d мин" % (int(left_min // 60),
+                                           int(left_min % 60))
+        if left_min / 60.0 <= missions_helper.EXPIRY_WARN_H:
+            human += " — скоро истекает"
+        return human, raw
+
+    def _missions_jumps_cell(self, m):
+        """Прыжки до цели — ceil(расстояние / эффективная дальность)
+        [ОЦЕНКА]; нет координат или дальности — «—» (выдумки нет)."""
+        dest = m.get("destination_system")
+        if not dest:
+            return "—", "Система назначения не указана"
+        from_name = (self.region_anchor_combo.currentText() or "").strip() \
+            or (self._settings.player_system or "").strip()
+        if not from_name:
+            return "—", "Система-якорь не задана — расстояние не считается"
+        dist = self._goal_distance_ly(from_name, dest)
+        jr = effective_jump_range_ly(self._settings)
+        if dist is None:
+            return ("—", "Координаты «%s» не найдены — число прыжков не "
+                         "считается" % dest)
+        if not jr or jr <= 0:
+            return "—", "Дальность прыжка не задана — число прыжков не " \
+                        "считается"
+        jumps = max(1, int(math.ceil(dist / jr)))
+        return ("%d" % jumps,
+                "Расстояние %s ly от «%s» / дальность прыжка %s ly — %d "
+                "прыжков [ОЦЕНКА]" % (fmt_sig(dist), from_name,
+                                      fmt_dec(jr, 1), jumps))
+
+    def _populate_missions_table(self, *_args):
+        q = (self.missions_filter_edit.text() or "").strip().lower()
+        rows = []
+        for m in self._missions_data:
+            if not isinstance(m, dict):
+                continue
+            blob = " ".join(filter(None, (
+                str(m.get("name") or m.get("raw_name_key") or ""),
+                str(m.get("destination_system") or ""),
+                str(m.get("commodity") or "")))).lower()
+            if q and q not in blob:
+                continue
+            rows.append(m)
+        tbl = self.missions_table
+        tbl.setRowCount(len(rows))
+        for r, m in enumerate(rows):
+            name = m.get("name") or m.get("raw_name_key") \
+                or str(m.get("mission_id") or "—")
+            tip_name = str(name)
+            if m.get("raw_name_key"):
+                tip_name += " (%s)" % m["raw_name_key"]
+            dest = m.get("destination_system") or ""
+            dest_tip = dest
+            if m.get("destination_settlement"):
+                dest_tip += " — " + str(m["destination_settlement"])
+            reward = m.get("reward_cr")
+            dl_text, dl_tip = self._missions_deadline_cell(m)
+            cargo = m.get("cargo_t")
+            cargo_text = fmt_sig(cargo) if cargo else "—"
+            cargo_tip = ("%s — %s" % (cargo_text, m["commodity"])
+                         if cargo and m.get("commodity") else cargo_text)
+            jumps_text, jumps_tip = self._missions_jumps_cell(m)
+            cells = (
+                (name, tip_name),
+                (dest or "—", dest_tip or "Система назначения не указана"),
+                (fmt_cr(reward) if reward is not None else "—",
+                 "Награда из журнала (MissionAccepted)"),
+                (dl_text, dl_tip),
+                (cargo_text, cargo_tip),
+                (jumps_text, jumps_tip),
+            )
+            for c, (text, tip) in enumerate(cells):
+                item = QTableWidgetItem(str(text))
+                set_item_tooltip(item, str(tip))
+                tbl.setItem(r, c, item)
+        self._missions_rows = rows
+        self._update_missions_target_btn()
+
+    def _selected_mission_destination(self):
+        rows = getattr(self, "_missions_rows", None) or []
+        sel = self.missions_table.selectionModel()
+        if sel is None:
+            return None
+        for idx in sel.selectedRows():
+            r = idx.row()
+            if 0 <= r < len(rows):
+                dest = rows[r].get("destination_system")
+                if dest:
+                    return str(dest)
+        return None
+
+    def _update_missions_target_btn(self):
+        if hasattr(self, "missions_target_btn"):
+            self.missions_target_btn.setEnabled(
+                bool(self._selected_mission_destination()))
+
+    def _missions_target_to_anchor(self):
+        """Система назначения выбранного задания → система-якорь поиска.
+        Настройки НЕ пишутся (программная смена — под флагом _loading_filters,
+        зонд покрытия не запускается)."""
+        dest = self._selected_mission_destination()
+        if not dest:
+            return
+        was_loading = getattr(self, "_loading_filters", False)
+        self._loading_filters = True
+        try:
+            if not self.search_mode_region_rb.isChecked():
+                self.search_mode_region_rb.setChecked(True)
+            self.region_anchor_combo.setCurrentText(dest)
+        finally:
+            self._loading_filters = was_loading
+        self.region_tray_message.emit(
+            "Помощник по заданиям",
+            "Система назначения «%s» выбранного задания поставлена в "
+            "систему-якорь поиска «От текущей точки»." % dest)
+
+    def _populate_missions_types_table(self, *_args):
+        """А1: пригодность 7 типов под текущий корабль. Списка модулей
+        «текущего фита» в окне нет (вкладка «Оснащение» — поиск доступности
+        закупок) — честно «не проверено», НИКОГДА «не подходит»."""
+        s = self._settings
+        cap = float(s.cargo_capacity_t) if s.cargo_capacity_t else None
+        fit_summary = {
+            "modules": None,
+            "cargo_t": cap,
+            "cargo_source": "settings" if cap else None,
+            "ship_name": s.ship_name,
+            "preset_title": None,
+        }
+        rows = missions_helper.assess_mission_types(fit_summary)
+        if self.missions_only_fit_chk.isChecked():
+            rows = missions_helper.filter_only_fitting(rows)
+        self.missions_fit_source_label.setText(
+            "Источник фита: по трюму из настроек поиска")
+        tbl = self.missions_types_table
+        tbl.setRowCount(len(rows))
+        for r, row in enumerate(rows):
+            cells = (row.get("type"), row.get("verdict"),
+                     row.get("reason"), row.get("buy") or "—")
+            for c, txt in enumerate(cells):
+                item = QTableWidgetItem(str(txt))
+                set_item_tooltip(item, str(txt))
+                tbl.setItem(r, c, item)
+
+    def _missions_target_combo_changed(self, text):
+        """Автозаполнение расстояния существующим хелпером (_goal_distance_ly,
+        координаты из локальных источников). Нет координат — поле не трогаем.
+        На первом наполнении (до инициализации кэша координат в __init__) —
+        молчаливый пропуск."""
+        dest = (text or "").strip()
+        if not dest:
+            return
+        if not hasattr(self, "_system_xyz_cache"):
+            return
+        from_name = (self.region_anchor_combo.currentText() or "").strip() \
+            or (self._settings.player_system or "").strip()
+        if not from_name:
+            return
+        dist = self._goal_distance_ly(from_name, dest)
+        if dist is not None:
+            self.missions_dist_spin.setValue(dist)
+
+    def _missions_calc_clicked(self):
+        """А2: время — ТОЛЬКО через trade_engine.estimate_time_min (внутри
+        missions_helper), cfg — готовый settings.to_trade_config. Настройки
+        не записываются."""
+        s = self._settings
+        ship = self.ship_combo.currentData()
+        if ship is None and self._data is not None:
+            try:
+                ship = self._data.get_ship(s.ship_name)
+            except DataLayerError:
+                ship = None
+        if ship is None:
+            self.missions_result_label.setText(
+                "Данные корабля недоступны — расчёт не собрать.")
+            return
+        cfg = to_trade_config(s, ship)
+        profit = missions_helper.estimate_mission_profit(
+            float(self.missions_reward_spin.value()),
+            float(self.missions_cargo_spin.value()),
+            float(self.missions_dist_spin.value()), cfg,
+            backtrack_pct=float(self.missions_backtrack_spin.value()))
+        best = [getattr(r.offer, "cr_per_h", None)
+                for r in (getattr(self, "_region_offers", None) or [])]
+        best += [getattr(o, "cr_per_h", None)
+                 for o in (getattr(self, "_offers", None) or [])]
+        lines = missions_helper.format_mission_profit(
+            profit, [v for v in best if v is not None])
+        self.missions_result_label.setText("\n".join(lines))
+
     def _build_help_tab(self):
         """6-я вкладка «Помощь»: оглавление слева (с фильтром поиска по тексту),
         справа подробное описание выбранного раздела. Только реальное поведение
@@ -17365,7 +17856,12 @@ class MainWindow(QMainWindow):
                 "Чего в файлах игры НЕТ (не будем выдумывать): реальной выгодности рынка СЕЙЧАС на других станциях, "
                 "кроме той, чей рынок вы открыли (для этого нужны сетевые агрегаторы EDSM/Spansh); координат контуров "
                 "хотспотов внутри колец; точного времени перелёта суперкруиза до конкретной планеты (зависит от "
-                "расстояния в ls и манёвра — поэтому времена в приложении честно помечены как модель [ОЦЕНКА])."
+                "расстояния в ls и манёвра — поэтому времена в приложении честно помечены как модель [ОЦЕНКА]).\n\n"
+                "Программа НЕ ищет задания на досках станций: содержания досок заданий в игровых\n"
+                "файлах и сети нет. Блок «Помощник по игровым заданиям» работает с уже принятыми\n"
+                "заданиями (из журнала игры), проверяет типы заданий на пригодность вашему\n"
+                "кораблю и считает выгоду по вашим цифрам с экрана доски в игре; время и CR/час —\n"
+                "модельная оценка [ОЦЕНКА]."
             )),
             ("13. Частые проблемы и ответы (FAQ)", (
                 "ЧАСТЫЕ ВОПРОСЫ И ЧТО ДЕЛАТЬ\n\n"
