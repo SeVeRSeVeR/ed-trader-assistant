@@ -1345,6 +1345,32 @@ ONLY_ANCHOR_PLATE = (
     "система якоря», увеличьте радиус и синхронизируйте регион.")
 
 
+def _anchor_only_scope_note(cache, anchor: str, radius: float,
+                            only_anchor: bool, area_mode: str) -> str | None:
+    """ONLY_ANCHOR_PLATE — ЕДИНЫЙ алгоритм для всех трёх мест рендера
+    заметки охвата (v2-путь, пересчёт, fast/offline-путь): охват
+    radius/jumps + «Только система якоря» + в кэше НЕТ систем кроме
+    якоря. None — плашка не применима (anchor/system-охваты, галочка выкл,
+    чужой или пустой кэш)."""
+    if (area_mode in ("radius", "jumps") and only_anchor
+            and _cache_only_anchor_systems(cache, anchor)):
+        return ONLY_ANCHOR_PLATE
+    return None
+
+
+def _thin_scope_phrase(area_mode: str, anchor: str, radius: float,
+                       area_jumps: int) -> str:
+    """Фраза охвата для thin-текста (параметризация вместо hardcode
+    «В радиусе %g ly»): источники фраз — am_titles охвата (единый словарь
+    фраз «в текущей системе»/«в радиусе»/«в пределах N прыжков»)."""
+    if area_mode == "system":
+        return "текущей системе «%s» (любые станции)" % anchor
+    if area_mode == "jumps":
+        return ("пределах %d прыжков от «%s» (внутри загруженного радиуса "
+                "%g ly)" % (area_jumps, anchor, radius))
+    return "радиусе %g ly" % radius
+
+
 def _cache_station_list(cache) -> list[dict]:
     """Станции источника в схеме, понятной resolve_buy_station:
     {"name", "system", "id"} — региональный кэш и fast-кэш (нормализатор
@@ -1868,8 +1894,11 @@ class FastLocalWorker(QRunnable, QObject):
                 cache, cfg, area_mode=self.area_mode,
                 only_anchor=self.only_anchor, area_jumps=self.area_jumps,
                 on_warning=warnings.append)
+            # Второй проход возраста — ВСЕГДА при включённом фильтре
+            # (и для пустой выдачи: подсказка «без фильтра нашлось бы N»
+            # работает и на пустом результате).
             age_hidden = None
-            if self._cfg.max_price_age_h is not None and offers:
+            if self._cfg.max_price_age_h is not None:
                 try:
                     alt = replace(cfg, max_price_age_h=None)
                     if self.area_mode != "anchor":
@@ -2878,6 +2907,10 @@ class MainWindow(QMainWindow):
         self._v1_search_ctx = None
         self._v2_search_ctx = None
         self._buy_point_ctx = None      # резолв точки закупки последнего поиска
+        # Охват ТЕКУЩЕЙ выдачи (снимок поиска): стартовое значение = дефолт
+        # комбо; ставится при старте поиска (_proceed_*), результатом
+        # воркера и пересчётом — читатели всегда видят актуальный охват.
+        self._region_area_mode = "anchor"
         self._quick_age_note = ""      # серая метка «Сохранённые данные, возраст до X ч»
         self._quick_anchor_coords: dict | None = None  # координаты якоря (ed.db)
         self._chain_recalc = False     # §1.8 п.3: метка после автопересчёта цепочек
@@ -3873,9 +3906,18 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _clear_age_filter_and_search(self):
-        """U8: действие из пустого состояния — снять фильтр возраста, найти."""
+        """U8: действие из пустого состояния — снять фильтр возраста, найти.
+        Маршрутизация по режиму последнего поиска: region/region_thin —
+        региональный поиск, v1 — обычный (иначе клик сделал бы не тот поиск).
+        Token-guard: пока фаза 1 (онлайн-проверка) идёт — поиск НЕ
+        запускается (финал старого поиска и новый поиск не конфликтуют)."""
         self.age_check.setChecked(False)
-        self.run_search()
+        if self._quick_running:
+            return
+        if getattr(self, "_empty_mode", "v1") in ("region", "region_thin"):
+            self.run_region_search()
+        else:
+            self.run_search()
 
     # ------------------------- U4-2 (этап 08): персист строгих фильтров
 
@@ -4650,6 +4692,10 @@ class MainWindow(QMainWindow):
         area_mode = self.area_mode_combo.currentData() or "anchor"
         area_jumps = int(self.area_jumps_spin.value())
         self._buy_point_ctx = None
+        # Снимок фильтра возраста на старте поиска (образец
+        # _proceed_region_search) — читатель пустого состояния видит его.
+        self._last_age_filter = (self.age_check.isChecked(),
+                                 float(self.age_edit.value()))
         self._v2_search_ctx = {
             "source": "region_cache", "anchor": anchor, "radius": radius,
             "area_mode": area_mode, "only_anchor": only_anchor,
@@ -4705,7 +4751,7 @@ class MainWindow(QMainWindow):
                     "Нажмите «Синхронизировать регион» (или «Экономика от "
                     "текущей точки») на вкладке «Синхронизация», затем "
                     "повторите поиск." % anchor)
-            self._empty_age_btn.setVisible(False)
+            self._empty_age_btn.setVisible(bool(self._last_age_filter[0]))
             self._empty_bridge_btn.setVisible(False)
             self._empty_sync_btn.setText("Синхронизировать регион «%s»" % anchor)
             self.states.setCurrentWidget(self._empty_page)
@@ -4818,6 +4864,10 @@ class MainWindow(QMainWindow):
         area_mode = self.area_mode_combo.currentData() or "anchor"
         area_jumps = int(self.area_jumps_spin.value())
         self._buy_point_ctx = None
+        # Снимок фильтра возраста на старте поиска (образец
+        # _proceed_region_search) — читатель пустого состояния видит его.
+        self._last_age_filter = (self.age_check.isChecked(),
+                                 float(self.age_edit.value()))
         self._v2_search_ctx = {
             "source": "fast_cache", "anchor": anchor, "radius": radius,
             "area_mode": area_mode, "only_anchor": only_anchor,
@@ -4859,6 +4909,10 @@ class MainWindow(QMainWindow):
         only_anchor = ctx["only_anchor"]
         cfg = ctx["cfg"]
         area_mode = ctx["area_mode"]
+        # Охват ТЕКУЩЕЙ выдачи — снимок СТАРТА поиска (DEF-005): безусловно
+        # в обеих ветках (cache=None и cache≠None); при cache≠None значение
+        # затем перезапишет результат воркера тем же значением.
+        self._region_area_mode = area_mode
         area_jumps = ctx["area_jumps"]
         ttl_s = ctx["ttl_s"]
         cache = result.get("cache")
@@ -5074,6 +5128,16 @@ class MainWindow(QMainWindow):
         if self._quick_running:
             note = (note + "\nПроверяем свежие цены онлайн… (обычно до 30 "
                     "секунд)").strip()
+        # FAST/OFFLINE-путь единого хелпера (DEF-003): плашка «только
+        # система якоря» недостижима была только в v2/recalc — теперь во
+        # всех путях рендера один алгоритм.
+        plate = _anchor_only_scope_note(
+            result.get("cache")
+            or (self._last_region or {}).get("cache") or {},
+            anchor, radius, bool(result.get("only_anchor")),
+            self._region_area_mode)
+        if plate:
+            note = (plate + ("\n" + note if note else "")).strip()
         self.region_note_label.setText(note)
         self.region_note_label.setVisible(bool(note))
         cfg_scope = self._v2_cfg_from_form(float(self.region_radius_spin.value()))
@@ -5138,12 +5202,18 @@ class MainWindow(QMainWindow):
         self._region_running = False
         self.region_search_btn.setEnabled(True)   # инвариант 6: ВСЕГДА
         if self._economy_mode() != self._quick_mode_snapshot:
-            # R2: режим сменился во время прогона — результат не применяется
+            # R2: режим сменился во время прогона — результат не применяется.
+            # Честный текст БЕЗ заявления о синхронизации (синхронизации не
+            # было — пользователь просто сменил режим экономики).
             self.region_note_label.setText(
-                "Идёт синхронизация региона — результат не будет применён "
-                "к новому режиму.")
+                "Режим экономики изменён во время поиска — результат "
+                "предыдущей проверки не будет применён к новому режиму.")
             self.region_note_label.setVisible(True)
             return
+        # Единая финализация заметки (DEF-004): строка «Проверяем свежие
+        # цены онлайн…» снимается ОДИН РАЗ для всех терминальных веток
+        # (error/thin/scope_keep/успех) — до разбора статусов.
+        self._finalize_quick_note()
         status = str(summary.get("status") or "error")
         detail = str(summary.get("detail") or "")
         loops_items = [l for l in (summary.get("loops_items") or [])
@@ -5195,9 +5265,20 @@ class MainWindow(QMainWindow):
         # Фаза 2 — пересчёт loops ЛОКАЛЬНО (наша модель; сети нет — §1.2 п.3)
         rendered = False
         out = None
+        rows_p2: list = []
         scope_keep_table = False
         scope_plate_text = ""
         loops_btn = self._loops_plate_button()
+        # Снимок ТЕКУЩЕЙ выдачи (DEF-005): охват/галочка ставятся при старте
+        # поиска и результатом воркера — thin-ветка читает те же значения.
+        anchor_txt = (self.region_anchor_combo.currentText() or "").strip()
+        # Охват ТЕКУЩЕЙ выдачи: снимок формы при старте поиска; обновляется
+        # результатом воркера и пересчётом (инициализирован при построении).
+        area_mode_p2 = getattr(self, "_region_area_mode", "anchor")
+        offers_p2 = getattr(self, "_region_offers", None)
+        ctx2 = self._v2_search_ctx or {}
+        only_a_p2 = bool(ctx2.get(
+            "only_anchor", self.region_only_anchor_chk.isChecked()))
         if loops_items:
             cfg = self._v2_cfg_from_form(radius)
             if cfg is not None:
@@ -5206,31 +5287,20 @@ class MainWindow(QMainWindow):
                     prohibited_map=summary.get("prohibited_map"),
                     anchor_coords=self._quick_anchor_coords,
                     max_hops=cfg.max_hops)
-                rows = [_RegionRow(o, bp, sp) for o, bp, sp in out["rows"]]
+                rows_p2 = [_RegionRow(o, bp, sp) for o, bp, sp in out["rows"]]
                 # EXEC-P2 (major batch 2026-12-29): фильтр «Уровень закона»
                 # (UI-слой; н/д-системы не исключаются — решение ГЧ п.1)
-                rows = self._security_filter_rows(rows)
+                rows_p2 = self._security_filter_rows(rows_p2)
                 self._quick_last = {
                     "loops_items": loops_items,
                     "prohibited_map": summary.get("prohibited_map") or {},
                     "anchor_coords": self._quick_anchor_coords,
-                    "rows": rows, "out": out}
+                    "rows": rows_p2, "out": out}
                 # FIX (2026-12-29): охват «В текущей системе» — петли
                 # сервера МЕЖЗВЁЗДНЫЕ; заменять ими таблицу фазы 0 (сделки
                 # текущей системы) НЕЛЬЗЯ — пользователь выбрал охват, а
                 # заметка фазы 0 при этом осталась бы неправдой (скриншот
                 # 2026-12-29). Плашка + кнопка «Показать петли сервера».
-                anchor_txt = (self.region_anchor_combo.currentText()
-                              or "").strip()
-                # getattr: атрибут ставит _on_fast_local_finished; если фаза
-                # 0 НЕ запускалась (кэш=None — FastLocalWorker не стартовал),
-                # атрибута нет — охват по умолчанию как в комбо («anchor»).
-                area_mode_p2 = getattr(self, "_region_area_mode", "anchor")
-                offers_p2 = getattr(self, "_region_offers", None)
-                ctx2 = self._v2_search_ctx or {}
-                only_a_p2 = bool(ctx2.get(
-                    "only_anchor",
-                    self.region_only_anchor_chk.isChecked()))
                 # Охваты «Покупка в системе-якоре» и «В текущей системе»
                 # задают жёсткие границы системы/станции покупки: петли
                 # сервера (межзвёздные леги между любыми станциями) НИКОГДА
@@ -5249,11 +5319,13 @@ class MainWindow(QMainWindow):
                             "%g ly от «%s» — это межзвёздные маршруты "
                             "(петли) с другими системами. Таблица оставлена "
                             "по выбранному охвату «%s»." % (
-                                plural(len(rows), "петля", "петли", "петель"),
+                                plural(len(rows_p2), "петля", "петли",
+                                       "петель"),
                                 radius, anchor_txt,
-                                _scope_title_text(area_mode_p2, only_a_p2)))
-                elif area_mode_p2 == "system" and rows:
-                    self._render_quick_loops_table(rows, out, anchor_txt,
+                                _scope_title_text(area_mode_p2,
+                                                  only_a_p2)))
+                elif area_mode_p2 == "system" and rows_p2:
+                    self._render_quick_loops_table(rows_p2, out, anchor_txt,
                                                    radius)
                     rendered = True
         if not rendered:
@@ -5261,10 +5333,13 @@ class MainWindow(QMainWindow):
             # петель; показаны результаты сохранённых данных + реальные действия
             # F-JT-9(г) (06B волна 1): внутренней константы «max_price_age=
             # 86400» в тексте для игрока нет — порог назван по-человечески
-            thin_text = ("В радиусе %g ly онлайн-петель не найдено (возраст "
-                         "серверных данных фиксирован: 24 ч — настраивается "
-                         "не будет). Показаны результаты сохранённых "
-                         "данных." % radius)
+            area_jumps_p2 = int(self.area_jumps_spin.value())
+            scope_phrase = _thin_scope_phrase(area_mode_p2, anchor_txt,
+                                              radius, area_jumps_p2)
+            thin_text = ("В %s онлайн-петель не найдено (возраст серверных "
+                         "данных фиксирован: 24 ч — настраивается не будет). "
+                         "Показаны результаты сохранённых данных."
+                         % scope_phrase)
             # R3-2 (ревью 05): короткие подписи (плашка 2×2 влезает в ширину
             # окна) + полные тексты действий в тултипах
             radius_target = min(float(sync_service.REGION_MAX_RADIUS_LY),
@@ -5290,21 +5365,65 @@ class MainWindow(QMainWindow):
                                 "Снять фильтр возраста данных и выполнить "
                                 "поиск заново — старые сохранённые строки не "
                                 "будут скрыты фильтром."))
+            # DEF-003: петли НАЙДЕНЫ (охваты radius/jumps) — текст «петель
+            # не найдено» был бы ЛЖЬЮ (F-M3-2). Честная плашка с числом +
+            # кнопка «Показать петли сервера»; показ — только явным кликом.
+            loops_outside = (bool(loops_items)
+                             and area_mode_p2 in ("radius", "jumps"))
+            if loops_outside:
+                if rows_p2:
+                    thin_text = (
+                        "Найдено %s сервера вне выбранного охвата «%s»."
+                        % (plural(len(rows_p2), "петля", "петли", "петель"),
+                           _scope_title_text(area_mode_p2, only_a_p2)))
+                    buttons = [loops_btn]
+                else:
+                    # Матрица R3 (edge): петли есть, но строки обнулились
+                    # фильтрами нормализации/уровня закона/max_hops.
+                    thin_text = (
+                        "Найдено %s сервера, но ни одна не прошла фильтры "
+                        "поиска." % plural(len(loops_items), "петля",
+                                           "петли", "петель"))
             if on_results_page and self._region_offers:
-                self._show_quick_plate("warn", thin_text, buttons=buttons)
+                self._show_quick_plate(
+                    "ok" if loops_outside else "warn", thin_text,
+                    buttons=buttons)
             else:
                 # F-JT-2 (06B волна 1): данных нет вовсе — НЕ «показаны
                 # результаты сохранённых данных» (таблицы на экране нет);
                 # честная причина + мост к region-кэшу (F-JT-1)
                 self._empty_mode = "region_thin"
-                self._empty_label.setText(
-                    "В радиусе %g ly онлайн-петель не найдено, и сохранённых "
-                    "данных нет. Синхронизируйте регион или попробуйте "
-                    "позже." % radius)
-                self._empty_age_btn.setVisible(False)
-                self._maybe_show_region_bridge(
-                    (self.region_anchor_combo.currentText() or "").strip(),
-                    radius, self.region_only_anchor_chk.isChecked())
+                age_on_th, age_val_th = self._last_age_filter
+                cache_th = (self._last_region or {}).get("cache")
+                saved_there = bool(isinstance(cache_th, dict)
+                                   and (cache_th.get("systems") or []))
+                if loops_outside and rows_p2:
+                    self._empty_label.setText(
+                        "%s По выбранному охвту сделок не найдено. "
+                        "Синхронизируйте регион или попробуйте позже."
+                        % thin_text)
+                elif loops_outside:
+                    self._empty_label.setText(
+                        "Найдено %s сервера, но ни одна не прошла фильтры "
+                        "поиска; по выбранному охвту сделок нет. "
+                        "Синхронизируйте регион или попробуйте позже."
+                        % plural(len(loops_items), "петля", "петли",
+                                 "петель"))
+                elif age_on_th and saved_there:
+                    # DEF-006 (M3-PL-006 case B): данные ЕСТЬ, но выдачу
+                    # отсёк фильтр возраста — честный текст + U8-кнопка.
+                    self._empty_label.setText(
+                        "Сохранённые данные есть, но все пары отсеяны "
+                        "фильтром возраста (≤ %g ч). Снимите фильтр возраста "
+                        "кнопкой ниже и повторите поиск." % age_val_th)
+                else:
+                    self._empty_label.setText(
+                        "В %s онлайн-петель не найдено, и сохранённых данных "
+                        "нет. Синхронизируйте регион или попробуйте позже."
+                        % scope_phrase)
+                self._empty_age_btn.setVisible(bool(age_on_th))
+                self._maybe_show_region_bridge(anchor_txt, radius,
+                                               self.region_only_anchor_chk.isChecked())
                 self._empty_sync_btn.setText("Синхронизировать регион")
                 self.states.setCurrentWidget(self._empty_page)
             return
@@ -5330,17 +5449,26 @@ class MainWindow(QMainWindow):
             # Раньше здесь стоял безусловный _hide_quick_plate(): он сразу
             # прятал плашку «Показать петли сервера» охвата «В текущей
             # системе» — кнопка существовала в памяти, но на экране была
-            # невидима. Также убираем промежуточную строку фазы 0
-            # «Проверяем свежие цены онлайн…» — проверка уже завершена.
-            if "Проверяем свежие цены онлайн" in self.region_note_label.text():
-                self.region_note_label.setText(self._quick_age_note or "")
-                self.region_note_label.setVisible(bool(self._quick_age_note))
+            # невидима. Промежуточная строка фазы 0 «Проверяем свежие цены
+            # онлайн…» снята хелпером _finalize_quick_note() в начале
+            # финальной секции (DEF-004) — дублирующий код удалён.
             final_plate = (scope_plate_text + (
                 "\n" + partial_text if partial_text else ""))
             if final_plate and on_results_page and self._region_offers:
                 self._show_quick_plate("ok", final_plate, buttons=[loops_btn])
             else:
                 self._hide_quick_plate()
+                # HON-002: пустая страница НЕ оставляет обещание «результат
+                # появится автоматически» после завершения проверки.
+                if (self.states.currentWidget() is self._empty_page
+                        and "автоматически" in self._empty_label.text()):
+                    self._empty_label.setText(
+                        "Онлайн-проверка завершена: по выбранному охвту "
+                        "сделок не найдено; найдено %s сервера вне выбранного "
+                        "охвата. Синхронизируйте регион или попробуйте "
+                        "позже."
+                        % plural(len(rows_p2) or len(loops_items),
+                                 "петля", "петли", "петель"))
             self._start_phase0_price_refresh(
                 summary, final_plate if self._region_offers else "")
             return
@@ -5353,6 +5481,16 @@ class MainWindow(QMainWindow):
                 self._quick_show_loops_clicked,
                 "Заменить таблицу на лучшие петли, найденные онлайн-проверкой "
                 "(межзвёздные маршруты в пределах радиуса — не охват поиска).")
+
+    def _finalize_quick_note(self):
+        """Единая финализация заметки (DEF-004, M3-HON-001): итоговый текст
+        ЗАМЕНЯЕТ промежуточную строку «Проверяем свежие цены онлайн…» —
+        вызывается в начале финальной секции фазы 1, поэтому строка не
+        выживает ни в одной терминальной ветке (error/thin/scope_keep/успех).
+        Если итоговой заметки нет — метка скрывается."""
+        if "Проверяем свежие цены онлайн" in self.region_note_label.text():
+            self.region_note_label.setText(self._quick_age_note or "")
+            self.region_note_label.setVisible(bool(self._quick_age_note))
 
     def _start_phase0_price_refresh(self, summary: dict,
                                     plate_text: str) -> bool:
@@ -5896,12 +6034,13 @@ class MainWindow(QMainWindow):
         elif self._region_area_mode != "anchor":
             cache_chk = (result.get("cache")
                          or (self._last_region or {}).get("cache") or {})
-            if (self._region_area_mode in ("radius", "jumps")
-                    and bool(result.get("only_anchor"))
-                    and _cache_only_anchor_systems(cache_chk, anchor)):
+            plate = _anchor_only_scope_note(
+                cache_chk, anchor, radius,
+                bool(result.get("only_anchor")), self._region_area_mode)
+            if plate:
                 # Клетки 6/8 (вердикт 03 §8.1 В): в кэше НЕТ систем кроме
                 # якоря — честная подпись вместо «любые станции области».
-                self.region_note_label.setText(ONLY_ANCHOR_PLATE)
+                self.region_note_label.setText(plate)
                 self.region_note_label.setVisible(True)
             else:
                 am_titles = {
@@ -5942,6 +6081,35 @@ class MainWindow(QMainWindow):
         if pending is not None:
             self._start_chain_build(pending)
 
+    def _empty_cause_lines(self) -> list[str]:
+        """Диагностика причин пустой выдачи по ФОРМЕ (фильтры из формы):
+        мин. прибыль/маржа, строгие фильтры. Капитал НЕ диагностируется:
+        движок ограничивает объём капиталом, но без доказательства нехватки
+        винить капитал — нечестно (общий список действий выше уже
+        предлагает проверить капитал/трюм)."""
+        lines: list[str] = []
+        min_profit = int(self.min_profit_edit.value())
+        if min_profit > 0:
+            lines.append(
+                "Возможно, причина — фильтр «Мин. прибыль, CR» (порог %s CR): "
+                "сделки с меньшей прибылью отсекаются — попробуйте снизить "
+                "порог или обнулите его." % _fmt_cr(min_profit))
+        min_margin = float(self.min_margin_edit.value())
+        if min_margin > 0:
+            lines.append(
+                "Возможно, причина — фильтр «Мин. маржа» (порог %g %%): "
+                "сделки с меньшей маржой отсекаются — попробуйте снизить "
+                "порог или обнулите его." % min_margin)
+        if self.strict_stock_chk.isChecked():
+            lines.append(
+                "Галочка «Только в наличии» скрывает пары, где на складе "
+                "продажи нет остатка — попробуйте снять её.")
+        if self.strict_demand_chk.isChecked():
+            lines.append(
+                "Галочка «Строгий спрос» скрывает пары без спроса — "
+                "попробуйте снять её.")
+        return lines
+
     def _show_region_empty(self, result):
         """Пустой межзвёздный результат: причина + действие (по образцу v1/U8)."""
         self._empty_mode = "region"
@@ -5960,8 +6128,10 @@ class MainWindow(QMainWindow):
             lines.append(
                 "Попробуйте увеличить «Радиус» (и синхронизировать регион), "
                 "увеличить N прыжков охвата, снять «Только в наличии» или "
-                "проверить капитал/трюм: в рейсах между любыми станциями объём "
-                "ограничен вашим капиталом (не хватает на 1 т товара — пара отсекается).")
+                "проверить капитал/трюм.")
+            # Диагностика ограничителей по ФОРМЕ: капитал без доказательства
+            # не виним (причина пустой выдачи обычно в фильтрах формы).
+            lines.extend(self._empty_cause_lines())
         elif only_a:
             lines = ["Внутрисистемных контрактов между станциями «%s» не "
                      "найдено." % result.get("anchor", "")]
@@ -5989,7 +6159,7 @@ class MainWindow(QMainWindow):
             lines.append("Кэш региона хранится 6 ч; попробуйте другой радиус или "
                          "другую систему-якорь.")
         self._empty_label.setText("\n".join(lines))
-        self._empty_age_btn.setVisible(False)
+        self._empty_age_btn.setVisible(bool(age_on))
         # F-JT-1: полный regional-поиск уже прочитал этот же кэш и не нашёл
         # сделок — мост в offline-режим бессмысленен (тот же кэш)
         self._empty_bridge_btn.setVisible(False)
@@ -7380,10 +7550,12 @@ class MainWindow(QMainWindow):
             source_note=self._source_note_for_cache(cache), bp=bp,
             warnings=warnings))
         if hasattr(self, "region_note_label"):
-            if (amode in ("radius", "jumps") and only_a
-                    and _cache_only_anchor_systems(cache, anchor)):
+            plate = _anchor_only_scope_note(
+                cache, anchor, float(self.region_radius_spin.value()),
+                only_a, amode)
+            if plate:
                 # Клетки 6/8 (§8.1 В): честная подпись intra-only-кэша
-                self.region_note_label.setText(ONLY_ANCHOR_PLATE)
+                self.region_note_label.setText(plate)
                 self.region_note_label.setVisible(True)
             elif amode != "anchor" and scope_lines:
                 self.region_note_label.setText(scope_lines[0])
@@ -7823,6 +7995,10 @@ class MainWindow(QMainWindow):
                     "выключить." % age_val)
             lines.append("Если нужных систем нет — синхронизируйте экономику "
                          "и добавьте системы в список синхронизации.")
+        else:
+            # при age ВЫКЛ — диагностика причин по форме (те же предикаты,
+            # что у v2); капитал без доказательства не виним.
+            lines.extend(self._empty_cause_lines())
         self._empty_label.setText("\n".join(lines))
         self._empty_age_btn.setVisible(age_on)
         self._empty_bridge_btn.setVisible(False)  # F-JT-1: мост — только для региональных веток
