@@ -250,7 +250,7 @@ def main() -> int:
     ok(not missing, "контрольные числа доходов на месте (%s)"
        % (missing or "все"))
     # отчёт расчёта содержит те же контрольные числа (сверка HTML↔отчёт)
-    report = ROOT / "instructions" / "2026-12-29" / "reports" / "10-guide-income-calc.md"
+    report = ROOT / "docs" / "reports" / "10-guide-income-calc.md"
     if report.exists():
         rep = read(report)
         missing_rep = [n for n in INCOME_NUMBERS if n not in rep]
