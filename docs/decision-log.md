@@ -2164,3 +2164,21 @@ count=4; run_all #2 — RC=0 «RESULT: OK — все тесты зелёные (
   test_ui_region_chains.py :396 «33.3»→«33,3» (§9.1); CJK=0;
   run_all #W4: RC=0 «RESULT: OK — все тесты зелёные (143 файлов)»
   (лог _expert_reports/night30-04-w4-runall.log).
+
+## 2026-12-30 (04 §5 петля) — дублирование числа в строке «Источник:»
+- Найдено ЛИЧНО ГЧ в spot-check этапа 04 §3 (живой MainWindow offscreen):
+  _source_note_for_cache (window.py) во ВСЕХ четырёх ветках форматировала
+  «%d %s» % (n_st, n_word), где n_word = plural() УЖЕ содержит число —
+  видимый текст «…— 1 1 станция.» вместо «…— 1 станция.» (красное
+  доказательство: _expert_reports/night30-04-spotcheck-red-s7.json).
+- Fix: «%s» % n_word во всех 4 ветках (anchor_import / fast /
+  generated_at / unknown-age). Новый тест app/tests/test_source_note_plural.py
+  (14 checks, красный→зелёный). Смежные: test_offline_recalculations 15,
+  test_region_note_cleanup, test_market_import_search_fallback — зелёные.
+  Закреплений старого текста с двойным числом в тестах НЕТ (grep — только
+  префикс test_offline_recalculations:169, сохранён).
+- Санкция ГЧ для QA-04: новый тест-файл создан петлёй 04 §5 ПОСЛЕ вердикта
+  (вне списка §1/§3 вердикта) — правка window.py и новый файл ОБОИ sanction'и
+ рованы здесь; git diff тестов относительно AUDIT_BASE (651fa98) содержит
+  также эту петлевую пару. run_all: RC=0 «144 файлов» (лог
+  _expert_reports/night30-04-loop-runall.log).

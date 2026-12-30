@@ -7583,19 +7583,22 @@ class MainWindow(QMainWindow):
         # «сохранённый региональный кэш»); маркер meta["fallback_source"]=
         # "anchor_import" доходит до окна через результат воркера (кэш в
         # result["cache"] / _last_region).
+        # plural() УЖЕ содержит число («1 станция»/«2 станции»/«5 станций») —
+        # повторное «%d» давало «1 1 станция» (spot-check ГЧ этапа 04 §3,
+        # петля «нашёл → исправил → перепроверил», sanction в decision-log).
         if str(meta.get("fallback_source") or "") == "anchor_import":
             return ("Источник: использован импорт рынка из игры (только "
-                    "система якоря) — %d %s." % (n_st, n_word))
+                    "система якоря) — %s." % n_word)
         if str(meta.get("source") or "") == "fast":
-            return ("Источник: быстрый кэш рынков — %d %s (время рынка станции "
+            return ("Источник: быстрый кэш рынков — %s (время рынка станции "
                     "— в колонке «Возраст данных»; id станций — игровой "
-                    "MarketID)." % (n_st, n_word))
+                    "MarketID)." % n_word)
         gen_raw = str(meta.get("generated_at") or "")
         if gen_raw:
-            return ("Источник: сохранённый региональный кэш от %s — %d %s."
-                    % (fmt_data_date(gen_raw), n_st, n_word))
+            return ("Источник: сохранённый региональный кэш от %s — %s."
+                    % (fmt_data_date(gen_raw), n_word))
         return ("Источник: сохранённый региональный кэш (возраст неизвестен) "
-                "— %d %s." % (n_st, n_word))
+                "— %s." % n_word)
 
     def _buy_point_log_value(self) -> str:
         """Значение поля buy_point строки SEARCH_DONE (вердикт 03 §8.5):
