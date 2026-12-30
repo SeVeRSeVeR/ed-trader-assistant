@@ -41,8 +41,12 @@ SQRT200 = math.sqrt(200.0)  # Beta(10,0,0) -> Gamma(0,10,0)
 
 
 def _com(symbol, buy, sell, supply=0, demand=0):
+    # DEF-024 (контракт 04 §2, санкция п.4): buy-строкам supply=1000;
+    # кейсы «supply=5 -> объём 5» и «demand=10 -> объём 10» задают
+    # значения явно и не трогаются
     return {"symbol": symbol, "name": symbol, "category": "Metals",
-            "buy_price": buy, "sell_price": sell, "supply": supply,
+            "buy_price": buy, "sell_price": sell,
+            "supply": (1000 if buy > 0 and not supply else supply),
             "demand": demand}
 
 

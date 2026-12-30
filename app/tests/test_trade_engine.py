@@ -103,17 +103,21 @@ def main() -> int:
                                                     demand=1000)]
     ok(find_trades(rows, _base_cfg(), stations2, now=NOW) == [],
        "buy_price=0: станция не продаёт -> offers нет")
-    rows[0] = _mk_row(1, "X", buy=100, sell=0)
+    rows[0] = _mk_row(1, "X", buy=100, sell=0, supply=1000)
     offers = find_trades(rows, _base_cfg(), stations2, now=NOW)
     ok(len(offers) == 1 and offers[0].profit_cr == 30 * 50,
        "buy_price>0 -> offer найден (контроль)")
 
-    # supply=0 при buy>0 -> «∞», НЕ «нет товара» (платиновый кейс)
-    rows = [_mk_row(1, "X", buy=100, sell=0, supply=0),
+    # supply=0 при buy>0 -> «∞», НЕ «нет товара» (платиновый кейс).
+    # DEF-024 (контракт 04 §2, санкция п.1): строка supply=0 И ЯВНЫЙ
+    # demand=0 в покупку не берётся; старый ассерт «supply=0 -> ∞»
+    # переформулирован на supply=0, demand>0 — кейс по-прежнему зависит
+    # только от галочки «Только в наличии»
+    rows = [_mk_row(1, "X", buy=100, sell=0, supply=0, demand=1000),
             _mk_row(2, "X", buy=0, sell=150, demand=1000)]
     offers = find_trades(rows, _base_cfg(), stations2, now=NOW)
     ok(len(offers) == 1 and offers[0].volume_t == 30,
-       "supply=0 -> ∞ (volume = cargo_max = 30)")
+       "supply=0, demand>0 -> volume = cargo_max = 30")
     # demand=0 -> «∞»
     rows[1] = _mk_row(2, "X", buy=0, sell=150, demand=0)
     offers = find_trades(rows, _base_cfg(), stations2, now=NOW)
@@ -139,9 +143,9 @@ def main() -> int:
 
     # пустой вход / одна станция / всё запрещено
     ok(find_trades([], _base_cfg(), stations2, now=NOW) == [], "пустой вход -> []")
-    ok(find_trades([_mk_row(1, "X", buy=100, sell=0)], _base_cfg(),
-                   [st_a], now=NOW) == [], "одна станция -> []")
-    rows = [_mk_row(1, "X", buy=100, sell=0),
+    ok(find_trades([_mk_row(1, "X", buy=100, sell=0, supply=1000)],
+                   _base_cfg(), [st_a], now=NOW) == [], "одна станция -> []")
+    rows = [_mk_row(1, "X", buy=100, sell=0, supply=1000),
             _mk_row(2, "X", buy=0, sell=150, demand=1000)]
     cfg = _base_cfg(forbidden_symbols=frozenset({"X"}))
     ok(find_trades(rows, cfg, stations2, now=NOW) == [],
@@ -159,7 +163,7 @@ def main() -> int:
     # иначе intra-модель времени посчитала бы перелёт как intra-ногу)
     st_x, st_y = _mk_station(10, "X-sys", system_id64=2), \
         _mk_station(11, "Y-sys", system_id64=3)
-    rows = [_mk_row(10, "Z", buy=100, sell=0, system_id64=2),
+    rows = [_mk_row(10, "Z", buy=100, sell=0, supply=1000, system_id64=2),
             _mk_row(11, "Z", buy=0, sell=150, demand=1000, system_id64=3)]
     warns_cross: list[str] = []
     offers_cross = find_trades(rows, _base_cfg(mode="loops"), [st_x, st_y],
@@ -169,7 +173,7 @@ def main() -> int:
        "CR-5: межсистемная пара -> warning, получено: %s" % warns_cross)
     # контроль: станции ОДНОЙ системы -> offer найден
     st_y2 = _mk_station(11, "Y-sys2", system_id64=2)
-    rows_same = [_mk_row(10, "Z", buy=100, sell=0, system_id64=2),
+    rows_same = [_mk_row(10, "Z", buy=100, sell=0, supply=1000, system_id64=2),
                  _mk_row(11, "Z", buy=0, sell=150, demand=1000, system_id64=2)]
     ok(len(find_trades(rows_same, _base_cfg(mode="loops"), [st_x, st_y2],
                        now=NOW)) == 1,
@@ -178,7 +182,7 @@ def main() -> int:
     # CR-7(a): возраст пары — по САМОЙ СТАРОЙ дате (консервативно, min)
     st_c, st_d = _mk_station(12, "C-old"), _mk_station(13, "D-new")
     rows_mix = [
-        _mk_row(12, "Q", buy=100, sell=0),   # data_date = NOW - 1 ч
+        _mk_row(12, "Q", buy=100, sell=0, supply=1000),  # data_date NOW-1ч
         _mk_row(13, "Q", buy=0, sell=150, demand=1000,
                 data_date=(NOW - timedelta(hours=48)).strftime(
                     "%Y-%m-%dT%H:%M:%SZ")),
@@ -191,7 +195,7 @@ def main() -> int:
     # CR-7(б): годовой рынок станции -> пара НЕ «свежая» (даже при свежем data_date)
     st_old_mkt = _mk_station(14, "OldMarket", update="2025-06-01T00:00:00Z")
     st_fresh = _mk_station(15, "FreshData", update="2026-12-26T12:00:00Z")
-    rows_old = [_mk_row(14, "Q", buy=100, sell=0),
+    rows_old = [_mk_row(14, "Q", buy=100, sell=0, supply=1000),
                 _mk_row(15, "Q", buy=0, sell=150, demand=1000)]
     offers_old = find_trades(rows_old, _base_cfg(), [st_old_mkt, st_fresh],
                              now=NOW)
@@ -201,7 +205,7 @@ def main() -> int:
     # контроль: свежий рынок обеих станций -> 'fresh' (data_age 1 ч < 6 ч)
     st_fresh2 = _mk_station(16, "FreshData2", update="2026-12-26T12:00:00Z")
     offers_fresh2 = find_trades(
-        [_mk_row(15, "Q", buy=100, sell=0),
+        [_mk_row(15, "Q", buy=100, sell=0, supply=1000),
          _mk_row(16, "Q", buy=0, sell=150, demand=1000)],
         _base_cfg(), [st_fresh, st_fresh2], now=NOW)
     ok(offers_fresh2 and all(o.age_flag == "fresh" for o in offers_fresh2),
@@ -298,7 +302,9 @@ def main() -> int:
        f"profit == margin*volume ({o.profit_cr})")
     ok(abs(o.cr_per_h - o.profit_cr / o.time_min * 60) <= 1,
        f"CR/ч == profit/time*60 ({o.cr_per_h:.1f})")
-    if _rb.supply == 0:
+    # DEF-024 (контракт 04 §2, санкция п.1): условно на demand > 0 —
+    # строка supply=0 с явным demand=0 в выдачу не попадает вовсе
+    if _rb.supply == 0 and _rb.demand is not None and _rb.demand > 0:
         ok(o.volume_t == 30, "supply=0 -> ∞ (не фильтр)")
 
     # петля (loops): серебро A->B->A

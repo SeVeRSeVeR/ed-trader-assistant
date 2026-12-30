@@ -36,8 +36,12 @@ FRESH_UPD = (NOW - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _com(symbol, buy, sell, supply=0, demand=0, name=None, cat="Metals"):
+    # DEF-024 (контракт 04 §2, санкция п.2): buy-строкам фикстуры поднимаем
+    # supply до 1000 — при cargo_max=30 и капитале volume не меняется,
+    # golden-константы сохраняются
     return {"symbol": symbol, "name": name or symbol, "category": cat,
-            "buy_price": buy, "sell_price": sell, "supply": supply,
+            "buy_price": buy, "sell_price": sell,
+            "supply": (1000 if buy > 0 and not supply else supply),
             "demand": demand}
 
 

@@ -2182,3 +2182,35 @@ count=4; run_all #2 — RC=0 «RESULT: OK — все тесты зелёные (
  рованы здесь; git diff тестов относительно AUDIT_BASE (651fa98) содержит
   также эту петлевую пару. run_all: RC=0 «144 файлов» (лог
   _expert_reports/night30-04-loop-runall.log).
+- 2026-12-31 (WM2-B DEF-024): реализован контракт «04-fix-consensus-addendum» §2 (CONSENSUS_REACHED): правило «рынок не торгует товаром» — buy-строка с supply==0 и ЯВНЫМ demand==0 (None — «неизвестно», правило молчит) безусловно исключается на пяти путях: trade_engine.py (find_trades/find_interstellar_offers/find_area_offers), quick_check.py (normalize_loops — сырой sc), chain_engine.py (_build_edges — через demand_strict_zero); комментарий-семантика в шапке trade_engine.py приведён в соответствие. Новый тест test_def024_no_trade_market.py (36 проверок, красный→зелёный). Правки фикстур семи санкционированных файлов (§2 п.1-7): подъём supply buy-строк до 1000 (test_trade_engine.py, хелперы _com/_st в четырёх файлах), test_market_and_i18n.py — инверсия ассерта (Benitoite 0/0 отсутствует везде) + строки Tritium для покрытия strict_stock; golden-константы сохранены. Прогоны: 8+16 файлов зелёные, лог _expert_reports/night30-wm2b-tests.log; sha256 ed.db неизменен. НЕ сделано (window.py вне зоны волны, доложено ГЧ): строка причины пустого состояния и тултип «Только в наличии».- 2026-12-31 (WM2/WM2-D/WM2-E, журнал и связь DEF-024 с плашкой): контракт
+  «04-fix-consensus-addendum» §4/§5 реализован — DEF-026: `journal_tracker.py`
+  ищет последний `Loadout` по 5 последним по mtime файлам (хвост и начало каждого),
+  в `ship` добавлен ключ `journal_file`, оба честных отчёта дословно по §4 :153-157;
+  DEF-027: кнопка `missions_ship_from_game_btn` в ряду 2 панели «От текущей точки»
+  (в `_network_btns` не входит), общий хелпер `_apply_ship_from_game_snapshot`;
+  ENH-JR-1: `missions_jr_mismatch_label` + `missions_jr_apply_btn` с порогами
+  `JR_LOADOUT_MAX_AGE_DAYS = 3` и `JR_JUMP_RANGE_DIFF_LY = 0.5`, пересчёт только по
+  явным триггерам, вне опроса 15 с. Тесты `test_journal_loadout_fallback.py` (6) и
+  `test_ship_from_journal_btn.py` (8): 14/14 красный → 14/14 зелёный.
+- 2026-12-31 (WM2-D, добор DEF-024 в UI): строка причины пустого состояния
+  «Возможно, часть позиций отсеяна…» добавлена в `_empty_cause_lines` под условием
+  `_def024_filtered_something()`; тултип «Только в наличии» дополнен фразой о
+  всегдашнем исключении позиций, которыми рынок не торгует. Существующие причины
+  («Мин. маржа», «Строгий спрос») сохранены (`test_region_empty_cause.py:143-145`).
+  Новый тест `test_empty_state_def024.py`.
+- 2026-12-31 (WM2-E, счётчик и связь): счётчик отсева `def024_skipped_n` добавлен
+  во все пять путей (out-параметр `stats`; `build_chains` расширен аналогично),
+  `_def024_filtered_something()` читает `self._def024_last_n`, который пишут
+  обработчики v1-поиска, region-поиска, петель и пересчёта. Плашка показывается
+  только при реальном отсеве; в anchor-ветке `_show_region_empty` и в пустых
+  состояниях цепочек/thin-петель причин нет и без правок — обход не изобретался.
+  Совместимость: хелпер `_stats_kwarg` (`window.py:1256`) передаёт `stats` только
+  callable с таким параметром — фикстура `test_ui_region_chains.py:898` не тронута.
+  GREEN: 9 файлов, лог `_expert_reports/night30-wm2e-green.log`.
+- 2026-12-31 (WM2-C, DEF-025-B): приоритет более свежего игрового рынка в единой
+  точке чтения `sync_service.load_region_cache_any` — `_market_snapshot_ts`,
+  `_load_game_market_for_anchor`, `_merge_game_market_into_region` (копия r-кэша,
+  только при `only_anchor=False`); станции сверяются по паре «система + станция»
+  (по `MarketID` нельзя: `market_import.py:125-126` даёт `id = 0`), палы и
+  identity-поля станции сохранены. Новый `test_sync_region_cache_freshness.py`
+  (Т1-Т5), красный 3 failed → зелёный 5 passed. Блокирующей коллизии нет.

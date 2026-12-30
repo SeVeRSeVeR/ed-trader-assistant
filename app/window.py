@@ -18,6 +18,7 @@ UI-тексты — на русском. Цветовая маркировка �
 """
 from __future__ import annotations
 
+import inspect
 import logging
 import math
 import re
@@ -141,6 +142,13 @@ def _cell_contrast_colors(kind: str, dark: bool | None = None) -> tuple[QColor, 
     }
     bg_s, fg_s = table.get(kind, table["warn"])
     return QColor(bg_s), QColor(fg_s)
+
+
+# ENH-JR-1 (контракт 04 §5): пороги плашки расхождения «журнал <-> настройки
+# поиска» — константы модуля (НЕ поля settings.py); оценка — только на
+# явных триггерах, не в опросе журнала 15 с
+JR_LOADOUT_MAX_AGE_DAYS = 3
+JR_JUMP_RANGE_DIFF_LY = 0.5
 
 
 def _muted_style() -> str:
@@ -1245,22 +1253,42 @@ def _unknown_pad_station_names(stations, rows) -> list[str]:
             and st.pads_small is None]
 
 
+def _stats_kwarg(fn, stats: dict | None) -> dict:
+    """WM2-E (DEF-024): out-параметр stats передаётся ТОЛЬКО функции, у
+    которой есть параметр stats. Причина: в тестах find_interstellar_offers
+    точечно подменяется лямбдой без stats (фикстуры не правятся) — слепая
+    передача слова stats сломала бы такой вызов. stats=None → {}."""
+    if stats is None:
+        return {}
+    try:
+        if "stats" in inspect.signature(fn).parameters:
+            return {"stats": stats}
+    except (TypeError, ValueError):  # callable без introspection-схемы
+        return {}
+    return {}
+
+
 def _compute_region_offers(cache: dict, cfg: TradeConfig,
                            area_mode: str = "anchor", only_anchor: bool = False,
-                           area_jumps: int = 3, on_warning=None):
+                           area_jumps: int = 3, on_warning=None,
+                           stats: dict | None = None):
     """Единый расчёт v2 с возвратом (offers, intra_hidden).
 
     area_mode != 'anchor' -> find_area_offers, intra_hidden = 0.
     area_mode == 'anchor' -> find_interstellar_offers(include_intra=only_anchor);
     при only_anchor=False дополнительно считает вариант include_intra=True,
     чтобы сообщить игроку точное число скрытых внутрисистемных маршрутов якоря.
+    stats — выходной dict (WM2-E): счётчик def024_skipped_n пишется ТОЛЬКО
+    основным прогоном (оценка intra_hidden счётчик не дублирует).
     """
     if area_mode != "anchor":
         return find_area_offers(
             cache, cfg, area_mode=area_mode, area_jumps=area_jumps,
-            on_warning=on_warning), 0
+            on_warning=on_warning,
+            **_stats_kwarg(find_area_offers, stats)), 0
     offers = find_interstellar_offers(
-        cache, cfg, on_warning=on_warning, include_intra=bool(only_anchor))
+        cache, cfg, on_warning=on_warning, include_intra=bool(only_anchor),
+        **_stats_kwarg(find_interstellar_offers, stats))
     intra_hidden = 0
     if not only_anchor:
         try:
@@ -1553,12 +1581,17 @@ class SearchWorker(QRunnable, QObject):
         self._stations = stations
         self._pad_filter = pad_filter
         self.warnings: list[str] = []
+        # WM2-E (DEF-024): out-параметр stats для find_trades — счётчик
+        # отсева «рынок не торгует товаром» (ключ def024_skipped_n)
+        self.def024_stats: dict = {}
         self.unknown_pad_names = _unknown_pad_station_names(stations, rows)
 
-    def _find(self, cfg: TradeConfig, collect_warnings: bool = False) -> list:
+    def _find(self, cfg: TradeConfig, collect_warnings: bool = False,
+              stats: dict | None = None) -> list:
         offers = find_trades(
             self._rows, cfg, self._stations,
-            on_warning=(self.warnings.append if collect_warnings else None))
+            on_warning=(self.warnings.append if collect_warnings else None),
+            stats=stats)
         if self._pad_filter is not None:
             by_id = {st.station_id: st for st in self._stations}
             from app.trade_engine import can_land
@@ -1571,7 +1604,10 @@ class SearchWorker(QRunnable, QObject):
 
     def run(self):
         try:
-            offers = self._find(self._cfg, collect_warnings=True)
+            # WM2-E: stats — только в ОСНОВНОМ прогоне (второй проход возраста
+            # ниже счётчик дублировать не должен)
+            offers = self._find(self._cfg, collect_warnings=True,
+                                stats=self.def024_stats)
             for w in self.warnings:
                 log.warning("Обычный поиск: %s", w)
             stale_hint = 0
@@ -1787,10 +1823,12 @@ class RegionWorker(QRunnable, QObject):
                 if bp.get("home_station_id") is not None:
                     cfg = replace(cfg, home_station_id=bp["home_station_id"])
             warnings: list = []
+            # WM2-E (DEF-024): out-параметр счётчика отсева — в результат поиска
+            def024_stats: dict = {}
             offers, intra_hidden = _compute_region_offers(
                 cache, cfg, area_mode=self.area_mode,
                 only_anchor=self.only_anchor, area_jumps=self.area_jumps,
-                on_warning=warnings.append)
+                on_warning=warnings.append, stats=def024_stats)
             stale_hint = 0
             age_hidden = None
             if self._cfg.max_price_age_h is not None:
@@ -1845,7 +1883,9 @@ class RegionWorker(QRunnable, QObject):
                        stale_hint=stale_hint, warnings=warnings, cache=cache,
                        intra_fallback=intra_fallback,
                        intra_hidden=intra_hidden, age_hidden=age_hidden,
-                       buy_point=bp)
+                       buy_point=bp,
+                       def024_skipped_n=def024_stats.get(
+                           "def024_skipped_n", 0))
         except Exception as exc:  # noqa: BLE001 — любая ошибка -> состояние error
             log.exception("RegionWorker: ошибка межзвёздного поиска")
             self._emit(error=str(exc))
@@ -1898,10 +1938,12 @@ class FastLocalWorker(QRunnable, QObject):
                 if bp.get("home_station_id") is not None:
                     cfg = replace(cfg, home_station_id=bp["home_station_id"])
             warnings: list = []
+            # WM2-E (DEF-024): out-параметр счётчика отсева — в результат поиска
+            def024_stats: dict = {}
             offers, intra_hidden = _compute_region_offers(
                 cache, cfg, area_mode=self.area_mode,
                 only_anchor=self.only_anchor, area_jumps=self.area_jumps,
-                on_warning=warnings.append)
+                on_warning=warnings.append, stats=def024_stats)
             # Второй проход возраста — ВСЕГДА при включённом фильтре
             # (и для пустой выдачи: подсказка «без фильтра нашлось бы N»
             # работает и на пустом результате).
@@ -1927,7 +1969,9 @@ class FastLocalWorker(QRunnable, QObject):
                 rows.append(_RegionRow(o, buy_p, sell_p))
             self._emit(status="ok", offers=rows, warnings=warnings,
                        intra_hidden=intra_hidden, age_hidden=age_hidden,
-                       buy_point=bp)
+                       buy_point=bp,
+                       def024_skipped_n=def024_stats.get(
+                           "def024_skipped_n", 0))
         except Exception as exc:  # noqa: BLE001 — любая ошибка -> состояние error
             log.exception("FastLocalWorker: ошибка расчёта по сохранённым данным")
             self._emit(status="error", error=str(exc))
@@ -2869,6 +2913,10 @@ class MainWindow(QMainWindow):
         self._corrupt_cache_logged: set = set()
         # Быстрые режимы экономики (этап 02, вердикт §1.5/§1.7)
         self._quick_last: dict | None = None   # {"loops_items","prohibited_map","anchor_coords"}
+        # WM2-E (DEF-024): счётчик отсева «рынок не торгует товаром» из
+        # результата ТЕКУЩЕГО поиска; пишут обработчики каналов (v1/region/
+        # fast/loops), читает предикат _def024_filtered_something.
+        self._def024_last_n = 0
         self._quick_running = False
         # Вердикт 05 §4.2: ручной прогон «Быстро обновить цены (у якоря)»
         # (взаимная блокировка с другими сетевыми задачами).
@@ -3137,7 +3185,10 @@ class MainWindow(QMainWindow):
         self.strict_stock_chk.setToolTip(
             "Включено: покупаем только товары, чей остаток на складе станции "
             "(stock/supply) больше 0. Отсекает позиции с нулевым остатком и "
-            "старыми справочными ценами, которые в игре на рынке не продаются.")
+            "старыми справочными ценами, которые в игре на рынке не продаются.\n"
+            "Позиции, которыми рынок не торгует (нулевой остаток и нулевой "
+            "спрос), всегда исключаются из покупки — независимо от этой "
+            "галочки.")
         self.strict_demand_chk = QCheckBox("Строгий спрос")
         self.strict_demand_chk.setChecked(False)
         self.strict_demand_chk.setToolTip(
@@ -3460,9 +3511,12 @@ class MainWindow(QMainWindow):
         reg.addWidget(QLabel("Радиус"), 0, 2)
         reg.addWidget(self.region_radius_spin, 0, 3)
         self.region_from_journal_btn = QPushButton("Из игры")
+        # DEF-027 (контракт 04 §5): дополнение — корабль/трюм/дальность НЕ меняются
         self.region_from_journal_btn.setToolTip(
             "Прочитать фактическую систему и станцию из журнала игры "
-            "(Journal.*.log) и поставить вашу текущую систему в систему-якорь")
+            "(Journal.*.log)\nи поставить вашу текущую систему в систему-якорь.\n"
+            "Корабль, трюм и дальность прыжка НЕ меняются — для них есть кнопка\n"
+            "«Корабль из игры».")
         self.region_from_journal_btn.clicked.connect(
             self._journal_button_on_search)
         reg.addWidget(self.region_use_player_btn, 0, 4)
@@ -3493,6 +3547,17 @@ class MainWindow(QMainWindow):
             "гарантированно свежий. Работает для текущей станции из журнала.")
         self.region_market_json_btn.clicked.connect(self._import_market_from_game)
         reg_info.addStretch()
+        # DEF-027 (контракт 04 §5): «Корабль из игры» — подстановка корабля/
+        # трюма/дальности из Loadout БЕЗ смены позиции; в _network_btns не входит
+        self.missions_ship_from_game_btn = QPushButton("Корабль из игры")
+        self.missions_ship_from_game_btn.setToolTip(
+            "Прочитать корабль, трюм и дальность прыжка из журнала игры "
+            "(событие Loadout)\nи подставить их в поиск и настройки. Позицию "
+            "(система, станция, якорь) НЕ меняет.\nТолько чтение файлов игры — "
+            "без сети.")
+        self.missions_ship_from_game_btn.clicked.connect(
+            self._missions_ship_from_game_clicked)
+        reg_info.addWidget(self.missions_ship_from_game_btn)
         reg_info.addWidget(self.region_market_json_btn)
         reg_info.addWidget(self.region_search_btn)
         reg.addLayout(reg_info, 1, 0, 1, 6)
@@ -3542,6 +3607,31 @@ class MainWindow(QMainWindow):
         self.route_panel.setLayout(route_panel)
         self.route_panel.setVisible(False)
         reg_labels.addWidget(self.route_panel)
+        # ENH-JR-1 (контракт 04 §5): плашка расхождения журнала и настроек —
+        # скрыта по умолчанию; видна только при явном триггере оценки
+        self.missions_jr_mismatch_label = QLabel("")
+        self.missions_jr_mismatch_label.setWordWrap(True)
+        self.missions_jr_mismatch_label.setStyleSheet(_muted_style())
+        self.missions_jr_mismatch_label.setToolTip(
+            "Журнал игры показывает другой корабль или дальность, чем сохранено "
+            "в\nнастройках поиска. Нажмите «Подставить из игры» — значения "
+            "обновятся.\nСами настройки программа без вашего нажатия не меняет.")
+        self.missions_jr_apply_btn = QPushButton("Подставить из игры")
+        self.missions_jr_apply_btn.setToolTip(
+            "Подставить корабль, трюм и дальность прыжка из последнего журнала "
+            "игры в поиск\nи настройки — то же действие, что у кнопки "
+            "«Корабль из игры».\nПлашка исчезнет после подстановки.")
+        self.missions_jr_apply_btn.clicked.connect(
+            self._missions_jr_apply_clicked)
+        jr_row = QHBoxLayout()
+        jr_row.setContentsMargins(0, 0, 0, 0)
+        jr_row.setSpacing(6)
+        jr_row.addWidget(self.missions_jr_mismatch_label, 1)
+        jr_row.addWidget(self.missions_jr_apply_btn, 0)
+        self.jr_mismatch_panel = QWidget()
+        self.jr_mismatch_panel.setLayout(jr_row)
+        self.jr_mismatch_panel.setVisible(False)
+        reg_labels.addWidget(self.jr_mismatch_panel)
         reg.addLayout(reg_labels, 2, 0, 1, 6)
         self.region_max_hops_spin = QSpinBox()
         self.region_max_hops_spin.setRange(0, 100)
@@ -5159,6 +5249,8 @@ class MainWindow(QMainWindow):
         # исключаются (решение ГЧ п.1).
         rows = self._security_filter_rows(rows)
         self._region_offers = rows
+        # WM2-E (DEF-024): счётчик отсева текущего поиска — в атрибут окна
+        self._def024_last_n = int(result.get("def024_skipped_n") or 0)
         # Предупреждения движка не теряются (вердикт 03 §8.2 Е): агрегация по
         # шаблону + log.warning на группу; плашка — в search_notes_label ниже.
         warnings = result.get("warnings") or []
@@ -5358,6 +5450,8 @@ class MainWindow(QMainWindow):
                     prohibited_map=summary.get("prohibited_map"),
                     anchor_coords=self._quick_anchor_coords,
                     max_hops=cfg.max_hops)
+                # WM2-E (DEF-024): счётчик отсева петель — в атрибут окна
+                self._def024_last_n = int(out.get("def024_skipped_n") or 0)
                 rows_p2 = [_RegionRow(o, bp, sp) for o, bp, sp in out["rows"]]
                 # EXEC-P2 (major batch 2026-12-29): фильтр «Уровень закона»
                 # (UI-слой; н/д-системы не исключаются — решение ГЧ п.1)
@@ -5865,6 +5959,8 @@ class MainWindow(QMainWindow):
         # Контекст авто-синка: отсчёт интервала — от кэша ТЕКУЩЕГО якоря
         self._push_region_planner_context()
         self._coverage_debounce.start()
+        # ENH-JR-1: смена якоря — явный триггер оценки плашки расхождения
+        self._evaluate_jr_mismatch()
 
     def _on_coverage_debounce(self):
         if (self._region_running or self._region_sync_running
@@ -6092,6 +6188,9 @@ class MainWindow(QMainWindow):
         # исключаются (решение ГЧ п.1).
         rows = self._security_filter_rows(rows)
         self._region_offers = rows
+        # WM2-E (DEF-024): счётчик отсева текущего поиска — в атрибут окна
+        # (читает предикат _def024_filtered_something при отрисовке плашки)
+        self._def024_last_n = int(result.get("def024_skipped_n") or 0)
         # SEARCH_DONE (вердикт 03 §8.5): одна строка на поиск, ДО раннего
         # return при N=0 (включая пустую выдачу с stale_hint/no_data).
         if not rows:
@@ -6206,7 +6305,27 @@ class MainWindow(QMainWindow):
             lines.append(
                 "Галочка «Строгий спрос» скрывает пары без спроса — "
                 "попробуйте снять её.")
+        # DEF-024 (контракт 04 §2): строка показывается ТОЛЬКО когда правило
+        # «рынок не торгует товаром» действительно что-то отсеяло в текущей
+        # выдаче — иначе плашка врёт
+        if self._def024_filtered_something():
+            lines.append(
+                "Возможно, часть позиций отсеяна: станции, которыми рынок не "
+                "торгует, в покупку не берутся. Обновите экономику онлайн.")
         return lines
+
+    def _def024_filtered_something(self) -> bool:
+        """DEF-024 (контракт 04 §2, волна WM2-E): отсеяло ли правило «нулевой
+        остаток И явный нулевой спрос» что-либо в ТЕКУЩЕЙ выдаче. Признак —
+        self._def024_last_n: обработчики каналов поиска пишут в него счётчик
+        def024_skipped_n из результата движка (find_trades/find_area_offers/
+        find_interstellar_offers через out-параметр stats, normalize_loops —
+        ключом результата; SearchWorker.def024_stats + connect-лямбда для v1).
+        Без записи (поиск ещё не запускался) — 0, строка не показывается."""
+        try:
+            return int(getattr(self, "_def024_last_n", 0) or 0) > 0
+        except (TypeError, ValueError):
+            return False
 
     def _update_scope_mode_label(self):
         """DEF-019 (вердикт 04 §3/§6.1): яркая строка «Сейчас считается:
@@ -7660,9 +7779,13 @@ class MainWindow(QMainWindow):
                 log.warning("%s", bp["log_warning"])
             self._buy_point_ctx = bp
         warnings: list = []
+        # WM2-E (DEF-024): out-параметр счётчика отсева — в атрибут окна
+        def024_stats: dict = {}
         offers, intra_hidden = _compute_region_offers(
             cache, cfg, area_mode=amode, only_anchor=only_a,
-            area_jumps=area_jumps, on_warning=warnings.append)
+            area_jumps=area_jumps, on_warning=warnings.append,
+            stats=def024_stats)
+        self._def024_last_n = int(def024_stats.get("def024_skipped_n") or 0)
         # Предупреждения движка при тихом пересчёте НЕ теряются
         # (вердикт 03 §8.2 Е): агрегация по типу + log.warning на группу.
         for g in _grouped_warning_lines(warnings):
@@ -7902,6 +8025,13 @@ class MainWindow(QMainWindow):
         self._v1_effective_pad_filter = pad_filter
         worker = SearchWorker(rows, cfg, stations, pad_filter)
         self._v1_unknown_pad_names = list(worker.unknown_pad_names)
+        # WM2-E (DEF-024): счётчик отсева из воркера в атрибут окна ДО
+        # обработчика выдачи (порядок connect = порядок доставки):
+        # _on_search_finished -> _show_empty_state -> _empty_cause_lines
+        worker.finished.connect(lambda *a: setattr(
+            self, "_def024_last_n",
+            int((getattr(worker, "def024_stats", {}) or {})
+                .get("def024_skipped_n") or 0)))
         worker.finished.connect(self._on_search_finished)
         # Ссылка держит воркер живым до завершения (иначе GC удалит QObject
         # и сигнал исчезнет — PySide6 ownership).
@@ -11944,6 +12074,8 @@ class MainWindow(QMainWindow):
 
     def _journal_button_on_search(self):
         self._read_and_apply_journal(manual=True, save=True)
+        # ENH-JR-1: ручное чтение журнала — явный триггер оценки плашки
+        self._evaluate_jr_mismatch()
 
     def _apply_full_game_snapshot(self):
         """Кнопка «Определить позицию из игры сейчас» на вкладке поиска:
@@ -11967,33 +12099,9 @@ class MainWindow(QMainWindow):
             (" — станция %s" % loc.get("station")) if loc.get("station")
             else " (вне станции)")]
         ship_info = snap.get("ship") or {}
-        ship_id = ship_info.get("ship_id")
-        if ship_id and self._data is not None and hasattr(
-                self._data, "get_ship_by_journal_id"):
-            try:
-                sh = self._data.get_ship_by_journal_id(ship_id)
-            except DataLayerError:
-                sh = None
-            if sh is not None:
-                s.ship_name = sh.name
-                idx = self.ship_combo.findText(sh.name)
-                if idx >= 0:
-                    self.ship_combo.setCurrentIndex(idx)
-                self.set_ship_combo.blockSignals(True)
-                self.set_ship_combo.setCurrentText(sh.name)
-                self.set_ship_combo.blockSignals(False)
-                applied.append("Корабль: %s (из события Loadout, код «%s»)" % (sh.name, ship_id))
-        cap_t = ship_info.get("cargo_capacity_t")
-        if cap_t and cap_t > 0:
-            s.cargo_capacity_t = float(cap_t)
-            self._sync_cargo_spins_from_settings()
-            applied.append("Трюм с модулями: %g т (CargoCapacity из Loadout — "
-                           "подставлен в поиск, добычу и настройки)" % cap_t)
-        jr = ship_info.get("max_jump_range_ly")
-        if jr and jr > 0:
-            s.jump_range_ly = round(float(jr), 2)
-            self._update_region_hint()
-            applied.append("Дальность прыжка: %.2f ly (MaxJumpRange из Loadout)" % s.jump_range_ly)
+        # DEF-027/ENH-JR-1: корабль/трюм/дальность — общий хелпер подстановки
+        # (ту же ветку вызывают «Корабль из игры» и «Подставить из игры»)
+        self._apply_ship_from_game_snapshot(snap, applied)
         st_info = snap.get("status") or {}
         if st_info.get("balance_cr") is not None:
             s.capital_cr = int(st_info["balance_cr"])
@@ -12022,6 +12130,164 @@ class MainWindow(QMainWindow):
             ("%g" % s.cargo_capacity_t) if s.cargo_capacity_t else str(self.search_cargo_spin.value()),
             fmt_cr(s.capital_cr)))
         QMessageBox.information(self, "Позиция и параметры из игры", "\n\n".join(applied))
+        # ENH-JR-1: полный снимок применён — явный триггер оценки плашки
+        self._evaluate_jr_mismatch()
+
+    def _apply_ship_from_game_snapshot(self, snap, applied) -> bool:
+        """DEF-027/ENH-JR-1: общая подстановка корабля/трюма/дальности из
+        Loadout снимка (вызывается «Корабль из игры», «Подставить из игры» и
+        полным снимком). Меняет настройки в памяти; запись файла — забота
+        вызывающего. True — подставлено хотя бы одно значение."""
+        s = self._settings
+        ship_info = (snap or {}).get("ship") or {}
+        ship_id = ship_info.get("ship_id")
+        replaced = False
+        if ship_id and self._data is not None and hasattr(
+                self._data, "get_ship_by_journal_id"):
+            try:
+                sh = self._data.get_ship_by_journal_id(ship_id)
+            except DataLayerError:
+                sh = None
+            if sh is not None:
+                s.ship_name = sh.name
+                idx = self.ship_combo.findText(sh.name)
+                # программная смена комбо: обработчик «сменили корабль ->
+                # трюм базовый» не должен срабатывать (штатный guard
+                # _loading_filters по образцу _load_filters) — иначе поверх
+                # явной записи клика шла бы лишняя промежуточная запись
+                self._loading_filters = True
+                try:
+                    if idx >= 0:
+                        self.ship_combo.setCurrentIndex(idx)
+                finally:
+                    self._loading_filters = False
+                self.set_ship_combo.blockSignals(True)
+                self.set_ship_combo.setCurrentText(sh.name)
+                self.set_ship_combo.blockSignals(False)
+                applied.append("Корабль: %s (из события Loadout, код «%s»)" % (sh.name, ship_id))
+                replaced = True
+        cap_t = ship_info.get("cargo_capacity_t")
+        if cap_t and cap_t > 0:
+            s.cargo_capacity_t = float(cap_t)
+            self._sync_cargo_spins_from_settings()
+            applied.append("Трюм с модулями: %g т (CargoCapacity из Loadout — "
+                           "подставлен в поиск, добычу и настройки)" % cap_t)
+            replaced = True
+        jr = ship_info.get("max_jump_range_ly")
+        if jr and jr > 0:
+            s.jump_range_ly = round(float(jr), 2)
+            self._update_region_hint()
+            applied.append("Дальность прыжка: %.2f ly (MaxJumpRange из Loadout)" % s.jump_range_ly)
+            replaced = True
+        # DEF-026 честный отчёт (контракт 04 §4) — без ложной подстановки
+        if replaced:
+            ship_file = ship_info.get("journal_file")
+            newest = journal_tracker.newest_journal_path()
+            if ship_file and newest is not None and ship_file != newest.name:
+                applied.append("Снимок фита корабля взят из журнала %s (событие %s)"
+                               % (ship_file, ship_info.get("timestamp") or "—"))
+        else:
+            applied.append(
+                "Данные корабля, трюма и дальности прыжка в журнале пока не найдены "
+                "(событие Loadout не появилось) — оставлены прежние значения в "
+                "настройках. Зайдите в игру на корабле и повторите.")
+        return replaced
+
+    def _apply_ship_from_journal(self) -> None:
+        """DEF-027/ENH-JR-1: общее ядро «Корабля из игры» и «Подставить из
+        игры»: снимок, подстановка корабля/трюма/дальности (позиция НЕ
+        трогается), немодалковый отчёт в game_pos_label; файл настроек —
+        только при явном клике и только если что-то подставлено."""
+        snap = journal_tracker.read_game_snapshot()
+        s = self._settings
+        applied = []
+        replaced = self._apply_ship_from_game_snapshot(snap, applied)
+        if replaced:
+            try:
+                save_settings(s)
+            except OSError as exc:
+                log.warning("Не удалось сохранить параметры корабля из журнала: %s", exc)
+        self.game_pos_label.setText("Корабль из игры:\n" + "\n".join(applied))
+        # ENH-JR-1: явный триггер оценки плашки расхождения
+        self._evaluate_jr_mismatch()
+
+    def _missions_ship_from_game_clicked(self):
+        self._apply_ship_from_journal()
+
+    def _missions_jr_apply_clicked(self):
+        self._apply_ship_from_journal()
+        self._hide_jr_mismatch()
+
+    def _loadout_age_days(self, ts):
+        """Возраст события Loadout в сутках (None — timestamp нечитаем)."""
+        if not isinstance(ts, str) or not ts:
+            return None
+        try:
+            dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return (datetime.now(timezone.utc) - dt).total_seconds() / 86400.0
+
+    def _evaluate_jr_mismatch(self):
+        """ENH-JR-1 (контракт 04 §5): оценка плашки расхождения — только на
+        явных триггерах (кнопки «из игры», смена якоря, показ окна), НЕ в
+        опросе журнала 15 с. Пороги — JR_LOADOUT_MAX_AGE_DAYS /
+        JR_JUMP_RANGE_DIFF_LY. Настройки молча НЕ перезаписываются:
+        подстановка — только по клику «Подставить из игры»."""
+        if not hasattr(self, "jr_mismatch_panel"):
+            return
+        ship = journal_tracker.read_last_loadout()
+        if not ship:
+            self._hide_jr_mismatch()
+            return
+        age = self._loadout_age_days(ship.get("timestamp"))
+        if age is None or age > JR_LOADOUT_MAX_AGE_DAYS:
+            self._hide_jr_mismatch()
+            return
+        s = self._settings
+        j_name = None
+        ship_id = ship.get("ship_id")
+        if ship_id and self._data is not None and hasattr(
+                self._data, "get_ship_by_journal_id"):
+            try:
+                sh = self._data.get_ship_by_journal_id(ship_id)
+            except DataLayerError:
+                sh = None
+            if sh is not None:
+                j_name = sh.name
+        if not j_name:
+            j_name = ship.get("ship_label") or None
+        ship_diff = bool(j_name and s.ship_name and j_name != s.ship_name)
+        jr = ship.get("max_jump_range_ly")
+        jr_diff = bool(jr is not None and s.jump_range_ly
+                       and abs(float(jr) - float(s.jump_range_ly))
+                       > JR_JUMP_RANGE_DIFF_LY)
+        if not (ship_diff or jr_diff):
+            self._hide_jr_mismatch()
+            return
+        j_parts = []
+        if j_name:
+            j_parts.append(j_name)
+        if jr is not None:
+            j_parts.append("дальность %s ly" % fmt_dec(float(jr), 1))
+        cap = ship.get("cargo_capacity_t")
+        if cap:
+            j_parts.append("трюм %s т" % fmt_sig(cap))
+        s_parts = []
+        if s.jump_range_ly:
+            s_parts.append("дальность %s ly" % fmt_dec(float(s.jump_range_ly), 2))
+        if s.cargo_capacity_t:
+            s_parts.append("трюм %s т" % fmt_sig(float(s.cargo_capacity_t)))
+        self.missions_jr_mismatch_label.setText(
+            "По журналу: %s — в настройках %s. Подставить из игры?"
+            % (", ".join(j_parts), ", ".join(s_parts)))
+        self.jr_mismatch_panel.setVisible(True)
+
+    def _hide_jr_mismatch(self):
+        if hasattr(self, "jr_mismatch_panel"):
+            self.jr_mismatch_panel.setVisible(False)
 
     def _read_and_apply_journal(self, manual: bool = True,
                                 save: bool = False) -> bool:
@@ -18464,6 +18730,8 @@ class MainWindow(QMainWindow):
             prohibited_map=last.get("prohibited_map"),
             anchor_coords=last.get("anchor_coords"),
             max_hops=cfg.max_hops)
+        # WM2-E (DEF-024): счётчик отсева петель — в атрибут окна
+        self._def024_last_n = int(out.get("def024_skipped_n") or 0)
         rows = [_RegionRow(o, bp, sp) for o, bp, sp in out["rows"]]
         # EXEC-P2 (major batch 2026-12-29): фильтр «Уровень закона» —
         # UI-слой (движки НЕ тронуты); н/д-системы не исключаются
@@ -19998,6 +20266,8 @@ class MainWindow(QMainWindow):
             self._initial_done = True
             if self._data is not None:
                 self.run_search()
+        # ENH-JR-1: показ окна — явный триггер оценки плашки расхождения
+        self._evaluate_jr_mismatch()
 
     def closeEvent(self, event):
         """Запрос пользователя 2026-12-28: крестик при settings.close_to_tray

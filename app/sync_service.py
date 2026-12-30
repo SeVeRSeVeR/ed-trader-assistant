@@ -1539,6 +1539,112 @@ def _load_anchor_import_fallback(anchor: str, radius_ly: float) -> dict | None:
     return out
 
 
+def _market_snapshot_ts(rec) -> datetime | None:
+    """Метка снимка рынка станции: data_date, иначе market_update_time.
+    В старых записях обеих меток может не быть — тогда None."""
+    if not isinstance(rec, dict):
+        return None
+    return _parse_iso(rec.get("data_date")) \
+        or _parse_iso(rec.get("market_update_time"))
+
+
+def _load_game_market_for_anchor(anchor: str,
+                                 radius_ly: float) -> dict | None:
+    """DEF-025-B: anchor-кэш импорта рынка из игры для слияния с r-кэшем.
+    Гейт дешёвый (только meta через region_cache_head): пока «Рынок из игры»
+    не использовался, payload anchor-ключа не читается."""
+    if region_cache_head(anchor, radius_ly, only_anchor=True) is None \
+            and not region_cache_path(anchor, radius_ly,
+                                      only_anchor=True).is_file():
+        return None
+    return _load_anchor_import_fallback(anchor, radius_ly)
+
+
+def _merge_game_market_into_region(cache: dict, imp: dict) -> dict | None:
+    """DEF-025-B (волна WM2-C): приоритет более свежего игрового рынка в
+    r-кэше региона.
+
+    Возвращает КОПИЮ r-кэша, у станций якорной системы которого рынок заменён
+    на снимок импорта рынка из игры, если тот СВЕЖЕЕ рынка этой станции.
+
+    Сопоставление — строго по паре «имя системы + имя станции» (регистр и
+    крайние пробелы не значимы): у импортированной записи MarketID отсутствует,
+    `app/market_import.py:125-126` даёт id=0, поэтому по id сравнивать нельзя.
+    Заменяются ТОЛЬКО данные рынка (commodities, data_date,
+    market_update_time, source); identity-поля станции из r-кэша сохраняются
+    (id, type, landing_pads, distance_to_arrival_ls, body_name,
+    prohibited_commodities) — импорт рынка палы и координаты не затирает.
+    Станции других систем и станции, отсутствующие в импорте, не трогаются;
+    станции, которых в r-кэше нет, не добавляются (координат и пал из r-кэша
+    у них нет). meta не меняется: свежесть r-ключа (TTL) остаётся свежестью
+    r-ключа, а источник каждой станции виден по её source/data_date.
+
+    Метка снимка — data_date, иначе market_update_time; если у станции r-кэша
+    меток нет вовсе, а у импорта есть, берётся импорт (единственный
+    датированный снимок). None — заменять нечего."""
+    if not isinstance(cache, dict) or not isinstance(imp, dict):
+        return None
+    imp_sys = next((s for s in imp.get("systems") or []
+                    if isinstance(s, dict)
+                    and str(s.get("name") or "").strip()), None)
+    if imp_sys is None:
+        return None
+    imp_by_name = {}
+    for st in imp_sys.get("stations") or []:
+        if isinstance(st, dict):
+            key = str(st.get("name") or "").strip().lower()
+            if key:
+                imp_by_name[key] = st
+    if not imp_by_name:
+        return None
+    imp_sys_key = str(imp_sys.get("name") or "").strip().lower()
+
+    systems = cache.get("systems")
+    if not isinstance(systems, list):
+        return None
+    out_systems, replaced = [], 0
+    for sysrec in systems:
+        if not isinstance(sysrec, dict) \
+                or str(sysrec.get("name") or "").strip().lower() != imp_sys_key \
+                or not isinstance(sysrec.get("stations"), list):
+            out_systems.append(sysrec)
+            continue
+        new_stations, touched = [], False
+        for st in sysrec["stations"]:
+            imp_st = imp_by_name.get(str(st.get("name") or "").strip().lower()) \
+                if isinstance(st, dict) else None
+            imp_ts = _market_snapshot_ts(imp_st)
+            if imp_st is None or imp_ts is None:
+                new_stations.append(st)
+                continue
+            r_ts = _market_snapshot_ts(st)
+            if r_ts is not None and imp_ts <= r_ts:
+                new_stations.append(st)   # r-кэш свежее — он и побеждает
+                continue
+            merged = dict(st)
+            merged["commodities"] = imp_st.get("commodities") or []
+            merged["data_date"] = imp_st.get("data_date")
+            merged["market_update_time"] = imp_st.get("market_update_time")
+            merged["source"] = imp_st.get("source") or st.get("source")
+            new_stations.append(merged)
+            replaced += 1
+            touched = True
+        if not touched:
+            out_systems.append(sysrec)
+            continue
+        new_sysrec = dict(sysrec)
+        new_sysrec["stations"] = new_stations
+        out_systems.append(new_sysrec)
+    if not replaced:
+        return None
+    _logger("region").info(
+        "DEF-025-B: рынок %s станции(й) '%s' взят из импорта рынка из игры "
+        "(снимок свежее r-кэша)", replaced, imp_sys.get("name"))
+    out = dict(cache)
+    out["systems"] = out_systems
+    return out
+
+
 def load_region_cache_any(anchor: str, radius_ly: float,
                          only_anchor: bool = False) -> dict | None:
     """Кэш региона того же якоря/радиуса (или only_anchor-кэш якоря, для
@@ -1548,7 +1654,12 @@ def load_region_cache_any(anchor: str, radius_ly: float,
     region_<slug>_<radius>.json источником становится anchor-кэш системы с
     маркером meta["fallback_source"]="anchor_import" — ЕДИНАЯ точка чтения
     для всех потребителей. Существующий r-ключ (даже чужой/битый) fallback
-    НЕ подменяет — расхождение ключа называет UI."""
+    НЕ подменяет — расхождение ключа называет UI.
+
+    DEF-025-B (волна WM2-C): при существующем r-ключе и импорте рынка из игры
+    станции якорной системы отдаются по более свежему снимку — r-кэш или
+    импорт, сравнение по паре «имя системы + имя станции» (_merge_game_market_
+    into_region); палы и identity станции остаются из r-кэша."""
     path = region_cache_path(anchor, radius_ly, only_anchor=only_anchor)
     cache = _read_region_cache_file(path)
     if cache is None and not only_anchor and not path.is_file():
@@ -1565,6 +1676,14 @@ def load_region_cache_any(anchor: str, radius_ly: float,
             return None
     elif meta.get("only_anchor") or float(meta.get("radius_ly", -1)) != float(radius_ly):
         return None
+    if not only_anchor:
+        # DEF-025-B: единая точка чтения отдаёт более свежий рынок станции —
+        # r-кэш региона либо импорт рынка из игры (пара «имя + система»)
+        imp = _load_game_market_for_anchor(anchor, radius_ly)
+        if imp is not None:
+            merged = _merge_game_market_into_region(cache, imp)
+            if merged is not None:
+                return merged
     return cache
 
 

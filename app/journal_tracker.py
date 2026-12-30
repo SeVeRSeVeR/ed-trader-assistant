@@ -22,6 +22,8 @@ import os
 from pathlib import Path
 
 TAIL_BYTES = 512 * 1024  # хвост 512 КБ — достаточно для последних сотен событий
+# DEF-026 (контракт 04 §4): охват поиска Loadout — 5 последних файлов по mtime
+LOADOUT_SCAN_FILES = 5
 
 _LOCATION_SYSTEM_EVENTS = ("Location", "FSDJump", "CarrierJump")
 
@@ -49,6 +51,20 @@ def newest_journal_path(journal_dir=None) -> Path | None:
     except OSError:
         return None
     return Path(best)
+
+
+def recent_journal_paths(journal_dir=None, limit=LOADOUT_SCAN_FILES) -> list[Path]:
+    """Файлы Journal.*.log, отсортированные по mtime (новые первые), не более
+    limit штук (образец app/game_session.read_last_buy_prices)."""
+    d = Path(journal_dir) if journal_dir is not None else default_journal_dir()
+    if d is None or not d.is_dir():
+        return []
+    try:
+        files = sorted(d.glob("Journal.*.log"),
+                       key=lambda p: p.stat().st_mtime, reverse=True)
+    except OSError:
+        return []
+    return files[:limit]
 
 
 def parse_player_location(lines) -> dict | None:
@@ -168,6 +184,24 @@ def parse_ship_loadout(lines) -> dict | None:
     return last
 
 
+def read_last_loadout(journal_dir=None) -> dict | None:
+    """DEF-026 (контракт 04 §4): последнее событие Loadout с перебором
+    последних по mtime файлов журнала (до LOADOUT_SCAN_FILES): в каждом файле
+    сначала хвост (свежие события), затем начало (файл длиннее TAIL_BYTES).
+    Возвращает словарь parse_ship_loadout + ключ источника journal_file,
+    либо None (события нет нигде — ничего не выдумываем)."""
+    for path in recent_journal_paths(journal_dir):
+        for read_chunk in (_read_tail_lines, _read_head_lines):
+            lines = read_chunk(path)
+            if not lines:
+                continue
+            ship = parse_ship_loadout(lines)
+            if ship is not None:
+                ship["journal_file"] = path.name
+                return ship
+    return None
+
+
 def _read_tail_lines(path: Path) -> list[str] | None:
     try:
         with open(path, "rb") as fh:
@@ -181,6 +215,22 @@ def _read_tail_lines(path: Path) -> list[str] | None:
     lines = raw.splitlines()
     if start > 0 and lines:
         lines = lines[1:]
+    return lines
+
+
+def _read_head_lines(path: Path) -> list[str] | None:
+    """Начало файла (первые TAIL_BYTES байт) — зеркало _read_tail_lines для
+    длинных журналов, где свежий Loadout мог вытесниться из хвоста."""
+    try:
+        size = path.stat().st_size
+        with open(path, "rb") as fh:
+            raw = fh.read(min(size, TAIL_BYTES)).decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    lines = raw.splitlines()
+    if size > TAIL_BYTES and lines:
+        # граница chunks режет строку посередине — отбрасываем её
+        lines = lines[:-1]
     return lines
 
 
@@ -199,9 +249,10 @@ def read_json_file(journal_dir, filename: str) -> dict | None:
 
 def read_game_snapshot(journal_dir=None) -> dict | None:
     """Снимок фактического состояния игрока из локальных файлов игры (без сети):
-    position (система/станция из журнала), ship (Loadout из журнала: трюм с
-    модулями, MaxJumpRange, внутренний id корабля), status (Balance, LegalState,
-    timestamp из Status.json), cargo (Count из Cargo.json).
+    position (система/станция из журнала), ship (Loadout из журнала — поиск по
+    последним файлам по mtime, DEF-026: трюм с модулями, MaxJumpRange,
+    внутренний id корабля, ключ источника journal_file), status (Balance,
+    LegalState, timestamp из Status.json), cargo (Count из Cargo.json).
     Если журнала/положения нет — None (статус вне станции или пустой журнал не
     выдумываем)."""
     path = newest_journal_path(journal_dir)
@@ -213,7 +264,7 @@ def read_game_snapshot(journal_dir=None) -> dict | None:
     loc = parse_player_location(lines)
     if loc is not None:
         loc["journal_file"] = path.name
-    ship = parse_ship_loadout(lines)
+    ship = read_last_loadout(journal_dir)
     st_raw = read_json_file(journal_dir, "Status.json") or {}
     balance = st_raw.get("Balance")
     status = {

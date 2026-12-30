@@ -3,13 +3,20 @@
 БЕЗ IO/сети/Qt (контракт night-06a §1.2): вход — структуры из data_layer,
 выход — список TradeOffer. Ранжирование — отдельная rank_offers.
 
-Семантика цен Spansh (зафиксирована в 06a риск-4, app-spec §4/§5.2):
+Семантика цен Spansh (зафиксирована в 06a риск-4, app-spec §4/§5.2;
+DEF-024 — контракт 04-fix-consensus-addendum §2):
   - buy_price = 0  → товар НЕ продаётся станцией (строка отбрасывается как
     источник покупки);
   - sell_price = 0 → станция не покупает товар (не цель продажи);
-  - supply = 0 при buy_price > 0 → «неизвестно/∞», НЕ «нет товара»
-    (иначе платиновая петля Sol +48,7 % — золотой кейс ТЗ — отвалится);
-  - demand = 0 → «∞» (ограничения по спросу нет).
+  - supply = 0 И demand = 0 (явный) → рынок НЕ торгует товаром: buy-строка
+    исключается безусловно, при любом значении галочки «Только в наличии»
+    (DEF-024); число отсеянных buy-позиций возвращается через выходной
+    аргумент stats (ключ def024_skipped_n — волна WM2-E);
+  - supply = 0 сам по себе (demand неизвестен/None или > 0) → «неизвестно/∞»,
+    НЕ «нет товара» (иначе платиновая петля Sol +48,7 % — золотой кейс ТЗ —
+    отвалится); ограничивается только галочкой «Только в наличии»;
+  - demand = 0 → «∞» (ограничения по спросу нет); demand = None —
+    «неизвестно», НЕ ноль (правило DEF-024 на None не срабатывает).
   volume = min(cargo_max, capital // buy_price, supply_A если >0 иначе ∞,
                demand_B если >0 иначе ∞).
 
@@ -239,10 +246,14 @@ def _age_flag(age_h: float, buy_st: StationInfo, sell_st: StationInfo,
 def find_trades(rows: list[MarketRow], cfg: TradeConfig,
                 stations: list[StationInfo],
                 now: datetime | None = None,
-                on_warning=None) -> list[TradeOffer]:
+                on_warning=None,
+                stats: dict | None = None) -> list[TradeOffer]:
     """Ядро поиска, v1 — только intra-system (единственный, поддержанный
     данными: координат систем/станций нет, 06a риск-2). now=None →
     datetime.now(timezone.utc); в тестах передаётся фиксированное.
+    stats — выходной dict (WM2-E): число buy-позиций, отсеянных DEF-024,
+    под ключом def024_skipped_n (без отсева ключа нет — потребитель читает
+    через .get(..., 0)).
 
     Алгоритм (06a §1.2.1):
       1) станции: can_land(cfg.pad_size); pads_* все NULL → допустить без
@@ -346,6 +357,15 @@ def find_trades(rows: list[MarketRow], cfg: TradeConfig,
                 # 3) объём
                 volume = cfg.cargo_max_t
                 volume = min(volume, cfg.capital_cr // buy_price)
+                # DEF-024 (контракт 04 §2): рынок не торгует товаром —
+                # остаток 0 И явный нулевой спрос; независимо от значения
+                # галочки. demand=None — «неизвестно», правило молчит
+                _bd = br.demand
+                if br.supply == 0 and _bd is not None and _bd == 0:
+                    if stats is not None:
+                        stats["def024_skipped_n"] = \
+                            stats.get("def024_skipped_n", 0) + 1
+                    continue
                 if cfg.strict_stock and br.supply == 0:
                     continue  # strict_stock: товара на складе продавца 0 — не купить
                 if br.supply > 0:
@@ -528,9 +548,12 @@ def _v2_distance(anchor_coords, sysrec) -> float | None:
 def find_interstellar_offers(region_cache: dict, cfg: TradeConfig,
                              now: datetime | None = None,
                              on_warning=None,
-                             include_intra: bool = False) -> list[InterstellarOffer]:
+                             include_intra: bool = False,
+                             stats: dict | None = None) -> list[InterstellarOffer]:
     """Межзвёздный ранжиг v2: лучшие продажи из системы якоря в системы
     радиуса. now=None -> datetime.now(timezone.utc); в тестах — фиксированное.
+    stats — выходной dict (WM2-E): число buy-позиций, отсеянных DEF-024,
+    под ключом def024_skipped_n (без отсева ключа нет — .get(..., 0)).
 
     Вход — региональный кэш (см. заголовок секции). Алгоритм:
       1) guard: cfg.jump_range_ly <= 0 -> ValueError; пустой кэш/systems -> [];
@@ -695,6 +718,16 @@ def find_interstellar_offers(region_cache: dict, cfg: TradeConfig,
                     if cfg.categories is not None and category not in cfg.categories:
                         continue
                     supply = int(bc.get("supply") or 0)
+                    # DEF-024 (контракт 04 §2): строка покупки — bc; sc_row —
+                    # строка ПРОДАЖИ, в правило не входит. demand читаем
+                    # сырым: None — «неизвестно» (правило молчит)
+                    _bd = bc.get("demand")
+                    if (supply == 0 and _bd is not None
+                            and int(_bd or 0) == 0):
+                        if stats is not None:
+                            stats["def024_skipped_n"] = \
+                                stats.get("def024_skipped_n", 0) + 1
+                        continue  # рынок не торгует товаром
                     raw_dem = sc_row.get("demand")
                     demand = int(raw_dem or 0)
                     if cfg.strict_demand and raw_dem is not None and demand == 0:
@@ -773,12 +806,15 @@ def rank_interstellar_offers(offers: list[InterstellarOffer]
 def find_area_offers(region_cache: dict, cfg: TradeConfig,
                      area_mode: str = "system", area_jumps: int = 3,
                      now: datetime | None = None,
-                     on_warning=None) -> list[InterstellarOffer]:
+                     on_warning=None,
+                     stats: dict | None = None) -> list[InterstellarOffer]:
     """Поиск выгодных сделок НЕ от покупок в якоре, а ЛЮБЫХ пар станций A→B
     внутри выбранного охвата вокруг системы-якоря:
       - 'system' — в системе якоря (сделки между разными станциями, hops=0);
       - 'radius' — в радиусе cfg.horizon_radius_ly от якоря (любые станции);
       - 'jumps' — в пределах area_jumps прыжков от якоря (ceil(d_якорь / jump_range)).
+    stats — выходной dict (WM2-E): число buy-позиций, отсеянных DEF-024,
+    под ключом def024_skipped_n (без отсева ключа нет — .get(..., 0)).
 
     cfg.home_station_id (DEF-001): сужает ТОЛЬКО сторону покупки — точка
     ЗАКУПКИ (контракт §8.2 «Закупка только на …»); sells_by_sym строится по
@@ -915,6 +951,15 @@ def find_area_offers(region_cache: dict, cfg: TradeConfig,
             if cfg.categories is not None and cat not in cfg.categories:
                 continue
             supply = int(bc.get("supply") or 0)
+            # DEF-024 (контракт 04 §2): строка покупки — bc; demand читаем
+            # сырым (None — «неизвестно», правило молчит)
+            _bd = bc.get("demand")
+            if (supply == 0 and _bd is not None
+                    and int(_bd or 0) == 0):
+                if stats is not None:
+                    stats["def024_skipped_n"] = \
+                        stats.get("def024_skipped_n", 0) + 1
+                continue  # рынок не торгует товаром — в покупку не берём
             if cfg.strict_stock and supply == 0:
                 continue
             if min(cfg.cargo_max_t, cfg.capital_cr // buy_p) <= 0:

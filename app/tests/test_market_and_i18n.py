@@ -78,7 +78,13 @@ def main() -> int:
                           "supply": 0, "demand": 0},
                          {"symbol": "Gold", "name": "Gold",
                           "buy_price": 100, "sell_price": 10,
-                          "supply": 50, "demand": 0}]}]},
+                          "supply": 50, "demand": 0},
+                         # DEF-024 (контракт 04 §2, санкция п.6): строка для
+                         # сохранения покрытия «strict_stock отсекает явный
+                         # нулевой остаток» — supply=0, demand>0
+                         {"symbol": "Tritium", "name": "Tritium",
+                          "buy_price": 50000, "sell_price": 0,
+                          "supply": 0, "demand": 5000}]}]},
                     {"name": "B", "coords": {"x": 5.0, "y": 0.0, "z": 0.0},
                      "distance_ly": 5.0,
                      "stations": [{"id": 2, "name": "B1", "commodities": [
@@ -87,7 +93,10 @@ def main() -> int:
                           "supply": 0, "demand": 80},
                          {"symbol": "Gold", "name": "Gold",
                           "buy_price": 0, "sell_price": 200,
-                          "supply": 0, "demand": 40}]}]},
+                          "supply": 0, "demand": 40},
+                         {"symbol": "Tritium", "name": "Tritium",
+                          "buy_price": 0, "sell_price": 60000,
+                          "supply": 0, "demand": 100}]}]},
                 ]}
             cfg_loose = TradeConfig(ship_name="X", cargo_max_t=30, pad_size="S",
                                     capital_cr=10**9, max_price_age_h=None,
@@ -97,9 +106,11 @@ def main() -> int:
                                      strict_stock=True)
             loose_syms = {o.symbol for o in find_interstellar_offers(reg, cfg_loose)}
             strict_syms = {o.symbol for o in find_interstellar_offers(reg, cfg_strict)}
-            ok("Benitoite" in loose_syms and "Benitoite" not in strict_syms
-               and "Gold" in strict_syms,
-               "strict_stock=True убирает Benitoite с supply=0 и оставляет Gold с stock=50")
+            ok("Benitoite" not in loose_syms and "Benitoite" not in strict_syms
+               and "Tritium" in loose_syms and "Tritium" not in strict_syms
+               and "Gold" in loose_syms and "Gold" in strict_syms,
+               "DEF-024: Benitoite 0/0 отсутствует и в loose, и в strict; "
+               "strict_stock убирает Tritium с supply=0 и оставляет Gold 50")
 
             # 4) Market.json: импорт станции, защита от чужого/старого файла, дедуп
             market = {

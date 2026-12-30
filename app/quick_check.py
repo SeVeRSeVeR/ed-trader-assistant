@@ -608,7 +608,8 @@ def normalize_loops(loops_items: list, cfg: TradeConfig,
 
     Возврат: {"rows": [(InterstellarOffer, buy_price, sell_price), ...],
               "loops": [сводки петель], "n_legs", "excluded_prohibited",
-              "unknown_prohibited", "min_anchor_dist"}."""
+              "unknown_prohibited", "def024_skipped_n" (WM2-E: число лег,
+              отсеянных DEF-024 — 0 по умолчанию), "min_anchor_dist"}."""
     from app.trade_engine import InterstellarOffer
     prohibited_map = prohibited_map or {}
     now = datetime.now(timezone.utc)
@@ -617,6 +618,7 @@ def normalize_loops(loops_items: list, cfg: TradeConfig,
     loop_summaries = []
     excluded_prohibited = 0
     unknown_prohibited = 0
+    def024_skipped = 0
     min_anchor_dist = None
     for loop in loops_items or []:
         if not isinstance(loop, dict):
@@ -672,6 +674,14 @@ def normalize_loops(loops_items: list, cfg: TradeConfig,
                 continue
             supply = _int_or(sc.get("supply"), 0)
             demand = _int_or(dc.get("demand"), 0)
+            # DEF-024 (контракт 04 §2): sc — строка ПОКУПКИ, dc — ПРОДАЖИ;
+            # demand buy-строки читаем сырым: _int_or к None не применяем
+            # (None — «неизвестно», правило молчит)
+            _bd = sc.get("demand")
+            if (supply == 0 and _bd is not None
+                    and _int_or(_bd, 0) == 0):
+                def024_skipped += 1
+                continue  # рынок не торгует товаром — лег не строится
             if cfg.strict_stock and supply == 0:
                 continue
             if cfg.strict_demand and demand == 0:
@@ -771,6 +781,7 @@ def normalize_loops(loops_items: list, cfg: TradeConfig,
     return {"rows": rows, "loops": loop_summaries,
             "n_legs": len(rows), "excluded_prohibited": excluded_prohibited,
             "unknown_prohibited": unknown_prohibited,
+            "def024_skipped_n": def024_skipped,
             "min_anchor_dist": min_anchor_dist}
 
 

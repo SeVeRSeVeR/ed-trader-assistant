@@ -69,8 +69,12 @@ G_FA1_REAL_RATIO_REF = 9.15             # живой замер FA1: 6687180 / 7
 
 
 def _com(symbol, name, buy=0, sell=0):
+    # DEF-024 (контракт 04 §2, санкция п.3): buy-строкам supply=1000 —
+    # константы G_CHAIN_CR_PER_H/G_REGION_CR_PER_H_* сохраняются (volume
+    # ограничен трюмом/капиталом, supply=1000 его не ограничивает)
     return {"symbol": symbol, "name": name, "buy_price": buy,
-            "sell_price": sell, "supply": 0, "demand": 0}
+            "sell_price": sell, "supply": (1000 if buy > 0 else 0),
+            "demand": 0}
 
 
 def _station(sid, name, coms):

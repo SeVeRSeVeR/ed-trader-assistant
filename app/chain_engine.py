@@ -354,11 +354,13 @@ def _build_nodes(region: dict, cfg: ChainConfig, now: datetime):
     return nodes, sys_coords
 
 
-def _build_edges(graph: _Graph, cfg: ChainConfig) -> None:
+def _build_edges(graph: _Graph, cfg: ChainConfig,
+                 stats: dict | None = None) -> None:
     """Рёбра всех узлов: нормальные (margin > 0) и zero-рёбра (margin == 0,
     «near-zero» для continue_with_best). Максимально возможный объём без
     ограничения по капиталу (capital только уменьшает) <= 0 -> ребро мёртвое,
-    в граф не попадает."""
+    в граф не попадает. stats — выходной dict (WM2-E): число отсечённых
+    DEF-024 позиций под ключом def024_skipped_n (без отсева ключа нет)."""
     for node in sorted(graph.nodes.values(), key=lambda n: n.key):
         buyables = sorted(sym for sym, c in node.coms.items()
                           if c["buy_price"] > 0)
@@ -385,6 +387,14 @@ def _build_edges(graph: _Graph, cfg: ChainConfig) -> None:
                         bucket = node.zero_edges
                     else:
                         continue
+                    # DEF-024 (контракт 04 §2): demand buy-строки — через
+                    # готовый флаг demand_strict_zero (построитель): None не
+                    # свёрнут в ноль, правило срабатывает только на явном 0
+                    if bc["supply"] == 0 and bc.get("demand_strict_zero"):
+                        if stats is not None:
+                            stats["def024_skipped_n"] = \
+                                stats.get("def024_skipped_n", 0) + 1
+                        continue  # рынок не торгует товаром — лег невозможна
                     if cfg.strict_stock and bc["supply"] == 0:
                         continue  # нет остатка на складе продавца — лег невозможна
                     vmax = cfg.cargo_max_t
@@ -811,9 +821,12 @@ def _time_adapter(cfg: ChainConfig) -> TradeConfig:
         min_profit_cr=0, min_margin_pct=0.0, mode="loops")
 
 
-def build_chains(region: dict, cfg: ChainConfig, now: datetime) -> list[ChainOffer]:
+def build_chains(region: dict, cfg: ChainConfig, now: datetime,
+                 stats: dict | None = None) -> list[ChainOffer]:
     """Ядро: цепочки лег из регионального кэша (решения — в docstring модуля).
     n_legs = ОБЩЕЕ число лег, включая лега возврата при closed=True.
+    stats — выходной dict (WM2-E): число отсечённых DEF-024 позиций под
+    ключом def024_skipped_n (без отсева ключа нет — .get(..., 0)).
     now=None -> datetime.now(timezone.utc). Входной кэш НЕ мутируется.
     [замер 2026-12-27, реальный кэш r=30: 286 систем / 590 станций
     (после исключения carrier): build_chains петля N=2 — 1.1–2.2 с,
@@ -831,7 +844,7 @@ def build_chains(region: dict, cfg: ChainConfig, now: datetime) -> list[ChainOff
     if not nodes:
         return []
     graph = _Graph(nodes, sys_coords, cfg.jump_range_ly)
-    _build_edges(graph, cfg)
+    _build_edges(graph, cfg, stats)
     anchor = None
     for key in sorted(nodes):
         if nodes[key].station_id == cfg.anchor_station_id:

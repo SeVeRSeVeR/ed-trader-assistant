@@ -94,6 +94,8 @@ def _region_cache():
     Gold: A покупает 100 / продаёт 190, B покупает 50 / продаёт 250."""
 
     def _st(mid, buy, sell):
+        # DEF-024 (контракт 04 §2, санкция п.7): buy-строкам supply=1000 —
+        # утверждения теста оперируют data_age_h и от объёма не зависят
         return {"id": mid, "name": "Station %d" % mid, "type": "Outpost",
                 "landing_pads": {"large": True, "medium": False,
                                  "small": True},
@@ -102,7 +104,7 @@ def _region_cache():
                 "commodities": [{"symbol": "gold", "name": "Gold",
                                  "category": "Metals", "buy_price": buy,
                                  "sell_price": sell, "demand": 0,
-                                 "supply": 0}]}
+                                 "supply": (1000 if buy > 0 else 0)}]}
 
     return {
         "meta": {"source": "test", "anchor": "Alpha", "radius_ly": 30.0,
