@@ -72,6 +72,9 @@ from app.overlay_window import OverlaySnapshot, OverlayWindow
 # возраста — единый источник); window ре-экспортирует имя — внутренние
 # вызовы и test_ui_smoke импортируют его отсюда, поведение без изменений.
 from app.age_scale import fmt_data_date  # noqa: F401
+# DEF-011 (вердикт 04 §3/§5 п.5): единый форматтер пользовательских чисел
+# (канон M5-UXV-005: запятая + тысячи пробелом); точки window.py — волна W4.
+from app.ui_format import fmt_cr, fmt_dec, fmt_sig
 # CR-13/ж: пороги свежести — ЕДИНЫЙ источник (trade_engine); хардкод 6 ч в UI
 # рассинхронизировался бы при изменении порогов движка.
 from app.trade_engine import (CONTRABAND_PROHIBITED, CONTRABAND_UNKNOWN,
@@ -145,8 +148,9 @@ def _muted_style() -> str:
 
 
 def _ov_num(v) -> str:
-    """Короткое форматирование числового поля каталога («—» если нет)."""
-    return ("%g" % v) if isinstance(v, (int, float)) and not isinstance(v, bool) else "—"
+    """Короткое форматирование числового поля каталога («—» если нет).
+    DEF-011: единый форматтер app.ui_format (значимые цифры, запятая)."""
+    return fmt_sig(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else "—"
 
 
 def _quick_fail_reason(detail: str) -> str:
@@ -852,11 +856,14 @@ def stations_prep_phrase(n: int) -> str:
 
 
 def _fmt_cr(value) -> str:
-    """CR с разделителями пробелов: 1234567 -> '1 234 567'."""
+    """CR с разделителями пробелов: 1234567 -> '1 234 567'.
+    DEF-011: единая реализация — app.ui_format.fmt_cr (тонкая обёртка
+    сохраняет поведение для нечисловых значений)."""
     try:
-        return "{:,}".format(int(round(float(value)))).replace(",", " ")
+        num = float(value)
     except (TypeError, ValueError):
         return str(value)
+    return fmt_cr(num)
 
 
 def _set_left_headers(table: QTableWidget, labels, hints: dict | None = None):
@@ -985,14 +992,15 @@ AGE_LABELS = {
 
 
 def fmt_hours(h: float | None) -> str:
-    """'15,3 ч назад' / '<1 ч назад'; None -> '—'."""
+    """'15,3 ч назад' / '<1 ч назад'; None -> '—'.
+    DEF-011: единая возрастная лексика — разделитель из app.ui_format."""
     if h is None:
         return "—"
     if h < 1.0:
         return "<1 ч назад"
     if h < 48.0:
-        return "%.1f ч назад" % h
-    return "%.1f дн назад" % (h / 24.0)
+        return fmt_dec(h) + " ч назад"
+    return fmt_dec(h / 24.0) + " дн назад"
 
 
 def age_flag_label(age_h: float, flag: str) -> str:
@@ -3818,6 +3826,18 @@ class MainWindow(QMainWindow):
         _qp_l.addLayout(self.quick_plate_btns)
         self.quick_plate.setVisible(False)
         _rp_l.addWidget(self.quick_plate)
+        # DEF-019 (вердикт 04 §3/§6.1, Ж-9): яркая строка о внутрисистемном
+        # охвате якоря — палитра + bold (НЕ _muted_style, НЕ _amber_note_style);
+        # видна при охвате anchor и галочке «Только система якоря» ON, иначе
+        # скрыта (обновление — _update_scope_mode_label).
+        self.region_scope_mode_label = QLabel(
+            "Сейчас считается: сделки внутри системы якоря (0 прыжков)")
+        self.region_scope_mode_label.setWordWrap(True)
+        _scope_bold = QFont()
+        _scope_bold.setBold(True)
+        self.region_scope_mode_label.setFont(_scope_bold)
+        self.region_scope_mode_label.setVisible(False)
+        _rp_l.addWidget(self.region_scope_mode_label)
         self.region_note_label = QLabel("")
         self.region_note_label.setWordWrap(True)
         self.region_note_label.setStyleSheet(_amber_note_style())
@@ -4837,7 +4857,7 @@ class MainWindow(QMainWindow):
             age_h = None
         if age_h is None:
             return "Показаны сохранённые данные региона (возраст неизвестен)."
-        # fmt_hours уже содержит «назад» («30.0 дн назад») — второй «назад»
+        # fmt_hours уже содержит «назад» («30,0 дн назад») — второй «назад»
         # не добавляем (этап 08, T5: «синк» → «синхронизация»)
         return ("Показаны сохранённые данные региона, синхронизация %s."
                 % fmt_hours(age_h))
@@ -6188,8 +6208,37 @@ class MainWindow(QMainWindow):
                 "попробуйте снять её.")
         return lines
 
+    def _update_scope_mode_label(self):
+        """DEF-019 (вердикт 04 §3/§6.1): яркая строка «Сейчас считается:
+        сделки внутри системы якоря (0 прыжков)» + переименование пункта
+        комбо охвата при галочке «Только система якоря» ON и охвате anchor
+        (префикс «Покупка в системе-якоре» сохранён). Хелпер
+        _scope_title_text НЕ меняется (строгое равенство
+        test_hybrid_fast_fixes.py:528); логику include_intra=bool(only_anchor)
+        движок НЕ трогает. Точки обновления: toggle галочки, смена охвата,
+        рендер выдачи (_populate_region_results), пустое состояние
+        (_show_region_empty)."""
+        chk = getattr(self, "region_only_anchor_chk", None)
+        only_a = bool(chk.isChecked()) if chk is not None else False
+        amode = "anchor"
+        if hasattr(self, "area_mode_combo"):
+            amode = self.area_mode_combo.currentData() or "anchor"
+        bright = (amode == "anchor" and only_a)
+        lbl = getattr(self, "region_scope_mode_label", None)
+        if lbl is not None:
+            lbl.setVisible(bright)
+        if hasattr(self, "area_mode_combo"):
+            text = ("Покупка в системе-якоре (внутри системы, 0 прыжков)"
+                    if bright else
+                    "Покупка в системе-якоре (от текущей точки)")
+            if self.area_mode_combo.itemText(0) != text:
+                # setItemText НЕ порождает currentIndexChanged (факт D4-r1):
+                # потребители читают currentData()/currentIndex() — сдвига нет.
+                self.area_mode_combo.setItemText(0, text)
+
     def _show_region_empty(self, result):
         """Пустой межзвёздный результат: причина + действие (по образцу v1/U8)."""
+        self._update_scope_mode_label()  # DEF-019: пустая страница — тоже «страница выдачи»
         self._empty_mode = "region"
         only_a = bool(result.get("only_anchor"))
         amode = result.get("area_mode") or "anchor"
@@ -6624,6 +6673,7 @@ class MainWindow(QMainWindow):
         self._populate_region_results(self._region_offers)
 
     def _populate_region_results(self, rows, sort_headers: bool = True):
+        self._update_scope_mode_label()  # DEF-019
         self.region_table.setRowCount(len(rows))
         # EXEC-P2 (major batch 2026-12-29): карта security строится ОДИН раз
         # на перестроение (прецедент ed_ages) — колонка «Риск» (14).
@@ -6639,17 +6689,15 @@ class MainWindow(QMainWindow):
                 cell_txt += " — %s" % cmark
             values = (o.sell_system_name, o.sell_station_name,
                       cell_txt,
-                      "{:,}".format(r.buy_price).replace(",", " ")
-                      if r.buy_price else "—",
-                      "{:,}".format(r.sell_price).replace(",", " ")
-                      if r.sell_price else "—",
-                      "%.1f" % o.margin_pct,
+                      fmt_cr(r.buy_price) if r.buy_price else "—",
+                      fmt_cr(r.sell_price) if r.sell_price else "—",
+                      fmt_dec(o.margin_pct),
                       str(o.volume_t),
-                      "{:,}".format(o.profit_cr).replace(",", " "),
+                      fmt_cr(o.profit_cr),
                       str(o.hops),
-                      "%.1f" % o.distance_ly,
-                      "%.1f" % o.time_min,
-                      "{:,.0f}".format(o.cr_per_h).replace(",", " "),
+                      fmt_dec(o.distance_ly),
+                      fmt_dec(o.time_min),
+                      fmt_cr(o.cr_per_h),
                       age_flag_label(o.data_age_h, o.age_flag),
                       # F-TR-1: станция покупки видна в строке — дубли
                       # выдачи различимы (0–12 индексы не сдвинуты)
@@ -6928,25 +6976,25 @@ class MainWindow(QMainWindow):
         lines += [
             ("  Вид перелёта: внутри одной системы (без прыжков)"
              if extra.get("area_mode", "anchor") != "anchor" else
-             ("  Вид перелёта: внутри одной системы (без прыжков, дистанция %.1f ly)"
-              % o.distance_ly)) if same_sys else
-            (("  Расстояние перелёта покупка → продажа: %.1f ly" % o.distance_ly)
+             ("  Вид перелёта: внутри одной системы (без прыжков, дистанция %s ly)"
+              % fmt_dec(o.distance_ly))) if same_sys else
+            (("  Расстояние перелёта покупка → продажа: %s ly" % fmt_dec(o.distance_ly))
              if extra.get("area_mode", "anchor") != "anchor" else
-             ("  Расстояние до системы продажи от якоря: %.1f ly" % o.distance_ly)),
+             ("  Расстояние до системы продажи от якоря: %s ly" % fmt_dec(o.distance_ly))),
             _commodity_full_line(o.commodity_name, o.category, o.symbol),
             "",
             "Цены и объём:",
         ]
         if r.buy_price or r.sell_price:
             lines.append("  цены        = купить по %s CR / продать по %s CR" % (
-                "{:,}".format(r.buy_price).replace(",", " ") if r.buy_price else "—",
-                "{:,}".format(r.sell_price).replace(",", " ") if r.sell_price else "—"))
+                fmt_cr(r.buy_price) if r.buy_price else "—",
+                fmt_cr(r.sell_price) if r.sell_price else "—"))
         lines += [
             "  маржа/т     = цена продажи %s − цена покупки %s = %d\u00A0CR" % (
-                "{:,}".format(r.sell_price).replace(",", " ") if r.sell_price else "—",
-                "{:,}".format(r.buy_price).replace(",", " ") if r.buy_price else "—",
+                fmt_cr(r.sell_price) if r.sell_price else "—",
+                fmt_cr(r.buy_price) if r.buy_price else "—",
                 o.unit_margin_cr),
-            "  маржа, %%   = %.1f\u00A0%% (спред к цене покупки)" % o.margin_pct,
+            "  маржа, %%   = %s\u00A0%% (спред к цене покупки)" % fmt_dec(o.margin_pct),
         ]
         if extra.get("buy_stock") is not None or extra.get("sell_demand") is not None:
             lines.append(
@@ -6963,29 +7011,29 @@ class MainWindow(QMainWindow):
         ]
         if extra.get("area_mode", "anchor") != "anchor":
             lines.append(
-                "  время       = %.1f\u00A0мин — односторонний рейс «купил A → "
+                "  время       = %s\u00A0мин — односторонний рейс «купил A → "
                 "продал B» (перелёт плеча + 2×посадка/торговля [ОЦЕНКА], обратное "
-                "плечо НЕ прибавляется; параметры — «Настройки»)" % o.time_min)
+                "плечо НЕ прибавляется; параметры — «Настройки»)" % fmt_dec(o.time_min))
         elif o.hops == 0:
             if "t_intra" in extra and "t_dock" in extra:
                 lines.append(
-                    "  время       = %.1f\u00A0мин = 2×перелёт внутри системы (%.1f) "
-                    "+ 3×посадка/торговля (%.1f) — модель [ОЦЕНКА]"
-                    % (o.time_min, extra["t_intra"], extra["t_dock"]))
+                    "  время       = %s\u00A0мин = 2×перелёт внутри системы (%s) "
+                    "+ 3×посадка/торговля (%s) — модель [ОЦЕНКА]"
+                    % (fmt_dec(o.time_min), fmt_dec(extra["t_intra"]),
+                       fmt_dec(extra["t_dock"])))
             else:
                 lines.append(
-                    "  время       = %.1f\u00A0мин (перелёт внутри системы и "
-                    "посадки, без прыжков; [ОЦЕНКА])" % o.time_min)
+                    "  время       = %s\u00A0мин (перелёт внутри системы и "
+                    "посадки, без прыжков; [ОЦЕНКА])" % fmt_dec(o.time_min))
         else:
             lines.append(
-                "  время       = %.1f\u00A0мин (%s суммарно; [ОЦЕНКА] время "
+                "  время       = %s\u00A0мин (%s суммарно; [ОЦЕНКА] время "
                 "перелёта и посадки — см. «Настройки»)"
-                % (o.time_min,
+                % (fmt_dec(o.time_min),
                    plural(o.hops, "хоп", "хопа", "хопов")))
         lines += [
-            "  CR/час      = %d\u00A0CR / %.1f\u00A0мин × 60 = %s\u00A0CR/час" % (
-                o.profit_cr, o.time_min,
-                "{:,.0f}".format(o.cr_per_h).replace(",", " ")),
+            "  CR/час      = %d\u00A0CR / %s\u00A0мин × 60 = %s\u00A0CR/час" % (
+                o.profit_cr, fmt_dec(o.time_min), fmt_cr(o.cr_per_h)),
             "",
             "Источник и свежесть данных:",
             "  источник: %s" % o.source,
@@ -6997,8 +7045,8 @@ class MainWindow(QMainWindow):
             lines.append("  рынок продажи обновлён: %s" % fmt_data_date(upd_sell))
         else:
             lines.append("  рынок продажи обновлён (дата цен): %s" % fmt_data_date(upd_buy))
-        lines.append("  возраст пары — берётся СТАРШИЙ из двух рынков: %.1f ч (%s)" % (
-            o.data_age_h, AGE_LABELS.get(o.age_flag, o.age_flag)))
+        lines.append("  возраст пары — берётся СТАРШИЙ из двух рынков: %s ч (%s)" % (
+            fmt_dec(o.data_age_h), AGE_LABELS.get(o.age_flag, o.age_flag)))
         lines.append(
             ("  прыжков на плече покупка → продажа: %d (не от якоря)" % o.hops)
             if extra.get("area_mode", "anchor") != "anchor"
@@ -7663,6 +7711,7 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "area_hint_label"):
             return
         mode = self.area_mode_combo.currentData() or "anchor"
+        self._update_scope_mode_label()  # DEF-019: яркая строка + комбо при смене охвата
         if hasattr(self, "area_jumps_spin"):
             self.area_jumps_spin.setEnabled(mode == "jumps")
         chk = getattr(self, "region_only_anchor_chk", None)
@@ -7998,13 +8047,13 @@ class MainWindow(QMainWindow):
                 cell_txt += " — %s" % cmark
             values = (route,
                       cell_txt,
-                      "{:,}".format(o.unit_margin_cr).replace(",", " "),
-                      "%.1f" % o.margin_pct,
+                      fmt_cr(o.unit_margin_cr),
+                      fmt_dec(o.margin_pct),
                       str(o.volume_t),
-                      "{:,}".format(o.profit_cr).replace(",", " "),
-                      "{:,.0f}".format(o.cr_per_h).replace(",", " "),
+                      fmt_cr(o.profit_cr),
+                      fmt_cr(o.cr_per_h),
                       _hops_text(o),
-                      "%.1f" % o.distance_ly if o.distance_ly is not None
+                      fmt_dec(o.distance_ly) if o.distance_ly is not None
                       else "—",
                       age_txt,
                       # EXEC-P2: «Риск» (10) — в КОНЕЦ (индексы 0–9 целы)
@@ -8373,9 +8422,9 @@ class MainWindow(QMainWindow):
             buy_paid = cd.get("buy_paid")
             cargo_t = cd.get("cargo_t")
             unit_m = o.unit_margin_cr
-            unit_paid_s = ("{:,}".format(int(buy_paid)).replace(",", " ")
+            unit_paid_s = (fmt_cr(int(buy_paid))
                            if buy_paid is not None else "не найдена в журнале")
-            sell_s = ("{:,}".format(int(sell_p)).replace(",", " ")
+            sell_s = (fmt_cr(int(sell_p))
                       if sell_p is not None else "—")
             lines = [
                 "РЕЖИМ: продажа груза, который УЖЕ лежит в вашем трюме (Cargo.json)",
@@ -8401,10 +8450,10 @@ class MainWindow(QMainWindow):
                 lines += [
                     "  ваша цена закупки (последнее MarketBuy в журнале): %s CR/т" % unit_paid_s,
                     "  цена скупки на станции: %s CR/т" % sell_s,
-                    "  маржа/т = %s − %s = %d\u00A0CR; маржа %.1f\u00A0%%" % (
-                        sell_s, unit_paid_s, unit_m, o.margin_pct),
+                    "  маржа/т = %s − %s = %d\u00A0CR; маржа %s\u00A0%%" % (
+                        sell_s, unit_paid_s, unit_m, fmt_dec(o.margin_pct)),
                     "  прибыль партии = объём × маржа/т = %g × %d = %s\u00A0CR" % (
-                        o.volume_t, unit_m, "{:,}".format(o.profit_cr).replace(",", " ")),
+                        o.volume_t, unit_m, fmt_cr(o.profit_cr)),
                 ]
             else:
                 lines += [
@@ -8414,15 +8463,16 @@ class MainWindow(QMainWindow):
                     "  в колонках «Маржа» и «Прибыль» указана ВЫРУЧКА за продажу этих тонн,",
                     "  а НЕ чистая прибыль (потраченные при закупке деньги не вычтены):",
                     "  выручка = %g т × %s CR = %s\u00A0CR" % (
-                        o.volume_t, sell_s, "{:,}".format(o.profit_cr).replace(",", " ")),
+                        o.volume_t, sell_s, fmt_cr(o.profit_cr)),
                 ]
             lines += [
-                "  время = %.1f\u00A0мин (перелёт %s + 1 посадка/продажа — модель [ОЦЕНКА], "
+                "  время = %s\u00A0мин (перелёт %s + 1 посадка/продажа — модель [ОЦЕНКА], "
                 "параметры времени из Настроек)" % (
-                    o.time_min, "внутри одной системы" if o.hops == 0 else ("%d прыжков" % o.hops)),
-                "  доходность = прибыль/выручка за %.1f мин × 60 = %s CR/ч" % (
-                    o.time_min, "{:,.0f}".format(o.cr_per_h).replace(",", " ")),
-                "  расстояние до рынка сбыта от вашей системы: %.1f ly" % o.distance_ly,
+                    fmt_dec(o.time_min),
+                    "внутри одной системы" if o.hops == 0 else ("%d прыжков" % o.hops)),
+                "  доходность = прибыль/выручка за %s мин × 60 = %s CR/ч" % (
+                    fmt_dec(o.time_min), fmt_cr(o.cr_per_h)),
+                "  расстояние до рынка сбыта от вашей системы: %s ly" % fmt_dec(o.distance_ly),
                 "  дата цен сбыта в локальной БД: %s (возраст: %s)" % (
                     fmt_data_date(o.data_date), AGE_LABELS.get(o.age_flag, o.age_flag)),
             ]
@@ -8432,7 +8482,7 @@ class MainWindow(QMainWindow):
             if extra.get("status_footer"):
                 lines += ["", extra["status_footer"]]
             return "\n".join(lines)
-        dist_txt = ("%.1f ly" % o.distance_ly if o.distance_ly is not None
+        dist_txt = ("%s ly" % fmt_dec(o.distance_ly) if o.distance_ly is not None
                     else "— (маршрут внутри одной системы)")
         lines = []
         if is_anomalous_margin(o.margin_pct):
@@ -8460,23 +8510,24 @@ class MainWindow(QMainWindow):
             # не разрывается переносом строки
             "  маржа/т  = цена продажи на станции B − цена покупки на станции "
             "A = %d\u00A0CR" % o.unit_margin_cr,
-            "  маржа, %% = %.1f\u00A0%% (спред к цене покупки)" % o.margin_pct,
+            "  маржа, %% = %s\u00A0%% (спред к цене покупки)" % fmt_dec(o.margin_pct),
             "  объём    = минимум из: трюм, капитал/цена, предложение A, "
             "спрос B = %d\u00A0т" % o.volume_t,
             "  прибыль  = объём × маржа/т = %d × %d = %d\u00A0CR"
             % (o.volume_t, o.unit_margin_cr, o.profit_cr),
-            "  время    = %.1f\u00A0мин (%s — перелёт внутри системы и посадки, "
+            "  время    = %s\u00A0мин (%s — перелёт внутри системы и посадки, "
             "без прыжков; [ОЦЕНКА] модель времени см. в «Настройках»)" % (
-                o.time_min, "петля A→B→A" if o.legs == 2 else "одна нога туда"),
-            "  CR/час   = %d\u00A0CR / %.1f\u00A0мин × 60 = %s\u00A0CR/час"
-            % (o.profit_cr, o.time_min,
-               "{:,.0f}".format(o.cr_per_h).replace(",", " ")),
+                fmt_dec(o.time_min),
+                "петля A→B→A" if o.legs == 2 else "одна нога туда"),
+            "  CR/час   = %d\u00A0CR / %s\u00A0мин × 60 = %s\u00A0CR/час"
+            % (o.profit_cr, fmt_dec(o.time_min), fmt_cr(o.cr_per_h)),
             "",
             "Источник данных:",
             "  источник: %s" % o.source,
             "  дата данных: %s" % fmt_data_date(o.data_date),
-            "  возраст данных: %.1f ч (%s)" % (o.data_age_h,
-                                               AGE_LABELS.get(o.age_flag, o.age_flag)),
+            "  возраст данных: %s ч (%s)" % (
+                fmt_dec(o.data_age_h),
+                AGE_LABELS.get(o.age_flag, o.age_flag)),
             "  переходов: %d; дистанция: %s" % (o.hops, dist_txt),
         ]
         # EXEC-P2 (major batch 2026-12-29): блок «Риск и закон»
@@ -8761,9 +8812,8 @@ class MainWindow(QMainWindow):
         cargo_t = int(self.search_cargo_spin.value())
         ship_label = ("%s (трюм %s т)" % (ship.name, cargo_t)
                       if ship is not None else self._settings.ship_name)
-        capital_label = "{:,} CR".format(
-            int(self.capital_edit.text() or self._settings.capital_cr)
-        ).replace(",", " ")
+        capital_label = fmt_cr(
+            int(self.capital_edit.text() or self._settings.capital_cr)) + " CR"
         if self._last_region:
             region_radius = float(self._last_region["radius"])
         else:
@@ -9017,7 +9067,7 @@ class MainWindow(QMainWindow):
                       else str(self._settings.ship_name
                                or "корабль не выбран"))
         capital_cr = int(self.capital_edit.text() or self._settings.capital_cr)
-        capital_label = "{:,} CR".format(capital_cr).replace(",", " ")
+        capital_label = fmt_cr(capital_cr) + " CR"
         default_station = self._plan_default_station(
             sysrec, frozenset(self._settings.forbidden_commodities))
         dlg = SessionPlanDialog(self, anchor, stations, ship_label,
@@ -9505,9 +9555,9 @@ class MainWindow(QMainWindow):
             if leg.note:
                 step += " ★"
             transfer = ("в системе" if leg.distance_ly is None
-                        else "%s / %.1f ly" % (
+                        else "%s / %s ly" % (
                             plural(leg.hops, "хоп", "хопа", "хопов"),
-                            leg.distance_ly))
+                            fmt_dec(leg.distance_ly)))
             # R2-02: пометка контрабанды в колонке товара (leg.contraband —
             # выставляется chain_engine; «неизвестно» ≠ «чисто»)
             cmark = _contraband_mark(getattr(leg, "contraband", ""))
@@ -9532,14 +9582,14 @@ class MainWindow(QMainWindow):
                 leg.system_name, risk_smap)
             rows.append((step, leg.system_name, leg.station_name,
                          commodity_txt,
-                         "{:,} CR".format(leg.buy_price).replace(",", " ")
+                         fmt_cr(leg.buy_price) + " CR"
                          if leg.buy_price else dash,
-                         "{:,} CR".format(leg.sell_price).replace(",", " ")
+                         fmt_cr(leg.sell_price) + " CR"
                          if leg.sell_price else dash,
                          "{:g}".format(leg.volume_t),
                          _fmt_cr(leg.profit_cr),
                          transfer,
-                         "%.1f" % leg.time_min,
+                         fmt_dec(leg.time_min),
                          leg_age,
                          fuel_txt,
                          leg_risk_txt))
@@ -9680,10 +9730,8 @@ class MainWindow(QMainWindow):
             "",
             "Расчёт леги (подстановка чисел):",
             "  покупка = %s\u00A0CR, продажа = %s\u00A0CR"
-            % ("{:,}".format(leg.buy_price).replace(",", " ")
-               if leg.buy_price else "—",
-               "{:,}".format(leg.sell_price).replace(",", " ")
-               if leg.sell_price else "—"),
+            % (fmt_cr(leg.buy_price) if leg.buy_price else "—",
+               fmt_cr(leg.sell_price) if leg.sell_price else "—"),
             "  маржа/т = %d\u00A0CR" % leg.unit_margin_cr,
             "  объём   = минимум из: трюм, капитал/цена, предложение, "
             "спрос = %g\u00A0т" % leg.volume_t,
@@ -10075,6 +10123,7 @@ class MainWindow(QMainWindow):
         ED-36 (F4, пакет фич 2026-12-29): спин «Радиус» гасится ТОЛЬКО в
         охватах, где радиус не используется (anchor/system при галочке);
         в radius/jumps спин активен — охват задаёт радиус (_radius_spin_enabled)."""
+        self._update_scope_mode_label()  # DEF-019: яркая строка + комбо при toggle
         amode = "anchor"
         if hasattr(self, "area_mode_combo"):
             amode = self.area_mode_combo.currentData() or "anchor"
@@ -11948,7 +11997,7 @@ class MainWindow(QMainWindow):
             self.capital_edit.setText(str(s.capital_cr))
             self.set_capital_edit.setText(str(s.capital_cr))
             applied.append("Капитал: %s CR (Balance из Status.json, снимок %s)" % (
-                "{:,}".format(s.capital_cr).replace(",", " "),
+                fmt_cr(s.capital_cr),
                 st_info.get("timestamp") or "—"))
         if st_info.get("legal_state"):
             applied.append("Юридический статус в игре: %s (из Status.json)" % st_info["legal_state"])
@@ -11968,7 +12017,7 @@ class MainWindow(QMainWindow):
             loc.get("system"),
             (" — " + loc.get("station")) if loc.get("station") else "",
             ("%g" % s.cargo_capacity_t) if s.cargo_capacity_t else str(self.search_cargo_spin.value()),
-            "{:,}".format(s.capital_cr).replace(",", " ")))
+            fmt_cr(s.capital_cr)))
         QMessageBox.information(self, "Позиция и параметры из игры", "\n\n".join(applied))
 
     def _read_and_apply_journal(self, manual: bool = True,
@@ -12598,12 +12647,22 @@ class MainWindow(QMainWindow):
     def _toggle_autostart(self, checked: bool):
         """Запрос пользователя 2026-12-28: автозапуск с Windows (по умолчанию
         выключен). Запись в HKCU\\...\\Run — app/autostart.py; при отказе
-        реестра — откат чекбокса и предупреждение."""
+        реестра — откат чекбокса и предупреждение.
+        DEF-015 (вердикт 04 §3): порядок вызовов НЕ меняется (память -> файл
+        -> реестр); обе ветки сбоя откатывают память+чекбокс симметрично,
+        а ветка реестра — ещё и компенсный save файла на старое значение
+        (диск консистентен с памятью; инварианты M4-AUTO-002/M5-SET-010)."""
         self._settings.autostart_with_windows = bool(checked)
         try:
             save_settings(self._settings)
         except OSError as exc:
             self.settings_status.setText("Не удалось сохранить: %s" % exc)
+            # Отказ САМОГО save: файл остался старым — симметричный откат
+            # памяти+чекбокса (иначе рассинхрон диска и памяти).
+            self.set_autostart_chk.blockSignals(True)
+            self.set_autostart_chk.setChecked(not checked)
+            self.set_autostart_chk.blockSignals(False)
+            self._settings.autostart_with_windows = not checked
             return
         try:
             if checked:
@@ -12615,6 +12674,11 @@ class MainWindow(QMainWindow):
             self.set_autostart_chk.setChecked(not checked)
             self.set_autostart_chk.blockSignals(False)
             self._settings.autostart_with_windows = not checked
+            try:
+                save_settings(self._settings)   # откат файла на старое значение
+            except OSError as exc2:
+                self.settings_status.setText(
+                    "Не удалось откатить сохранение настроек: %s" % exc2)
             QMessageBox.warning(
                 self, "Автозапуск",
                 "Не удалось изменить автозапуск Windows: %s" % exc)
@@ -12950,7 +13014,7 @@ class MainWindow(QMainWindow):
     def _fmt_cr(v) -> str:
         if not isinstance(v, (int, float)) or v is None:
             return "—"
-        return "{:,}".format(int(round(v))).replace(",", " ") + " CR"
+        return fmt_cr(v) + " CR"
 
     def _eq_fill_anchor_combo(self, combo: QComboBox):
         if combo is None:
@@ -13496,7 +13560,7 @@ class MainWindow(QMainWindow):
         t.setRowCount(len(self._eq_results))
         for i, r in enumerate(self._eq_results):
             if r.get("price_kind") == "arx" and r.get("price") is not None:
-                price_txt = "{:,}".format(int(r["price"])).replace(",", " ") + " ARX"
+                price_txt = fmt_cr(int(r["price"])) + " ARX"
             else:
                 price_txt = self._fmt_cr(r.get("price")) if r.get("price") is not None else "—"
             pk_txt = {"station": "станция", "catalog": "каталог*", "unknown": "неизв.", "arx": "за ARX"}.get(r.get("price_kind"), "—")
@@ -18470,7 +18534,7 @@ class MainWindow(QMainWindow):
             return
         parts = []
         if st.get("balance_cr") is not None:
-            parts.append("баланс в игре %s CR" % "{:,}".format(st["balance_cr"]).replace(",", " "))
+            parts.append("баланс в игре %s CR" % fmt_cr(st["balance_cr"]))
         if st.get("fuel_main_t") is not None:
             ftxt = "топливо %g т" % st["fuel_main_t"]
             if st.get("fuel_reserve_t") is not None:
@@ -18482,8 +18546,33 @@ class MainWindow(QMainWindow):
                 parts.append("цель навигатора — особая точка в космосе (код %s, не станция)" % dn)
             else:
                 parts.append("цель навигатора: «%s»" % dn)
+        if parts:
+            body = "; ".join(parts)
+        else:
+            # DEF-016 (вердикт 04 §3/§6.3, ГЧ R2-3): нейтрально называем
+            # недостающие индикаторы пользовательским языком (только
+            # отсутствующие; сырые ключи Balance/Fuel/Destination НЕ
+            # печатаем; совет-клауза «где брать данные» — W5 с верификацией
+            # игровой механики). Ветка «файл не прочитан» — отдельный текст.
+            missing = []
+            if st.get("balance_cr") is None:
+                missing.append("баланса")
+            if st.get("fuel_main_t") is None:
+                missing.append("топлива")
+            if not st.get("dest_name"):
+                missing.append("цели навигатора")
+            if len(missing) >= 3:
+                named = "%s, %s и %s" % (missing[0], missing[1], missing[2])
+            elif len(missing) == 2:
+                named = "%s и %s" % (missing[0], missing[1])
+            elif missing:
+                named = missing[0]
+            else:
+                named = "нужных данных"
+            body = ("файл прочитан, но нет %s — данные появятся после "
+                    "обновления Status.json игрой" % named)
         lbl.setText("Из Status.json (снимок %s): %s." % (
-            st.get("timestamp") or "—", "; ".join(parts) if parts else "ключи не найдены"))
+            st.get("timestamp") or "—", body))
 
     def _anchor_from_nav_dest(self):
         st = game_session.read_player_status_extras()
@@ -18860,13 +18949,13 @@ class MainWindow(QMainWindow):
             "",
             "1. Торговля (события MarketSell):",
             "   продаж совершено: %d (на суммарно %g т)" % (st["trades_n"], st["sold_t"]),
-            "   выручка от продаж: %s CR" % "{:,}".format(st["trade_revenue_cr"]).replace(",", " "),
+            "   выручка от продаж: %s CR" % fmt_cr(st["trade_revenue_cr"]),
             "   фактический торговый результат (TotalSale − AvgPricePaid×Count): %s CR" % (
                 ("{:+,.0f}".format(st["trade_profit_cr"]).replace(",", " "))),
             ("   сделок без поля AvgPricePaid (не вошли в расчёт прибыли): %d" % st["no_cost_n"])
             if st["no_cost_n"] else "",
             "2. Награды за задания (MissionCompleted, поле Reward): %s CR за %d заданий" % (
-                "{:,}".format(st["missions_cr"]).replace(",", " "), st["missions_n"]),
+                fmt_cr(st["missions_cr"]), st["missions_n"]),
             "3. Итого торговля + награды за задания: %s CR" % (
                 "{:+,.0f}".format(st["trade_profit_cr"] + st["missions_cr"]).replace(",", " ")),
             "",
@@ -19714,10 +19803,10 @@ class MainWindow(QMainWindow):
                 o.system_name, ring_cell, "%.1f" % o.distance_ly,
                 o.reserve_level,
                 (str(o.hotspot_count) if o.hotspot_count is not None else "—"),
-                "{:,}".format(o.sell_price).replace(",", " "),
+                fmt_cr(o.sell_price),
                 "%s (%s)" % (o.sell_station_name, o.sell_system_name),
                 "%.1f" % o.time_min,
-                "{:,.0f}".format(o.cr_per_h).replace(",", " "),
+                fmt_cr(o.cr_per_h),
                 "%s; %s" % (scan_txt, price_txt),
                 o.target_mineral or "—",
             )

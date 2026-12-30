@@ -393,7 +393,7 @@ def test_ui_region_block(bridge):
               "цена покупки из кэша: %s" % win.region_table.item(0, 3).text())
         check(win.region_table.item(0, 4).text() == "40 000",
               "цена продажи из кэша: %s" % win.region_table.item(0, 4).text())
-        check(win.region_table.item(0, 5).text() == "33.3",
+        check(win.region_table.item(0, 5).text() == "33,3",
               "маржа в процентах (колонка 5): %s" % win.region_table.item(0, 5).text())
         check(win.region_table.item(0, 8).text() == "1",
               "хопы = ceil(4.4/15) = 1: %s" % win.region_table.item(0, 8).text())
