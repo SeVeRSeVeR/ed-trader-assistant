@@ -1177,7 +1177,8 @@ def fetch_mining_data(anchor: str, radius_ly: float = 60.0,
                       reserves: list | None = None, size: int = 50,
                       max_pages: int = 2, refresh: bool = False,
                       timeout_s: float = MINING_TIMEOUT_S,
-                      only_system: bool = False) -> dict:
+                      only_system: bool = False,
+                      allow_network: bool = True) -> dict:
     """База добычи в локальной SQLite (local_cache.db): объектные таблицы
     `mining_rings` (объекты колец с координатами и ВСЕМИ сигналами минералов) и
     `mining_area_scans` (учтённые сетевые охваты сканов с честным временем их
@@ -1192,6 +1193,10 @@ def fetch_mining_data(anchor: str, radius_ly: float = 60.0,
     а приложение получает результат чтением ИЗ `mining_rings` (status='ok').
     Время свежести — всегда честное generated_at снимка (не момент чтения файла).
     only_system=True — сканировать кольца строго внутри системы точки отсчёта.
+    allow_network=False (DEF-012, вердикт 04 — offline UI) — cache-first
+    сохранён (свежий охват -> cache_hit), но при отсутствии свежего охвата
+    подпроцесс fetch_mining.py НЕ запускается: возврат status="offline" с
+    честным detail (UI маппит статус в текст).
     """
     log = _logger("mining")
     path = mining_cache_path(anchor, radius_ly, mineral, ring_type, reserves,
@@ -1219,6 +1224,17 @@ def fetch_mining_data(anchor: str, radius_ly: float = 60.0,
                      "%d колец из mining_rings без сети", anchor, radius_ly, len(sites))
             return {"status": "cache_hit", "data": {"meta": meta, "sites": sites},
                     "detail": "кольца из объектного кэша local_cache.db (без сети)"}
+    # DEF-012 (вердикт 04): offline (allow_network=False) — свежего охвата
+    # НЕТ: честный статус БЕЗ запуска подпроцесса fetch_mining.py (сеть
+    # запрещана). Свежий охват выше отработан как cache_hit при любом
+    # allow_network (cache-first, матрица M5-MIN-002).
+    if not allow_network:
+        log.info("fetch_mining_data: offline — свежего охвата сканов (<24 ч) "
+                 "нет, подпроцесс не запускается (сеть запрещена)")
+        return {"status": "offline", "data": None,
+                "detail": ("Режим «Только сохранённые данные (без сети)»: "
+                           "свежего охвата сканов (<24 ч) нет — сетевой "
+                           "запрос недоступен.")}
     script = SYNC_DIR / MINING_SCRIPT
     cmd = [python_executable(), str(script), "--anchor", anchor,
            "--radius", "%g" % radius_ly, "--size", str(min(50, int(size))),

@@ -2279,7 +2279,7 @@ class MiningWorker(QRunnable, QObject):
     finished = Signal(object)
 
     def __init__(self, anchor, radius_ly, mineral, ring_type, reserves,
-                 refresh=False, only_system=False):
+                 refresh=False, only_system=False, allow_network=True):
         super().__init__()
         QObject.__init__(self)
         self.anchor = anchor
@@ -2289,13 +2289,17 @@ class MiningWorker(QRunnable, QObject):
         self.reserves = reserves
         self.refresh = refresh
         self.only_system = bool(only_system)
+        # DEF-012 (вердикт 04): offline — cache-first БЕЗ права на сетевой
+        # подпроцесс (fetch_mining_data: нет свежего охвата -> status offline).
+        self.allow_network = bool(allow_network)
 
     def run(self):
         try:
             res = sync_service.fetch_mining_data(
                 self.anchor, radius_ly=self.radius_ly, mineral=self.mineral,
                 ring_type=self.ring_type, reserves=self.reserves,
-                refresh=self.refresh, only_system=self.only_system)
+                refresh=self.refresh, only_system=self.only_system,
+                allow_network=self.allow_network)
         except Exception as exc:  # noqa: BLE001
             log.exception("MiningWorker: ошибка загрузки сканов")
             res = {"status": "error", "data": None, "detail": str(exc)}
@@ -2884,6 +2888,10 @@ class MainWindow(QMainWindow):
         self._quick_token = 0
         self._search_t0 = None         # маркер долгого поиска (time.monotonic)
         self._quick_mode_snapshot = ""  # режим на момент запуска (check-and-discard R2)
+        # DEF-018 (вердикт 04 §6.2 Ж-7): one-shot-флаг «Повторить
+        # онлайн-проверку» — принудительный обход TTL-шлюза фазы 1;
+        # потребляется и сбрасывается в _on_hybrid_cache_read.
+        self._retry_bypass_ttl = False
         # Быстрый фильтр товара Ctrl+F (вердикт 03 §2): только видимость строк
         self._commodity_filter_text = ""
         self._commodity_filters = []    # [(edit, indicator_label, table)]
@@ -3141,6 +3149,9 @@ class MainWindow(QMainWindow):
         # чекбокс по умолчанию ВЫКЛ (прежняя семантика «любая» палы).
         self.search_category_combo = QComboBox()
         self.search_category_combo.addItem("Любая", None)
+        # DEF-008: первичная заселка комбо берёт desired из settings.
+        # search_categories (восстановление после перезапуска).
+        self._category_combo_restored = False
         self.search_category_combo.setToolTip(
             "Сужать контракты по категории товара (например, Металлы,\n"
             "Потребительские товары). Список — из каталога товаров\n"
@@ -4215,14 +4226,38 @@ class MainWindow(QMainWindow):
                 "о законе (н/д) фильтром не исключаются."
                 % (anchor, risk.security_token(cat), option))
 
+    def _apply_category_override(self, cfg):
+        """DEF-008 (вердикт 04): комбо «Категория товара» — ЕДИНСТВЕННЫЙ
+        источник истины фильтра (контракт M2-V1CAT-009): выбранная категория
+        сужает поиск; «Любая» ЯРКО снимает фильтр — в т.ч. наследуемый из
+        легаси settings.categories (cfg.categories = None). Единый хелпер для
+        ВСЕХ поисковых путей: _proceed_region_search, run_search,
+        _v2_cfg_from_form (offline/hybrid/пересчёт)."""
+        cat_sel = (self.search_category_combo.currentData()
+                   if hasattr(self, "search_category_combo") else None)
+        return replace(cfg,
+                       categories=frozenset([str(cat_sel)]) if cat_sel
+                       else None)
+
     def _populate_search_category_combo(self):
         """Фича F8: комбо категорий из данных каталога (не выдуманный
         список); текущий выбор сохраняется (программная установка — под
-        blockSignals, handler персиста не срабатывает)."""
+        blockSignals, handler персиста не срабатывает). DEF-008: при
+        ПЕРВИЧНОЙ заселке desired берётся из settings.search_categories
+        (первый валидный элемент) — восстановление после перезапуска;
+        последующие переселки сохраняют состояние виджета."""
         combo = getattr(self, "search_category_combo", None)
         if combo is None:
             return
         current = combo.currentData()
+        if not getattr(self, "_category_combo_restored", False):
+            self._category_combo_restored = True
+            for c in (getattr(self._settings, "search_categories", [])
+                      or []):
+                c = str(c or "").strip()
+                if c:
+                    current = c
+                    break
         was = getattr(self, "_loading_filters", False)
         self._loading_filters = True
         combo.blockSignals(True)
@@ -4533,6 +4568,9 @@ class MainWindow(QMainWindow):
             # "my_station" сужает только в воркере — после резолва по
             # кэшу-ИСТОЧНИКУ (имя+система), "any" — без сужения в любом режиме.
             cfg = replace(cfg, home_station_id=None)
+            # DEF-008: комбо категорий — единый источник истины фильтра;
+            # override продублирован и в region-путь (sync_first-дыра).
+            cfg = self._apply_category_override(cfg)
         except Exception as exc:  # noqa: BLE001
             self._set_error("Настройки поиска некорректны: %s" % exc)
             return
@@ -4668,6 +4706,13 @@ class MainWindow(QMainWindow):
         зонд покрытия НЕ запускается (N-10), Q4b-модалки нет.
         R1-P2-1 (ревью 05): чтение диска — в потоке воркера; UI-поток без
         тяжёлого парсинга (кэш региона — десятки МБ)."""
+        # DEF-018: в offline фазы 1 НЕТ — one-shot-флаг обхода TTL сбрасывается
+        # (предотвращает протечку в следующий поиск). В _proceed_hybrid_search
+        # сброс НЕ ставится: retry поднимает флаг ПЕРЕД run_region_search(),
+        # а _proceed_hybrid_search выполняется синхронно внутри него —
+        # сброс убил бы флаг до асинхронного _on_hybrid_cache_read (который
+        # потребляет его one-shot'ом).
+        self._retry_bypass_ttl = False
         anchor = self.region_anchor_combo.currentText().strip()
         radius = float(self.region_radius_spin.value())
         only_anchor = self.region_only_anchor_chk.isChecked()
@@ -4941,9 +4986,15 @@ class MainWindow(QMainWindow):
         # FIX (2026-12-29): при fallback на region-кэш TTL-пропуск НЕ
         # применяется — онлайн-проверка обязательна (данные фазы 0 не из
         # fast-кэша).
+        # DEF-018: one-shot обход TTL-шлюза от явного клика «Повторить
+        # онлайн-проверку» (Ж-7). Флаг потреблён и сброшен ЗДЕСЬ; bypass
+        # только TTL-условия — guard фазы 1 и семантика фазы 0 сохранены.
         fresh = result.get("fresh")
+        bypass = bool(getattr(self, "_retry_bypass_ttl", False))
+        self._retry_bypass_ttl = False
         ttl_skip_online = (cache is not None and fresh is not None
-                           and not result.get("fast_fallback_region"))
+                           and not result.get("fast_fallback_region")) \
+            and not bypass
         if ttl_skip_online:
             ttl_min = max(1, int(round(ttl_s / 60.0)))
             due_txt = "—"
@@ -5656,8 +5707,30 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _quick_retry_clicked(self):
-        """Кнопка плашки 1: повторить онлайн-проверку."""
+        """Кнопка плашки 1: повторить онлайн-проверку (DEF-018/Ж-7: заявленный
+        принудительный онлайн-повтор — one-shot обход TTL-шлюза фазы 1; если
+        режим экономики сменился после показа плашки — онлайн НЕ заявляется)."""
         self._hide_quick_plate()
+        if self._economy_mode() != getattr(self, "_quick_mode_snapshot", ""):
+            # Пересечение 1 (DEF-018): режим сменился после показа плашки
+            # (например, на «Только сохранённые данные») — онлайн НЕ
+            # заявляется: повторный поиск в текущем режиме + честная
+            # заметка (Ж-7: не заявлять невыполнимое; offline-обещание
+            # вердикт 05 §4.3 соблюдается).
+            self._retry_bypass_ttl = False
+            if hasattr(self, "region_note_label"):
+                self.region_note_label.setText(
+                    "Онлайн-проверка недоступна — режим экономики изменён. "
+                    "Повторный поиск запущен в текущем режиме.")
+                self.region_note_label.setVisible(True)
+            self.run_region_search()
+            return
+        # DEF-018 one-shot: принудительный онлайн-повтор в обход TTL-шлюза
+        # фазы 1; потребляется в _on_hybrid_cache_read. Guard двойного
+        # запуска фазы 1 СОХРАНЯЕТСЯ — bypass только TTL-условия; фаза 0 не
+        # трогается (тултип «сначала сохранённые данные, затем
+        # онлайн-проверка» соблюдается дословно).
+        self._retry_bypass_ttl = True
         self.run_region_search()
 
     @Slot()
@@ -5789,6 +5862,11 @@ class MainWindow(QMainWindow):
         офлайн-сверка с ed.db (канон, возраст по data_date) и кэшем региона.
         False — зонд не запущен (уже идёт / нет данных)."""
         if self._coverage_running or self._data is None:
+            return False
+        # DEF-012 (вердикт 04): offline — ПОЛНЫЙ пропуск зонда покрытия
+        # (0 спавнов; инвариант zero_spawn_triggers:
+        # sphere_probe_anchor_change — смена якоря в offline сети не даёт).
+        if self._economy_mode() == "offline":
             return False
         try:
             systems = self._data.get_systems()
@@ -7313,6 +7391,13 @@ class MainWindow(QMainWindow):
             cur = table.currentRow()
             if 0 <= cur < rows and table.isRowHidden(cur):
                 table.clearSelection()
+                # DEF-009 (контракт M1-FL-030): после clearSelection сброс
+                # current (setCurrentCell(-1,-1)) — клавиатурный путь не
+                # должен открывать детали скрытой строки. Подписок
+                # currentRowChanged на таблицах результатов НЕТ — сброс не
+                # запускает авто-пересчёты; восстановление выделения НЕ
+                # добавляется («молчаливого восстановления нет» — оконтрактно).
+                table.setCurrentCell(-1, -1)
 
     def _reset_commodity_filter(self):
         """СБРОС фильтра (пустое поле + индикатор скрыт + все строки видимы)
@@ -7445,6 +7530,14 @@ class MainWindow(QMainWindow):
         n_st = sum(len([st for st in (s.get("stations") or [])
                         if isinstance(st, dict)]) for s in systems)
         n_word = plural(n_st, "станция", "станции", "станций")
+        # DEF-017 (вердикт 04 §6.6): anchor-import fallback — честная заметка
+        # называет ИМПОРТ РЫНКА ИЗ ИГРЫ (не «синхронизация Spansh», не
+        # «сохранённый региональный кэш»); маркер meta["fallback_source"]=
+        # "anchor_import" доходит до окна через результат воркера (кэш в
+        # result["cache"] / _last_region).
+        if str(meta.get("fallback_source") or "") == "anchor_import":
+            return ("Источник: использован импорт рынка из игры (только "
+                    "система якоря) — %d %s." % (n_st, n_word))
         if str(meta.get("source") or "") == "fast":
             return ("Источник: быстрый кэш рынков — %d %s (время рынка станции "
                     "— в колонке «Возраст данных»; id станций — игровой "
@@ -7714,12 +7807,11 @@ class MainWindow(QMainWindow):
             ), ship), strict_demand=self.strict_demand_chk.isChecked(),
             strict_stock=self.strict_stock_chk.isChecked(),
             cargo_max_t=int(self.search_cargo_spin.value()))
-            # Фича F8: фильтр категории из UI переопределяет категории
-            # настроек (движок фильтрует TradeConfig.categories сам)
-            cat_sel = (self.search_category_combo.currentData()
-                       if hasattr(self, "search_category_combo") else None)
-            if cat_sel:
-                cfg = replace(cfg, categories=frozenset([str(cat_sel)]))
+            # Фича F8 + DEF-008: фильтр категории из UI переопределяет
+            # категории настроек (движок фильтрует TradeConfig.categories
+            # сам); «Любая» ЯРКО снимает фильтр (в т.ч. легаси
+            # settings.categories) — единый хелпер всех поисковых путей.
+            cfg = self._apply_category_override(cfg)
         except Exception as exc:  # noqa: BLE001
             self._set_error("Настройки поиска некорректны: %s" % exc)
             return
@@ -8084,6 +8176,11 @@ class MainWindow(QMainWindow):
         if obj is table:
             row = table.currentRow()
             if 0 <= row < len(self._offers):
+                # DEF-009 (M1-FL-030): детали скрытой строки НЕ открываются
+                # — событие поглощено (защита в глубину, дублирует сброс
+                # current в _apply_commodity_filter осознанно).
+                if table.isRowHidden(row):
+                    return True
                 self._open_details(row)
                 return True
         # ГЧ п.10 (этап 04): Enter в region_table — детали видимой строки
@@ -8092,6 +8189,9 @@ class MainWindow(QMainWindow):
         if obj is rtable:
             row = rtable.currentRow()
             if 0 <= row < len(self._region_offers):
+                # DEF-009 (M1-FL-030): детали скрытой строки НЕ открываются.
+                if rtable.isRowHidden(row):
+                    return True
                 self._open_region_details(row)
                 return True
         return super().eventFilter(obj, event)
@@ -10213,9 +10313,16 @@ class MainWindow(QMainWindow):
         fast_busy = bool(getattr(self, "_fast_manual_running", False))
         region_busy = bool(getattr(self, "_region_sync_running", False)
                            or getattr(self, "_region_running", False))
+        # DEF-012 (риск :10060-10061): busy-состояние eq/ft/mining-групп —
+        # как у region-группы: во время прогона кнопки НЕ разблокируются.
+        eq_busy = bool(getattr(self, "_eq_running", False))
+        mining_busy = bool(getattr(self, "_mining_running", False))
         region_ids = {id(getattr(self, a, None)) for a in
                       ("sync_region_tab_btn", "sync_region_refresh_btn",
                        "econ_from_pos_btn")}
+        eq_ids = {id(getattr(self, a, None)) for a in
+                  ("eq_sync_btn", "eq_force_btn", "ft_sync_plan_btn")}
+        mining_ids = {id(getattr(self, "mining_force_btn", None))}
         for btn, tip in getattr(self, "_network_btns", []):
             if btn is None:
                 continue
@@ -10233,6 +10340,10 @@ class MainWindow(QMainWindow):
                 btn.setEnabled(not fast_busy)
             elif id(btn) in region_ids:
                 btn.setEnabled(not (region_busy or fast_busy))
+            elif id(btn) in eq_ids:
+                btn.setEnabled(not eq_busy)
+            elif id(btn) in mining_ids:
+                btn.setEnabled(not mining_busy)
             else:
                 btn.setEnabled(True)
 
@@ -11364,15 +11475,19 @@ class MainWindow(QMainWindow):
         # U9: «Мин. прибыль» — только на вкладке поиска (здесь дубля нет)
         self.save_btn = QPushButton("Сохранить")
         # UXP-3 (вердикт 08 §4): слитый тултип — две модели сохранения,
-        # без внутреннего пути %LOCALAPPDATA%... (токен 303 px)
+        # без внутреннего пути %LOCALAPPDATA%... DEF-021 (tooltip_updated_
+        # fix_04, вердикт 04 §6.4): назван пересчёт ВИДИМОЙ выдачи при
+        # сохранении (регион — по локальному кэшу без сети; контрактный
+        # поиск — полным поиском). Тело ≤450 зн. по стандарту тултипов.
         self.save_btn.setToolTip(
-            "Сохранить все поля формы вкладки «Настройки» в файл настроек "
-            "программы, подтянуть новый трюм/капитал/корабль в панели поиска "
-            "и добычи и перезапустить обычный поиск. Поля формы сохраняются "
-            "этой кнопкой; переключатели групп «Программа» и «Оверлей» и "
-            "интервал авто-синхронизации региона сохраняются сразу при "
-            "изменении. Где лежит файл настроек — тема «Перенос настроек и "
-            "кэша» на вкладке «Помощь».")
+            "Сохранить все поля формы вкладки «Настройки» в файл настроек, "
+            "подтянуть новый трюм/капитал/корабль в панели поиска и добычи "
+            "и пересчитать видимую выдачу: регион «От текущей точки» — по "
+            "локальному кэшу без сети; контрактный поиск — полным поиском. "
+            "Поля формы сохраняются этой кнопкой; переключатели групп и "
+            "интервал авто-синхронизации сохраняются сразу при изменении. "
+            "Где лежит файл настроек — тема «Перенос настроек и кэша» на "
+            "вкладке «Помощь».")
         self.save_btn.clicked.connect(self._save_settings)
         self.settings_status = QLabel("")
         # UXP-3: save_btn и статус-метка — ИЗ QScrollArea в нижний ряд
@@ -11416,6 +11531,12 @@ class MainWindow(QMainWindow):
         self._update_chain_refresh_btn()
         # Вердикт 05 §4.3 п.3: явные сетевые кнопки — под offline-гейт
         self._update_network_buttons_enabled()
+        # DEF-018 (пересечение 1, ПЕРВИЧНЫЙ фикс): плашка быстрых режимов
+        # при смене режима НЕДЕЙСТВИТЕЛЬНА — кнопка «Повторить
+        # онлайн-проверку» не должна оставаться и лгать после перехода в
+        # offline (консистентно с run-in-progress веткой обработчиков
+        # быстрого поиска).
+        self._hide_quick_plate()
         # UX-29 N4 (UX-2 С5): статус фонового синка зависит от режима.
         self._update_bg_status()
         self.settings_status.setText(
@@ -13174,6 +13295,9 @@ class MainWindow(QMainWindow):
             "сохраняет в локальный кэш (с датами обновления источника) и сразу "
             "выполняет поиск. Если свежий охват (<24 ч) уже в кэше — сеть не "
             "вызывается.")
+        # DEF-012 (вердикт 04): явная сетевая кнопка — под offline-гейт;
+        # тултип сохранён ДО подмены (паттерн вердикт 05 §4.3 п.3).
+        self._network_btns.append((self.eq_sync_btn, self.eq_sync_btn.toolTip()))
         self.eq_sync_btn.clicked.connect(lambda: self.sync_equipment_and_search(False))
         r4.addWidget(self.eq_sync_btn)
         # Этап 08 (T11/U3-11): единое имя действия с вкладкой «Синхронизация»
@@ -13182,6 +13306,8 @@ class MainWindow(QMainWindow):
             "Обходит свежий охват <24 ч и файловый кэш скрипта: заново запрашивает Spansh прямо сейчас. "
             "Учтите: сами даты обновления магазина зависят от того, когда игроки посещали станцию — свежесть "
             "даты источника видна в колонке «Возраст данных».")
+        # DEF-012: явная сетевая кнопка — под offline-гейт.
+        self._network_btns.append((self.eq_force_btn, self.eq_force_btn.toolTip()))
         self.eq_force_btn.clicked.connect(lambda: self.sync_equipment_and_search(True))
         r4.addWidget(self.eq_force_btn)
         self.eq_import_game_btn = QPushButton("Импорт из файлов игры")
@@ -13504,6 +13630,14 @@ class MainWindow(QMainWindow):
                                     % (r.get("system_name"), r.get("station_name")))
 
     def sync_equipment_and_search(self, refresh: bool = False):
+        # DEF-012 (вердикт 04): offline-гейт в глубину — статусный текст (по
+        # образцу OFFLINE_SYNC_REGION_TEXT) и выход БЕЗ спавна.
+        if self._economy_mode() == "offline":
+            self.eq_status_label.setText(
+                "Режим «Только сохранённые данные (без сети)»: синхронизация "
+                "наличия станций недоступна — переключите режим экономики в "
+                "«Настройки» → «Поиск маршрутов (режим экономики)».")
+            return
         if self._eq_running:
             self.eq_status_label.setText("Синхронизация наличия уже выполняется — дождитесь завершения.")
             return
@@ -13967,6 +14101,9 @@ class MainWindow(QMainWindow):
         sr3.addWidget(self.ft_db_plan_btn)
         self.ft_sync_plan_btn = QPushButton("Синхронизировать и план")
         self.ft_sync_plan_btn.setToolTip("Синхронизировать регион и построить план: загрузить/обновить станции Spansh в охвате точки покупок через sync-подпроцесс в local_cache.db и построить план закупки.")
+        # DEF-012: явная сетевая кнопка — под offline-гейт.
+        self._network_btns.append((self.ft_sync_plan_btn,
+                                   self.ft_sync_plan_btn.toolTip()))
         self.ft_sync_plan_btn.clicked.connect(lambda: self.sync_fit_shopping_and_plan(False))
         sr3.addWidget(self.ft_sync_plan_btn)
         self.ft_plan_text_btn = QPushButton("План текстом")
@@ -16396,6 +16533,14 @@ class MainWindow(QMainWindow):
             self.ft_plan_status_label.setText("Сначала постройте план — копировать пока нечего.")
 
     def sync_fit_shopping_and_plan(self, refresh: bool = False):
+        # DEF-012 (вердикт 04): offline-гейт в глубину — статусный текст и
+        # выход БЕЗ спавна (образец OFFLINE_SYNC_REGION_TEXT).
+        if self._economy_mode() == "offline":
+            self.ft_plan_status_label.setText(
+                "Режим «Только сохранённые данные (без сети)»: синхронизация "
+                "наличия магазинов недоступна — переключите режим экономики "
+                "в «Настройки» → «Поиск маршрутов (режим экономики)».")
+            return
         if self._eq_running:
             self.ft_plan_status_label.setText("Синхронизация наличия уже выполняется — дождитесь окончания текущей.")
             return
@@ -17924,7 +18069,13 @@ class MainWindow(QMainWindow):
             def _open(url=str(release_page)):
                 QDesktopServices.openUrl(QUrl(url))
 
-            open_btn.clicked.connect(_open)
+            # DEF-013 (вердикт 04): clicked emits checked=False POSITIONALLY —
+            # голая передача слота затирает дефолтный url (_open(False) ->
+            # QUrl(False) -> TypeError). Обёртка `lambda _=False: _open()` —
+            # идиома кодовой базы (:9604/:9606, tray.py:172); functools.
+            # partial НЕ использует (принимает positional bool и передаёт его
+            # в url — тот же TypeError; факт D3-r1).
+            open_btn.clicked.connect(lambda _=False: _open())
         box.addButton(QMessageBox.Close if has_open else QMessageBox.Ok)
         return box
 
@@ -18246,12 +18397,10 @@ class MainWindow(QMainWindow):
             ), ship), strict_demand=self.strict_demand_chk.isChecked(),
                 strict_stock=self.strict_stock_chk.isChecked(),
                 cargo_max_t=int(self.search_cargo_spin.value()))
-            # Фича F8: фильтр категории товара (v2 — то же поле
-            # TradeConfig.categories; движок фильтрует сам)
-            cat_sel = (self.search_category_combo.currentData()
-                       if hasattr(self, "search_category_combo") else None)
-            if cat_sel:
-                cfg = replace(cfg, categories=frozenset([str(cat_sel)]))
+            # Фича F8 + DEF-008: фильтр категории товара (v2 — то же поле
+            # TradeConfig.categories; движок фильтрует сам); «Любая» ЯРКО
+            # снимает фильтр — единый хелпер всех поисковых путей.
+            cfg = self._apply_category_override(cfg)
             # Контракт точки закупки (вердикт 03 §8.2 Г): побочный эффект
             # to_trade_config (home_station_id=player_station_id) СНЯТ единым
             # сбросом для ВСЕХ call-site'ов этой функции при режиме "any"
@@ -18686,12 +18835,21 @@ class MainWindow(QMainWindow):
         data = game_session.read_session_events()
         st = game_session.compute_session_profit(
             data["events"], data.get("file"), data.get("truncated"))
-        cr_h_t = ("{:,.0f}".format(st["cr_per_h_trade"]).replace(",", " ") + " CR/ч")
+        # DEF-020 (вердикт 04): СНАЧАЛА None-проверка, потом формат —
+        # compute_session_profit ГАРАНТИРОВАНно возвращает cr_per_h_* = None
+        # при span_h < 0.05 или отсутствии продаж/сделок
+        # (game_session.py:203-204); прежний порядок «формат до
+        # None-проверки» ронял диалог на пустом журнале (TypeError).
         if st["cr_per_h_trade"] is None:
             cr_h_t = "не считается (мало времени охвата <3 мин или нет продаж)"
-        cr_h_all = ("{:,.0f}".format(st["cr_per_h_total"]).replace(",", " ") + " CR/ч")
+        else:
+            cr_h_t = ("{:,.0f}".format(st["cr_per_h_trade"]).replace(",", " ")
+                      + " CR/ч")
         if st["cr_per_h_total"] is None:
             cr_h_all = "не считается"
+        else:
+            cr_h_all = ("{:,.0f}".format(st["cr_per_h_total"]).replace(",", " ")
+                        + " CR/ч")
         lines = [
             "ФАКТИЧЕСКИЙ ЗАРАБОТОК ПО ЖУРНАЛУ ИГРЫ (только факты событий)",
             "Файл журнала сессии: %s%s" % (
@@ -18835,6 +18993,12 @@ class MainWindow(QMainWindow):
     @Slot()
     def _save_settings(self):
         s = self._settings
+        # DEF-021 (вердикт 04 §6.4): снимок «актуальной была страница
+        # v2-результатов» ДЕЛАЕТСЯ ДО сохранения (условие «перед
+        # сохранением» — именно этот снимок; перезагрузка UI ниже его не
+        # меняет, но снимок фиксирует намерение явно).
+        v2_was_current = (self.states.currentWidget()
+                          is self._region_results_page)
         s.player_system = self.set_system_edit.text().strip() or s.player_system
         # U5: станция — из дропдауна (currentData: station_id или None)
         s.player_station_id = self.set_station_combo.currentData()
@@ -18886,9 +19050,25 @@ class MainWindow(QMainWindow):
         self._load_filters()
         self._sync_cargo_spins_from_settings()
         self._load_settings_tab()
-        # Пересчитываем фоново и при сохранении с вкладки «Настройки», иначе
-        # пользователь при возврате видел таблицу со СТАРЫМ кораблём/капиталом
-        self.run_search()
+        # DEF-021 (GAPS-M5-2, вердикт 04 §6.4 — дословная ветка): «Сохранить»
+        # НЕ вырывает пользователя со страницы v2-результатов: если перед
+        # сохранением актуальной была страница v2-результатов ->
+        # _recalc_region_view() (сети 0), run_search() НЕ вызывается; иначе —
+        # run_search() как сейчас; если _last_region отсутствует ->
+        # run_search() (пересчёт вернул False).
+        if v2_was_current:
+            if not self._recalc_region_view():
+                # _last_region пуст (v2-вида нет) — обычный поиск как сейчас.
+                self.run_search()
+        else:
+            if self._last_region:
+                # v2 не показана, но кэш «От текущей точки» существует —
+                # честная фраза о том, когда таблица обновится.
+                self.settings_status.setText(
+                    "Настройки сохранены (%LOCALAPPDATA%\\EDTraderAssistant\\"
+                    "settings.json); таблица «От текущей точки» обновится "
+                    "при следующем поиске.")
+            self.run_search()
 
     # ------------------------------------------------------------------ добыча
 
@@ -19090,6 +19270,11 @@ class MainWindow(QMainWindow):
         self.mining_force_btn.setToolTip(
             "Принудительно загрузить свежие сканы колец Spansh через сетевой "
             "sync-модуль (с паузой ≥2 с между запросами), затем пересчитать цены")
+        # DEF-012: явная сетевая кнопка — под offline-гейт. mining_search_btn
+        # НЕ регистрируется и НЕ гасится (матрица M5-MIN-002: cache-first
+        # поиск разрешён и в offline — allow_network=False в fetch_mining_data).
+        self._network_btns.append((self.mining_force_btn,
+                                   self.mining_force_btn.toolTip()))
         self.mining_force_btn.clicked.connect(
             lambda: self.run_mining_search(refresh=True))
         self.mining_details_btn = QPushButton("Детали выбранного места")
@@ -19310,6 +19495,17 @@ class MainWindow(QMainWindow):
             sell_system_name=sell_sys)
 
     def run_mining_search(self, refresh: bool = False):
+        # DEF-012 (вердикт 04): в offline блокируется refresh=True НА ВХОДЕ;
+        # refresh=False остаётся cache-first (матрица M5-MIN-002:
+        # mining_search_btn АКТИВЕН — fetch_mining_data получает
+        # allow_network=False: без свежего охвата — честный статус offline
+        # БЕЗ спавна подпроцесса).
+        if refresh and self._economy_mode() == "offline":
+            self.mining_status_label.setText(
+                "Режим «Только сохранённые данные (без сети)»: принудительное "
+                "обновление сканов недоступно — переключите режим экономики "
+                "в «Настройки» → «Поиск маршрутов (режим экономики)».")
+            return
         if self._mining_running:
             self.mining_status_label.setText("Поиск мест добычи уже выполняется — подождите.")
             return
@@ -19338,7 +19534,11 @@ class MainWindow(QMainWindow):
             % (anchor, radius, " [принудительное обновление]" if refresh else ""))
         worker = MiningWorker(anchor, radius, mineral, ring_type, reserves,
                               refresh=refresh,
-                              only_system=self.mining_only_system_chk.isChecked())
+                              only_system=self.mining_only_system_chk.isChecked(),
+                              # DEF-012: offline — cache-first без права на
+                              # сетевой подпроцесс.
+                              allow_network=(self._economy_mode()
+                                             != "offline"))
         worker.finished.connect(self._on_mining_finished)
         self._active_workers.append(worker)
         worker.finished.connect(lambda *a: self._active_workers.remove(worker))
@@ -19351,6 +19551,15 @@ class MainWindow(QMainWindow):
         self.mining_search_btn.setEnabled(True)
         self.mining_force_btn.setEnabled(True)
         status = (result or {}).get("status", "error")
+        # DEF-012: offline — честный статус (свежего охвата нет, сети нет),
+        # НЕ «ошибка получения сканов».
+        if status == "offline":
+            self.mining_status_label.setText(
+                str((result or {}).get("detail")
+                    or "Режим «Только сохранённые данные (без сети)»: "
+                       "свежего охвата сканов нет — сетевой запрос "
+                       "недоступен."))
+            return
         if status == "error" or not result.get("data"):
             self._mining_offers = []
             self.mining_table.setRowCount(0)

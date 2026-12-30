@@ -45,6 +45,29 @@ if not os.environ.get("ED_TRADER_USER_DATA"):
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
+# Санкция ГЧ 2026-12-30 (волна W3, межволновой конфликт W1-B/W1-F): под
+# изоляцией get_status() читает ТОЛЬКО профильный STATE_FILE (repo-fallback
+# рантайм-состояния убран). Строка «Детали» («49 кораблей») — каноническая
+# марка репозиторного sync_state. Посев профиля копией репозиторного
+# sync_state.json, если профильное состояние отсутствует/пусто (чужие
+# записи профиля — run_all: общий профиль — НЕ перезаписываются).
+# Прецедент: test_cli.py (санкция W1-F, docs/decision-log.md).
+import json as _json
+
+_repo_state = ROOT / "data" / "sync_state.json"
+_profile_state = (Path(os.environ["ED_TRADER_USER_DATA"])
+                  / "data" / "sync_state.json")
+if _repo_state.is_file():
+    _cur = None
+    if _profile_state.is_file():
+        try:
+            _cur = _json.loads(_profile_state.read_text(encoding="utf-8"))
+        except Exception:
+            _cur = None
+    if not (isinstance(_cur, dict) and _cur):
+        _profile_state.parent.mkdir(parents=True, exist_ok=True)
+        _profile_state.write_bytes(_repo_state.read_bytes())
+
 CHECKS = 0
 
 
