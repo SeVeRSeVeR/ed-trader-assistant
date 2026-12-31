@@ -298,9 +298,14 @@ def find_trades(rows: list[MarketRow], cfg: TradeConfig,
             # предикат can_land для pads_*=None по-прежнему False.
             landable[st.station_id] = st
             if on_warning is not None:
+                # WM-UX-C1 P2-1 (находки UX-1 F1 / UX-2 P2-UX2-F2): глосс
+                # термина + следствие, как в v2-строках; подстрока «допущена
+                # без проверки палы» сохранена — запинена в
+                # test_search_pads_scope_fix.py:97 и test_trade_engine.py:330.
                 on_warning(
                     f"Станция '{st.station_name}' (id {st.station_id}): "
-                    "нет данных о палах — допущена без проверки палы")
+                    "нет данных о палах (посадочных площадках) — допущена "
+                    "без проверки палы; корабль может не сесть")
             continue
         if can_land(cfg.pad_size, st):
             landable[st.station_id] = st

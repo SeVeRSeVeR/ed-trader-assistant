@@ -18,8 +18,11 @@
     видимых полях ни одной строки его быть не должно.
 
 UNIT-уровень (БЕЗ Qt): `user_note_for`, заметки `build_rows` и
-`engineering_calc._discrepancy_notes`. Свип живого окна — отдельная
-проверка другого исполнителя (не дублируется здесь).
+`engineering_calc._discrepancy_notes`. Волна WM-UX-C2: свип ВСЕХ видимых
+полей инженерного калькулятора (константы заметок, `_discrepancy_notes`,
+`bp["notes"]`, тексты допущений) на те же паттерны плюс `\\bED-\\d+\\b`.
+Свип живого окна — отдельная проверка другого исполнителя (не дублируется
+здесь).
 Запуск из корня проекта: `python app/tests/test_engineering_user_notes.py`.
 """
 from __future__ import annotations
@@ -63,8 +66,8 @@ WEAPON_OVERCHARGED_NOTE = (
     "«Overcharged» для оружия (с ограничением магазина у Multi-cannon и "
     "общий вариант) — сохранены обе.")
 
-# Паттерны внутренних идентификаторов (UX-A7 вердикта 05): ноль хитов
-# в видимых строках.
+# Паттерны внутренних идентификаторов (UX-A7 вердикта 05 + \bED-\d+\b из
+# волны WM-UX-C2): ноль хитов в видимых строках.
 INTERNAL_PATTERNS = [
     r"GAPS\s+ED-\d+",
     r"EXEC-[A-Z0-9]+",
@@ -74,6 +77,7 @@ INTERNAL_PATTERNS = [
     r"\bMC_[A-Z]\w+",
     r"\bid \d{2,3}\b",
     r"cross_check",
+    r"\bED-\d+\b",
 ]
 
 
@@ -196,6 +200,103 @@ def test_discrepancy_notes_clean():
         for n in ec._discrepancy_notes(fake_meta, fd):
             check(not _hits(n),
                   "без внутренних идентификаторов %r: %s" % (fd, _hits(n)))
+
+
+def _resolve_ast_string(node):
+    """Строковое значение из AST-узла константы: строковый литерал, Name
+    (модульная константа engineering_calc), Attribute (константа смежного
+    модуля) или BinOp Add (конкатенация частей)."""
+    import ast as _ast
+    if isinstance(node, _ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, _ast.Name):
+        v = getattr(ec, node.id, None)
+        return v if isinstance(v, str) else None
+    if isinstance(node, _ast.Attribute):
+        base = None
+        if isinstance(node.value, _ast.Name):
+            if node.value.id in ("ec", "engineering_calc"):
+                base = ec
+            elif node.value.id in ("el", "engineering_lookup"):
+                base = el
+        if base is not None:
+            v = getattr(base, node.attr, None)
+            return v if isinstance(v, str) else None
+        return None
+    if isinstance(node, _ast.BinOp) and isinstance(node.op, _ast.Add):
+        left = _resolve_ast_string(node.left)
+        right = _resolve_ast_string(node.right)
+        if left is not None and right is not None:
+            return left + right
+        return None
+    return None
+
+
+def _assumption_texts():
+    """Видимые тексты допущений: строковые элементы
+    `result["assumptions"] = [...]` в evaluate_selection (источник —
+    app/engineering_calc.py; комментарии и docstring'ы НЕ видимы и не
+    берутся)."""
+    import ast
+    src = (ROOT / "app" / "engineering_calc.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    texts = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Assign):
+            continue
+        for target in node.targets:
+            is_assumptions = (
+                isinstance(target, ast.Subscript)
+                and isinstance(target.value, ast.Name)
+                and target.value.id == "result"
+                and isinstance(target.slice, ast.Constant)
+                and target.slice.value == "assumptions"
+            )
+            if is_assumptions and isinstance(node.value, (ast.List, ast.Tuple)):
+                for elt in node.value.elts:
+                    text = _resolve_ast_string(elt)
+                    if text is not None:
+                        texts.append(text)
+    return texts
+
+
+def test_calc_visible_fields_no_internal_ids():
+    """WM-UX-C2 (остаток класса UX-A7): НИ ОДНО видимое поле инженерного
+    калькулятора не содержит внутренних идентификаторов (включая паттерн
+    `\\bED-\\d+\\b`): константы заметок (PRICE_NOTE и др.), заметки
+    _discrepancy_notes/bp["notes"] ВСЕХ blueprint'ов датасета и тексты
+    допущений assumptions."""
+    visible = []
+    for name in ("COVERAGE_NOTE", "PRICE_NOTE", "ROLL_NOTE",
+                 "SEMANTICS_ASSUMPTION", "ESTIMATE_TAG"):
+        value = getattr(ec, name, "")
+        if isinstance(value, str):
+            visible.append((name, value))
+    ds = _dataset()
+    meta = (ds.get("meta") or {}) if ds else {}
+    fds = set()
+    if ds:
+        for bp in ds.get("blueprints") or []:
+            if isinstance(bp, dict) and isinstance(bp.get("fdname"), str):
+                fd = bp["fdname"].strip()
+                if fd:
+                    fds.add(fd)
+    # bp["notes"] в build_selections наполняется ТОЛЬКО _discrepancy_notes
+    # (включая записные случаи '*' и пустой fdname).
+    fds.update(["*", "", "Weapon_Overcharged", "ShieldGenerator_Reinforced"])
+    for fd in sorted(fds):
+        for note in ec._discrepancy_notes(meta, fd):
+            visible.append(("_discrepancy_notes(%r)" % fd, note))
+    for i, text in enumerate(_assumption_texts()):
+        visible.append(("assumptions[%d]" % i, text))
+    check(len(visible) >= 12,
+          "видимые поля калькулятора собраны: %d (ожидалось >= 12)"
+          % len(visible))
+    for name, text in visible:
+        hits = _hits(text)
+        check(not hits,
+              "%s: без внутренних идентификаторов: %r -> %s"
+              % (name, text[:80], hits))
 
 
 def main():

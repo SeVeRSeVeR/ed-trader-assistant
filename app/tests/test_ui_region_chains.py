@@ -1560,6 +1560,46 @@ def test_area_coords_missing_warning():
           "coords: две системы — сводка «(и ещё 1)» + «ними»: %r" % warns5)
 
 
+def test_ux_c1_ttl_expansion(bridge):
+    """WM-UX-C1 P2-3 (находка UX-1 F2): аббревиатура «TTL» без расшифровки —
+    экранная метка «свежий (TTL 6 ч)» и тема 4 «Помощи»; добавлена
+    человеческая расшифровка («обновлялся менее 6 ч назад» / «срок жизни»).
+    Красный до: оба текста содержали «TTL»."""
+    from app import sync_service
+    from app.settings import default_settings
+    from app.window import MainWindow
+    from test_ui_smoke import FakeDataLayer
+
+    win = MainWindow(FakeDataLayer(), default_settings(), bridge)
+    try:
+        # Метка: ветка головы файла (in-memory кэша нет) + свежий.
+        orig_head = sync_service.region_cache_head
+        orig_fresh = sync_service.region_cache_fresh
+        try:
+            sync_service.region_cache_head = lambda *a, **k: {
+                "generated_at": "2026-12-30T08:00:00Z"}
+            sync_service.region_cache_fresh = lambda *a, **k: True
+            win._last_region = None
+            win._update_region_cache_label()
+            text = win.region_cache_label.text()
+            check("TTL" not in text,
+                  "WM-UX-C1 P2-3: метка — без аббревиатуры «TTL»: %r" % text)
+            check("свежий (обновлялся менее 6 ч назад)" in text,
+                  "WM-UX-C1 P2-3: расшифровка в метке: %r" % text)
+        finally:
+            sync_service.region_cache_head = orig_head
+            sync_service.region_cache_fresh = orig_fresh
+        # Тема 4 «Помощи».
+        body4 = win._help_topics[3][1]
+        check("TTL" not in body4,
+              "WM-UX-C1 P2-3: тема 4 — без «TTL»: %r" % body4[:120])
+        check("срок жизни" in body4,
+              "WM-UX-C1 P2-3: расшифровка «срок жизни» в теме 4: %r"
+              % body4[:120])
+    finally:
+        win.close()
+
+
 def test_settings_station_combo_region_cache(bridge):
     """Настройки → станция игрока: система вне ed.db (только Sol там), но есть
     в кэше региона — дропдаун заполняется станциями кэша, выбор сохраняется."""
@@ -2158,6 +2198,8 @@ def main():
     test_ux_a3_error_plate_human_text(bridge)
     # Волна WM-UX-A (вердикт 05 §2(б) кол.1 п.4): coords-warning охвата
     test_area_coords_missing_warning()
+    # Волна WM-UX-C1 (находка UX-1 F2): расшифровка «TTL» на месте
+    test_ux_c1_ttl_expansion(bridge)
     test_settings_station_combo_region_cache(bridge)
     test_region_sync_tray_balloons(bridge)
     test_region_use_player_system_anchor(bridge)

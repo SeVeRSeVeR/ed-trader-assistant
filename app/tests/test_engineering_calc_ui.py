@@ -218,10 +218,15 @@ def test_working_scenario():
         check("[ОЦЕНКА]" in summary, "итоги содержат метку [ОЦЕНКА]")
         check("Масса фита" in summary and "Цена" in summary,
               "итоги: масса и цена на месте: %r" % summary[:200])
-        # Заметки: покрытие + ED-17 + quality-ролл.
+        # Заметки: покрытие + цена инженерии + quality-ролл (пин — строгий
+        # по СОДЕРЖАНИЮ заметки, не по внутренним идентификаторам: WM-UX-C2).
         notes = win.ft_eng_calc_notes_label.text()
         check("81 blueprint" in notes, "заметка покрытия: %r" % notes[:120])
-        check("ED-17" in notes, "заметка цены инженерии (ED-17)")
+        check("CR-стоимость инженерии" in notes
+              and "не рассчитываются" in notes
+              and "каталожная цена" in notes,
+              "заметка цены инженерии: допущение о нерасчёте CR на месте: %r"
+              % notes[:200])
         check("quality-ролл" in notes.lower() or "диапазон" in notes,
               "заметка quality-ролла")
         # Броня: выбранная броня + Armour_HeavyDuty — итоговая броня в итогах.

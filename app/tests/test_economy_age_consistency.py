@@ -140,6 +140,34 @@ def test_banner_after_fresh_sync():
         win.close()
 
 
+def test_banner_age_not_duplicated():
+    """WM-UX-C1 P2-2 (находка UX-2 P2-UX2-F1): баннер НЕ печатает один и
+    тот же возраст дважды — хвост fmt_hours(age_h) сохранён (запинен в
+    test_banner_text_dump_date, канон DEF-011 разделитель), а дата снимка
+    оставляет только ДАТУ (fmt_data_date печатает возраст внутри себя).
+    Красный до: «(30.0 ч назад) (30,0 ч назад)» — два возраста с разными
+    десятичными разделителями."""
+    from app import sync_service as ss
+    from app.window import fmt_hours
+    win, app = _make_win()
+    orig_h = ss.economy_age_hours
+    orig_s = ss.get_status
+    try:
+        ss.economy_age_hours = lambda state=None: 30.0
+        ss.get_status = lambda: {"spansh_economy": {"data_date": _iso(30.0)}}
+        win._update_age_banner()
+        txt = win._age_banner.text()
+        n_age = txt.count("ч назад") + txt.count("дн назад")
+        check(n_age == 1,
+              "баннер: ОДИН возраст (P2-2): %r" % txt)
+        check(txt.endswith("(%s)" % fmt_hours(30.0)),
+              "хвост fmt_hours(age_h) сохранён: %r" % txt)
+    finally:
+        ss.economy_age_hours = orig_h
+        ss.get_status = orig_s
+        win.close()
+
+
 def test_banner_text_dump_date():
     """Дословная формула P2: «Экономика: %s — снимок цен от %s (%s)»,
     где второй %s — fmt_data_date(data_date), третий — fmt_hours(age_h)."""
@@ -426,6 +454,7 @@ def main():
     test_age_thresholds_single_source()
     test_banner_after_fresh_sync()
     test_banner_text_dump_date()
+    test_banner_age_not_duplicated()
     test_fetched_at_not_market_updated()
     test_age_tooltip_v1_text()
     test_edsm_unknown_ui_consistency()

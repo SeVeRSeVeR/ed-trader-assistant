@@ -616,6 +616,33 @@ def test_pads_warning_renamed_ux_a1():
           "UX-A1: старая формулировка v2 ушла: %s" % warns[:2])
 
 
+def test_pads_warning_v1_gloss_ux_c1():
+    """WM-UX-C1 P2-1 (находки UX-1 F1 / UX-2 P2-UX2-F2): v1-предупреждение
+    (find_trades, обычный поиск) несёт тот же глосс «(посадочных площадках)»
+    и следствие «корабль может не сесть», что и v2-строки. Подстрока
+    «допущена без проверки палы» СОХРАНЕНА — запинена в
+    test_search_pads_scope_fix.py:97 и test_trade_engine.py:330 (файлы
+    других волн). Красный до: v1-строка глосса/следствия не несла."""
+    from app.data_layer import StationInfo
+    from app.trade_engine import TradeConfig, find_trades
+    iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    st = StationInfo(
+        station_id=84792, system_id64=999, station_name="Chamberlain's Rest",
+        station_type="Outpost", pads_large=None, pads_medium=None,
+        pads_small=None, market_update_time=None, update_time_valid=False,
+        data_date=iso, source="test", verified_at=iso)
+    cfg = TradeConfig(ship_name="Sidewinder", cargo_max_t=2, pad_size="S",
+                      capital_cr=390_801, max_price_age_h=None)
+    warns: list = []
+    find_trades([], cfg, [st], on_warning=warns.append)
+    check(any("Chamberlain's Rest" in w
+              and "нет данных о палах (посадочных площадках)" in w
+              and "допущена без проверки палы" in w
+              and "корабль может не сесть" in w for w in warns),
+          "WM-UX-C1 P2-1: v1-предупреждение — глосс + следствие: %s"
+          % warns[:2])
+
+
 def main() -> int:
     for _stream in (sys.stdout, sys.stderr):
         try:
@@ -635,6 +662,7 @@ def main() -> int:
     test_recalc_region_view_and_engine_demo()
     test_grouped_warnings_and_fast_local()
     test_pads_warning_renamed_ux_a1()
+    test_pads_warning_v1_gloss_ux_c1()
     app.processEvents()
     print("OK test_buy_point_contract: %d checks" % CHECKS)
     return 0

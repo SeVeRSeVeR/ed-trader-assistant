@@ -12,12 +12,16 @@
       наполняются выбором модуля/модификации (идиом test_engineering_calc_ui
       (в)); нет ed.db/датасета/таксономии — честный пропуск «ОЖИДАЕТ»;
   (d) текст экспорта «Обоснование и ограничения фита» (show_fit_notes ->
-      _show_text_dialog — перехват вместо диалога).
+      _show_text_dialog — перехват вместо диалога);
+  (e) on-demand диалоги (WM-UX-C1 P1 — открываются ПО ДЕЙСТВИЮ
+      пользователя, findChildren их не видит): «Детали наличия»
+      (_eq_details_text), темы «Помощи», «План закупки фита» (placeholder).
 
 Запрещённые паттерны (internal-ids): «GAPS ED-NN», «EXEC-XX», «meta.<ключ>»,
 known_discrepancies, fdname, MC_..., «id NN» (2-3 цифры), cross_check,
-fast_markets/fast_prices/price_ts. Пути (local_cache.db, Market.json,
-Journal.*.log) НЕ запрещены — это допустимые видимые строки.
+fast_markets/fast_prices/price_ts, «ED-NN» (однопунктная ссылка на решение —
+WM-UX-C1 P1). Пути (local_cache.db, Market.json, Journal.*.log) НЕ запрещены
+— это допустимые видимые строки.
 
 Запуск из корня проекта:
     QT_QPA_PLATFORM=offscreen python app/tests/test_user_visible_internal_ids.py
@@ -53,7 +57,10 @@ SCANNED = 0
 _PATTERNS = (
     ("GAPS ED-NN", re.compile(r"GAPS\s+ED-\d+")),
     ("EXEC-XX", re.compile(r"EXEC-[A-Z0-9]+")),
-    ("meta.<key>", re.compile(r"meta\.[a-z_]+")),
+    # «meta.<ключ>» — ключи служебных dict; имена ФАЙЛОВ (publish_update_
+    # meta.py) и пути НЕ запрещены (вердикт: пути допустимы) — lookbehind
+    # отсекает «*_meta.py» и «meta.py» внутри слов.
+    ("meta.<key>", re.compile(r"(?<![\w.])meta\.[a-z_]+")),
     ("known_discrepancies",
      re.compile(r"known_discrepancies", re.IGNORECASE)),
     ("fdname", re.compile(r"\bfdname\b", re.IGNORECASE)),
@@ -62,7 +69,15 @@ _PATTERNS = (
     ("cross_check", re.compile(r"cross_check", re.IGNORECASE)),
     ("fast ids", re.compile(r"\b(?:fast_markets|fast_prices|price_ts)\b",
                             re.IGNORECASE)),
+    # WM-UX-C1 P1: однопунктные ссылки на внутренние решения («ED-26» и т.п.)
+    ("ED-NN", re.compile(r"\bED-\d+\b")),
 )
+
+# Кросс-волновой allowlist («почему хит не падает») — СТРОГИЙ: запись живёт
+# только пока хит реально присутствует; после починки владельцем запись
+# СТАНЕТ ОШИБКОЙ (тест потребует её удалить). Пополнять — только хитами,
+# которые НЕ принадлежат этой волне, с атрибуцией.
+_CROSS_WAVE_ALLOWLIST: set = set()
 
 _TABLES = ("results_table", "region_table", "chain_table", "sync_table",
            "mining_table", "eq_table", "ft_table", "ft_plan_table",
@@ -242,6 +257,63 @@ def _sweep_fit_notes_export(win, hits):
         _scan("export.fit_notes.text", text, hits)
 
 
+# Фикстуры строки «Наличия» для _eq_details_text (диалог «Детали наличия»):
+# rich — все ветки (редкость, ARX, stale, game_files); minimal — дефолты.
+_EQ_ROW_RICH = {
+    "item_label": "Beam Laser I",
+    "rarity_marks": ["Powerplay", "preEngineered"],
+    "price": 214680, "price_kind": "arx",
+    "station_price": 214680, "catalog_price": 214680,
+    "station_name": "Test Depot", "system_name": "Test System",
+    "body_name": None, "station_type": "Orbis Starport",
+    "large_pads": True, "medium_pads": True, "small_pads": False,
+    "max_pad": "M", "distance_ly": 12.34, "jumps": None,
+    "distance_ls": 456, "age_text": "2 ч назад", "age_h": 2.0,
+    "age_basis": "market_update_time рынка станции",
+    "source_ts": "2026-12-30T10:00:00Z",
+    "synced_at": "2026-12-30T11:00:00Z",
+    "data_source": "game_files", "stale": True,
+}
+_EQ_ROW_MINIMAL = {
+    "item_label": "Test Module", "price_kind": "unknown",
+    "price": 0, "station_price": 0, "catalog_price": 0,
+    "distance_ly": 0.0, "jumps": 0, "distance_ls": None,
+    "age_text": "—", "age_h": 0.0, "age_basis": "—",
+    "data_source": "spansh", "stale": False,
+}
+
+
+def _sweep_on_demand_dialogs(win, hits):
+    """Диалоги, открывающиеся ПО ДЕЙСТВИЮ пользователя (в базовом свипе
+    findChildren их не видит — хит «GAPS ED-26» прошёл мимо волны WM-UX-A):
+    (а) «Детали наличия» (_eq_details_text — двойной клик по строке /
+    «Детали выбранной строки», window.py _open_eq_details);
+    (б) темы «Помощи» (заголовок + тело каждой);
+    (в) «План закупки фита» — placeholder без фита/каталога.
+    Плюс негативный пин: в тексте «Детали наличия» нет «GAPS» (WM-UX-C1 P1)."""
+    rich = win._eq_details_text(_EQ_ROW_RICH)
+    minimal = win._eq_details_text(_EQ_ROW_MINIMAL)
+    check("GAPS" not in rich and "GAPS" not in minimal,
+          "WM-UX-C1 P1: «GAPS» в тексте «Детали наличия» отсутствует "
+          "(негативный пин)")
+    _scan("eq_details.rich", rich, hits)
+    _scan("eq_details.minimal", minimal, hits)
+    for ti, topic in enumerate(win._help_topics):
+        title, body = topic[0], topic[1]
+        _scan("help[%d].title" % ti, title, hits)
+        _scan("help[%d].body" % ti, body, hits)
+    from unittest import mock
+    import app.window as win_mod
+    captured = []
+    with mock.patch.object(win_mod, "_show_text_dialog",
+                           lambda parent, title, text:
+                           captured.append((title, text))):
+        win.show_fit_plan_text()
+    for title, text in captured:
+        _scan("export.fit_plan.title", title, hits)
+        _scan("export.fit_plan.text", text, hits)
+
+
 def main():
     win, app = _make_win()
     try:
@@ -253,6 +325,8 @@ def main():
         _sweep_eng_calc(win, hits)
         # (d) экспорт заметок фита (фит перестраивается из каталога).
         _sweep_fit_notes_export(win, hits)
+        # (e) on-demand диалоги (открываются по действию пользователя).
+        _sweep_on_demand_dialogs(win, hits)
 
         # Свип информативен: окно реально наполнено (иначе проверка пустых
         # строк ничего не доказывает).
@@ -260,11 +334,20 @@ def main():
               "свип информативен: просканировано строк: %d (< 100 — окно "
               "не наполнено)" % SCANNED)
         uniq = sorted(set(hits))
-        check(not uniq,
+        seen = {(h[1], h[2]) for h in uniq}
+        unexpected = [h for h in uniq
+                      if (h[1], h[2]) not in _CROSS_WAVE_ALLOWLIST]
+        check(not unexpected,
               "внутренние идентификаторы в видимых строках (%d): %s"
-              % (len(uniq), "; ".join(
+              % (len(unexpected), "; ".join(
                   "%s [%s]: %r …%s…" % (loc, pname, frag, ctx)
-                  for loc, pname, frag, ctx in uniq[:20])))
+                  for loc, pname, frag, ctx in unexpected[:20])))
+        # Allowlist САМООЧИЩАЕТСЯ: каждая запись обязана присутствовать
+        # реальным хитом — после починки владельцем запись удалить.
+        for entry in sorted(_CROSS_WAVE_ALLOWLIST):
+            check(entry in seen,
+                  "запись _CROSS_WAVE_ALLOWLIST устарела (владелец починил?) "
+                  "— удалить запись: %r" % (entry,))
         # Позитивный контроль свипа: паттерны ловят подставной хит.
         probe = []
         _scan("probe", "ошибка GAPS ED-35 и EXEC-F3, id 88, meta.cross_check",
