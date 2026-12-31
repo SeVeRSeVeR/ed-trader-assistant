@@ -5188,17 +5188,7 @@ class MainWindow(QMainWindow):
                 # находит синк r=10 — и молчаливое «сохранённых данных нет»
                 # лжёт, если на диске лежит свежий кэш ТОГО ЖЕ региона для
                 # другого радиуса. Расхождение радиусов обязано быть названо.
-                other_radii = [r for r in sync_service.region_cache_radii(
-                    anchor) if float(r) != float(radius)]
-                radius_line = ""
-                if other_radii:
-                    radius_line = (
-                        "\nНа диске есть кэш этого же региона для других "
-                        "радиусов: %s. Поиск ищет файл своего радиуса "
-                        "(%g ly), поэтому его не использует — синхронизируйте "
-                        "регион с текущим радиусом."
-                        % (", ".join("r=%g ly" % r for r in other_radii),
-                           float(radius)))
+                radius_line = self._radius_mismatch_line(anchor, radius)
                 self._empty_label.setText(
                     "Нет сохранённых данных: режим экономики «Только "
                     "сохранённые данные (без сети)» — регион «%s» ещё не "
@@ -5448,7 +5438,8 @@ class MainWindow(QMainWindow):
             self._empty_label.setText(
                 "Сохранённых данных нет — синхронизируйте регион или "
                 "дождитесь онлайн-проверки (быстрый режим через несколько "
-                "секунд запросит свежие цены у сервера).")
+                "секунд запросит свежие цены у сервера)."
+                + self._radius_mismatch_line(anchor, radius))
             self._empty_age_btn.setVisible(False)
             self._maybe_show_region_bridge(anchor, radius, only_anchor)
             self._empty_sync_btn.setText("Синхронизировать регион «%s»" % anchor)
@@ -5917,7 +5908,8 @@ class MainWindow(QMainWindow):
                     self._empty_label.setText(
                         "В %s онлайн-петель не найдено, и сохранённых данных "
                         "нет. Синхронизируйте регион или попробуйте позже."
-                        % scope_phrase)
+                        % scope_phrase
+                        + self._radius_mismatch_line(anchor_txt, radius))
                 self._empty_age_btn.setVisible(bool(age_on_th))
                 self._maybe_show_region_bridge(anchor_txt, radius,
                                                self.region_only_anchor_chk.isChecked())
@@ -8168,6 +8160,35 @@ class MainWindow(QMainWindow):
                     % (fmt_data_date(gen_raw), n_word))
         return ("Источник: сохранённый региональный кэш (возраст неизвестен) "
                 "— %s." % n_word)
+
+    def _radius_mismatch_line(self, anchor, radius) -> str:
+        """Ж-4 / `M3-P0H-011` (QA-раунд 3): строка о расхождении радиусов.
+
+        Радиус входит в ИМЯ файла кэша (`region_<slug>_<%g>.json`), поэтому
+        поиск своего радиуса НЕ находит синк другого радиуса — и молчаливое
+        «сохранённых данных нет» лжёт, если на диске лежит кэш ТОГО ЖЕ
+        региона для другого радиуса. Пустая строка — других r-ключей нет.
+
+        Вызывается из ТРЁХ мест пустого состояния: offline-ветка
+        (`_on_offline_cache_read`), гибридная фаза 0 (ноль сохранённых
+        данных) и гибридный терминальный путь (нет петель и нет данных).
+        Условие раунда 3 (`night30-qa-plan-r3-agree-gch.md` /
+        `-agree-v2.md`): тот же класс ложного утверждения достижим и в
+        фазе 0, поэтому она включена в фикс, а не отложена.
+        """
+        try:
+            other = [float(r) for r in sync_service.region_cache_radii(
+                anchor) if float(r) != float(radius)]
+        except (TypeError, ValueError, OSError):
+            return ""
+        if not other:
+            return ""
+        return ("\nНа диске есть кэш этого же региона для других "
+                "радиусов: %s. Поиск ищет файл своего радиуса "
+                "(%g ly), поэтому его не использует — синхронизируйте "
+                "регион с текущим радиусом."
+                % (", ".join("r=%g ly" % r for r in sorted(other)),
+                   float(radius)))
 
     def _buy_point_log_value(self) -> str:
         """Значение поля buy_point строки SEARCH_DONE (вердикт 03 §8.5):

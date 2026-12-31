@@ -1299,7 +1299,7 @@
   APP_VERSION, `tools/build/installer/EDTraderAssistant.iss:7`, ассерты
   `app/tests/test_build_info.py:81` и `app/tests/test_guide_night29.py:323`,
   `guide/beginner-guide.html:1574` и `:1676` — diag-имя архива и раздел
-  17.3). RELEASE_NOTES 1.5.4 (12 пунктов) — в пользовательском языке, без
+  17.3). RELEASE_NOTES 1.5.4 (10 пунктов) — в пользовательском языке, без
   внутренних идентификаторов и без «ёлочек» вокруг имён динамических
   кнопок (правило вердикта 04 §8; сверка каждого названия с живым дампом
   360 подписей `_expert_reports/night30-04-exec-W5-release-notes.md`).
