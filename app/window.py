@@ -5183,13 +5183,29 @@ class MainWindow(QMainWindow):
                     "Перезапустите синхронизацию региона (вкладка "
                     "«Синхронизация»)." % anchor)
             else:
+                # Ж-4 / `M3-P0H-011` (корень из верификации 2027-01-01):
+                # радиус входит в ИМЯ файла кэша, поэтому поиск r=30 не
+                # находит синк r=10 — и молчаливое «сохранённых данных нет»
+                # лжёт, если на диске лежит свежий кэш ТОГО ЖЕ региона для
+                # другого радиуса. Расхождение радиусов обязано быть названо.
+                other_radii = [r for r in sync_service.region_cache_radii(
+                    anchor) if float(r) != float(radius)]
+                radius_line = ""
+                if other_radii:
+                    radius_line = (
+                        "\nНа диске есть кэш этого же региона для других "
+                        "радиусов: %s. Поиск ищет файл своего радиуса "
+                        "(%g ly), поэтому его не использует — синхронизируйте "
+                        "регион с текущим радиусом."
+                        % (", ".join("r=%g ly" % r for r in other_radii),
+                           float(radius)))
                 self._empty_label.setText(
                     "Нет сохранённых данных: режим экономики «Только "
                     "сохранённые данные (без сети)» — регион «%s» ещё не "
                     "синхронизирован.\n"
                     "Нажмите «Синхронизировать регион» (или «Экономика от "
                     "текущей точки») на вкладке «Синхронизация», затем "
-                    "повторите поиск." % anchor)
+                    "повторите поиск.%s" % (anchor, radius_line))
             self._empty_age_btn.setVisible(bool(self._last_age_filter[0]))
             self._empty_bridge_btn.setVisible(False)
             self._empty_sync_btn.setText("Синхронизировать регион «%s»" % anchor)
@@ -5986,14 +6002,26 @@ class MainWindow(QMainWindow):
                 "(межзвёздные маршруты в пределах радиуса — не охват поиска).")
 
     def _finalize_quick_note(self):
-        """Единая финализация заметки (DEF-004, M3-HON-001): итоговый текст
-        ЗАМЕНЯЕТ промежуточную строку «Проверяем свежие цены онлайн…» —
-        вызывается в начале финальной секции фазы 1, поэтому строка не
-        выживает ни в одной терминальной ветке (error/thin/scope_keep/успех).
-        Если итоговой заметки нет — метка скрывается."""
-        if "Проверяем свежие цены онлайн" in self.region_note_label.text():
-            self.region_note_label.setText(self._quick_age_note or "")
-            self.region_note_label.setVisible(bool(self._quick_age_note))
+        """Единая финализация заметки (DEF-004, M3-HON-001): промежуточная
+        строка «Проверяем свежие цены онлайн…» НЕ выживает ни в одной
+        терминальной ветке (error/thin/scope_keep/успех).
+
+        Удаляется РОВНО ТА строка, остальное содержимое метки сохраняется
+        (корень D-4, QA-раунд 2027-01-01): раньше вся метка заменялась на
+        `_quick_age_note`, и в гибридном пути вместе с checking-строкой
+        стиралась плашка «только система якоря» — она лежит в ТОМ ЖЕ
+        виджете (см. построение note выше: plate + age_note + checking).
+        Инвариант `anchor_only_plate_all_paths` (DEF-003) и цель DEF-004
+        при построчном удалении выполняются одновременно; если итоговой
+        заметки не осталось — метка скрывается."""
+        marker = "Проверяем свежие цены онлайн"
+        text = self.region_note_label.text()
+        if marker not in text:
+            return
+        final = "\n".join(ln for ln in text.split("\n")
+                          if marker not in ln).strip()
+        self.region_note_label.setText(final)
+        self.region_note_label.setVisible(bool(final))
 
     def _start_phase0_price_refresh(self, summary: dict,
                                     plate_text: str) -> bool:
@@ -6747,9 +6775,16 @@ class MainWindow(QMainWindow):
         elif only_a:
             lines = ["Внутрисистемных контрактов между станциями «%s» не "
                      "найдено." % result.get("anchor", "")]
+            # M6-SRC-001 (корень D-6, QA-раунд 2027-01-01): диагностика
+            # причин по ФОРМЕ подключена во ВСЕХ ветках пустой выдачи —
+            # раньше `_empty_cause_lines()` вызывалась только в ветке
+            # «разные охваты», и в anchor-ветках игрок не видел, какие
+            # именно фильтры формы обрезают выдачу.
+            lines.extend(self._empty_cause_lines())
         else:
             lines = ["Межзвёздных контрактов в радиусе %g ly от «%s» не найдено."
                      % (result.get("radius_ly", 0.0), result.get("anchor", ""))]
+            lines.extend(self._empty_cause_lines())
         age_on, age_val = self._last_age_filter
         if age_on:
             if self._last_stale_hint:
@@ -8107,6 +8142,20 @@ class MainWindow(QMainWindow):
         # повторное «%d» давало «1 1 станция» (spot-check ГЧ этапа 04 §3,
         # петля «нашёл → исправил → перепроверил», sanction в decision-log).
         if str(meta.get("fallback_source") or "") == "anchor_import":
+            # Корень D-6 (QA-раунд 2027-01-01): маркер `anchor_import`
+            # ставится на ДВА происхождения — импорт рынка из игры И
+            # anchor-кэш, созданный сетевым синком `--only-anchor`.
+            # Печатать «импорт рынка из игры» по одному маркеру — значит
+            # лгать во втором случае, поэтому происхождение берётся из
+            # по-станционных данных (`region_cache_market_origin`).
+            origin = sync_service.region_cache_market_origin(cache)
+            if origin == "network":
+                return ("Источник: сохранённый кэш системы-якоря "
+                        "(синхронизация региона) — %s." % n_word)
+            if origin == "unknown":
+                return ("Источник: сохранённый кэш системы-якоря — %s "
+                        "(происхождение рынков в кэше не определено)."
+                        % n_word)
             return ("Источник: использован импорт рынка из игры (только "
                     "система якоря) — %s." % n_word)
         if str(meta.get("source") or "") == "fast":
@@ -11595,7 +11644,7 @@ class MainWindow(QMainWindow):
             "Автоматически читает Journal.*.log из папки Saved Games\\Frontier "
             "Developments\\Elite Dangerous (только чтение файла, без сети). "
             "При прыжке/посадке в игре обновляет «Систему игрока» и якорь "
-            "«От текущей точки». По умолчанию выключено.")
+            "«От текущей точки». По умолчанию включено.")
         self.journal_auto_chk.toggled.connect(self._toggle_journal_auto)
         self.journal_refresh_btn = QPushButton("Определить позицию из игры сейчас")
         self.journal_refresh_btn.setToolTip(

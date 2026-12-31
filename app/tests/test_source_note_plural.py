@@ -47,11 +47,25 @@ def check(cond, msg):
     CHECKS += 1
 
 
-def _cache(n_st, meta):
+_GAME_SRC = "game_Market.json"
+
+
+def _cache(n_st, meta, st_source=None):
+    """Фикстура кэша. `st_source` — по-станционный маркер происхождения
+    рынка (`app/market_import.py:137` пишет "game_Market.json", сетевые
+    скрипты — "edsm"/"spansh"); None — маркера нет (кэш без данных о
+    происхождении). Реальный anchor-импорт ВСЕГДА пишет маркер станциям,
+    поэтому ветка anchor_import фиксируется с ним (корень D-6, QA-раунд
+    2027-01-01: происхождение читается по станциям, а не по одному
+    `meta.fallback_source`)."""
+    stations = []
+    for i in range(n_st):
+        st = {"name": "Станция %d" % i}
+        if st_source:
+            st["source"] = st_source
+        stations.append(st)
     return {"meta": meta,
-            "systems": [{"name": "HIP 97950",
-                         "stations": [{"name": "Станция %d" % i}
-                                      for i in range(n_st)]}]}
+            "systems": [{"name": "HIP 97950", "stations": stations}]}
 
 
 def test_no_double_count_all_branches():
@@ -59,17 +73,18 @@ def test_no_double_count_all_branches():
     win, app = _make_win()
     try:
         cases = [
-            # (метаданные кэша, ожидаемый хвост, ожидаемое склонение)
+            # (метаданные кэша, ожидаемый хвост, ожидаемое склонение,
+            #  по-станционный маркер происхождения)
             ({"fallback_source": "anchor_import"},
-             "импорт рынка из игры", "1 станция"),
-            ({"source": "fast"}, "быстрый кэш рынков", "2 станции"),
+             "импорт рынка из игры", "1 станция", _GAME_SRC),
+            ({"source": "fast"}, "быстрый кэш рынков", "2 станции", None),
             ({"generated_at": "2026-12-29T12:00:00Z"},
-             "сохранённый региональный кэш от", "5 станций"),
-            ({}, "возраст неизвестен", "3 станции"),
+             "сохранённый региональный кэш от", "5 станций", None),
+            ({}, "возраст неизвестен", "3 станции", None),
         ]
-        for meta, marker, plural_word in cases:
+        for meta, marker, plural_word, st_src in cases:
             n = int(plural_word.split()[0])
-            note = win._source_note_for_cache(_cache(n, meta))
+            note = win._source_note_for_cache(_cache(n, meta, st_src))
             check(bool(note) and marker in note,
                   "ветка %r: заметка содержит маркер %r: %r"
                   % (meta, marker, note))
@@ -82,7 +97,7 @@ def test_no_double_count_all_branches():
         # 1 станция anchor_import — дословный хвост карточки вердикта 04
         # §6.6 (импорт назван ИМПОРТОМ РЫНКА ИЗ ИГРЫ, не «синхронизацией»)
         note1 = win._source_note_for_cache(
-            _cache(1, {"fallback_source": "anchor_import"}))
+            _cache(1, {"fallback_source": "anchor_import"}, _GAME_SRC))
         check(note1.endswith("— 1 станция."),
               "хвост дословен «— 1 станция.»: %r" % note1)
         check("синхрониз" not in note1.lower(),

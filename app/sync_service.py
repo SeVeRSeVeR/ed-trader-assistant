@@ -1125,6 +1125,69 @@ def region_cache_path(anchor: str, radius_ly: float,
     return cdir / ("region_%s_%s.json" % (_region_slug(anchor), "%g" % float(radius_ly)))
 
 
+def region_cache_market_origin(cache) -> str:
+    """Истинное происхождение рынков в кэше: `game_import` | `network` |
+    `unknown` (корень D-6, QA-раунд 2027-01-01).
+
+    Почему НЕ `meta.source` и НЕ один маркер `fallback_source`: маркер
+    `anchor_import` ставится на оба происхождения (импорт рынка из игры И
+    anchor-кэш, созданный сетевым синком `--only-anchor`), а `meta.source`
+    отражает СКЕЛЕТ файла — импорт ПОВЕРХ сетевого скелета сохраняет
+    `meta.source="edsm"`, потому что meta пишется только при создании файла.
+    Надёжный признак — по-станционные данные: импорт пишет
+    `source="game_Market.json"` (`app/market_import.py:137`), сетевые
+    скрипты — `"edsm"`/`"spansh"` (`tools/sync/fetch_region.py:547`).
+    """
+    if not isinstance(cache, dict):
+        return "unknown"
+    game = 0
+    network = 0
+    for sysrec in (cache.get("systems") or []):
+        if not isinstance(sysrec, dict):
+            continue
+        for st in (sysrec.get("stations") or []):
+            if not isinstance(st, dict):
+                continue
+            src = str(st.get("source") or "")
+            if "game" in src.lower():
+                game += 1
+            elif src:
+                network += 1
+    if game and not network:
+        return "game_import"
+    if network and not game:
+        return "network"
+    if game and network:
+        return "mixed"
+    return "unknown"
+
+
+def region_cache_radii(anchor: str) -> list[float]:
+    """Радиусы r-ключей, РЕАЛЬНО лежащие на диске для якоря (Ж-4).
+
+    Нужен для честного текста пустого состояния: поиск ищет файл строго своего
+    радиуса (`region_<slug>_<%g>.json`), поэтому при запросе r=30 синк r=10
+    «не находится» — и молчаливое «сохранённых данных нет» лжёт, потому что
+    на диске свежий кэш ТОГО ЖЕ региона есть. `anchor`-ключ в список не
+    входит (у него радиус в имени отсутствует).
+    """
+    slug = _region_slug(anchor)
+    prefix = "region_%s_" % slug
+    cdir = region_cache_dir()
+    radii: list[float] = []
+    if not cdir.is_dir():
+        return radii
+    for path in cdir.glob(prefix + "*.json"):
+        tail = path.name[len(prefix):-len(".json")]
+        if not tail:
+            continue
+        try:
+            radii.append(float(tail))
+        except ValueError:
+            continue
+    return sorted(radii)
+
+
 _REGION_STATIONS_CACHE: dict = {}
 
 
@@ -1980,6 +2043,21 @@ def fetch_region_data(anchor: str, radius_ly: float,
             if (cached.get("meta") or {}).get("fallback_source") == "anchor_import":
                 anchor_key = region_cache_path(anchor, radius_ly,
                                                only_anchor=True).name
+                # Корень D-6 (QA-раунд 2027-01-01): detail тоже обязан
+                # называть ИСТИННОЕ происхождение — для anchor-кэша,
+                # созданного сетевым синком `--only-anchor`, формулировка
+                # «импорт рынка из игры» была бы ложью.
+                origin = region_cache_market_origin(cached)
+                if origin == "network":
+                    log.info("fetch_region_data: r-ключ региона '%s' r=%g "
+                             "отсутствует — источник сохранённый кэш системы-"
+                             "якоря (сетевая синхронизация), без сети",
+                             anchor, radius_ly)
+                    return {"status": "cache_hit", "cache": cached,
+                            "duration_s": 0.0,
+                            "detail": "использован сохранённый кэш системы-"
+                                      "якоря (синхронизация региона): ключ %s"
+                                      % anchor_key}
                 log.info("fetch_region_data: r-ключ региона '%s' r=%g "
                          "отсутствует — источник импорт рынка из игры (%s), "
                          "без сети", anchor, radius_ly, anchor_key)
