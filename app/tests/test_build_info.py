@@ -10,7 +10,7 @@
 - make_dist.py: choose_eddb (кандидат больше / корень больше / ничья по дате),
   read_eddb_stats, process_alive (мок tasklist), отказ ДО rmtree и запись
   BUILD_INFO.json после ed.db (порядок в main), _write_build_info;
-- APP_VERSION == "1.5.3" — синхронно с .iss (подъём версии 30.12.2026: охват быстрого режима).
+- APP_VERSION == "1.5.4" — синхронно с .iss (подъём версии 31.12.2026: UX-волна вердикта 05 — глоссы, честные статусы, модалки).
 
 Запуск: `python app/tests/test_build_info.py` (из корня проекта).
 """
@@ -78,7 +78,7 @@ def main():
     md = _load_make_dist()
 
     # -- APP_VERSION / BUILD_SOURCES ---------------------------------------
-    check(APP_VERSION == "1.5.3", 'APP_VERSION == "1.5.3" (синхронно с .iss)')
+    check(APP_VERSION == "1.5.4", 'APP_VERSION == "1.5.4" (синхронно с .iss)')
     check(BUILD_SOURCES == ("app/window.py", "app/trade_engine.py"),
           "BUILD_SOURCES: фиксированный порядок файлов по вердикту 03 §8.6 Б")
 

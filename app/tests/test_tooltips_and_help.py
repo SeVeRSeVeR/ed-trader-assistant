@@ -525,7 +525,8 @@ def _label_found(q: str, labels: set) -> bool:
 
 
 def test_help_quote_crosscheck():
-    """§6 (e) трёхчастная сверка цитат: (1) тема №4 «Ly» и НЕ «Distance»;
+    """§6 (e) трёхчастная сверка цитат: (1) тема №4 «Дистанция, ly» и НЕ
+    «Distance»/«Ly»;
     (2) живые подписи окна; (3) regex-скан цитат «…» в темах в контексте
     UI-слов — каждая цитата присутствует в множестве подписей ИЛИ в явном
     белом списке ≤ 10 записей с обоснованием."""
@@ -534,7 +535,10 @@ def test_help_quote_crosscheck():
         # (1) Тема №4.
         title4, body4 = win._help_topics[3]
         check(title4.startswith("4."), "тема №4: %r" % title4[:40])
-        check("«Ly»" in body4, "тема №4 содержит «Ly»")
+        check("«Дистанция, ly»" in body4,
+              "тема №4 цитирует колонку «Дистанция, ly» (REGION_COLUMNS)")
+        check("«Ly»" not in body4,
+              "тема №4 НЕ цитирует «Ly» (колонка v1, не таблица охватов)")
         check("Distance" not in body4, "тема №4 НЕ содержит «Distance»")
         # (2)+(3) цитаты против живых подписей.
         labels = _collect_live_labels(win)
@@ -776,13 +780,20 @@ def test_key_button_and_column_quotes():
                      "Синхронизировать всё"):
             check(name in full, "имя «%s» встречается в темах «Помощи»" % name)
         # Колонки: реальные заголовки и цитаты темы №4.
-        from app.window import RESULT_COLUMNS
+        from app.window import RESULT_COLUMNS, REGION_COLUMNS
         check("Хопов" in RESULT_COLUMNS and "Ly" in RESULT_COLUMNS
               and "Возраст данных" in RESULT_COLUMNS,
               "RESULT_COLUMNS: «Хопов»/«Ly»/«Возраст данных»")
+        check("Хопов" in REGION_COLUMNS and "Дистанция, ly" in REGION_COLUMNS,
+              "REGION_COLUMNS: «Хопов»/«Дистанция, ly»")
         _t4, b4 = win._help_topics[3]
-        check("«Хопов»" in b4 and "«Ly»" in b4,
-              "тема №4 цитирует колонки «Хопов» и «Ly»")
+        check("«Хопов»" in b4 and "«Дистанция, ly»" in b4,
+              "тема №4 цитирует колонки «Хопов» и «Дистанция, ly»")
+        # Тема 17: цитата кнопки плашки — дословно как реальная подпись.
+        _t17, b17 = win._help_topics[16]
+        check("«Полная синхронизация региона»" in b17
+              and "Синхронизировать регион полностью" not in b17,
+              "тема №17 цитирует кнопку «Полная синхронизация региона»")
     finally:
         win.close()
 
