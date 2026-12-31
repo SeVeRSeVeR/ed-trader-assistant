@@ -354,17 +354,14 @@ def blueprint_matches_module(bp: dict, module: dict, aliases: dict) -> bool:
 
 
 def _discrepancy_notes(meta: dict, fdname: str) -> list:
-    """Заметки расхождений точного blueprint (запись '*' — датасетная, в
-    калькуляторе не пер-модульная: семантика масс принята по таксономии,
-    см. допущение SEMANTICS_ASSUMPTION)."""
-    notes = []
-    disc = (meta or {}).get("known_discrepancies")
-    if isinstance(disc, list):
-        for d in disc:
-            if isinstance(d, dict) and d.get("blueprint") == fdname \
-                    and isinstance(d.get("issue"), str):
-                notes.append(d["issue"].strip())
-    return notes
+    """Заметки точного blueprint: ТОЛЬКО белый список пользовательских
+    заметок (вердикт 05, UX-A7; единый источник —
+    engineering_lookup.user_note_for). Сырой issue из
+    meta.known_discrepancies пользователю НЕ показывается (остаётся только
+    в датасете и в тестах интенсивности); запись '*' и blueprint'ы вне
+    белого списка заметок не имеют."""
+    note = engineering_lookup.user_note_for(fdname)
+    return [note] if note else []
 
 
 def _variant_labels(blueprints: list) -> dict:
@@ -735,14 +732,10 @@ def evaluate_selection(fit_result: dict | None, bulkhead_sel: dict | None,
     summary["materials"] = {str(k): v for k, v in components.items()} \
         if isinstance(components, dict) else {}
 
-    # --- заметки по blueprint ---
+    # --- заметки по blueprint (только белый список, UX-A7: bp["notes"]
+    # наполняется engineering_lookup.user_note_for — служебных записей здесь нет) ---
     for note in bp.get("notes") or []:
         result["notes"].append(note)
-    if bp["fdname"] == "Weapon_Overcharged" and selection.get("kind") == "fit":
-        result["notes"].append(
-            "Две игровые модификации с общим именем (ED-35): вариант со "
-            "штрафом Clip Size — только Multi-cannon; общий вариант — без "
-            "штрафа. Проверьте, какая из них применима к вашему оружию.")
 
     # --- допущения (явные, для каждого показа) ---
     result["assumptions"] = [

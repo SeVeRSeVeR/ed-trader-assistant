@@ -1201,6 +1201,30 @@ def _styled_text_edit(parent, object_name: str) -> QTextEdit:
     return edit
 
 
+# UX-A6 (вердикт 05 §2а): модалки просмотра текста — QScrollArea с потолком
+# по рабочей области (кнопки «Закрыть»/«Копировать маршрут» всегда внутри
+# диалога). chrome_px — график истории цен + ряд кнопок + отступы + заголовок
+# окна (замер: график 166 + кнопки ~24 + margins 44 + spacing 12 + ~30).
+_TEXT_DIALOG_CHROME_PX = 280
+_TEXT_SCROLL_MIN_H = 240
+
+
+def _make_text_scroll(text_edit: QTextEdit, n_visual: int, fm) -> QScrollArea:
+    """Обёртка QTextEdit в QScrollArea (setWidgetResizable=True) для модалок:
+    высота — как раньше по содержимому (n_visual · fm.height() + 20), но НЕ
+    выше рабочей области (availableGeometry). Прокрутка — обязательная часть
+    решения: длинный текст прокручивается, короткий — нет."""
+    scroll = QScrollArea()
+    scroll.setWidget(text_edit)
+    scroll.setWidgetResizable(True)
+    scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+    avail = QGuiApplication.primaryScreen().availableGeometry().height()
+    cap = max(_TEXT_SCROLL_MIN_H, avail - _TEXT_DIALOG_CHROME_PX)
+    text_h = n_visual * fm.height() + 20
+    scroll.setFixedHeight(min(text_h, cap))
+    return scroll
+
+
 def _dialog_close_btn(parent) -> QPushButton:
     """Кнопка «Закрыть» диалога с единым stylesheet (две копии :585/:4501).
     Тултип по умолчанию — UX-29 N4 (UX-1 §2): v1-модалка деталей переопределяет
@@ -1261,7 +1285,8 @@ def _load_market_store():
 def _show_text_dialog(parent, title: str, text: str, copy_route: bool = False,
                       extra_widget=None):
     """Модальный просмотрщик текста (образец _open_details: моноширинный
-    шрифт, высота по содержимому с учётом переносов, кнопка «Закрыть»).
+    шрифт, высота по содержимому с учётом переносов и потолком рабочей
+    области — UX-A6, кнопка «Закрыть»).
 
     copy_route=True (F2, пакет фич 2026-12-29): слева от «Закрыть» — кнопка
     «Копировать маршрут», копирующая ВЕСЬ текст диалога в буфер обмена
@@ -1286,8 +1311,9 @@ def _show_text_dialog(parent, title: str, text: str, copy_route: bool = False,
     n_visual = 0
     for ln in text.split("\n"):
         n_visual += max(1, -(-len(ln) // per_line))
-    text_edit.setFixedHeight(n_visual * fm.height() + 20)
-    layout.addWidget(text_edit)
+    # UX-A6 (вердикт 05 §2а): прокрутка + потолок по рабочей области
+    # (фиксированная высота без прокрутки уводила кнопки за экран).
+    layout.addWidget(_make_text_scroll(text_edit, n_visual, fm))
     if extra_widget is not None:
         layout.addWidget(extra_widget)
     close_btn = _dialog_close_btn(dlg)
@@ -1610,6 +1636,38 @@ def _grouped_warning_lines(warnings) -> list[str]:
         lines.append("…и ещё %d групп предупреждений (подробности — в "
                      "logs/app.log)" % (len(order) - 5))
     return lines
+
+
+# UX-A3 (вердикт 05 §2а): страница ошибки печатала сырые строки источника
+# («fetch_region_data: таймаут …», «…rc=1»). Сырые строки остаются в логах
+# (sync_service); на МЕСТЕ ОТОБРАЖЕНИЯ переводятся в человеческий язык.
+_ERR_TIMEOUT_RE = re.compile(
+    r"fetch_region_data:\s*таймаут\s+(\d+(?:[.,]\d+)?)\s*с")
+_ERR_LAUNCH_RE = re.compile(r"fetch_region_data:\s*ошибка запуска подпроцесса")
+_ERR_RC_TAIL_RE = re.compile(r"подпроцесс завершился с rc=(-?\d+)")
+_ERR_RC_ANY_RE = re.compile(r"\brc\s*=\s*(-?\d+)\b")
+
+
+def _human_error_text(raw: str) -> str:
+    """Перевод известных сырых паттернов загрузки региона (таймаут, rc,
+    запуск подпроцесса) на человеческий язык; прочий текст — как есть, но
+    без «rc=N» и без имени функции источника."""
+    text = (raw or "").strip()
+    if not text:
+        return "причина не указана (подробности — в журнале программы)"
+    m = _ERR_TIMEOUT_RE.search(text)
+    if m:
+        return ("источник не ответил за %s с — превышено время ожидания "
+                "загрузки региона" % m.group(1))
+    if _ERR_LAUNCH_RE.search(text):
+        return "не удалось запустить загрузку региона"
+    m = _ERR_RC_TAIL_RE.search(text)
+    if m:
+        return ("загрузка региона завершилась с ошибкой "
+                "(код возврата %s)" % m.group(1))
+    if "fetch_region_data" in text:
+        text = text.replace("fetch_region_data: ", "")
+    return _ERR_RC_ANY_RE.sub(lambda m: "код возврата %s" % m.group(1), text)
 
 
 def search_done_line(mode: str, source: str, anchor: str, radius: float,
@@ -3326,12 +3384,14 @@ class MainWindow(QMainWindow):
         # описана честно — в v2 палы проверяются движком ВСЕГДА (решение A3
         # trade_engine.py: станции без данных о палах допускаются с
         # предупреждением), галочка влияет только на обычный поиск.
+        # UX-A1 (вердикт 05 §2а): термин «палы» снабжён глоссом на месте.
         self.strict_landing_chk.setToolTip(
             "Обычный поиск: оставлять только станции, куда ваш корабль\n"
-            "садится по классу палы; станции без данных о палах\n"
-            "исключаются. В режиме «От текущей точки» пала корабля\n"
-            "проверяется движком всегда — чекбокс там ни на что не\n"
-            "влияет; станции без данных о палах там допускаются с\n"
+            "садится по классу посадочной площадки (сленг — «палы»);\n"
+            "станции без данных о палах исключаются. В режиме\n"
+            "«От текущей точки» размер площадки корабля проверяется\n"
+            "движком всегда — чекбокс там ни на что не влияет;\n"
+            "станции без данных о палах там допускаются с\n"
             "предупреждением (кэш региона не всегда их содержит).")
         self.strict_landing_chk.toggled.connect(self._on_strict_landing_toggled)
         # EXEC-P2 (major batch 2026-12-29): фильтр «Уровень закона» —
@@ -3366,11 +3426,12 @@ class MainWindow(QMainWindow):
         self.pad_combo.addItem("Medium (M)", "M")
         self.pad_combo.addItem("Large (L)", "L")
         # Вердикт 03 §5.3 (дословно; тултипа у комбо не было — добавлен по §4а)
-        # F7 (пакет фич 2026-12-29, ревью 09 R9-3/N-1): текст дословен, явные
-        # переносы ≤78 симв. — строка 84 симв. давала ~541 px (ориентир ≤540).
+        # F7 (пакет фич 2026-12-29, ревью 09 R9-3/N-1): явные переносы
+        # ≤78 симв. — строка 84 симв. давала ~541 px (ориентир ≤540).
+        # UX-A1 (вердикт 05 §2а): сленг «палы» снабжён глоссом на месте.
         self.pad_combo.setToolTip(
-            "Фильтр по размеру посадочной площадки станции (S/M/L). "
-            "«любая» — без фильтра:\n"
+            "Фильтр по размеру посадочной площадки станции (сленг — «палы»;\n"
+            "S/M/L). «любая» — без фильтра:\n"
             "станции с неизвестными размерами площадок допускаются с "
             "предупреждением.\n"
             "При выборе S/M/L станции с неизвестными палами в выдачу не "
@@ -3641,6 +3702,13 @@ class MainWindow(QMainWindow):
         reg_info = QHBoxLayout()
         reg_info.addWidget(self.region_only_anchor_chk)
         reg_info.addWidget(self.region_radius_hint)
+        # UX-A2 (вердикт 05 §2а): видимая строка-подсказка с определением
+        # термина «Система-якорь» — под полем якоря (без тултипов).
+        self.region_anchor_hint_label = QLabel(
+            "Система-якорь — система, от которой считаются радиус и прыжки; "
+            "по умолчанию — ваша система из журнала игры.")
+        self.region_anchor_hint_label.setStyleSheet(_muted_style())
+        self.region_anchor_hint_label.setWordWrap(True)
         self.region_market_json_btn = QPushButton("Рынок из игры")
         self.region_market_json_btn.setToolTip(
             "Обновить рынок станции, где вы пришвартованы, прямо из файла игры "
@@ -3662,7 +3730,8 @@ class MainWindow(QMainWindow):
         reg_info.addWidget(self.missions_ship_from_game_btn)
         reg_info.addWidget(self.region_market_json_btn)
         reg_info.addWidget(self.region_search_btn)
-        reg.addLayout(reg_info, 1, 0, 1, 6)
+        reg.addWidget(self.region_anchor_hint_label, 1, 0, 1, 6)
+        reg.addLayout(reg_info, 2, 0, 1, 6)
         self.game_pos_label = QLabel(self._initial_game_pos_text())
         # Этап 08 (U2-4): accent из палитры (был инлайн #8fb8d8 — light 1.84)
         self.game_pos_label.setStyleSheet(_accent_style())
@@ -3734,7 +3803,7 @@ class MainWindow(QMainWindow):
         self.jr_mismatch_panel.setLayout(jr_row)
         self.jr_mismatch_panel.setVisible(False)
         reg_labels.addWidget(self.jr_mismatch_panel)
-        reg.addLayout(reg_labels, 2, 0, 1, 6)
+        reg.addLayout(reg_labels, 3, 0, 1, 6)
         self.region_max_hops_spin = QSpinBox()
         self.region_max_hops_spin.setRange(0, 100)
         self.region_max_hops_spin.setSpecialValueText("без лимита")
@@ -3748,8 +3817,8 @@ class MainWindow(QMainWindow):
             "ограничивает расстояние по прямой, но НЕ число прыжков: например, "
             "20 ly при прыжке 8 ly — это 3 прыжка.")
         self.region_max_hops_spin.setValue(int(self._settings.max_hops or 0))
-        reg.addWidget(QLabel("Макс. прыжков до цели"), 3, 0)
-        reg.addWidget(self.region_max_hops_spin, 3, 1)
+        reg.addWidget(QLabel("Макс. прыжков до цели"), 4, 0)
+        reg.addWidget(self.region_max_hops_spin, 4, 1)
         self.region_max_hops_spin.valueChanged.connect(self._schedule_recalc_if_ready)
         self.nav_dest_btn = QPushButton("Якорь = цель навигатора из игры")
         self.nav_dest_btn.setToolTip(
@@ -3758,7 +3827,7 @@ class MainWindow(QMainWindow):
             "находит по точному id64 (Destination.System) в базе/кэшах — если "
             "система неизвестна локально, честно покажет id64, ничего не выдумывая.")
         self.nav_dest_btn.clicked.connect(self._anchor_from_nav_dest)
-        reg.addWidget(self.nav_dest_btn, 3, 2, 1, 4, Qt.AlignmentFlag.AlignLeft)
+        reg.addWidget(self.nav_dest_btn, 4, 2, 1, 4, Qt.AlignmentFlag.AlignLeft)
         self.area_mode_combo = QComboBox()
         self.area_mode_combo.addItem(
             "Покупка в системе-якоре (от текущей точки)", "anchor")
@@ -3789,9 +3858,9 @@ class MainWindow(QMainWindow):
             "(если N×дальность прыжка больше R — увеличьте поле «Радиус» и "
             "синхронизируйте регион).")
         self.area_mode_combo.currentIndexChanged.connect(self._on_area_mode_changed)
-        reg.addWidget(QLabel("Охват контрактов"), 4, 0)
-        reg.addWidget(self.area_mode_combo, 4, 1, 1, 2)
-        reg.addWidget(self.area_jumps_spin, 4, 3)
+        reg.addWidget(QLabel("Охват контрактов"), 5, 0)
+        reg.addWidget(self.area_mode_combo, 5, 1, 1, 2)
+        reg.addWidget(self.area_jumps_spin, 5, 3)
         # Контракт точки закупки (вердикт 03 §8.2 Б, ГЧ п.3): ЕДИНСТВЕННЫЙ
         # QComboBox «Точка закупки:» в новом ряду под «Охват контрактов»;
         # дубль в «Настройках» НЕ делаем (требование единственности)
@@ -3808,15 +3877,15 @@ class MainWindow(QMainWindow):
             "честно предупредит и посчитает по всем станциям охвата.")
         self.buy_point_combo.currentIndexChanged.connect(
             self._on_buy_point_changed)
-        reg.addWidget(QLabel("Точка закупки:"), 5, 0)
-        reg.addWidget(self.buy_point_combo, 5, 1, 1, 2)
+        reg.addWidget(QLabel("Точка закупки:"), 6, 0)
+        reg.addWidget(self.buy_point_combo, 6, 1, 1, 2)
         self.area_hint_label = QLabel("")
         self.area_hint_label.setWordWrap(True)
         self.area_hint_label.setStyleSheet(_muted_style())
-        reg.addWidget(self.area_hint_label, 6, 0, 1, 6)
+        reg.addWidget(self.area_hint_label, 7, 0, 1, 6)
         # Пункт 14 (волна 4): «Куда продать товар» — сбыт выбранного товара
         # в охвате панели (общая machinery с «Продать груз из трюма»)
-        reg.addWidget(QLabel("Продать товар"), 7, 0)
+        reg.addWidget(QLabel("Продать товар"), 8, 0)
         self.sell_commodity_combo = QComboBox()
         self.sell_commodity_combo.setToolTip(
             "Товар для сбыта: груз из трюма (Cargo.json — реальные тонны), "
@@ -3824,7 +3893,7 @@ class MainWindow(QMainWindow):
             "(кэш региона), минералы из вкладки «Добыча». Список "
             "обновляется при построении вкладки, после поиска добычи и "
             "импорта «Рынок из игры».")
-        reg.addWidget(self.sell_commodity_combo, 7, 1, 1, 2)
+        reg.addWidget(self.sell_commodity_combo, 8, 1, 1, 2)
         self.sell_volume_spin = QSpinBox()
         self.sell_volume_spin.setRange(1, 100000)
         self.sell_volume_spin.setValue(1)
@@ -3833,7 +3902,7 @@ class MainWindow(QMainWindow):
             "Объём товара для сбыта, т. Для груза из Cargo.json подставляется "
             "реальная тонна этого товара; для товара, которого нет в трюме — "
             "оценка «где продать N тонн» (спрос рынка ограничивает строки).")
-        reg.addWidget(self.sell_volume_spin, 7, 3)
+        reg.addWidget(self.sell_volume_spin, 8, 3)
         self.sell_go_btn = QPushButton("Куда продать товар")
         self.sell_go_btn.setToolTip(
             "Таблица станций сбыта выбранного товара в охвате панели "
@@ -3842,7 +3911,7 @@ class MainWindow(QMainWindow):
             "якорь поиска. Результат — на странице результатов (как сбыт "
             "груза из трюма). Офлайн-режим: по сохранённым данным, без сети.")
         self.sell_go_btn.clicked.connect(self._on_sell_go_btn_clicked)
-        reg.addWidget(self.sell_go_btn, 7, 4, 1, 2,
+        reg.addWidget(self.sell_go_btn, 8, 4, 1, 2,
                      Qt.AlignmentFlag.AlignLeft)
         self.sell_commodity_combo.currentIndexChanged.connect(
             self._on_sell_commodity_changed)
@@ -5791,9 +5860,11 @@ class MainWindow(QMainWindow):
             self._show_quick_plate("ok", partial_text)
 
     def _loops_plate_button(self) -> tuple:
+        # UX-A1 (вердикт 05 §2а): тултип содержит явное определение термина.
         return ("Показать петли сервера",
                 self._quick_show_loops_clicked,
-                "Заменить таблицу на лучшие петли, найденные онлайн-проверкой "
+                "Петля — готовый маршрут «купить → продать → вернуться».\n"
+                "Заменить таблицу на лучшие петли, найденные онлайн-проверкой\n"
                 "(межзвёздные маршруты в пределах радиуса — не охват поиска).")
 
     def _finalize_quick_note(self):
@@ -6273,8 +6344,16 @@ class MainWindow(QMainWindow):
             cache = last["cache"]
         if cache is not None:
             fresh, total = sync_service.region_fresh_systems_count(cache)
-            text = "Кэш региона «%s» r=%g: %s свежи" % (
-                anchor, radius, "%d из %d систем" % (fresh, total))
+            # UX-A4 (вердикт 05 §2а): назвать ЧАСЫ кэша явно (это ВРЕМЯ
+            # СИНКА кэша, а не возраст цен рынка) — «N из M свежие» больше
+            # не читается как противоречие плашке «Покрытие текущей выдачи»
+            # на том же экране. Порог — sync_service.REGION_CACHE_TTL_H.
+            text = ("Кэш региона «%s» r=%g: кэш скачан за последние %.0f ч "
+                    "для %d из %d систем (время синка кэша; возраст цен "
+                    "рынка — в колонке «Возраст данных» и в строке "
+                    "«Покрытие текущей выдачи»)" % (
+                        anchor, radius, sync_service.REGION_CACHE_TTL_H,
+                        fresh, total))
             color = ""
         elif self._region_cache_corrupt(anchor, radius):
             # F-JT-8: битый кэш — отдельный статус, НЕ «нет данных»
@@ -6323,10 +6402,19 @@ class MainWindow(QMainWindow):
             self._log_search_done(self._v2_search_ctx, 0, reason="error")
             # Трей-уведомление о долгом поиске (запрос 2026-12-28)
             self._notify_long_search_finished(
-                "Поиск завершился ошибкой: %s" % result["error"],
+                "Поиск завершился ошибкой: %s"
+                % _human_error_text(result["error"]),
                 token=self._region_search_token)
-            self._set_error("Межзвёздный поиск завершился ошибкой: %s"
-                            % result["error"])
+            # UX-A3 (вердикт 05 §2а): причина словами + «что делать» (кнопка
+            # «Синхронизировать данные» — на самой странице ошибки); сырая
+            # строка источника остаётся в логе (log.warning выше).
+            self._set_error(
+                "Не удалось получить данные региона «%s».\n%s\n"
+                "Что можно сделать: повторите поиск позже — при отсутствии "
+                "или устаревшем кэше программа дозагрузит его сама; кнопка "
+                "«Синхронизировать данные» на этой странице запускает "
+                "полную синхронизацию справочников и цен."
+                % (anchor, _human_error_text(result["error"])))
             return
         if result.get("status") not in (None, "cache_hit"):
             self._schedule_db_rebuild("region_search")
@@ -7044,9 +7132,12 @@ class MainWindow(QMainWindow):
                 # слева, дубля нет.
                 sys_noun = ("системы" if total % 10 == 1 and total % 100 != 11
                             else "систем")
-                text = ("Покрытие текущей выдачи: %d из %d %s со свежими "
-                        "ценами (<%.0f ч)" % (fresh, total, sys_noun,
-                                              FRESH_LIMIT_H))
+                # UX-A4 (вердикт 05 §2а): популяция знаменателя — системы
+                # ПРОДАЖИ охвата (а не все системы кэша): «почему 4 и почему
+                # 3» больше не противоречие. Числа/пороги не тронуты.
+                text = ("Покрытие текущей выдачи: %d из %d %s продажи охвата "
+                        "со свежими ценами (<%.0f ч)" % (
+                            fresh, total, sys_noun, FRESH_LIMIT_H))
                 if older:
                     text += "; %s старее" % plural(
                         older, "система", "системы", "систем")
@@ -8609,8 +8700,10 @@ class MainWindow(QMainWindow):
         n_visual = 0
         for ln in text.toPlainText().split("\n"):
             n_visual += max(1, -(-len(ln) // per_line))
-        text.setFixedHeight(n_visual * fm.height() + 20)
-        layout.addWidget(text)
+        # UX-A6 (вердикт 05 §2а): прокрутка + потолок по рабочей области
+        # (фиксированная высота без прокрутки уводила ряд кнопок за экран
+        # на 1366×768); расчёт n_visual сохранён — высота по содержимому.
+        layout.addWidget(_make_text_scroll(text, n_visual, fm))
         # Фича F9: мини-график истории цен товара контракта (склад
         # market_store.db; при отсутствии данных — честная плашка)
         try:
@@ -10399,12 +10492,14 @@ class MainWindow(QMainWindow):
         self.fast_economy_label = QLabel("")
         self.fast_economy_label.setWordWrap(True)
         self.fast_economy_label.setStyleSheet(_muted_style())
+        # UX-A8 (вердикт 05 §2а): без имён таблиц собственной БД; строки
+        # ≤78 зн., тело ≤450, хвост N-13 на месте (дословный текст шага C).
         self.fast_economy_label.setToolTip(
-            "Станции, которые быстрый режим экономики («Быстрый: поиск + "
-            "онлайн-обновление лучших предложений») недавно проверял онлайн. "
-            "Данные хранятся в таблицах fast_markets/fast_prices "
-            "(local_cache.db) и питают гибридный поиск; возраст — по времени "
-            "рынка станции в источнике (price_ts), а не по времени скачивания.")
+            "Станции, которые быстрый режим экономики («Быстрый: поиск +\n"
+            "онлайн-обновление лучших предложений») недавно проверял онлайн.\n"
+            "Их цены питают гибридный поиск; возраст цен — по времени рынка\n"
+            "станции в источнике, а не по времени скачивания.\n"
+            "Подробнее — вкладка «Помощь».")
         root.addWidget(self.fast_economy_label)
         self.canon_economy_age_label = QLabel("")
         self.canon_economy_age_label.setWordWrap(True)
@@ -12826,13 +12921,20 @@ class MainWindow(QMainWindow):
     def _sync_overlay_checkbox(self, visible: bool):
         """Программная синхронизация чекбокса БЕЗ повторного toggled-сигнала
         (вердикт 06 §6; образец blockSignals-отката _toggle_autostart).
-        НЕ вызывается из обработчиков-инициаторов (они и есть источник)."""
+        НЕ вызывается из обработчиков-инициаторов (они и есть источник).
+        UX-A5 (вердикт 05 §2а): visibility_changed — ЕДИНЫЙ источник истины
+        о видимости, через него сходятся все инициаторы (чекбокс, трей,
+        кнопка оверлея, закрытие главного окна) — поэтому enabled
+        click-through-чекбокса follows видимость, а не только путь чекбокса."""
         checkbox = getattr(self, "set_overlay_enabled_chk", None)
         if checkbox is None:
             return
+        click_through = getattr(self, "set_overlay_click_through_chk", None)
         checkbox.blockSignals(True)
         try:
             checkbox.setChecked(bool(visible))
+            if click_through is not None:
+                click_through.setEnabled(bool(visible))
         finally:
             checkbox.blockSignals(False)
 
@@ -17748,6 +17850,8 @@ class MainWindow(QMainWindow):
                 "РЕЖИМ «ОТ ТЕКУЩЕЙ ТОЧКИ (ПО РЕГИОНУ)» — МЕЖЗВЁЗДНЫЙ ПОИСК (включается переключателем «Режим поиска»)\n\n"
                 "Данные — региональный кэш (TTL «живого» кэша 6 часов) вокруг системы-якоря в заданном радиусе R ly. "
                 "Хранится в локальной SQLite-БД local_cache.db. При свежем кэше поиск идёт БЕЗ сети.\n\n"
+                "Система-якорь — система, от которой считаются радиус и прыжки; по умолчанию — ваша система из журнала "
+                "игры; сменить можно полем «Система-якорь» или кнопками «Система игрока» / «Из игры».\n\n"
                 "ПОЛЕ «ОХВАТ КОНТРАКТОВ» — 4 варианта (ответ «как искать не от товаров якоря»):\n"
                 "   1. «Покупка в системе-якоре (от текущей точки)» — классика: ищем товары, которые продаются в "
                 "системе-якоре, и считаем выгодную продажу их в соседних системах. Время — модель петли.\n"
@@ -17762,6 +17866,10 @@ class MainWindow(QMainWindow):
                 "начальной точке и без выдуманного обратного плеча): прибыль честная за груз, время = перелёт плеча "
                 "+ посадки/торговля [ОЦЕНКА]. В таблице колонка «Хопов» и «Ly» означают прыжки и дистанцию "
                 "между покупкой A и продажей B.\n\n"
+                "СЛЕНГ: «петля» — готовый маршрут «купить → продать → вернуться» в "
+                "исходную точку; такие петли сервер предлагает игрокам. Обратный "
+                "перелёт к якорю в расчёт времени НЕ входит: программа считает "
+                "рейс только от покупки до продажи.\n\n"
                 "«Макс. прыжков до цели» (спин «без лимита» = 0): ограничивает число прыжков В ОДНУ СТОРОНУ. "
                 "В режиме «от якоря» — от якоря до цели, в режиме охвата области — на плече покупка → продажа.\n"
                 "Нужно ли вводить лимит прыжков ещё и в «Настройках»? НЕТ: лимит прыжков — разовый фильтр на "
@@ -18879,6 +18987,9 @@ class MainWindow(QMainWindow):
             "станции без данных о посадке исключаются. Без галочки "
             "действует прежняя мягкая логика «любая пала»: станции с "
             "неизвестной посадкой допускаются с предупреждением.\n\n"
+            "СЛЕНГ: «палы» — посадочная площадка станции (размер посадочного "
+            "слота, S/M/L); если данных о ней нет, станция допускается в "
+            "расчёт без проверки — корабль может не сесть.\n\n"
             "ЧЕСТНО О ДАННЫХ: «контракты» программы — это торговые маршруты "
             "«купить товар → продать товар», а не игровые задания. Заданий "
             "типа bounty/passenger/exploration в данных программы нет — "

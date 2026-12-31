@@ -531,9 +531,14 @@ def test_grouped_warnings_and_fast_local():
     try:
         win.show()
         _wait_idle(win, app)
-        # >20 одинаковых предупреждений
-        warns = ["Станция 'Станция %d': нет данных о палах — допущена "
-                 "без проверки палы" % i for i in range(25)]
+        # >20 одинаковых предупреждений. Эталон — дословно экранная строка
+        # v2-движка (UX-A1, вердикт 05 §2а: ренейм «нет данных о палах» —
+        # глосс термина + следствие «корабль может не сесть»; подстрока
+        # «нет данных о палах» сохранена намеренно — запинена в тестах
+        # других волн).
+        warns = ["Станция 'Станция %d': нет данных о палах (посадочных "
+                 "площадках) — допущена в расчёт без проверки; корабль "
+                 "может не сесть" % i for i in range(25)]
         lines = _grouped_warning_lines(warns)
         check(len(lines) == 1, "одна группа шаблона: %s" % lines)
         check("— 25" in lines[0], "счётчик 25 в группе: %s" % lines[0])
@@ -588,6 +593,29 @@ def test_grouped_warnings_and_fast_local():
         win.close()
 
 
+def test_pads_warning_renamed_ux_a1():
+    """UX-A1 (вердикт 05 §2а): экранная строка предупреждения о палах v2
+    (якорь) содержит глосс термина и торговое следствие «корабль может не
+    сесть»; подстрока «нет данных о палах» сохранена — запинена в тестах
+    других волн (синхронный ренейм с пином :535-536). Красный до: старая
+    формулировка «допущена без проверки палы» следствия НЕ несёт."""
+    from app.trade_engine import TradeConfig, find_interstellar_offers
+    cache = _synth_cache()
+    cache["systems"][0]["stations"][1]["landing_pads"] = None
+    cfg = TradeConfig(ship_name="Sidewinder", cargo_max_t=2, pad_size="S",
+                      capital_cr=390_801, max_price_age_h=None,
+                      home_station_id=None)
+    warns: list = []
+    find_interstellar_offers(cache, cfg, on_warning=warns.append)
+    check(any("Hoffman Installation" in w
+              and "нет данных о палах" in w
+              and "корабль может не сесть" in w for w in warns),
+          "UX-A1: предупреждение о палах (якорь) — глосс + следствие: %s"
+          % warns[:2])
+    check(not any("допущена без проверки палы" in w for w in warns),
+          "UX-A1: старая формулировка v2 ушла: %s" % warns[:2])
+
+
 def main() -> int:
     for _stream in (sys.stdout, sys.stderr):
         try:
@@ -606,6 +634,7 @@ def main() -> int:
     test_any_mode_offline_hybrid_paths()
     test_recalc_region_view_and_engine_demo()
     test_grouped_warnings_and_fast_local()
+    test_pads_warning_renamed_ux_a1()
     app.processEvents()
     print("OK test_buy_point_contract: %d checks" % CHECKS)
     return 0

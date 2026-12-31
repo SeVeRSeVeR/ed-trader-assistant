@@ -124,6 +124,28 @@ _WIKI_GISTS = {
 _ARMOUR_NAMES = {"bulkheads", "armour"}
 _ARMOUR_NOTE = "усиления корпуса, см. комбо «Тип брони корпуса»"
 
+# Пользовательские заметки — белый список «blueprint fdname -> короткая
+# заметка» (вердикт 05, UX-A7). ЕДИНЫЙ источник для обоих модулей
+# (engineering_calc использует user_note_for). Сырой issue из
+# meta.known_discrepancies — служебный: остаётся только в датасете и в
+# тестах интенсивности, пользователю НЕ показывается; blueprint'ы вне
+# белого списка заметок не имеют вовсе (колонка «Заметка» -> «—»).
+# Формулировка Weapon_Overcharged — дословно из шага C (UX-5): две разные
+# модификации с именем «Overcharged» (Multi-cannon со штрафом Clip Size и
+# общий вариант) — сохранены обе, это не баг.
+_USER_NOTES = {
+    "Weapon_Overcharged": (
+        "Обратите внимание: в справочнике две разные модификации с именем "
+        "«Overcharged» для оружия (с ограничением магазина у Multi-cannon "
+        "и общий вариант) — сохранены обе."),
+}
+
+
+def user_note_for(fdname: str) -> str:
+    """Короткая заметка для пользователя по blueprint (белый список, UX-A7).
+    Вне белого списка -> "" (заметки нет вовсе)."""
+    return _USER_NOTES.get(str(fdname or "").strip(), "")
+
 
 def dataset_path() -> Path:
     return project_root().joinpath(*DATASET_RELPATH)
@@ -282,13 +304,6 @@ def build_rows(dataset, db_path: str | Path | None = None) -> list[dict]:
     meta = dataset.get("meta") if isinstance(dataset.get("meta"), dict) else {}
     aliases = _merged_aliases(meta)
     by_name, by_compact = _load_db_index(db_path)
-    discrepancies = meta.get("known_discrepancies")
-    disc_by_bp: dict[str, list[str]] = {}
-    if isinstance(discrepancies, list):
-        for d in discrepancies:
-            if isinstance(d, dict) and isinstance(d.get("blueprint"), str) \
-                    and isinstance(d.get("issue"), str):
-                disc_by_bp.setdefault(d["blueprint"], []).append(d["issue"])
     rows: list[dict] = []
     for bp in blueprints:
         if not isinstance(bp, dict):
@@ -337,8 +352,9 @@ def build_rows(dataset, db_path: str | Path | None = None) -> list[dict]:
         bp_notes = bp.get("notes")
         if isinstance(bp_notes, str) and bp_notes.strip():
             note_parts.append(bp_notes.strip())
-        for issue in disc_by_bp.get(fdname, ()):
-            note_parts.append(issue.strip())
+        user_note = user_note_for(fdname)
+        if user_note:
+            note_parts.append(user_note)
         if armour_special:
             note_parts.append(_ARMOUR_NOTE)
         note = " ".join(note_parts)

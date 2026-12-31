@@ -281,6 +281,63 @@ def test_sync_anti_recursion_0_1_0():
         check(not win._overlay.isVisible(), "оверлей скрыт")
 
 
+def test_click_through_enable_follows_visibility():
+    """UX-A5 (вердикт 05 §2а): enabled чекбокса «Пропускать клики мыши
+    сквозь оверлей» follows фактическую видимость оверлея — включая пути
+    мимо чекбокса (трей/кнопка оверлея): visibility_changed — ЕДИНЫЙ
+    источник истины о видимости (вердикт 06 §6). Красный до:
+    _sync_overlay_checkbox делает только setChecked — setEnabled не
+    вызывается, и при включении оверлея через трей чекбокс click-through
+    остаётся disabled («кнопка сломана»)."""
+    with _Ctx() as c:
+        win = c.win
+        chk_main = win.set_overlay_enabled_chk
+        chk_ct = win.set_overlay_click_through_chk
+        toggles = {"n": 0}
+        chk_main.toggled.connect(
+            lambda _c: toggles.__setitem__("n", toggles["n"] + 1))
+
+        # (1) Исходное состояние: оверлей выключен — click-through disabled.
+        check(not chk_main.isChecked(), "исходно: оверлей выключен")
+        check(not chk_ct.isEnabled(),
+              "исходно: click-through disabled (оверлей выключен)")
+
+        # (2) Путь трея/кнопки: _sync_overlay_checkbox(True) -> enabled И
+        # checked, счётчик toggled НЕ вырос (антирекурсия).
+        win._sync_overlay_checkbox(True)
+        check(chk_ct.isEnabled(),
+              "UX-A5: sync(True) -> click-through enabled")
+        check(chk_main.isChecked(), "sync(True) -> главный чекбокс отмечен")
+        check(toggles["n"] == 0,
+              "sync -> 0 вызовов toggled (антирекурсия сохранена)")
+
+        # (3) Реальный путь: show_overlay() -> enabled; hide_overlay() ->
+        # disabled (emit visibility_changed, как у трея и кнопки оверлея).
+        win.show_overlay()
+        check(chk_ct.isEnabled(),
+              "UX-A5: show_overlay -> click-through enabled")
+        win.hide_overlay()
+        check(not chk_ct.isEnabled(),
+              "UX-A5: hide_overlay -> click-through disabled")
+        check(not chk_main.isChecked(),
+              "hide_overlay -> главный чекбокс синхронизирован в False")
+
+        # (4) Явный клик чекбокса: setChecked(True) -> enabled;
+        # setChecked(False) -> disabled.
+        chk_main.setChecked(True)
+        check(toggles["n"] == 1, "явный клик -> ровно 1 вызов toggled")
+        check(chk_ct.isEnabled(),
+              "UX-A5: включение чекбокса -> click-through enabled")
+        check(win._overlay is not None and win._overlay.isVisible(),
+              "включение -> оверлей создан и видим")
+        chk_main.setChecked(False)
+        check(toggles["n"] == 2, "снятие -> 2-й вызов toggled")
+        check(not chk_ct.isEnabled(),
+              "UX-A5: выключение чекбокса -> click-through disabled")
+        if win._overlay is not None:
+            win._overlay.deleteLater()
+
+
 # =========================================================================
 # 4-5. Пуш снимка: только видимому; обновление не активирует окно
 # =========================================================================

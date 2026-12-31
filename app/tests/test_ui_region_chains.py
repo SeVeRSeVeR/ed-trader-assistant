@@ -1310,7 +1310,10 @@ def test_region_coverage_probe(bridge):
 
 def test_region_cache_label(bridge):
     """§6.4 п. «г»: возраст кэша региона в блоке «От текущей точки» —
-    per-system «X из N систем свежи» (in-memory кэш) / голова файла (лента)."""
+    per-system «кэш скачан за последние 6 ч для X из N систем» (in-memory
+    кэш; UX-A4 вердикт 05 §2а — время синка названо явно) / голова файла
+    (лента). Пин синхронно переведён с формулировки «X из N систем свежи»
+    (ренейм метки — вердикт 05 §2а UX-A4)."""
     from app import sync_service
     from app.settings import default_settings
     from app.window import MainWindow
@@ -1337,8 +1340,10 @@ def test_region_cache_label(bridge):
                              {"name": "Gamma", "stations": []}]}
         win._last_region = {"anchor": "Sol", "radius": 30.0, "cache": cache}
         win._update_region_cache_label()
-        check("1 из 3 систем свежи" in win.region_cache_label.text(),
-              "per-system возраст: %s" % win.region_cache_label.text())
+        check("кэш скачан за последние 6 ч для 1 из 3 систем"
+              in win.region_cache_label.text(),
+              "per-system возраст (UX-A4: время синка названо): %s"
+              % win.region_cache_label.text())
         # кэш ДРУГОГО якоря — не показывается как текущий
         win._last_region = {"anchor": "Sirius", "radius": 30.0,
                             "cache": cache}
@@ -1348,6 +1353,211 @@ def test_region_cache_label(bridge):
               % win.region_cache_label.text())
     finally:
         win.close()
+
+
+def test_ux_a4_coverage_plate_wording(bridge):
+    """UX-A4 (вердикт 05 §2а): плашка покрытия называет популяцию
+    знаменателя — «системы ПРОДАЖИ охвата» (а не «все системы»), числа и
+    хвост «; N … старее» сохранены (пины WM6 «1 из N систем» живут)."""
+    from app.settings import default_settings
+    from app.window import MainWindow, _RegionRow
+    from test_ui_smoke import FakeDataLayer
+
+    class _O:
+        pass
+
+    def row(sell_sys: str, age_h: float):
+        o = _O()
+        o.commodity_name = "Gold"
+        o.symbol = "gold"
+        o.category = "Metals"
+        o.contraband = "ok"
+        o.buy_system_name = "BuySys"
+        o.buy_station_name = "Gentle Platform"
+        o.sell_system_name = sell_sys
+        o.sell_station_name = "Barreiros Depot"
+        o.margin_pct = 30.0
+        o.volume_t = 2
+        o.profit_cr = 1000
+        o.hops = 1
+        o.distance_ly = 2.6
+        o.time_min = 5.0
+        o.cr_per_h = 12000.0
+        o.data_age_h = age_h
+        o.age_flag = "fresh" if age_h < 6.0 else "stale"
+        return _RegionRow(o, 100, 200)
+
+    win = MainWindow(FakeDataLayer(), default_settings(), bridge)
+    try:
+        win._populate_region_results([row("S1", 1.0), row("S2", 10.0)])
+        text = win.region_coverage_label.text()
+        check("1 из 2 систем продажи охвата" in text,
+              "UX-A4: популяция «системы продажи охвата»: %r" % text)
+        check("со свежими ценами (<6 ч)" in text,
+              "UX-A4: порог 6 ч назван: %r" % text)
+        check("; 1 система старее" in text,
+              "UX-A4: хвост «старее» сохранён: %r" % text)
+    finally:
+        win.close()
+
+
+def test_ux_a3_error_plate_human_text(bridge):
+    """UX-A3 (вердикт 05 §2а): видимый текст ошибки НЕ содержит сырых строк
+    источника («fetch_region_data», «rc=N»); формат — «Не удалось получить
+    данные региона: <причина словами>» + «Что можно сделать»."""
+    import re
+    from app.settings import default_settings
+    from app.window import MainWindow
+    from test_ui_smoke import FakeDataLayer
+
+    raw_variants = (
+        "fetch_region_data: таймаут 10800 с",
+        "подпроцесс завершился с rc=-1",
+        "имитация ошибки источника (rc=1)",
+        "fetch_region_data: ошибка запуска подпроцесса: [WinError 2]",
+    )
+    rc_pat = re.compile(r"\brc\s*=\s*-?\d")
+    win = MainWindow(FakeDataLayer(), default_settings(), bridge)
+    try:
+        for raw in raw_variants:
+            result = {
+                "status": "error", "offers": [], "error": raw,
+                "stale_hint": 0, "warnings": [], "cache": None,
+                "anchor": "Sol", "radius_ly": 30.0, "only_anchor": False,
+                "area_mode": "anchor", "area_jumps": 3,
+                "intra_fallback": False, "intra_hidden": 0,
+                "buy_point": None, "fast_local": False, "age_hidden": None,
+            }
+            win._region_running = False
+            win._quick_running = False
+            win.region_search_btn.setEnabled(True)
+            win._on_region_search_finished(result)
+            text = win._error_label.text()
+            check("fetch_region_data" not in text,
+                  "UX-A3: сырое имя функции не на плашке (%r): %s"
+                  % (raw, text[:160]))
+            check(rc_pat.search(text) is None,
+                  "UX-A3: сырой rc-паттерн не на плашке (%r): %s"
+                  % (raw, text[:160]))
+            check("Не удалось получить данные региона" in text,
+                  "UX-A3: формат «Не удалось получить данные региона»: %s"
+                  % text[:160])
+            check("Что можно сделать" in text,
+                  "UX-A3: совет «что делать» есть: %s" % text[:200])
+    finally:
+        win.close()
+
+
+def test_area_coords_missing_warning():
+    """Вердикт 05 §2(б) кол.1 п.4 (волна WM-UX-A): система БЕЗ coords входит
+    в охват radius/jumps по distance_ly, но межзвёздные пары с ней молча
+    отсеивались. Явный warning «нет координат в кэше региона» делает это
+    видимым. Warning говорит о КООРДИНАТАХ СИСТЕМЫ — тема отделена от
+    станционного предупреждения о палах (посадка станции). В охвате
+    «system» межзвёздных пар нет вовсе — warning не выдаётся."""
+    from datetime import datetime, timedelta, timezone
+    from app.trade_engine import TradeConfig, find_area_offers
+
+    now = datetime(2026, 12, 30, 12, 0, 0, tzinfo=timezone.utc)
+    fresh = (now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def st(sid, name, coms):
+        return {"id": sid, "name": name, "type": "Orbis Starport",
+                "landing_pads": {"large": True, "medium": True,
+                                 "small": True},
+                "commodities": coms, "data_date": fresh,
+                "market_update_time": fresh}
+
+    def com(buy, sell):
+        return {"symbol": "gold", "name": "Gold", "category": "Metals",
+                "buy_price": buy, "sell_price": sell,
+                "supply": 100 if buy else 0,
+                "demand": 100 if sell else 0}
+
+    cfg = TradeConfig(ship_name="Hauler", cargo_max_t=10, pad_size="S",
+                      capital_cr=100_000, jump_range_ly=15.0,
+                      max_price_age_h=None, strict_stock=True,
+                      strict_demand=False, horizon_radius_ly=50.0)
+
+    def build(beta_coords=None, with_gamma=False):
+        beta = {"name": "Beta", "id64": 200, "distance_ly": 20.0,
+                "stations": [st(22, "BetaSell", [com(0, 1500)])]}
+        if beta_coords is not None:
+            beta["coords"] = dict(beta_coords)
+        systems = [{"name": "Alpha", "id64": 100,
+                    "coords": {"x": 0.0, "y": 0.0, "z": 0.0},
+                    "distance_ly": 0.0,
+                    "stations": [st(11, "AlphaBuy", [com(1000, 0)])]}]
+        if with_gamma:
+            systems.append({"name": "Gamma", "id64": 300,
+                            "distance_ly": 25.0,
+                            "stations": [st(32, "GammaSell",
+                                            [com(0, 1600)])]})
+        systems.append(beta)
+        return {"meta": {"anchor": "Alpha", "radius_ly": 50.0,
+                         "source": "cache", "generated_at": fresh},
+                "anchor": {"name": "Alpha",
+                           "coords": {"x": 0.0, "y": 0.0, "z": 0.0},
+                           "distance_ly": 0.0},
+                "systems": systems}
+
+    # 1) radius: система без coords в охвате — warning виден, пары всё ещё
+    #    отсеиваются (warning аддитивен, поведение выдачи не изменилось).
+    warns: list[str] = []
+    offers = find_area_offers(build(), cfg, area_mode="radius", now=now,
+                              on_warning=warns.append)
+    coords_warns = [w for w in warns if "нет координат в кэше региона" in w]
+    check(len(coords_warns) == 1,
+          "coords: radius — ровно один warning о coords: %r" % warns)
+    w = coords_warns[0] if coords_warns else ""
+    check("Система «Beta»" in w,
+          "coords: имя системы в warning: %r" % w)
+    check("с ней не считались" in w,
+          "coords: ед. число «ней»: %r" % w)
+    check("синхронизируйте" in w,
+          "coords: совет «синхронизируйте регион»: %r" % w)
+    check(not any(o.buy_system_name == "Alpha"
+                  and o.sell_system_name == "Beta" for o in offers),
+          "coords: пара без coords по-прежнему не выдаётся: %r"
+          % [(o.buy_system_name, o.sell_system_name) for o in offers])
+
+    # 2) jumps: тот же warning (охват по прыжкам — через distance_ly).
+    warns2: list[str] = []
+    find_area_offers(build(), cfg, area_mode="jumps", area_jumps=2,
+                     now=now, on_warning=warns2.append)
+    check(any("нет координат в кэше региона" in w for w in warns2),
+          "coords: jumps — warning есть: %r" % warns2)
+
+    # 3) system: межзвёздных пар нет — warning НЕ нужен.
+    warns3: list[str] = []
+    find_area_offers(build(), cfg, area_mode="system", now=now,
+                     on_warning=warns3.append)
+    check(not any("нет координат" in w for w in warns3),
+          "coords: system — warning не выдаётся: %r" % warns3)
+
+    # 4) координаты есть — warning нет, пара Alpha→Beta выдаётся (кейс
+    #    неvacuous: без coords та же пара молча пропадала).
+    warns4: list[str] = []
+    offers4 = find_area_offers(build(beta_coords={"x": 20.0, "y": 0.0,
+                                                  "z": 0.0}),
+                               cfg, area_mode="radius", now=now,
+                               on_warning=warns4.append)
+    check(not any("нет координат" in w for w in warns4),
+          "coords: с coords warning не выдаётся: %r" % warns4)
+    check(any(o.buy_system_name == "Alpha" and o.sell_system_name == "Beta"
+              for o in offers4),
+          "coords: пара Alpha→Beta с coords выдаётся: %r"
+          % [(o.buy_system_name, o.sell_system_name) for o in offers4])
+
+    # 5) две системы без coords — «(и ещё 1)» + мн. число «ними».
+    warns5: list[str] = []
+    find_area_offers(build(with_gamma=True), cfg, area_mode="radius",
+                     now=now, on_warning=warns5.append)
+    coords5 = [w for w in warns5
+               if "нет координат в кэше региона" in w]
+    check(len(coords5) == 1 and "(и ещё 1)" in coords5[0]
+          and "с ними не считались" in coords5[0],
+          "coords: две системы — сводка «(и ещё 1)» + «ними»: %r" % warns5)
 
 
 def test_settings_station_combo_region_cache(bridge):
@@ -1943,6 +2153,11 @@ def main():
     # Свежесть экономики (спека interstellar §6, night-18)
     test_region_coverage_probe(bridge)
     test_region_cache_label(bridge)
+    # Волна WM-UX-A (вердикт 05 §2а): UX-A4 wording + UX-A3 error plate
+    test_ux_a4_coverage_plate_wording(bridge)
+    test_ux_a3_error_plate_human_text(bridge)
+    # Волна WM-UX-A (вердикт 05 §2(б) кол.1 п.4): coords-warning охвата
+    test_area_coords_missing_warning()
     test_settings_station_combo_region_cache(bridge)
     test_region_sync_tray_balloons(bridge)
     test_region_use_player_system_anchor(bridge)

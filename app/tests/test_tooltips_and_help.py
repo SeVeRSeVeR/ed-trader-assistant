@@ -1210,6 +1210,31 @@ def test_help_tails():
         win.close()
 
 
+def test_fast_economy_tooltip_ux_a8():
+    """UX-A8 (вердикт 05 §2а): тултип fast_economy_label без имён таблиц
+    собственной БД (fast_markets/fast_prices/price_ts); текст запинен
+    ДОСЛОВНО (дословный текст шага C `UX-5`); хвост N-13 сохранён."""
+    win, app = _make_win()
+    try:
+        tip = win.fast_economy_label.toolTip()
+        flat = _flat(tip)
+        for name in ("fast_markets", "fast_prices", "price_ts"):
+            check(name not in flat,
+                  "UX-A8: внутреннего имени «%s» в тултипе нет: %r"
+                  % (name, flat[:120]))
+        check(tip == (
+            "Станции, которые быстрый режим экономики («Быстрый: поиск +\n"
+            "онлайн-обновление лучших предложений») недавно проверял онлайн.\n"
+            "Их цены питают гибридный поиск; возраст цен — по времени рынка\n"
+            "станции в источнике, а не по времени скачивания.\n"
+            "Подробнее — вкладка «Помощь»."),
+            "UX-A8: тултип fast_economy_label дословно: %r" % tip)
+        check(tip.endswith(HELP_TAIL),
+              "UX-A8: хвост «Подробнее — вкладка «Помощь».» на месте")
+    finally:
+        win.close()
+
+
 # --------------------------------- неизменность коротких подсказок (§1 п.1)
 
 def test_short_tooltips_unchanged():
@@ -1488,6 +1513,7 @@ def main():
     test_autostart_topic()
     test_sync_tab_tooltips()
     test_help_tails()
+    test_fast_economy_tooltip_ux_a8()
     test_short_tooltips_unchanged()
     test_pad_and_plate_dynamic_tooltips()
     test_survivability_card_no_internal_codes()

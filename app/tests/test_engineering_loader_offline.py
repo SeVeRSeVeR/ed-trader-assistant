@@ -20,8 +20,9 @@ urllib/socket/subprocess.
     в модуле отсутствует (статическая проверка);
   - сырые пары границ БЕЗ конвертации и БЕЗ сортировки (инвертированная
     пара [0, -0.25] сохраняется дословно — 155 инверсий норма, §3.1);
-  - per-modification пометка known_discrepancies (ShieldGenerator_Reinforced)
-    попадает в «Заметку» (OI-2);
+  - UX-A7 (вердикт 05): сырой issue из meta.known_discrepancies НЕ виден в
+    «Заметке» — заметки только через белый список user_note_for
+    (ShieldGenerator_Reinforced вне списка -> «Заметка» пустая);
   - реальный датасет data/engineering/engineering_modifications.json —
     если присутствует (EXEC-07-DATA): строки > 0, meta.dataset_date — str;
     если отсутствует — маркер «ОЖИДАЕТ датасета» (тест не падает).
@@ -169,8 +170,9 @@ def test_static_no_forbidden_imports():
 
 def test_loader_offline_synthetic():
     """Валидный датасет на временной копии -> ожидаемое число записей;
-    сырые пары дословно; пометка known_discrepancies; alias-join; сетевые
-    stub'ы падают при любом вызове (доказательство офлайна)."""
+    сырые пары дословно; UX-A7: сырой issue не виден в «Заметке» (белый
+    список); alias-join; сетевые stub'ы падают при любом вызове (доказательство
+    офлайна)."""
     tmpdir = Path(_TMP.name)
     ds_path = tmpdir / "eng_ds.json"
     ds_path.write_text(json.dumps(_fake_dataset(tmpdir), ensure_ascii=False),
@@ -201,9 +203,13 @@ def test_loader_offline_synthetic():
         # values_full — полный дамп по всем grade (для колонки чекбокса).
         check("G1:" in sg[0]["values_full"] and "G5:" in sg[0]["values_full"],
               "values_full содержит все grade: %r" % sg[0]["values_full"][:60])
-        # known_discrepancies (OI-2) -> «Заметка» каждой строки blueprint.
-        check(all("TEST-DISCREPANCY-MARK" in r["note"] for r in sg),
-              "пометка расхождения в «Заметке» (OI-2)")
+        # UX-A7 (вердикт 05): сырой issue из meta.known_discrepancies НЕ
+        # виден пользователю — ShieldGenerator_Reinforced вне белого списка,
+        # «Заметка» пустая («—» в колонке).
+        check(all("TEST-DISCREPANCY-MARK" not in r["note"] for r in sg),
+              "UX-A7: сырой issue не попал в «Заметку»")
+        check(all(not r["note"].strip() for r in sg),
+              "UX-A7: SG вне белого списка -> заметки нет вовсе")
         # Спец-случай «Armour/Bulkheads» (§4.2): RU-имя «—» + заметка.
         arm = [r for r in rows if r["fdname"] == "Armour_HeavyDuty"][0]
         check(arm["name_ru"] == "—", "armour: name_ru «—» (получено %r)"
@@ -281,10 +287,21 @@ def test_loader_real_dataset_or_expected_marker():
         bps = {r["fdname"] for r in rows}
         check("ShieldGenerator_Reinforced" in bps,
               "SG Reinforced присутствует в строках")
+        # UX-A7 (вердикт 05): ShieldGenerator_Reinforced вне белого списка
+        # пользовательских заметок — сырой issue (coriolis vs EDCommons)
+        # остаётся только в датасете, «Заметка» пустая («—»).
         sg_notes = [r["note"] for r in rows
                     if r["fdname"] == "ShieldGenerator_Reinforced"]
-        check(all(n for n in sg_notes),
-              "SG Reinforced: per-modification пометка (OI-2) непустая")
+        check(all(not n.strip() for n in sg_notes),
+              "SG Reinforced: заметок пользователю нет (UX-A7): %r"
+              % [n[:60] for n in sg_notes])
+        wo_notes = [r["note"] for r in rows
+                    if r["fdname"] == "Weapon_Overcharged"]
+        check(wo_notes and all(
+                n == el.user_note_for("Weapon_Overcharged")
+                for n in wo_notes),
+              "Weapon_Overcharged: заметка белого списка во всех строках "
+              "(UX-A7)")
     finally:
         _restore_net_stubs(saved)
 

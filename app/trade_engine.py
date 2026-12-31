@@ -631,8 +631,12 @@ def find_interstellar_offers(region_cache: dict, cfg: TradeConfig,
         if not isinstance(pads, dict):
             if st["name"] not in pads_warned:
                 pads_warned.add(st["name"])
-                warn("Станция '%s' (якорь): нет данных о палах — допущена "
-                     "без проверки палы" % st["name"])
+                # UX-A1 (вердикт 05 §2а): глосс термина + торговое следствие
+                # («корабль может не сесть») в экранной строке; подстрока
+                # «нет данных о палах» сохранена — запинена в тестах.
+                warn("Станция '%s' (якорь): нет данных о палах (посадочных "
+                     "площадках) — допущена в расчёт без проверки; корабль "
+                     "может не сесть" % st["name"])
         elif not can_land(cfg.pad_size, info):
             continue
         coms = {}
@@ -877,6 +881,24 @@ def find_area_offers(region_cache: dict, cfg: TradeConfig,
     if not scope_sys:
         return []
 
+    # Явный warning о системах БЕЗ coords (вердикт 05 §2(б) кол.1 п.4,
+    # UX2-07/UX3-01): такая система входит в охват по distance_ly, но
+    # межзвёздные пары с ней молча отсеивались (контракт плеча требует
+    # dict coords). Warning — про КООРДИНАТЫ СИСТЕМЫ (не про станции):
+    # станционное предупреждение о палах другой темы и не дублирует его.
+    # В охвате «system» межзвёздных пар нет вовсе — warning не нужен.
+    if area_mode in ("radius", "jumps"):
+        no_coords = [s["name"] for s in scope_sys
+                     if not isinstance(s.get("coords"), dict)]
+        if no_coords:
+            more = (" (и ещё %d)" % (len(no_coords) - 1)
+                    if len(no_coords) > 1 else "")
+            warn("Система «%s»%s: нет координат в кэше региона — "
+                 "межзвёздные пары с %s не считались; синхронизируйте "
+                 "регион, чтобы кэш получил координаты."
+                 % (no_coords[0], more,
+                    "ней" if len(no_coords) == 1 else "ними"))
+
     stations_area = []
     pads_warned: set[str] = set()
     for sysrec in scope_sys:
@@ -889,7 +911,13 @@ def find_area_offers(region_cache: dict, cfg: TradeConfig,
             if not isinstance(pads, dict):
                 if st["name"] not in pads_warned:
                     pads_warned.add(st["name"])
-                    warn("Станция '%s': нет данных о палах — допущена без проверки палы" % st["name"])
+                    # UX-A1 (вердикт 05 §2а): глосс термина + торговое
+                    # следствие («корабль может не сесть») в экранной строке;
+                    # подстрока «нет данных о палах» сохранена — запинена
+                    # в тестах.
+                    warn("Станция '%s': нет данных о палах (посадочных "
+                         "площадках) — допущена в расчёт без проверки; "
+                         "корабль может не сесть" % st["name"])
             elif not can_land(cfg.pad_size, info):
                 continue
             coms = {}
