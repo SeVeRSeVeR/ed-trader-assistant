@@ -4,7 +4,8 @@
 проекта) или через `python app/tests/run_all.py`.
 
 Проверяется: search --json на реальных данных Sol (валидный JSON, непустой при
---max-age-h 100), табличный режим, коды возврата (0 ok / 1 error / 2 partial),
+--max-age-h <горизонт по возрасту снапшота Sol>), табличный режим, коды
+возврата (0 ok / 1 error / 2 partial),
 status, валидация аргументов sync, прямой запуск `python app/cli.py`,
 гигиена импортов (БЕЗ Qt/сети в cli.py).
 """
@@ -59,6 +60,39 @@ def run_cli(*argv, expect=None, script=False):
     return proc
 
 
+def sol_age_horizon_h():
+    """Горизонт --max-age-h, покрывающий ФАКТИЧЕСКИЙ возраст рынка Sol.
+
+    Time-bomb (WM-D/D-7): в тесте было зашито `--max-age-h 100`, а снапшот
+    рынка в data/economy/snapshots/ лежит в репозитории и стареет. Когда его
+    возраст превысил 100 ч (2027-01-01 ~01:35 UTC), фильтр возраста отсеивал
+    ВСЕ строки Sol -> count=0 -> CLI возвращает 2 (partial) вместо 0, и тест
+    краснел без единой правки кода. Утверждение «CLI находит контракты на
+    реальных данных Sol» сохраняется дословно; меняется только то, что окно
+    возраста выводится из возраста данных (+24 ч запаса), а не из константы.
+    Возвращает max(100, возраст_самого_свежего_снапшота + 24).
+    """
+    from datetime import datetime, timezone
+    from app.data_layer import DataLayer
+    horizon = 100
+    try:
+        data = DataLayer()
+        try:
+            sol = next(s for s in data.get_systems() if s.name == "Sol")
+            dates = [r.data_date for r in data.get_market_rows(sol.id64)
+                     if r.data_date]
+        finally:
+            data.close()
+        if dates:
+            newest = max(datetime.fromisoformat(d.replace("Z", "+00:00"))
+                         for d in dates)
+            age_h = (datetime.now(timezone.utc) - newest).total_seconds() / 3600
+            horizon = max(100, int(age_h) + 24)
+    except Exception:  # noqa: BLE001 — нет данных: остаётся базовый порог
+        pass
+    return horizon
+
+
 def expected_status_rc():
     """Независимый расчёт ожидаемого exit-кода status по sync_state.json:
     any error -> 1; elif any partial -> 2; else 0."""
@@ -83,12 +117,15 @@ def expected_status_rc():
 def main():
     import app.cli as cli
 
+    # Горизонт возраста покрывает фактический возраст снапшота Sol (WM-D/D-7).
+    age_h = str(sol_age_horizon_h())
+
     # --- 1. search --json на реальных данных Sol ---
-    proc = run_cli("search", "--system", "Sol", "--max-age-h", "100",
+    proc = run_cli("search", "--system", "Sol", "--max-age-h", age_h,
                    "--limit", "5", "--json", expect=0)
     payload = json.loads(proc.stdout)  # валидный JSON — иначе тут упадёт
     check(payload["count"] > 0 and payload["offers"],
-          "search --json: пустой результат на данных Sol (max-age-h=100)")
+          "search --json: пустой результат на данных Sol (max-age-h=%s)" % age_h)
     check(payload["system"] == "Sol", "search --json: system != Sol")
     check(payload["total"] >= payload["count"],
           "search --json: total < count")
@@ -104,14 +141,14 @@ def main():
           "search --json: дисклеймер M5 не про динамичность цен")
 
     # --- 2. search табличный режим ---
-    proc = run_cli("search", "--system", "Sol", "--max-age-h", "100",
+    proc = run_cli("search", "--system", "Sol", "--max-age-h", age_h,
                    "--limit", "5", expect=0)
     check("Найдено" in proc.stdout, "search table: нет строки 'Найдено'")
     check("→" in proc.stdout, "search table: нет маршрутов '→'")
     check("CR/ч" in proc.stdout, "search table: нет колонки CR/ч")
 
     # --- 3. пустой результат -> exit 2 (partial) ---
-    proc = run_cli("search", "--system", "Sol", "--max-age-h", "100",
+    proc = run_cli("search", "--system", "Sol", "--max-age-h", age_h,
                    "--min-profit-pct", "999999", "--json", expect=2)
     check(json.loads(proc.stdout)["count"] == 0,
           "search empty: count != 0 при unreachable-фильтре")
@@ -132,7 +169,7 @@ def main():
     home_id = stations[0].station_id
     data.close()
     proc = run_cli("search", "--system", "Sol", "--mode", "station",
-                   "--station-id", str(home_id), "--max-age-h", "100",
+                   "--station-id", str(home_id), "--max-age-h", age_h,
                    "--json", expect=0)
     p = json.loads(proc.stdout)
     check(p["filters"]["mode"] == "from_station",
@@ -142,7 +179,7 @@ def main():
         run_cli("search", "--system", "Sol", "--mode", "station", expect=1)
     else:
         run_cli("search", "--system", "Sol", "--mode", "station",
-                "--max-age-h", "100", "--json")  # rc 0/2 — не проверяем жёстко
+                "--max-age-h", age_h, "--json")  # rc 0/2 — не проверяем жёстко
 
     # --- 6. sync: только валидация аргументов (БЕЗ сети) ---
     run_cli("sync", expect=1)                      # без модуля

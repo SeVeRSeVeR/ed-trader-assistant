@@ -25,12 +25,12 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-LAB_PROFILE = ROOT / "_scratch" / "night30-lab" / "profiles" / "wm2e"
-(LAB_PROFILE / "userdata").mkdir(parents=True, exist_ok=True)
+LAB_PROFILE = ROOT / "_scratch" / "night30-lab" / "profiles" / "wm-e"
+(LAB_PROFILE / "user_data").mkdir(parents=True, exist_ok=True)
 (LAB_PROFILE / "journal").mkdir(parents=True, exist_ok=True)
-os.environ["ED_TRADER_USER_DATA"] = str(LAB_PROFILE / "userdata")
+os.environ["ED_TRADER_USER_DATA"] = str(LAB_PROFILE / "user_data")
 os.environ["ED_JOURNAL_DIR"] = str(LAB_PROFILE / "journal")
-_f = LAB_PROFILE / "userdata" / "settings.json"
+_f = LAB_PROFILE / "user_data" / "settings.json"
 if _f.exists():
     try:
         _f.unlink()
@@ -293,9 +293,13 @@ def test_region_channel_plates_only_on_real_filter():
     wm.save_settings = lambda s, path=None: None
     try:
         # отсев: покупка 0/0 -> позиция отсеяна, выдача пуста
+        # now=NOW во всех вызовах (как в test_engine_counter_*): фикстура
+        # FRESH не должна стареть от реальных часов относительно порога
+        # max_price_age_h=100 ч.
         stats: dict = {}
         offers, _hidden = wm._compute_region_offers(
-            _area_cache(0, 0), _cfg(), area_mode="system", stats=stats)
+            _area_cache(0, 0), _cfg(), area_mode="system", stats=stats,
+            now=NOW)
         assert offers == [], "FAIL: 0/0 не должен давать offers"
         n_filtered = int(stats.get("def024_skipped_n") or 0)
         assert n_filtered >= 1, \
@@ -303,7 +307,8 @@ def test_region_channel_plates_only_on_real_filter():
         # контроль без отсева: supply>0 -> offer есть, счётчик 0
         stats2: dict = {}
         offers2, _h2 = wm._compute_region_offers(
-            _area_cache(1000, 0), _cfg(), area_mode="system", stats=stats2)
+            _area_cache(1000, 0), _cfg(), area_mode="system", stats=stats2,
+            now=NOW)
         assert len(offers2) == 1, "FAIL: контроль без отсева — offer есть"
         assert int(stats2.get("def024_skipped_n") or 0) == 0, \
             "FAIL: контроль — счётчик 0: %s" % stats2

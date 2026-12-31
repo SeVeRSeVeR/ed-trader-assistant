@@ -1372,7 +1372,8 @@ def _stats_kwarg(fn, stats: dict | None) -> dict:
 def _compute_region_offers(cache: dict, cfg: TradeConfig,
                            area_mode: str = "anchor", only_anchor: bool = False,
                            area_jumps: int = 3, on_warning=None,
-                           stats: dict | None = None):
+                           stats: dict | None = None,
+                           now: datetime | None = None):
     """Единый расчёт v2 с возвратом (offers, intra_hidden).
 
     area_mode != 'anchor' -> find_area_offers, intra_hidden = 0.
@@ -1381,23 +1382,73 @@ def _compute_region_offers(cache: dict, cfg: TradeConfig,
     чтобы сообщить игроку точное число скрытых внутрисистемных маршрутов якоря.
     stats — выходной dict (WM2-E): счётчик def024_skipped_n пишется ТОЛЬКО
     основным прогоном (оценка intra_hidden счётчик не дублирует).
+    now пробрасывается в движки (контракт now=None -> datetime.now(timezone.utc),
+    как в find_trades/find_area_offers): в тестах — фиксированное время,
+    в продакшене call-sites now не передают — остаётся текущее время.
     """
     if area_mode != "anchor":
         return find_area_offers(
             cache, cfg, area_mode=area_mode, area_jumps=area_jumps,
-            on_warning=on_warning,
+            on_warning=on_warning, now=now,
             **_stats_kwarg(find_area_offers, stats)), 0
     offers = find_interstellar_offers(
         cache, cfg, on_warning=on_warning, include_intra=bool(only_anchor),
+        now=now,
         **_stats_kwarg(find_interstellar_offers, stats))
     intra_hidden = 0
     if not only_anchor:
         try:
-            all_intra = find_interstellar_offers(cache, cfg, include_intra=True)
+            all_intra = find_interstellar_offers(cache, cfg, include_intra=True,
+                                                 now=now)
             intra_hidden = max(0, len(all_intra) - len(offers))
         except Exception:  # noqa: BLE001 — оценка скрытых пар не критична
             intra_hidden = 0
     return offers, intra_hidden
+
+
+def _intra_fallback_rows(cache: dict, cfg, anchor: str, area_mode: str,
+                         only_anchor: bool, offers: list,
+                         warnings: list):
+    """D-2 (WM-D): ЕДИНЫЙ intra-fallback для RegionWorker И FastLocalWorker
+    (ранее блок существовал только в RegionWorker.run — offline/гибрид/
+    фаза 0 давали пустой экран вместо внутрисистемных сделок; ветки не
+    должны разъезжаться снова).
+
+    Кэш содержит ТОЛЬКО систему якоря (например после «Только система
+    якоря» или импорта Market.json), а галочка only_anchor снята:
+    межсистемных пар физически нет — не оставляем пустой экран, а считаем
+    сделки между станциями этой системы и явно подписываем это.
+
+    Возвращает (rows, intra_hidden) ЛИБО None, если условие не выполнено
+    (вызывающая сторона держит свой расчёт). Ожидается ПУСТАЯ выдача."""
+    if offers or only_anchor or area_mode != "anchor":
+        return None
+    others = [s for s in (cache.get("systems") or [])
+              if isinstance(s, dict)
+              and str(s.get("name")) != str(anchor)]
+    if others:
+        return None
+    intra = find_interstellar_offers(
+        cache, cfg, on_warning=warnings.append, include_intra=True)
+    if not intra:
+        return None
+    ranked = rank_interstellar_offers(intra)
+    idx = _price_index(cache)
+    rows = []
+    for o in ranked:
+        buy_p, sell_p = _prices_of(idx, o)
+        rows.append(_RegionRow(o, buy_p, sell_p))
+    return rows, 0
+
+
+def _intra_fallback_note(anchor: str) -> str:
+    """D-2 (WM-D): единый текст внутрисистемной fallback-заметки — оба
+    пути рендера (RegionWorker и FastLocalWorker) берут его из одного
+    места."""
+    return ("В выбранном радиусе кэша нет других систем — показаны "
+            "внутрисистемные сделки между станциями «%s» (покупка на одной "
+            "станции, продажа на другой). Для маршрутов между системами "
+            "синхронизируйте регион большего радиуса." % anchor)
 
 
 def _anchor_home_station_name(cache: dict, home_station_id) -> str | None:
@@ -1546,12 +1597,58 @@ def _buy_point_resolve_in_cache(cache, anchor: str) -> dict:
     }
 
 
+# D-1 (WM-D): движок ЧЕСТНО предупреждает, когда id домашней станции не
+# нашёлся в скоупе расчёта — в этом случае сужение стороны покупки по
+# home_station_id НЕ применено (покупка из всех станций якоря/охвата).
+# Тексты РАЗНЫЕ по адресам (цитировать раздельно):
+#   trade_engine.py:656-658 (find_interstellar_offers, охват anchor):
+#     «домашняя станция id=%s не найдена в кэше региона — покупка из всех
+#     станций якоря '%s'»;
+#   trade_engine.py:948-949 (find_area_offers, охваты system/radius/jumps):
+#     «домашняя станция id=%s не найдена в охватах — покупка из всех
+#     станций охвата».
+# Общий префикс обоих сообщений — «домашняя станция id=».
+_HOME_STATION_FALLBACK_PREFIX = "домашняя станция id="
+
+
+def _home_station_narrowed(warnings) -> bool:
+    """D-1 (WM-D): сужение стороны покупки по home_station_id ФАКТИЧЕСКИ
+    применено? Любое предупреждение движка о промахе id означает, что
+    сужения НЕ было — покупка шла по всем станциям якоря/охвата."""
+    return not any(str(w).startswith(_HOME_STATION_FALLBACK_PREFIX)
+                   for w in (warnings or []))
+
+
 def _buy_point_note_and_log(status: str, station: str, system: str,
-                            n_matches: int = 0) -> tuple:
+                            n_matches: int = 0, narrowed: bool | None = None,
+                            n_rows: int | None = None,
+                            anchor: str | None = None) -> tuple:
     """(плашка search_notes_label, строка log.warning) по статусу резолва
     точки закупки — дословные тексты вердикта 03 §8.2 Д. Статус "any"
-    (резолва не было) Плашка и лог не создаются вызывающей стороной."""
+    (резолва не было) Плашка и лог не создаются вызывающей стороной.
+
+    D-1 (WM-D): плашка «Закупка только на: …» честна ТОЛЬКО когда сторона
+    покупки действительно сужена home_station_id в фактическом расчёте и
+    выдача непустая — вызывающая сторона передаёт данные расчёта:
+      - n_rows == 0 — плашки нет (DEF-002: пустая выдача => ok-плашки нет);
+      - narrowed=False — движок предупреждал о промахе id (trade_engine.py:
+        656-658 / 948-949) — вместо «Закупка только на …» честная плашка
+        «вне охвата» (+ факт «вне системы-якоря», если система станции
+        известна и отличается от якоря);
+      - narrowed/n_rows — None: данных о расчёте нет (старые вызовы) —
+        плашка печатается как раньше (обратная совместимость)."""
     if status == "ok":
+        if n_rows is not None and n_rows <= 0:
+            return None, None
+        if narrowed is False:
+            note = ("Точка закупки вне охвата — расчёт по всем станциям "
+                    "охвата.")
+            if (anchor and str(system or "").strip()
+                    and str(system).strip().lower()
+                    != str(anchor).strip().lower()):
+                note += (" Станция «%s» (%s) вне системы-якоря «%s»."
+                         % (station, system, anchor))
+            return note, None
         return ("Закупка только на: «%s» (%s)." % (station, system), None)
     if status == "not_found":
         note = ("Точка закупки «моя текущая станция (по журналу)»: станция "
@@ -1991,27 +2088,15 @@ class RegionWorker(QRunnable, QObject):
                 buy_p, sell_p = _prices_of(idx, o)
                 rows.append(_RegionRow(o, buy_p, sell_p))
             intra_fallback = False
-            # Кэш содержит ТОЛЬКО систему якоря (например после «Только система
-            # якоря» или импорта Market.json), а галочка only_anchor снята:
-            # межсистемных пар физически нет — не оставляем пустой экран, а
-            # считаем сделки между станциями этой системы и явно подписываем это.
-            if not offers and not self.only_anchor and self.area_mode == "anchor":
-                others = [s for s in (cache.get("systems") or [])
-                          if isinstance(s, dict)
-                          and str(s.get("name")) != str(self.anchor)]
-                if not others:
-                    intra = find_interstellar_offers(
-                        cache, cfg, on_warning=warnings.append,
-                        include_intra=True)
-                    if intra:
-                        offers = rank_interstellar_offers(intra)
-                        rows = []
-                        idx = _price_index(cache)
-                        for o in offers:
-                            buy_p, sell_p = _prices_of(idx, o)
-                            rows.append(_RegionRow(o, buy_p, sell_p))
-                        intra_fallback = True
-                        intra_hidden = 0
+            # D-2 (WM-D): единый intra-fallback — общая функция
+            # _intra_fallback_rows (те же строки использует FastLocalWorker:
+            # offline/гибрид/фаза 0; ветки не разъезжаются).
+            fb = _intra_fallback_rows(cache, cfg, self.anchor,
+                                      self.area_mode, self.only_anchor,
+                                      offers, warnings)
+            if fb is not None:
+                rows, intra_hidden = fb
+                intra_fallback = True
             self._emit(status=res["status"], offers=rows,
                        stale_hint=stale_hint, warnings=warnings, cache=cache,
                        intra_fallback=intra_fallback,
@@ -2122,8 +2207,21 @@ class FastLocalWorker(QRunnable, QObject):
             for o in ranked:
                 buy_p, sell_p = _prices_of(idx, o)
                 rows.append(_RegionRow(o, buy_p, sell_p))
+            # D-2 (WM-D): единый intra-fallback — та же функция, что у
+            # RegionWorker.run (дефект: пустой экран offline/гибрид/фаза 0
+            # вместо внутрисистемных сделок; признак ранее был зашит в
+            # False в _emit и хендлер его не читал).
+            intra_fallback = False
+            fb = _intra_fallback_rows(cache, cfg, self.anchor,
+                                      self.area_mode, self.only_anchor,
+                                      offers, warnings)
+            if fb is not None:
+                rows, intra_hidden = fb
+                intra_fallback = True
             self._emit(status="ok", offers=rows, warnings=warnings,
-                       intra_hidden=intra_hidden, age_hidden=age_hidden,
+                       intra_hidden=intra_hidden,
+                       intra_fallback=intra_fallback,
+                       age_hidden=age_hidden,
                        buy_point=bp,
                        def024_skipped_n=def024_stats.get(
                            "def024_skipped_n", 0))
@@ -5405,8 +5503,13 @@ class MainWindow(QMainWindow):
         self._busy_label.setText("Читаем локальную базу данных…")
         # Контракт точки закупки (вердикт 03 §8.2): резолв выполнен в воркере
         # по кэшу-ИСТОЧНИКУ — окно только применяет плашку и логирует.
+        # D-1 (WM-D): плашка — по данным фактического расчёта результата
+        # (warnings: сужение применено?; число строк выдачи; якорь).
         self._buy_point_ctx = self._apply_buy_point_result(
-            result.get("buy_point"))
+            result.get("buy_point"),
+            warnings=result.get("warnings") or [],
+            n_rows=len(result.get("offers") or []),
+            anchor=result.get("anchor", ""))
         anchor = result.get("anchor", "")
         radius = float(result.get("radius_ly") or 0.0)
         if result.get("error"):
@@ -5458,6 +5561,12 @@ class MainWindow(QMainWindow):
                 "Контрактов найдено: %d" % len(rows),
                 token=self._quick_token)
         if not rows:
+            # D-1 (WM-D): пустая выдача — заметки НЕ оставляем от прошлого
+            # состояния (симметрично `_on_region_search_finished`: «ok-
+            # плашка на пустой выдаче не выживает» — раньше offline-ветка
+            # пустых строк заметку не гасила и плашка выжила на пустой
+            # странице).
+            self._set_search_notes([])
             # FIX (2026-12-29): в гибриде, если фаза 1 (онлайн-проверка)
             # ЕЩЁ идёт, финальное «не найдено» вводит в заблуждение — поиск
             # не завершён (раньше пустое состояние фазы 0 показывалось
@@ -5476,24 +5585,33 @@ class MainWindow(QMainWindow):
         self._region_sort_col = None
         self._region_sort_order = Qt.DescendingOrder
         self._populate_region_results(rows)
-        note = self._quick_age_note or ""
-        if self._quick_running:
-            note = (note + "\nПроверяем свежие цены онлайн… (обычно до 30 "
-                    "секунд)").strip()
-        # FAST/OFFLINE-путь единого хелпера (DEF-003): плашка «только
-        # система якоря» недостижима была только в v2/recalc — теперь во
-        # всех путях рендера один алгоритм.
-        plate = _anchor_only_scope_note(
-            result.get("cache")
-            or (self._last_region or {}).get("cache") or {},
-            anchor, radius, bool(result.get("only_anchor")),
-            self._region_area_mode)
-        if plate:
-            note = (plate + ("\n" + note if note else "")).strip()
-        self.region_note_label.setText(note)
-        self.region_note_label.setVisible(bool(note))
+        if result.get("intra_fallback"):
+            # D-2 (WM-D): та же fallback-заметка, что у
+            # `_on_region_search_finished` (единый текст —
+            # _intra_fallback_note); search_notes гасятся так же, как в
+            # региональном пути (ветки не разъезжаются).
+            self.region_note_label.setText(
+                _intra_fallback_note(result.get("anchor", "")))
+            self.region_note_label.setVisible(True)
+        else:
+            note = self._quick_age_note or ""
+            if self._quick_running:
+                note = (note + "\nПроверяем свежие цены онлайн… (обычно до 30 "
+                        "секунд)").strip()
+            # FAST/OFFLINE-путь единого хелпера (DEF-003): плашка «только
+            # система якоря» недостижима была только в v2/recalc — теперь во
+            # всех путях рендера один алгоритм.
+            plate = _anchor_only_scope_note(
+                result.get("cache")
+                or (self._last_region or {}).get("cache") or {},
+                anchor, radius, bool(result.get("only_anchor")),
+                self._region_area_mode)
+            if plate:
+                note = (plate + ("\n" + note if note else "")).strip()
+            self.region_note_label.setText(note)
+            self.region_note_label.setVisible(bool(note))
         cfg_scope = self._v2_cfg_from_form(float(self.region_radius_spin.value()))
-        if cfg_scope is not None:
+        if cfg_scope is not None and not result.get("intra_fallback"):
             cache_src = (result.get("cache")
                          or (self._last_region or {}).get("cache") or {})
             ctx = self._v2_search_ctx or {}
@@ -6393,8 +6511,13 @@ class MainWindow(QMainWindow):
                                  "cache": result["cache"]}
         # Контракт точки закупки (вердикт 03 §8.2): резолв выполнен в воркере
         # по кэшу-ИСТОЧНИКУ — окно только применяет плашку и логирует.
+        # D-1 (WM-D): плашка — по данным фактического расчёта результата
+        # (warnings: сужение применено?; число строк выдачи; якорь).
         self._buy_point_ctx = self._apply_buy_point_result(
-            result.get("buy_point"))
+            result.get("buy_point"),
+            warnings=result.get("warnings") or [],
+            n_rows=len(result.get("offers") or []),
+            anchor=result.get("anchor", ""))
         # F-TR-3 (06B волна 1): после regional-поиска метка кэша актуальна
         # (поиск мог догрузить кэш региона с диска/сети)
         self._update_region_cache_label()
@@ -6464,11 +6587,10 @@ class MainWindow(QMainWindow):
         self._region_sort_order = Qt.DescendingOrder
         self._populate_region_results(rows)
         if result.get("intra_fallback"):
+            # D-2 (WM-D): текст — единый хелпер _intra_fallback_note (тот
+            # же, что у fast-пути рендера; ветки не разъезжаются).
             self.region_note_label.setText(
-                "В выбранном радиусе кэша нет других систем — показаны "
-                "внутрисистемные сделки между станциями «%s» (покупка на одной "
-                "станции, продажа на другой). Для маршрутов между системами "
-                "синхронизируйте регион большего радиуса." % result.get("anchor", ""))
+                _intra_fallback_note(result.get("anchor", "")))
             self.region_note_label.setVisible(True)
         elif self._region_area_mode != "anchor":
             cache_chk = (result.get("cache")
@@ -7921,16 +8043,23 @@ class MainWindow(QMainWindow):
         bp["log_warning"] = lw
         return bp
 
-    def _apply_buy_point_result(self, bp):
+    def _apply_buy_point_result(self, bp, warnings=None, n_rows=None,
+                                anchor=None):
         """Обогащение резолва точки закупки из РЕЗУЛЬТАТА воркера плашкой и
         логом (вердикт 03 §8.2 Д-Е): ОДИН log.warning на поиск; плашка — в
-        search_notes_label через _search_notes_lines. None при "any"."""
+        search_notes_label через _search_notes_lines. None при "any".
+
+        D-1 (WM-D): плашка строится по ДАННЫМ ФАКТИЧЕСКОГО расчёта —
+        warnings (сужение применено?), число строк выдачи, якорь (факт
+        «вне системы-якоря»): данные расчёта доходят из result воркера."""
         if not bp:
             return None
         bp = dict(bp)
         note, lw = _buy_point_note_and_log(
             bp.get("status", "no_docked"), bp.get("station", ""),
-            bp.get("system", ""), bp.get("n", 0))
+            bp.get("system", ""), bp.get("n", 0),
+            narrowed=_home_station_narrowed(warnings),
+            n_rows=n_rows, anchor=anchor)
         bp["note"] = note
         bp["log_warning"] = lw
         if lw:
@@ -8071,6 +8200,19 @@ class MainWindow(QMainWindow):
         rows = self._security_filter_rows(rows)
         self._region_area_mode = amode
         self._region_offers = rows
+        if bp is not None:
+            # D-1 (WM-D): плашка точки закупки — ПОСЛЕ фактического расчёта:
+            # пустая выдача и/или warning движка о промахе id => «Закупка
+            # только на …» не честна (единая логика —
+            # _buy_point_note_and_log с narrowed/n_rows/anchor).
+            note, _lw = _buy_point_note_and_log(
+                bp.get("status", "no_docked"), bp.get("station", ""),
+                bp.get("system", ""), bp.get("n", 0),
+                narrowed=_home_station_narrowed(warnings),
+                n_rows=len(rows), anchor=anchor)
+            bp = dict(bp)
+            bp["note"] = note
+            self._buy_point_ctx = bp
         self._region_sort_col = None
         self._region_sort_order = Qt.DescendingOrder
         if rows:

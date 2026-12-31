@@ -894,9 +894,12 @@ def test_pending_chain_after_empty_region(bridge):
         lambda anchor, radius_ly, timeout_s=sync_service.REGION_TIMEOUT_S: {
             "status": "ok", "cache": synth_cache(), "detail": "",
             "duration_s": 0.0}
-    # Одиночный поиск пуст (фильтры/радиус) — но кэш региона свежий
+    # Одиночный поиск пуст (фильтры/радиус) — но кэш региона свежий.
+    # now — обязательная часть сигнатуры find_interstellar_offers (WM-D/D-2:
+    # _compute_region_offers пробрасывает now в движок), лямбда-дубль обязан
+    # её принимать, иначе вызов падает TypeError и pending-цепочка зависает.
     window_module.find_interstellar_offers = \
-        lambda cache, cfg, on_warning=None, include_intra=False: []
+        lambda cache, cfg, on_warning=None, include_intra=False, now=None: []
     try:
         win.run_region_search()
         check(wait_until(lambda: not win._region_running

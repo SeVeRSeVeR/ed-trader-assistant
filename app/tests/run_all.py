@@ -38,6 +38,15 @@ def main() -> int:
         empty_jdir.mkdir(parents=True, exist_ok=True)
         env = dict(os.environ, PYTHONIOENCODING="utf-8", ED_TRADER_USER_DATA=ud,
                    ED_JOURNAL_DIR=str(empty_jdir))
+        # QT_QPA_FONTDIR убирается из окружения подпроцессов: он нужен для
+        # визуальных доказательств offscreen-прогонов (класс H), но меняет
+        # метрики шрифтов относительно боевого Windows-платформенного плагина
+        # и роняет тесты, измеряющие текст (эллипс метки, перенос на 2 строки,
+        # высота по sizeHint — test_overlay_window/next_goal/integration).
+        # Юнит-агрегатор обязан соответствовать боевым метрикам.
+        if env.pop("QT_QPA_FONTDIR", None) is not None:
+            print("[run_all] QT_QPA_FONTDIR снят из окружения тестов "
+                  "(метрики шрифтов — боевой плагин Windows)")
         for path in files:
             print(f"=== {path.name} ===")
             result = subprocess.run(
