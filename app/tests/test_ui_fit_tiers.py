@@ -37,6 +37,7 @@ from PySide6.QtCore import Qt  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from app.ui_fit_tiers import (  # noqa: E402
+    BEST_TIER_BG,
     NOTES_COLUMN,
     PRICE_COLUMN,
     FitTiersWidget,
@@ -347,6 +348,42 @@ def test_merc_notes_toggle_special():
               "выключение галочки возвращает исходные примечания")
         check(emitted == [],
               "переключение галочки НЕ эмитит recalc_requested")
+    finally:
+        close(w)
+
+
+def test_best_tier_highlight():
+    """W5-J2 DOD п.2: «выгодная» ступень (минимум CR за Δметрики)
+    подсвечивается в таблице; строки без числовых данных подсветки не
+    получают (старое поведение)."""
+    rows = [
+        _row("", is_current_loadout=True, shopping_positions=[]),
+        _row("T1", delta_step_cost_cr=100_000, delta_metric=10),
+        _row("T2", delta_step_cost_cr=500_000, delta_metric=100),
+        _row("T3", delta_step_cost_cr=2_000_000, delta_metric=100),
+    ]
+    w = FitTiersWidget()
+    w.set_presets(PRESETS)
+    w.set_target_ships(TARGETS)
+    w.set_comparison_data({"rows": rows})
+    try:
+        check(w.best_tier_row_index() == 2,
+              "индекс «выгодной» ступени: T2 (5 000 CR за Δметрики — минимум)")
+        hl = w.table.item(2, 0).background().color()
+        check(hl.isValid() and hl.name() == BEST_TIER_BG.name(),
+              "ячейки ступени T2 подсвечены фоном «выгодной» ступени")
+        check(all(w.table.item(2, col).background().color().isValid()
+                  for col in range(w.table.columnCount())),
+              "подсветка покрывает все колонки подсвеченной строки")
+        other = w.table.item(0, 0).background()
+        check(other.style() == Qt.BrushStyle.NoBrush,
+              "остальные строки без подсветки ( brush не задан, NoBrush)")
+        # строки без числовых полей (старые данные) — подсветки нет, ошибок нет
+        w.set_comparison_data({"rows": ROWS})
+        check(w.best_tier_row_index() is None
+              and w.table.item(1, 0).background().style()
+              == Qt.BrushStyle.NoBrush,
+              "строки без cost/delta-полей: подсветки нет, виджет не падает")
     finally:
         close(w)
 

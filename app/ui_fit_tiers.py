@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -29,7 +30,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app import fit_merc_compare, tooltip_utils
+from app import fit_merc_compare, fit_shopping_planner, tooltip_utils
+
+# W5-J2: фон подсветки «выгодной» ступени (минимум CR за Δметрики).
+BEST_TIER_BG = QColor(255, 246, 196)
 
 # Ключи текстовых ячеек строки и заголовки колонок таблицы (порядок фиксирован).
 COLUMNS: tuple[tuple[str, str], ...] = (
@@ -59,6 +63,7 @@ class FitTiersWidget(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._rows: list[dict] = []
+        self._best_tier_idx: int | None = None
 
         root = QVBoxLayout(self)
 
@@ -256,6 +261,7 @@ class FitTiersWidget(QWidget):
         self.table.setRowCount(len(rows))
         for i, row in enumerate(rows):
             self._fill_row(i, row)
+        self._apply_best_tier_highlight()
         self._update_action_buttons()
 
     def current_params(self) -> dict:
@@ -285,7 +291,27 @@ class FitTiersWidget(QWidget):
     def price_mode(self) -> str:
         return self.price_mode_combo.currentData() or "zero"
 
+    def best_tier_row_index(self) -> int | None:
+        """W5-J2 DOD п.2: индекс подсвеченной «выгодной» ступени (минимум
+        CR за Δметрики, fit_shopping_planner.best_tier_index) или None.
+        Считается при set_comparison_data; None если ступени без данных
+        для ранжирования."""
+        return self._best_tier_idx
+
     # --- внутренняя логика ---
+
+    def _apply_best_tier_highlight(self) -> None:
+        # W5-J2: подсветка «выгодной» ступени — только фон строки, поведение
+        # ячеек/сигналов не меняется; без числовых данных подсветки нет.
+        self._best_tier_idx = fit_shopping_planner.best_tier_index(self._rows)
+        highlight = QBrush(BEST_TIER_BG)
+        plain = QBrush()
+        for i in range(self.table.rowCount()):
+            brush = highlight if i == self._best_tier_idx else plain
+            for j in range(self.table.columnCount()):
+                item = self.table.item(i, j)
+                if item is not None:
+                    item.setBackground(brush)
 
     def _selected_row(self) -> dict | None:
         idx = self.table.currentRow()

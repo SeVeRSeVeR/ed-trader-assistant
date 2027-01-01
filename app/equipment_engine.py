@@ -1116,6 +1116,9 @@ def shopping_plan_text(plan: dict, title: str = "План закупки фит�
     lines = ["%s (точка отсчёта: %s)" % (title, plan.get("meta", {}).get("anchor_name") or "—"),
              "Метод: жадный выбор станций — сначала станция, закрывающая максимум нужных позиций "
              "(эвристика минимума остановок, не точный кратчайший маршрут).", ""]
+    # W5-J2 DOD п.4: MERCOIN-позиции выводятся ОТДЕЛЬНЫМ блоком и никогда не
+    # попадают в сумму CR (stop_cost/total_cost их не содержат с W1-J2).
+    merc_lines: list = []
     if not plan.get("stops") and not plan.get("uncovered"):
         lines.append("Позиций для покупки нет (всё уже установлено или снято галочками).")
     for idx, st in enumerate(plan.get("stops") or [], 1):
@@ -1129,12 +1132,13 @@ def shopping_plan_text(plan: dict, title: str = "План закупки фит�
                     " — старше 30 суток, возможно устарело" if st.get("stale") else ""))
         for it in st.get("items") or []:
             if it.get("price_kind") == "merc_coins":
-                # W1-J2: валюта выводится явно «N Merc Coins», никогда «ARX»;
-                # в сумму кредитов (stop_cost/total_cost) она НЕ входит
+                # W1-J2/W5-J2: валюта выводится явно «N Merc Coins», никогда
+                # «ARX»; позиция уходит в отдельный Merc-блок, в сумму
+                # кредитов (stop_cost/total_cost) НЕ входит
                 mtxt = ("%s Merc Coins/шт." % "{:,}".format(it["unit_price"]).replace(",", " ")) \
                     if it.get("unit_price") else "цена в Merc Coins неизвестна"
-                lines.append("   • %s — %d шт. × %s (не за CR — в сумму кредитов не входит)" % (
-                    it["label"], it["qty"], mtxt))
+                merc_lines.append("   • %s (%s) — %d шт. × %s" % (
+                    it["label"], st.get("station_name") or "—", it["qty"], mtxt))
                 continue
             ptxt = ("%s CR/шт." % "{:,}".format(it["unit_price"]).replace(",", " ")) if it.get("unit_price") else "цена неизвестна"
             if it.get("price_kind") == "catalog":
@@ -1143,9 +1147,22 @@ def shopping_plan_text(plan: dict, title: str = "План закупки фит�
                 it["label"], it["qty"], ptxt, ("%d" % it["line_cost"]) if it["line_cost"] else "—"))
         lines.append("   Итого по остановке: %s CR" % ("{:,}".format(st["stop_cost"]).replace(",", " ") if st["stop_cost"] else "—"))
         lines.append("")
-    if plan.get("uncovered"):
+    # W5-J2 DOD п.4: MERCOIN-позиции (в т.ч. непокрытые topup-записи
+    # currency="MERCOIN" из fit_tier_steps.collect_topup_shopping_positions) —
+    # отдельный блок; в кредитный «НЕ НАЙДЕНО» и в CR-сумму не попадают.
+    cr_uncovered = [p for p in (plan.get("uncovered") or [])
+                    if str(p.get("currency") or "CR").strip().upper() != "MERCOIN"]
+    for p in plan.get("uncovered") or []:
+        if str(p.get("currency") or "CR").strip().upper() == "MERCOIN":
+            merc_lines.append("   • %s — покупка за Merc Coins (у инженера/Operations), "
+                              "в кредитный план не входит" % p.get("label"))
+    if merc_lines:
+        lines.append("Модули за Merc Coins (отдельный блок — в сумму CR не входят):")
+        lines.extend(merc_lines)
+        lines.append("")
+    if cr_uncovered:
         lines.append("НЕ НАЙДЕНО в выбранном радиусе/фильтрах (не подменено другим классом/рейтингом):")
-        for p in plan["uncovered"]:
+        for p in cr_uncovered:
             lines.append("   • %s" % p["label"])
         lines.append("")
     lines.append("Всего остановок: %d; позиций закрыто: %d из %d; расчётная сумма известных цен: %s CR"

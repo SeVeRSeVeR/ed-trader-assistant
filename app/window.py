@@ -15633,6 +15633,15 @@ class MainWindow(QMainWindow):
         self.ft_db_plan_btn.setToolTip("Построить план закупки только по уже сохранённым локально станциям — без сети.")
         self.ft_db_plan_btn.clicked.connect(self.build_fit_shopping_plan)
         sr3.addWidget(self.ft_db_plan_btn)
+        # night-fit W5-J2: «Подобрать закуп» — авто-радиус по сохранённым данным.
+        self.ft_auto_shopping_btn = QPushButton("Подобрать закуп (авто-радиус)")
+        self.ft_auto_shopping_btn.setToolTip(
+            "Оптимальный подбор закупки по текущим фильтрам: радиус автоматически "
+            "расширяется (×1.5, до 100 ly), пока не покрыты все позиции фита. "
+            "Только сохранённые данные (без сети): если в радиусе найдено не всё — "
+            "подсказка синхронизировать регион.")
+        self.ft_auto_shopping_btn.clicked.connect(self._on_ft_auto_shopping)
+        sr3.addWidget(self.ft_auto_shopping_btn)
         self.ft_sync_plan_btn = QPushButton("Синхронизировать и план")
         self.ft_sync_plan_btn.setToolTip("Синхронизировать регион и построить план: загрузить/обновить станции Spansh в охвате точки покупок через sync-подпроцесс в локальную базу данных и построить план закупки.")
         # DEF-012: явная сетевая кнопка — под offline-гейт.
@@ -17779,6 +17788,74 @@ class MainWindow(QMainWindow):
             out.append({"pos_key": p["key"], "label": self._ft_short_pos_label(p),
                         "symbol": p["symbol"], "cost": p["cost"]})
         return out
+
+    def _on_ft_auto_shopping(self):
+        """night-fit W5-J2: «Подобрать закуп» — авто-расширение радиуса
+        (r→r×1.5, до 100 ly, до 4 шагов), пока не покрыты все позиции фита.
+        Работает только по сохранённым данным (fetch=None, сети нет —
+        офлайн-гейт не требуется); после определения итогового радиуса штатный
+        конвейер build_fit_shopping_plan заполняет таблицу, маршрут и текст."""
+        anchor = self.ft_anchor_combo.currentText().strip()
+        if not anchor:
+            self.ft_plan_status_label.setText(
+                "Укажите систему «От системы» для поиска магазинов фита.")
+            return
+        pos_list = self._ft_positions_to_buy()
+        if not pos_list:
+            self.ft_plan_status_label.setText(
+                "В фите нет позиций для закупки — пересоберите фит или выберите "
+                "ступень в «6. Тиры по цели».")
+            return
+        try:
+            from app import fit_shopping_planner
+        except ImportError:
+            self.ft_plan_status_label.setText(
+                "Модуль app/fit_shopping_planner.py ещё недоступен.")
+            return
+        fit = self._fit_result
+        cm_mod, _ = self._equip_cost_maps()
+        cat = self._equip_catalog()
+        radius = float(self.ft_radius_spin.value())
+        try:
+            result = fit_shopping_planner.plan_with_auto_radius(
+                pos_list, sync_service.local_cache_db_path(), anchor_name=anchor,
+                anchor_xyz=cat.get("systems_xyz", {}).get(anchor.lower()),
+                radius_ly=radius, fetch=None,
+                plan_kwargs={
+                    "only_system": self.ft_only_system_chk.isChecked(),
+                    "max_jumps": self.ft_max_jumps_spin.value() or None,
+                    "max_ls": float(self.ft_max_ls_spin.value() or 0) or None,
+                    "ship_pad": ((fit.get("pad_size") if fit else None)
+                                 if self.ft_pad_chk.isChecked() else None),
+                    "jump_range_ly": effective_jump_range_ly(self._settings),
+                    "catalog_cost_by_symbol": cm_mod,
+                    "catalog_merc_by_symbol": self._equip_merc_prices(),
+                })
+        except Exception as exc:  # noqa: BLE001 — ошибка планировщика не роняет окно
+            self.ft_plan_status_label.setText(
+                "Ошибка подбора закупки — %s" % exc)
+            return
+        meta = result.get("meta") or {}
+        if meta.get("error"):
+            self.ft_plan_status_label.setText(str(meta["error"]))
+            return
+        history = meta.get("radius_history") or [radius]
+        final_radius = float(history[-1])
+        if meta.get("auto_radius_grew"):
+            self.ft_radius_spin.setValue(final_radius)
+            note = "Авто-радиус расширен: %g → %g ly (%s). " % (
+                radius, final_radius,
+                " → ".join("%g" % r for r in history))
+        else:
+            note = ("Авто-радиус не потребовал расширения (всё в пределах "
+                    "%g ly). " % radius)
+        if result.get("uncovered"):
+            note += ("Не все позиции покрыты — синхронизируйте регион "
+                     "(«Синхронизировать и план») или увеличьте радиус вручную.")
+        else:
+            note += "Все позиции покрыты планом."
+        self.ft_plan_status_label.setText(note)
+        self.build_fit_shopping_plan()
 
     def build_fit_shopping_plan(self, *_args, pos_list=None):
         if self._fit_result is None:
