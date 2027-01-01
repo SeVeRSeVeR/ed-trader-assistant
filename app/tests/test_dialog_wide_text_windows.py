@@ -186,7 +186,53 @@ def main():
             d.close()
             d.deleteLater()
 
-    # 4. Проврезки единого пути.
+    # 4. Адаптивность (запрос пользователя 2027-01-01: вертикальный монитор
+    #    и, наоборот, 2K/4K, где окно не должно быть во всю ширину).
+    # 4a. Вертикальные (портретные) мониторы: окно почти во всю ширину с
+    #     небольшими отступами от краёв (не 15% ширины пустоты).
+    wide_text = "\n".join(["Шаблон: тест", "Обоснование механики:"] +
+                          ["Очень длинная строка объяснения механики с массой "
+                           "корпуса и ограничениями посадочных площадок станции "
+                           "при полной загрузке корабля тяжёлым товаром."] * 10)
+    for avail_w, avail_h in [(1080, 1920), (1440, 2560)]:
+        with _patched_screen(avail_w, avail_h):
+            d = _open_shown("Обоснование и ограничения фита", wide_text)
+            try:
+                check(d.width() >= avail_w - 60,
+                      "портрет %d: окно использует ширину с отступами 28 px: "
+                      "%d (ожидалось ≥%d)" % (avail_w, d.width(), avail_w - 60))
+                check(d.width() <= avail_w,
+                      "портрет %d: окно в пределах ширины экрана: %d"
+                      % (avail_w, d.width()))
+                check(d.height() <= avail_h,
+                      "портрет %d: высота окна в пределах экрана: %d"
+                      % (avail_h, d.height()))
+                ed = d.findChildren(QTextEdit)[0]
+                check(ed.verticalScrollBar().maximum() == 0,
+                      "портрет %d: текст виден без прокрутки (max=%d)"
+                      % (avail_w, ed.verticalScrollBar().maximum()))
+            finally:
+                d.close()
+                d.deleteLater()
+
+    # 4b. Большие экраны 2K и 4K: окно НЕ растягивается во всю ширину — есть
+    #     внешний потолок (_TEXT_DIALOG_MAX_INNER_W + 56).
+    cap_max_outer = wmod._TEXT_DIALOG_MAX_INNER_W + 56
+    for avail_w, avail_h in [(2560, 1400), (3840, 2120)]:
+        with _patched_screen(avail_w, avail_h):
+            d = _open_shown("Обоснование и ограничения фита", wide_text)
+            try:
+                check(d.width() <= cap_max_outer,
+                      "экран %d: ширина окна не выше потолка %d: %d"
+                      % (avail_w, cap_max_outer, d.width()))
+                check(d.width() <= int(avail_w * 0.70),
+                      "экран %d: окно заметно уже ширины монитора («не во всю "
+                      "ширину»): %d" % (avail_w, d.width()))
+            finally:
+                d.close()
+                d.deleteLater()
+
+    # 5. Проврезки единого пути.
     src_win = inspect.getsource(wmod.MainWindow)
     check('_show_text_dialog(self, "Карточка корабля"' in src_win,
           "окно «Карточка корабля» должно идти через _show_text_dialog")

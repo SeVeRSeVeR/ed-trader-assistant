@@ -1210,6 +1210,13 @@ _TEXT_SCROLL_MIN_H = 240
 # Ширина модалок просмотра текста (запрос пользователя 2027-01-01: «Карточка
 # корабля» и «Обоснование и ограничения фита» открывались узкими — 640 px).
 _TEXT_DIALOG_MIN_INNER_W = 820
+# Адаптивная ширина под форму экрана (запрос пользователя 2027-01-01: монитор
+# стоит ВЕРТИКАЛЬНО и информация не влезает; при этом на 2K/4K окно не должно
+# растягиваться во всю ширину). Отступ от краёв ФИКСИРОВАННЫЙ (по 28 px), а не
+# доля ширины: 15% ширины на узком портретном мониторе съедало по ~100–170 px
+# пустоты с каждой стороны, и текст переносился в длинную «простыню».
+_TEXT_DIALOG_EDGE_MARGIN = 28
+_TEXT_DIALOG_MAX_INNER_W = 1564   # потолок ширины области текста (окно ≤ 1620)
 
 
 def _make_text_scroll(text_edit: QTextEdit, n_visual: int, fm) -> QScrollArea:
@@ -1232,22 +1239,34 @@ def _make_text_scroll(text_edit: QTextEdit, n_visual: int, fm) -> QScrollArea:
     return scroll
 
 
+def _text_dialog_max_outer_w() -> int:
+    """Максимальная ВНЕШНЯЯ ширина модалки просмотра текста (адаптивная):
+
+    - узкий или вертикальный экран: вся ширина рабочей области минус
+      небольшой фиксированный отступ по 28 px с каждого края — текст
+      использует ширину монитора, а не переносится в узкую колонку;
+    - большой экран (2K/4K): окно не растягивается во всю ширину — не выше
+      потолка `_TEXT_DIALOG_MAX_INNER_W` + служебные 56 px.
+    """
+    avail_w = QGuiApplication.primaryScreen().availableGeometry().width()
+    by_edge = avail_w - 2 * _TEXT_DIALOG_EDGE_MARGIN
+    by_max = _TEXT_DIALOG_MAX_INNER_W + 56
+    return max(320, min(by_edge, by_max))
+
+
 def _text_dialog_width_plan(text: str, fm) -> tuple[int, int]:
-    """План ширины для модалки просмотра текста (запрос 2027-01-01: модалки
-    «Карточка корабля» и «Обоснование и ограничения фита» открывались узкими).
+    """План ширины для модалки просмотра текста (адаптивный: отступы по краям
+    на узких/вертикальных экранах, потолок ширины на 2K/4K).
 
     Возвращает (inner_w, per_line_chars):
       - inner_w — ширина области текста в px: не меньше
-        `_TEXT_DIALOG_MIN_INNER_W` и достаточная для самой длинной строки
-        (+40 px запаса), но НЕ больше ~85% ширины рабочей области экрана
-        (очень длинные строки/таблицы остаются с горизонтальной прокруткой,
-        окно за экран не уходит);
+        `_TEXT_DIALOG_MIN_INNER_W` (для коротких текстов) и достаточная для
+        самой длинной строки (+40 px), но НЕ больше доступной области текста
+        (`_text_dialog_max_outer_w() - 56`, где 56 px — маргины и рамки окна);
       - per_line_chars — сколько символов примерно влезает в inner_w (для
-        расчёта высоты по визуальным строкам; при ширине 640 переносов было
-        больше, и высота вычислялась с запасом).
+        расчёта высоты по визуальным строкам при этой реальной ширине).
     """
-    avail_w = QGuiApplication.primaryScreen().availableGeometry().width()
-    inner_cap = max(320, int(avail_w * 0.85) - 40)
+    inner_cap = max(240, _text_dialog_max_outer_w() - 56)
     longest_px = 0
     for ln in text.split("\n"):
         w_px = fm.horizontalAdvance(ln.expandtabs(4))
@@ -1259,14 +1278,37 @@ def _text_dialog_width_plan(text: str, fm) -> tuple[int, int]:
     return inner_w, per_line
 
 
+def _estimate_visual_lines(text: str, per_line: int) -> int:
+    """Оценка числа ВИЗУАЛЬНЫХ строк текста при вместимости строки per_line.
+
+    Базовый расчёт — деление длины строки на per_line. Для переносящихся
+    строк добавлен запас 15% на перенос ПО СЛОВАМ: слова не разрезаются,
+    поэтому реальный перенос рвёт строку раньше, чем заканчивается per_line
+    символов. Без запаса на узком/вертикальном экране оставалась мелкая
+    прокрутка (десяток px) — «вроде всё видно, но последняя строка ушла»."""
+    n = 0
+    per = max(1, per_line)
+    for ln in text.split("\n"):
+        est = max(1, -(-len(ln) // per))
+        if est >= 2:
+            est += max(1, int(est * 0.15))
+        n += est
+    # Общий запас на интерлиньяж/ведущие строк в QTextEdit для длинных текстов
+    # (возврат прежнего правила «+2 при n≥8» — без него карточка на 16 коротких
+    # строк получала прокрутку 10 px: fm.height() меньше реального шага строки).
+    if n >= 8:
+        n += 2
+    return n
+
+
 def _apply_text_dialog_width(dlg, inner_w: int) -> None:
-    """Применить желаемую ширину текстовой модалке ПОСЛЕ adjustSize():
-    adjustSize оставляет ширину около minimumWidth (640), из-за чего окно
-    открывается узким. Высоту (её уже выбрал потолок прокрутки) не меняем,
-    ширину не даём уйти за рабочую область экрана."""
-    avail_w = QGuiApplication.primaryScreen().availableGeometry().width()
-    cap_w = max(400, int(avail_w * 0.92))
-    target_w = min(max(inner_w + 56, dlg.width()), cap_w)
+    """Применить желаемую ширину текстовой модалке ПОСЛЕ adjustSize().
+
+    Высоту (её уже выбрал потолок прокрутки) не меняем. Ширина не выходит за
+    `_text_dialog_max_outer_w()` — на узком/вертикальном экране это окно
+    почти во всю ширину с отступами 28 px от краёв, на 2K/4K — окно не
+    шире ~1620 px."""
+    target_w = min(max(inner_w + 56, dlg.width()), _text_dialog_max_outer_w())
     dlg.resize(target_w, dlg.height())
 
 
@@ -1353,13 +1395,7 @@ def _show_text_dialog(parent, title: str, text: str, copy_route: bool = False,
     fm = text_edit.fontMetrics()
     inner_w, per_line = _text_dialog_width_plan(text, fm)
     text_edit.setMinimumWidth(min(640, inner_w))
-    n_visual = 0
-    for ln in text.split("\n"):
-        n_visual += max(1, -(-len(ln) // per_line))
-    # Запас 2 строк на переносы по словам при длинном тексте (перенос по
-    # словам рвёт строку раньше, чем счёт по длине символов).
-    if n_visual >= 8:
-        n_visual += 2
+    n_visual = _estimate_visual_lines(text, per_line)
     # UX-A6 (вердикт 05 §2а): прокрутка + потолок по рабочей области
     # (фиксированная высота без прокрутки уводила кнопки за экран).
     layout.addWidget(_make_text_scroll(text_edit, n_visual, fm))
@@ -8969,9 +9005,7 @@ class MainWindow(QMainWindow):
         fm = text.fontMetrics()
         inner_w, per_line = _text_dialog_width_plan(text.toPlainText(), fm)
         text.setMinimumWidth(min(640, inner_w))
-        n_visual = 0
-        for ln in text.toPlainText().split("\n"):
-            n_visual += max(1, -(-len(ln) // per_line))
+        n_visual = _estimate_visual_lines(text.toPlainText(), per_line)
         # UX-A6 (вердикт 05 §2а): прокрутка + потолок по рабочей области
         # (фиксированная высота без прокрутки уводила ряд кнопок за экран
         # на 1366×768); расчёт n_visual сохранён — высота по содержимому.
@@ -21292,8 +21326,7 @@ class MainWindow(QMainWindow):
         fm = edit.fontMetrics()
         inner_w, per_line = _text_dialog_width_plan(text, fm)
         edit.setMinimumWidth(min(640, inner_w))
-        n_visual = sum(max(1, -(-len(ln) // per_line))
-                       for ln in text.split("\n"))
+        n_visual = _estimate_visual_lines(text, per_line)
         avail_h = QGuiApplication.primaryScreen().availableGeometry().height()
         edit_h = min(n_visual * fm.height() + 24,
                      max(_TEXT_SCROLL_MIN_H, avail_h - _TEXT_DIALOG_CHROME_PX))
