@@ -1685,4 +1685,39 @@
   `data/synthesis/material_trader_tables.json` и `data/fdevids/material.csv` в git не
   коммитятся (data/ игнорируется), резервные копии — `instructions/.../ref/` вне git.
   Полный `run_all.py` — 195 файлов, RC=0 (отчёты
-  `_expert_reports/20270102-fit-night/W3-review.md`, APPROVED, blocker/major 0).
+  `_expert_reports/20270102-fit-night/W3-review.md`, APPROVED, blocker/major 0).- 2027-01-02 (ночная сессия night-fit, Волна 4 — обзор текущей системы и Watchlist):
+  (1) `app/system_scan.py` — офлайн-агрегатор текущей системы по файлам журнала
+  (потоковое чтение ≤3 свежих `Journal.202*.log`, фильтр по `SystemAddress`, дедупликация
+  `FSSSignalDiscovered` по `SignalName`, группы mining/poi/carriers/uss/other с честными
+  caveat — в USS «не гарантированный бой», дистанции LS не выдумываются — их в журнале
+  нет); усиление 7.3: быстрые поля `quick_overview` из `Location` (правительство/
+  безопасность/экономика/фракция/StarPos), `SupercruiseEntry`, маркер `Outfitting.json`
+  (`Status.json` пуст — зафиксировано честно).
+  (2) `app/module_watch.py` — Watchlist модулей и двухшаговый EDDN lookup
+  (`edgalaxydata.space`): карточки станций → `Matches` с `Schema`/`Extract` → сырое
+  событие `outfitting/3`; безопасность URL Extract (только `edgalaxydata.space`,
+  http→https); сопоставление с каталогом `ed.db` по `symbol` (с разрешением дублей
+  стандартная/Merc-строка по `BuyMercCoinsPrice`) и по `edid`; цены «N Merc Coins»
+  никогда не смешиваются с CR и никогда не подписываются «ARX»; пресеты
+  custom/merc_coins/powerplay/preeng_cg с обязательными caveat; офлайн-гейт
+  (`offline=True` → 0 сетевых вызовов), пейсер ≥2 с между запросами через
+  `sleep_or_stop`, остановка через `should_stop`; живая разведка: 2 HTTP-вызова,
+  https 200, 858 модулей витрины Jameson Memorial, 24 Merc-хита.
+  (3) `app/ui_system_overview.py` — пассивный виджет «Текущая система» с двумя
+  внутренними вкладками («Обзор системы (по журналу)» и «Отслеживание модулей
+  (Watchlist)»): чекбоксы групп сигналов с локальной фильтрацией, панели станций/
+  заданий, список Watchlist с сохранением в профиль, таблица результатов с
+  дисклеймером о репортах EDDN.
+  (4) Интеграция `app/window.py`: размещение — ЗАПАСНОЙ вариант (в разделе
+  «От текущей точки» нет `QTabWidget`): кнопка «Текущая система» + фабрика
+  `_build_system_overview_dialog()` без `exec()`/`show()`; `_refresh_system_overview_widget()`
+  офлайн (журнал → `summarize_system` + строки станций/заданий); импорт
+  `Outfitting.json` через штатный метод окна с проверкой станции/времени; Watchlist —
+  фоновый `WatchCheckWorker` в `QThreadPool` (окно не замерзает на пейсере),
+  `sleep_or_stop=stop_event.wait` передан напрямую (контракт `Event.wait`),
+  `_apply_watch_result` с `_qt_alive`-защитой, `set_busy(False)` безусловно,
+  остановка в `closeEvent`; число главных вкладок осталось 8. Новые тесты:
+  `test_system_scan.py`, `test_module_watch.py` (95 проверок, 0 реальной сети),
+  `test_ui_system_overview.py`, `test_ui_system_overview_integration.py` (24 проверки
+  §3.4). Полный `run_all.py` — 199 файлов, RC=0 (отчёты
+  `_expert_reports/20270102-fit-night/W4-review.md`, APPROVED, blocker/major 0).

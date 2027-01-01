@@ -47,16 +47,17 @@ from app import (age_scale, autostart, cache_db, engineering_calc,
                  fit_target_damage, fit_tier_engineering, fit_tier_steps,
                  fit_tiers, game_session, hull_armor, i18n, journal_materials,
                  journal_tracker, jump_range, loadout_fit, market_import,
-                 material_trader, module_slot_fit,
+                 material_trader, module_slot_fit, module_watch,
                  mining_trade_bridge, missions_helper, profile_transfer,
                  quick_check,
                  refresh_service, risk, ship_guide, sync_service,
-                 synthesis_calc, update_check)
+                 synthesis_calc, system_scan, update_check)
 from app.ui_fit_tiers import FitTiersWidget
 # Ночной заказ W3 (WAVE-3.md §4.1/§4.3): виджеты поиска модулей и синтеза.
 from app.ui_module_finder import (ModuleFinderWidget,
                                   create_module_finder_dialog)
 from app.ui_synthesis_resources import SynthesisResourcesWidget
+from app.ui_system_overview import SystemOverviewWidget
 from app.version_info import (APP_VERSION, RELEASE_NOTES, read_build_info)
 from app.chain_engine import ChainConfig, build_chains
 from app.fit_damage_base import DAMAGE_TYPE_RU, aggregate_damage_base
@@ -2814,6 +2815,41 @@ class TraderOnlineWorker(QRunnable, QObject):
         self.finished.emit(res)
 
 
+class WatchCheckWorker(QRunnable, QObject):
+    """Фоновая проверка module_watch.check_system_watchlist в QThreadPool
+    (WAVE-4 §3.3, образец — TraderOnlineWorker): сеть только внутри модуля
+    (EDDN lookup + 2-секундный пейсер), GUI-поток не замерзает.
+    sleep_or_stop передаётся ПРЯМО как stop_event.wait: Event.wait(timeout)
+    возвращает True, когда событие остановки выставлено, — это ровно контракт
+    sleep_or_stop(seconds)->bool из W4-J2; НЕ оборачивать в лямбду, теряющую
+    возврат True (иначе остановка зависнет на паузах)!"""
+
+    finished = Signal(object)
+
+    def __init__(self, stations, rule, max_stations, stop_event):
+        super().__init__()
+        QObject.__init__(self)
+        self.stations = stations
+        self.rule = rule
+        self.max_stations = max_stations
+        self.stop_event = stop_event
+
+    def run(self):
+        try:
+            res = module_watch.check_system_watchlist(
+                self.stations, self.rule, offline=False,
+                max_stations=self.max_stations,
+                fetch_json=module_watch.default_fetch_json,
+                sleep_or_stop=self.stop_event.wait,
+                should_stop=self.stop_event.is_set)
+        except Exception as exc:  # noqa: BLE001
+            log.exception("WatchCheckWorker: ошибка проверки Watchlist")
+            res = {"status": "error", "hits": [], "station_summaries": [],
+                   "station_errors": [], "stopped": False,
+                   "note_ru": "Ошибка проверки Watchlist: %s" % exc}
+        self.finished.emit(res)
+
+
 class ChainWorker(QRunnable, QObject):
     """Построение цепочек лег (chain_engine.build_chains) в пуле потоков.
 
@@ -4196,6 +4232,24 @@ class MainWindow(QMainWindow):
             "груза из трюма). Офлайн-режим: по сохранённым данным, без сети.")
         self.sell_go_btn.clicked.connect(self._on_sell_go_btn_clicked)
         reg.addWidget(self.sell_go_btn, 8, 4, 1, 2,
+                     Qt.AlignmentFlag.AlignLeft)
+        # WAVE-4 §3.1 (запасной вариант размещения): в разделе «От текущей
+        # точки» нет QTabWidget — кнопка «Текущая система» открывает диалог
+        # офлайн-обзора текущей системы и Watchlist (_build_system_overview_dialog);
+        # число ГЛАВНЫХ вкладок окна остаётся 8.
+        self._system_overview_dialog = None
+        self._system_overview_widget = None
+        self._watch_stop_event = None
+        self._watch_active = False
+        self.system_overview_btn = QPushButton("Текущая система")
+        self.system_overview_btn.setToolTip(
+            "Обзор ТЕКУЩЕЙ системы из файлов журнала игры (сигналы FSS, "
+            "станции из локального кэша, принятые задания) — без сети.\n"
+            "Вкладка Watchlist: проверка наличия нужных модулей на станциях "
+            "системы (сеть, с пейсером и остановкой).")
+        self.system_overview_btn.clicked.connect(
+            self._open_system_overview_dialog)
+        reg.addWidget(self.system_overview_btn, 9, 0, 1, 6,
                      Qt.AlignmentFlag.AlignLeft)
         self.sell_commodity_combo.currentIndexChanged.connect(
             self._on_sell_commodity_changed)
@@ -14791,6 +14845,372 @@ class MainWindow(QMainWindow):
         self.eq_status_label.setText("\n".join(lines))
         return res
 
+    # ------------------------------ WAVE-4 §3: «Текущая система» (обзор + Watchlist)
+
+    def _build_system_overview_dialog(self):
+        """Создаёт и ВОЗВРАЩАЕТ диалог «Текущая система» БЕЗ .exec()/.show()
+        (WAVE-4 §3.1, запасной вариант размещения): интеграционный тест
+        вызывает метод напрямую и закрывает dlg.close()/deleteLater().
+        Список Watchlist заполняется из module_watch.load_watchlist() с
+        подписями каталога модулей окна."""
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Текущая система — обзор и Watchlist")
+        dlg.resize(780, 660)
+        lay = QVBoxLayout(dlg)
+        widget = SystemOverviewWidget(dlg)
+        lay.addWidget(widget)
+        self._system_overview_dialog = dlg
+        self._system_overview_widget = widget
+        widget.refresh_overview_requested.connect(
+            lambda: self._refresh_system_overview_widget(widget))
+        widget.import_outfitting_requested.connect(
+            lambda: self._on_import_outfitting_requested(widget))
+        widget.watchlist_changed.connect(self._on_watchlist_changed)
+        widget.watch_check_requested.connect(self._on_watch_check_requested)
+        widget.watch_stop_requested.connect(self._on_watch_stop_requested)
+        self._fill_watchlist_entries(widget)
+        # Один раз при открытии/построении — без таймеров опроса (WAVE-4 §3.2)
+        self._refresh_system_overview_widget(widget)
+        return dlg
+
+    def _open_system_overview_dialog(self):
+        """UI-путь кнопки «Текущая система»: построение (один раз) + show()."""
+        dlg = getattr(self, "_system_overview_dialog", None)
+        if dlg is None or not _qt_alive(dlg):
+            dlg = self._build_system_overview_dialog()
+        dlg.show()
+        dlg.raise_()
+        return dlg
+
+    def _fill_watchlist_entries(self, widget):
+        """Сохранённый watchlist -> пары (symbol, подпись): имя модуля из
+        каталога окна (ed.db) или сам символ (WAVE-4 §3.3)."""
+        try:
+            saved = module_watch.load_watchlist()
+        except Exception:  # noqa: BLE001 — пустой список безопаснее падения
+            saved = []
+        names = {}
+        try:
+            for m in (self._equip_catalog() or {}).get("modules") or []:
+                sym = str(m.get("symbol") or "").strip()
+                if sym and sym.lower() not in names:
+                    names[sym.lower()] = str(m.get("name") or sym)
+        except Exception:  # noqa: BLE001
+            names = {}
+        widget.set_watchlist_entries(
+            [(str(s), names.get(str(s).lower(), str(s)))
+             for s in (saved or []) if str(s).strip()])
+
+    def _on_watchlist_changed(self, symbols):
+        """Сохранение watchlist в профиль приложения (ED_TRADER_USER_DATA в
+        тестах — временная папка агрегатора)."""
+        try:
+            module_watch.save_watchlist(list(symbols or []))
+        except Exception as exc:  # noqa: BLE001
+            widget = getattr(self, "_system_overview_widget", None)
+            if _qt_alive(widget):
+                widget.set_watch_status(
+                    "Не удалось сохранить список отслеживания: %s" % exc,
+                    warning=True)
+
+    def _current_system_stations(self, system_name):
+        """Станции текущей системы из локального кэша (cache_db, 0 сети).
+        Возврат ([], note) — успех/пусто, (None, note) — кэш недоступен или
+        система не определена (отличие «нет данных» от «0 станций»)."""
+        want = str(system_name or "").strip().lower()
+        if not want:
+            return None, "имя системы не определено — список станций не фильтровался"
+        try:
+            db_path = Path(sync_service.local_cache_db_path())
+            all_st = cache_db.equip_stations_list(db_path)
+        except Exception as exc:  # noqa: BLE001
+            return None, "кэш станций недоступен: %s" % exc
+        items = [s for s in all_st
+                 if str(s.get("system_name") or "").strip().lower() == want]
+        if not items:
+            return [], ("в локальном кэше нет станций системы «%s» — "
+                        "синхронизируйте регион или посетите станцию" % system_name)
+        return items, ("станции системы «%s» из локального кэша: %d"
+                       % (system_name, len(items)))
+
+    def _station_lines(self, data):
+        """Готовые строки станций для панели виджета (реальные ключи записей
+        кэша станций: name/market_id/services)."""
+        items = data.get("known_stations")
+        if not isinstance(items, list) or not items:
+            return []
+        lines = []
+        for st in items:
+            if not isinstance(st, dict):
+                continue
+            name = (str(st.get("name") or "").strip() or "(без названия)")
+            parts = [name]
+            if st.get("market_id") is not None:
+                parts.append("MarketID %s" % st.get("market_id"))
+            svcs = [str(s) for s in (st.get("services") or []) if str(s).strip()]
+            if svcs:
+                parts.append("услуги: %s" % ", ".join(svcs[:6]))
+            lines.append(" • ".join(parts))
+        return lines
+
+    def _mission_lines(self, data, active_missions):
+        """Готовые строки принятых заданий этой системы (ключи записей
+        missions_helper._mission_from_event: name/destination_system/
+        reward_cr/commodity/deadline_utc)."""
+        missions = data.get("missions")
+        if missions is None:
+            return []  # виджет сам покажет «список заданий недоступен»
+        if not missions:
+            if active_missions is None:
+                return []
+            return ["В этой системе нет целей среди принятых вами заданий "
+                    "(по данным журнала)"]
+        lines = []
+        for m in missions:
+            if not isinstance(m, dict):
+                continue
+            name = (str(m.get("name") or "").strip()
+                    or "Задание №%s" % (m.get("mission_id"),))
+            parts = [name]
+            if m.get("destination_system"):
+                parts.append("цель: %s" % m.get("destination_system"))
+            if m.get("reward_cr") is not None:
+                parts.append("награда: %s CR" % fmt_cr(m.get("reward_cr")))
+            if m.get("commodity"):
+                parts.append(str(m.get("commodity")))
+            if m.get("deadline_utc"):
+                parts.append("до: %s" % m.get("deadline_utc"))
+            lines.append(" • ".join(parts))
+        return lines
+
+    def _refresh_system_overview_widget(self, widget=None):
+        """Обзор текущей системы из файлов журнала — БЕЗ сети (WAVE-4 §3.2):
+        позиция journal_tracker -> system_scan.read_system_state ->
+        summarize_system (кэш станций + задания) -> строки в виджет.
+        Вызывается по кнопке «Обновить обзор из журнала» и один раз при
+        открытии диалога — таймеров опроса не плодим."""
+        if widget is None:
+            widget = getattr(self, "_system_overview_widget", None)
+        if widget is None or not _qt_alive(widget):
+            return
+        try:
+            loc = journal_tracker.read_current_location()
+        except Exception:  # noqa: BLE001
+            loc = None
+        system_name = str((loc or {}).get("system") or "").strip()
+        try:
+            state = system_scan.read_system_state(
+                system_name=system_name or None)
+        except Exception as exc:  # noqa: BLE001
+            widget.set_overview_status(
+                "Чтение журнала не выполнено: %s" % exc, warning=True)
+            return
+        sys_name = str(state.get("system_name") or system_name or "")
+        stations, stations_note = self._current_system_stations(sys_name)
+        try:
+            ms = missions_helper.read_active_missions()
+            active = ms.get("missions") if isinstance(ms, dict) else None
+        except Exception:  # noqa: BLE001
+            active = None
+        data = system_scan.summarize_system(
+            state, known_stations=stations, active_missions=active,
+            stations_source_note=stations_note)
+        data["station_lines"] = self._station_lines(data)
+        data["mission_lines"] = self._mission_lines(data, active)
+        widget.set_overview_data(data)
+        if not str(data.get("system_name") or "").strip():
+            widget.set_overview_status(
+                "Текущая система игрока по журналу не определена",
+                warning=True)
+            return
+        files = data.get("files_read") or []
+        widget.set_overview_status(
+            "Обновлено из файлов журнала: %s"
+            % (", ".join(str(f) for f in files)
+               or datetime.now().strftime("%H:%M:%S")))
+
+    def _on_import_outfitting_requested(self, widget=None):
+        """Импорт Outfitting.json штатным методом окна
+        (import_equipment_from_game -> sync_service.import_local_equipment_files,
+        который сам кладёт модули под фактический MarketID станции из файла);
+        метаданные файла — только чтение, расхождение с текущей станцией —
+        предупреждение (WAVE-4 §3.2)."""
+        if widget is None:
+            widget = getattr(self, "_system_overview_widget", None)
+
+        def _stat(text, warning=False):
+            if _qt_alive(widget):
+                widget.set_overview_status(text, warning=warning)
+
+        try:
+            raw = journal_tracker.read_json_file(None, "Outfitting.json")
+        except Exception:  # noqa: BLE001
+            raw = None
+        if not isinstance(raw, dict) or not raw.get("Items"):
+            _stat("Файл Outfitting.json не найден рядом с журналом — "
+                  "откройте экран оснащения (Outfitting) на станции в игре, "
+                  "затем повторите импорт", warning=True)
+            return None
+        file_station = str(raw.get("StationName") or "").strip() or "(без названия)"
+        file_system = str(raw.get("StarSystem") or "").strip()
+        file_ts = str(raw.get("timestamp") or "").strip()
+        try:
+            file_mid = int(raw.get("MarketID"))
+        except (TypeError, ValueError):
+            file_mid = None
+        try:
+            loc = journal_tracker.read_current_location()
+        except Exception:  # noqa: BLE001
+            loc = None
+        cur_station = str((loc or {}).get("station") or "").strip()
+        cur_mid = (loc or {}).get("market_id")
+        mismatch = bool(cur_station) and (
+            file_station.lower() != cur_station.lower()
+            or (file_mid is not None and cur_mid is not None
+                and file_mid != cur_mid))
+        res = self.import_equipment_from_game()
+        if res is None:
+            _stat("Импорт Outfitting.json не выполнен — подробности на "
+                  "вкладке «Оснащение»", warning=True)
+            return None
+        n = int((res.get("counts") or {}).get("modules") or 0)
+        head = ("Импортировано %d модульных строк для станции «%s» из "
+                "Outfitting.json (данные на момент открытия магазина в игре "
+                "%s)" % (n, file_station, file_ts or "время неизвестно"))
+        if mismatch:
+            _stat(head + "; ВНИМАНИЕ: файл записан для станции «%s»%s, а ваша "
+                  "текущая станция по журналу — «%s»: импортированы данные "
+                  "станции из файла, проверьте"
+                  % (file_station,
+                     (" (%s)" % file_system) if file_system else "",
+                     cur_station or "не пристыкованы"), warning=True)
+        else:
+            _stat(head)
+        return res
+
+    def _get_stations_for_watch(self, widget):
+        """Станции текущей системы для Watchlist из локального кэша; при
+        пустом/недоступном кэше — честный статус и None (без слепой
+        рассылки по несуществующим адресам, WAVE-4 §3.3)."""
+        try:
+            loc = journal_tracker.read_current_location()
+        except Exception:  # noqa: BLE001
+            loc = None
+        system_name = str((loc or {}).get("system") or "").strip()
+        stations, _note = self._current_system_stations(system_name)
+        if not stations:
+            if _qt_alive(widget):
+                widget.set_watch_status(
+                    "В локальном кэше нет списка станций этой системы — "
+                    "проверка без списка станций невозможна. "
+                    "Синхронизируйте регион/систему кнопкой синхронизации "
+                    "или сначала посетите станцию, чтобы она попала в журнал",
+                    warning=True)
+            return None
+        return stations
+
+    def _on_watch_check_requested(self, params):
+        """Обработчик кнопки виджета: офлайн-гейт режима экономики (0 сети),
+        защита от повторного запуска, правило из пресета (WAVE-4 §3.3)."""
+        widget = getattr(self, "_system_overview_widget", None)
+        if widget is None or not _qt_alive(widget):
+            return
+        params = dict(params or {})
+        if self._economy_mode() == "offline":
+            widget.set_watch_status(
+                "Проверка наличия по сети недоступна: включён режим "
+                "«Только сохранённые данные (без сети)» — сетевые запросы "
+                "не выполнялись", warning=True)
+            return
+        if self._watch_active:
+            widget.set_watch_status(
+                "Предыдущая проверка ещё выполняется — дождитесь её "
+                "окончания или нажмите «Остановить проверку»", warning=True)
+            return
+        stations = self._get_stations_for_watch(widget)
+        if stations is None:
+            return
+        mode = str(params.get("mode") or "custom")
+        if mode not in module_watch.PRESET_KEYS:
+            mode = "custom"
+        try:
+            rule = module_watch.preset_watch_rules(
+                mode, custom_symbols=params.get("custom_symbols"))
+        except Exception as exc:  # noqa: BLE001
+            widget.set_watch_status(
+                "Не удалось собрать правило списка отслеживания: %s" % exc,
+                warning=True)
+            return
+        self._start_watch_check(stations, rule, params)
+
+    def _start_watch_check(self, stations, rule, params):
+        """Фоновый запуск проверки тем же паттерном воркера, что и
+        синхронизации окна (QThreadPool + сигнал в GUI-поток): окно не
+        замерзает на пейсере 2 с × 8–12 станций (WAVE-4 §3.3)."""
+        widget = getattr(self, "_system_overview_widget", None)
+        self._watch_stop_event = threading.Event()
+        self._watch_active = True
+        if _qt_alive(widget):
+            widget.set_busy(True)
+            widget.set_watch_status(
+                "Идёт проверка списка отслеживания по станциям текущей "
+                "системы (сеть; между станциями пауза ~2 с)…")
+        from PySide6.QtCore import QThreadPool
+        worker = WatchCheckWorker(stations, rule,
+                                  int(params.get("max_stations") or 12),
+                                  self._watch_stop_event)
+        worker.finished.connect(self._on_watch_check_finished)
+        self._active_workers.append(worker)
+        worker.finished.connect(lambda *a: self._active_workers.remove(worker))
+        QThreadPool.globalInstance().start(worker)
+
+    def _on_watch_check_finished(self, result):
+        """Сигнал завершения воркера в GUI-потоке: виджет мог быть закрыт —
+        тогда не обращаемся к удалённому C++ объекту (WAVE-4 §3.3)."""
+        self._watch_active = False
+        widget = getattr(self, "_system_overview_widget", None)
+        if widget is None or not _qt_alive(widget):
+            return
+        self._apply_watch_result(result)
+
+    def _apply_watch_result(self, result):
+        """Выдача результата проверки Watchlist в виджет — вызывается по
+        сигналу воркера; интеграционный тест вызывает метод напрямую
+        (WAVE-4 §3.3/§3.4). Повторный вызов после закрытия диалога
+        безопасно игнорируется (проверка живости _qt_alive)."""
+        widget = getattr(self, "_system_overview_widget", None)
+        if widget is None or not _qt_alive(widget):
+            return
+        result = result if isinstance(result, dict) else {}
+        widget.set_watch_results(result)
+        widget.set_busy(False)  # обязательно и при успехе, и при остановке
+        note = str(result.get("note_ru") or "").strip()
+        status = str(result.get("status") or "")
+        if result.get("stopped"):
+            widget.set_watch_status(
+                "Проверка остановлена — показаны результаты до остановки. %s"
+                % note, warning=True)
+        elif status == "error":
+            widget.set_watch_status(note or "Проверка Watchlist не выполнена",
+                                    warning=True)
+        else:
+            widget.set_watch_status(
+                "Проверка списка отслеживания завершена (статус «%s»)."
+                % (status or "?"))
+
+    def _on_watch_stop_requested(self):
+        """Кнопка «Остановить проверку»: событие прервёт паузу/ожидание
+        внутри модуля (Event.wait вернёт True) — частичный итог придёт
+        сигналом завершения и будет показан (WAVE-4 §3.3)."""
+        ev = getattr(self, "_watch_stop_event", None)
+        if ev is not None:
+            ev.set()
+        widget = getattr(self, "_system_overview_widget", None)
+        if _qt_alive(widget):
+            widget.set_watch_status(
+                "Остановка запрошена — текущий HTTP-запрос/пауза "
+                "прерываются, итог будет показан частично…")
+
     # ------------------------------------ вкладка «Оснащение (фит)»
 
     def _ft_selected_ship(self) -> dict | None:
@@ -22741,6 +23161,8 @@ class MainWindow(QMainWindow):
             except RuntimeError:
                 pass
         self._bg_timer.stop()
+        if getattr(self, "_watch_stop_event", None) is not None:
+            self._watch_stop_event.set()  # WAVE-4 §3.3: стоп фоновой проверки Watchlist
         if hasattr(self, "_journal_timer"):
             self._journal_timer.stop()
         self._save_layout_silent()
