@@ -348,10 +348,11 @@ def test_age_unknown_no_dangling_preposition():
               and "возраст неизвестен" in txt_u
               and "у 3 станции время рынка неизвестно" in txt_u,
               "метка фазы 0 + неизвестные станции: %r" % txt_u)
-        # золотое: известный возраст — формулировка НЕ изменена.
+        # золотое: известный возраст — формулировка НЕ изменена (предложение 12
+        # отчёта 06: десятичный разделитель — ЗАПЯТАЯ, канон app/ui_format).
         check(win._fast_age_note_text(1.0, 0)
-              == "Сохранённые данные, возраст до 1.0 ч",
-              "известный возраст — прежняя формулировка: %r"
+              == "Сохранённые данные, возраст до 1,0 ч",
+              "известный возраст — прежняя формулировка (запятая): %r"
               % win._fast_age_note_text(1.0, 0))
         # (b) плашка 1 (error-итог) при неизвестном возрасте.
         win._quick_mode_snapshot = win._economy_mode()
@@ -380,8 +381,8 @@ def test_age_unknown_no_dangling_preposition():
                 {"seq": win._quick_seq, "status": "error",
                  "detail": "URLError: нет сети (мок)", "loops_items": []})
         plate2 = win.quick_plate_label.text()
-        check("возраст до 2.0 ч" in plate2,
-              "известный возраст — «возраст до 2.0 ч»: %r" % plate2[:200])
+        check("возраст до 2,0 ч" in plate2,
+              "известный возраст — «возраст до 2,0 ч»: %r" % plate2[:200])
     finally:
         win.close()
 

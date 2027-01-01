@@ -151,10 +151,25 @@ class SyncBridge(QObject):
 
     def sync(self, module: str, background: bool = False) -> bool:
         """Запуск модуля в пуле потоков. False если предыдущий синк ещё идёт
-        (защита от параллельных подпроцессов tools/sync)."""
+        (защита от параллельных подпроцессов tools/sync) ИЛИ если режим
+        экономики — «только сохранённые данные (без сети)».
+
+        Defense-in-depth (предложение 8 отчёта 06): обещание «offline = 0
+        сети ВСЕГДА» держится на гейтах в ДВУХ вызывающих путях — UI
+        (`MainWindow._start_sync`) и трей (`TrayController._offline_gate`).
+        Этот третий слой страхует любой новый вызывающий `sync` (в том числе
+        фоновый таймер и будущие кнопки): сетевой модуль в offline не
+        запускается вовсе. Провайдера режима нет (standalone-тесты,
+        фейковые окна) — гейт не срабатывает, поведение как раньше; сбой
+        провайдера трактуется как offline (fail-safe, как
+        `_economy_offline`)."""
         if self._busy:
             log.warning("Синхронизация '%s' пропущена: предыдущая ещё идёт",
                         module)
+            return False
+        if self._economy_offline():
+            log.warning("Синхронизация '%s' пропущена: режим «Только "
+                        "сохранённые данные (без сети)» — 0 сети", module)
             return False
         if background and self._bg is not None:
             self._bg.note_launch()

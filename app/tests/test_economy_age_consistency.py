@@ -321,7 +321,8 @@ def test_chain_flag_from_leg_flags():
     """§3.2 п.8: флаг ярлыка «Возраст цепочки» берётся ИЗ ФЛАГОВ ЛЕГ;
     при ties по age — худший по порядку тяжести stale > unknown > aged >
     fresh; unknown тяжелее aged."""
-    from app.window import _chain_flag_from_legs, age_flag_label
+    from app.window import (_chain_flag_from_legs, _fmt_age_hours,
+                            age_flag_label)
 
     class _Leg:
         def __init__(self, age_h, flag):
@@ -352,8 +353,15 @@ def test_chain_flag_from_leg_flags():
     # unknown — без числа (единое поведение с ячейками).
     check(age_flag_label(30.0, "unknown") == "возраст неизвестен",
           "unknown без числа")
-    check(age_flag_label(30.0, "aged") == "возможно устарело, 30.0 ч",
-          "aged с числом")
+    check(age_flag_label(30.0, "aged") == "возможно устарело, 30,0 ч",
+          "aged с числом (десятичный разделитель — ЗАПЯТАЯ, канон ui_format)")
+    # Предложение 12 отчёта 06: в видимых числах возраста нет ASCII-точки
+    # (инвариант DEC_SEP='comma' из app/ui_format.py).
+    _probe = age_flag_label(113.4, "stale")
+    check("113,4 ч" in _probe and "." not in _probe.split(",", 1)[-1],
+          "подпись возраста без ASCII-точки: %r" % _probe)
+    check(_fmt_age_hours(113.4) == "4,7 дн" and _fmt_age_hours(3.5) == "3,5 ч",
+          "плашки возраста: запятая вместо точки")
 
 
 # ---------------------------------------------------------------- 8. трюм
