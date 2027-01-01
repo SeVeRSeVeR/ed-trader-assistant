@@ -14,7 +14,7 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
-from app import cache_db, journal_tracker, module_access
+from app import cache_db, journal_tracker, module_access, module_slot_fit
 
 EQUIP_CACHE_TTL_S = 24 * 3600.0
 STALE_AGE_DAYS = 30.0  # эвристика текстовой пометки возраста данных станции
@@ -303,18 +303,97 @@ def estimate_jumps_map(anchor_name: str, anchor_xyz,
     return dist
 
 
+def _norm_mount_codes(value, warnings: list):
+    """W3-J1: weapon_mount -> множество кодов {'F','G','T'} или None.
+    Принимает код/список; полные слова Fixed/Gimbal/Turret — регистронезависимо;
+    неизвестные коды игнорируются с записью в warnings (старый код не падает)."""
+    if value is None:
+        return None
+    vals = value if isinstance(value, (list, tuple, set, frozenset)) else [value]
+    out = set()
+    for x in vals:
+        s = str(x or "").strip().upper()
+        s = {"FIXED": "F", "GIMBAL": "G", "TURRET": "T"}.get(s, s)
+        if s in ("F", "G", "T"):
+            out.add(s)
+        elif s:
+            warnings.append("фильтр weapon_mount: неизвестный код монтажа «%s» "
+                            "проигнорирован (допустимы F/G/T)" % s)
+    return out or None
+
+
+def _norm_damage_types(value, warnings: list):
+    """W3-J1: required_damage_types -> множество букв {'T','K','E','A'} или
+    None; неизвестные буквы игнорируются с записью в warnings."""
+    if not value:
+        return None
+    vals = value if isinstance(value, (list, tuple, set, frozenset)) else [value]
+    out = set()
+    for x in vals:
+        s = str(x or "").strip().upper()
+        if s in ("T", "K", "E", "A"):
+            out.add(s)
+        elif s:
+            warnings.append("фильтр required_damage_types: неизвестная буква «%s» "
+                            "проигнорирована (допустимы T/K/E/A)" % s)
+    return out or None
+
+
 def filter_availability_rows(rows, *, kind, symbol=None, name=None, cls=None,
                              rating=None, any_variant=False, anchor_name,
                              anchor_xyz=None, radius_ly=20.0, only_system=False,
                              max_jumps=None, max_ls=None, ship_pad=None,
                              jump_range_ly=15.0, catalog_cost_by_symbol=None,
                              catalog_cost_by_ship=None, now=None,
-                             rarity_by_symbol=None, catalog_merc_by_symbol=None):
+                             rarity_by_symbol=None, catalog_merc_by_symbol=None,
+                             slot_context=None, ship_id_for_slot=None, db_path=None,
+                             weapon_mount=None, required_damage_types=None,
+                             max_price_cr=None, max_merc_coins=None,
+                             only_cr=False, max_age_hours=None,
+                             exclude_ls_unknown=True, installed_symbols=None):
     """Чистая фильтрация плоских строк equip_fetch_joined -> (список позиций, meta).
 
     meta['error'] заполняется, если невозможно определить координаты якоря и
     расстояния (при only_system=True координаты не нужны — фильтр строго по
-    совпадению system_name)."""
+    совпадению system_name). meta['warnings'] — список честных предупреждений
+    (W3-J1: например, недоступный каталог модулей при активном фильтре
+    монтажа/типа урона).
+
+    W3-J1 (новые необязательные параметры; дефолты НЕ меняют старое поведение):
+    - slot_context/ship_id_for_slot/db_path — проверка «модуль помещается в
+      слот корабля» через module_slot_fit.check_module_in_ship_slot
+      (slot_context=None — проверка не выполняется, поле позиции slot_fit=None);
+      результат кладётся в поле позиции slot_fit ОТДЕЛЬНО от статуса площадки
+      станции (ship_pad) — это разные проверки;
+    - weapon_mount — 'F'/'G'/'T' (фактические коды modules.mount ed.db) или
+      список кодов: оставляются только оружие с этим монтажем; модули без
+      монтажа (внутренние) при активном фильтре исключаются со счётчиком
+      mount_excluded; если монтажа нет ни в строке, ни в каталоге ed.db —
+      позиция НЕ отсеивается скрытно, а помечается filter_data_missing=True
+      с предупреждением в meta['warnings'];
+    - required_damage_types — буквы {'T','K','E','A'} (семантика «И»: доля
+      каждого типа в extra.damagedist > 0); неизвестные буквы игнорируются с
+      записью в meta['warnings'];
+    - max_price_cr — потолок цены в CR; НИКОГДА не сравнивается с Merc
+      Coins/arc_price (позиции price_kind='merc_coins' не проверяются);
+    - max_merc_coins — потолок в Merc Coins для позиций price_kind=
+      'merc_coins' (или с известной merc_coins_price); неизвестная цена Merc
+      при включённом потолке исключается со счётчиком price_cap_excluded;
+    - only_cr=False по умолчанию (старое поведение общего поиска); True —
+      только позиции за обычные CR (module_access.is_cr_only_eligible) без
+      Powerplay/removed-отметок; остальные — merc_or_special_excluded;
+    - max_age_hours — потолок возраста подтверждения состава станции;
+      неизвестный возраст отсекается со счётчиками age_excluded и
+      age_unknown_excluded;
+    - exclude_ls_unknown=True по умолчанию — ровно текущее поведение max_ls
+      при неизвестной дистанции; False — станции с неизвестным LS остаются с
+      полем ls_unknown=True (счётчик ls_unknown_kept), известные превышения
+      max_ls по-прежнему отсекаются в ls_excluded;
+    - installed_symbols — скрыть позиции с этими символами (symbol.lower())
+      со счётчиком installed_excluded.
+
+    Все существующие ключи meta (включая счётчики stats) и поля выходных
+    позиций сохранены без изменений."""
     catalog_cost_by_symbol = {str(k).lower(): v for k, v in (catalog_cost_by_symbol or {}).items()}
     catalog_cost_by_ship = dict(catalog_cost_by_ship or {})
     # W1-J2: каталожные цены в Merc Coins по symbol (mercCoin ed.db) — для
@@ -324,6 +403,35 @@ def filter_availability_rows(rows, *, kind, symbol=None, name=None, cls=None,
     for k, v in _merc_in.items():
         if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
             catalog_merc_by_symbol[str(k).lower()] = int(v)
+
+    # W3-J1: нормализация новых необязательных фильтров (дефолты = старое
+    # поведение). Коды монтажа — фактические значения SELECT DISTINCT mount
+    # из ed.db: 'F', 'G', 'T'. Неизвестные коды/буквы не роняют старый код,
+    # а игнорируются с записью в meta['warnings'].
+    warnings: list = []
+    _mount_set = _norm_mount_codes(weapon_mount, warnings)
+    _dd_set = _norm_damage_types(required_damage_types, warnings)
+    _installed_set = {str(s).strip().lower() for s in (installed_symbols or ())
+                      if str(s or "").strip()}
+    _merc_unknown_note = False
+    # Карта свойств модулей из каталога ed.db (ОДИН пакетный SQL на выдачу;
+    # mount/damagedist в строках Spansh-кэша может отсутствовать) — нужна
+    # фильтрам монтажа/типа урона и restricted-проверке слота.
+    _mod_info: dict = {}
+    if kind == "module" and (_mount_set or _dd_set or slot_context is not None):
+        try:
+            _mod_info = module_slot_fit.module_info_map_by_symbols(
+                (str(r.get("item_symbol") or "") for r in rows), db_path=db_path)
+        except Exception:  # noqa: BLE001 — каталог не должен ронять фильтр
+            _mod_info = {}
+    if kind == "module" and (_mount_set or _dd_set) and not _mod_info \
+            and module_slot_fit.catalog_available(db_path):
+        # каталог на диске есть, но ни один символ выдачи в нём не найден
+        warnings.append("каталог модулей не содержит символов выдачи — фильтр "
+                        "монтажа/типа урона работал по полям строк")
+    elif kind == "module" and (_mount_set or _dd_set) and not _mod_info:
+        warnings.append("каталог модулей недоступен — фильтр монтажа/типа урона "
+                        "мог пропустить позиции без данных")
     a_norm = str(anchor_name or "").strip().lower()
     if anchor_xyz is None:
         pts = [(r["x"], r["y"], r["z"]) for r in rows
@@ -341,7 +449,13 @@ def filter_availability_rows(rows, *, kind, symbol=None, name=None, cls=None,
     scope_rows = []
     stats = {"scope_excluded": 0, "bulkhead_skipped": 0, "ls_excluded": 0,
              "unknown_ls_excluded": 0, "pad_excluded": 0, "jumps_excluded": 0,
-             "no_coords": 0}
+             "no_coords": 0,
+             # W3-J1: счётчики отсева новых фильтров (существующие ключи выше
+             # сохранены без изменений — старые тесты не затрагиваются)
+             "slot_excluded": 0, "mount_excluded": 0, "damage_type_excluded": 0,
+             "price_cap_excluded": 0, "merc_or_special_excluded": 0,
+             "age_excluded": 0, "age_unknown_excluded": 0,
+             "installed_excluded": 0, "ls_unknown_kept": 0}
     radius_ly = float(radius_ly or 0)
     for r in rows:
         s_low = str(r.get("system_name") or "").strip().lower()
@@ -400,11 +514,17 @@ def filter_availability_rows(rows, *, kind, symbol=None, name=None, cls=None,
                 continue
 
         ls_v = r.get("distance_ls")
+        ls_unknown = False
         if max_ls and max_ls > 0:
             if ls_v is None:
-                stats["unknown_ls_excluded"] += 1
-                continue
-            if ls_v > max_ls:
+                if exclude_ls_unknown:
+                    # дефолт True — ровно старое поведение
+                    stats["unknown_ls_excluded"] += 1
+                    continue
+                # W3-J1: станции с неизвестной дистанцией остаются с пометкой
+                ls_unknown = True
+                stats["ls_unknown_kept"] += 1
+            elif ls_v > max_ls:
                 stats["ls_excluded"] += 1
                 continue
         if ship_pad and not can_land_pad(ship_pad, station_max_pad(r)):
@@ -414,6 +534,64 @@ def filter_availability_rows(rows, *, kind, symbol=None, name=None, cls=None,
         if max_jumps and max_jumps > 0:
             if j is None or j > max_jumps:
                 stats["jumps_excluded"] += 1
+                continue
+
+        # W3-J1: новые необязательные фильтры (после существующих scope/LS/pad/
+        # jumps — порядок счётчиков meta['stats'] сохранён для старых ключей).
+        sym_low_r = str(r.get("item_symbol") or "").strip().lower()
+        filter_data_missing = False
+        if _installed_set and sym_low_r in _installed_set:
+            stats["installed_excluded"] += 1
+            continue
+        slot_fit = None
+        if kind == "module" and slot_context is not None:
+            _mi = _mod_info.get(sym_low_r) or {
+                "symbol": r.get("item_symbol"), "name": r.get("item_name"),
+                "category": r.get("item_category"), "class": r.get("item_cls"),
+                "rating": r.get("item_rating"), "grp": None,
+                "mount": r.get("mount"), "extra": {}}
+            slot_fit = module_slot_fit.check_module_in_ship_slot(
+                _mi, ship_id_for_slot, slot_context, db_path=db_path)
+            if not slot_fit.get("fits"):
+                stats["slot_excluded"] += 1
+                continue
+        mount_val = None
+        if kind == "module":
+            _mi_m = _mod_info.get(sym_low_r)
+            if _mi_m is not None:
+                # каталог знает модуль: его mount авторитетен (None = монтажа нет)
+                mount_val = _mi_m.get("mount")
+            else:
+                mount_val = r.get("mount") or r.get("item_mount") or None
+            if _mount_set:
+                if mount_val is None and _mi_m is None and not (r.get("mount") or r.get("item_mount")):
+                    # монтажа нет ни в строке, ни в каталоге — НЕ отсеиваем
+                    # скрытно, помечаем позицию
+                    filter_data_missing = True
+                elif mount_val is None:
+                    # модуль без монтажа (внутренний) при активном фильтре
+                    # монтажа оружия исключается
+                    stats["mount_excluded"] += 1
+                    continue
+                elif str(mount_val).strip().upper() not in _mount_set:
+                    stats["mount_excluded"] += 1
+                    continue
+        if _dd_set and kind == "module":
+            _mi_d = _mod_info.get(sym_low_r)
+            dd = ((_mi_d or {}).get("extra") or {}).get("damagedist")
+            if not isinstance(dd, dict):
+                dd = r.get("damagedist") or r.get("item_damagedist")
+            if not isinstance(dd, dict):
+                if _mi_d is not None:
+                    # каталог знает модуль и damagedist у него нет — модуль не
+                    # несёт требуемых типов урона (не оружие) под фильтр «И»
+                    stats["damage_type_excluded"] += 1
+                    continue
+                # данных нет ни в строке, ни в каталоге — НЕ отсеиваем скрытно
+                filter_data_missing = True
+            elif any(float(dd.get(ch) or 0) <= 0 for ch in _dd_set):
+                # семантика «И»: доля каждого требуемого типа должна быть > 0
+                stats["damage_type_excluded"] += 1
                 continue
 
         sp = r.get("item_price")
@@ -481,12 +659,70 @@ def filter_availability_rows(rows, *, kind, symbol=None, name=None, cls=None,
                 # справочное поле (кредитная цена остаётся кредитной)
                 merc_ref = merc_row_i
 
+        # W3-J1: только за обычные CR (классификация module_access) — после
+        # вычисления price_kind/merc_ref. Merc/CG/Powerplay/removed позиции
+        # идут в merc_or_special_excluded.
+        if only_cr and kind == "module":
+            _special = price_kind == "merc_coins"
+            if not _special:
+                _mk_marks = {str(x) for x in marks}
+                if "Powerplay" in _mk_marks or any(m.startswith("снят с продажи")
+                                                   for m in _mk_marks):
+                    _special = True
+                else:
+                    try:
+                        _cls_res = module_access.classify_module({
+                            "symbol": r.get("item_symbol"),
+                            "name": r.get("item_name"),
+                            "rating": r.get("item_rating"),
+                            "merc_coins_price": (merc_ref if price_kind == "merc_coins" else None),
+                            "extra": (_mod_info.get(sym_low_r) or {}).get("extra"),
+                            "ship_restriction": r.get("ship_restriction")})
+                        _special = not _cls_res.get("is_cr_only_eligible")
+                    except Exception:  # noqa: BLE001 — классификация не роняет фильтр
+                        _special = False
+            if _special:
+                stats["merc_or_special_excluded"] += 1
+                continue
+        # W3-J1: потолки цены. max_price_cr НИКОГДА не сравнивается с Merc
+        # Coins/arc_price; max_merc_coins применяется к Merc-позициям (или
+        # позициям с известной merc_coins_price).
+        if max_price_cr is not None and kind == "module" and price_kind != "merc_coins":
+            if price is not None and price > max_price_cr:
+                stats["price_cap_excluded"] += 1
+                continue
+        if max_merc_coins is not None and kind == "module":
+            if price_kind == "merc_coins":
+                if merc_ref is None:
+                    # цена Merc Coins неизвестна при включённом потолке —
+                    # позицию не показываем как «прошедшую по цене»
+                    currency_note = "цена Merc Coins неизвестна при включённом потолке"
+                    stats["price_cap_excluded"] += 1
+                    _merc_unknown_note = True
+                    continue
+                if merc_ref > max_merc_coins:
+                    stats["price_cap_excluded"] += 1
+                    continue
+            elif merc_ref is not None and merc_ref > max_merc_coins:
+                stats["price_cap_excluded"] += 1
+                continue
+
         src_ts = r.get("outfitting_updated_at") if kind == "module" else r.get("shipyard_updated_at")
         age_basis = "подтверждение состава на станции"
         if not src_ts:
             src_ts = r.get("source_synced_at")
             age_basis = "время скачивания в нашу БД (дата источника отсутствует)"
         age_h = age_hours_from_iso(src_ts, now=now)
+        # W3-J1: потолок возраста подтверждения состава станции; неизвестный
+        # возраст отсекается с отдельным счётчиком age_unknown_excluded.
+        if max_age_hours is not None:
+            if age_h is None:
+                stats["age_excluded"] += 1
+                stats["age_unknown_excluded"] += 1
+                continue
+            if age_h > float(max_age_hours):
+                stats["age_excluded"] += 1
+                continue
         out.append({
             "kind": kind, "market_id": r.get("market_id"),
             "station_name": r.get("name"), "system_name": r.get("system_name"),
@@ -506,6 +742,13 @@ def filter_availability_rows(rows, *, kind, symbol=None, name=None, cls=None,
             "small_pads": r.get("small_pads"), "max_pad": station_max_pad(r),
             "is_planetary": r.get("is_planetary"), "data_source": r.get("source"),
             "synced_at": r.get("source_synced_at"),
+            # W3-J1: новые поля позиции (существующие ключи выше сохранены)
+            "mount": mount_val,
+            "mount_label_ru": (module_slot_fit.mount_label_ru(mount_val)
+                               if kind == "module" else None),
+            "slot_fit": slot_fit,
+            "ls_unknown": ls_unknown,
+            "filter_data_missing": filter_data_missing,
         })
     out.sort(key=lambda d: (d["distance_ly"], d["jumps"] if d["jumps"] is not None else 999999,
                             d["distance_ls"] if d["distance_ls"] is not None else 1e12,
@@ -517,6 +760,11 @@ def filter_availability_rows(rows, *, kind, symbol=None, name=None, cls=None,
         "jump_range_ly": jump_range_ly, "error": None,
         **stats,
     }
+    meta["warnings"] = warnings
+    if _merc_unknown_note:
+        meta["warnings"].append(
+            "есть позиции за Merc Coins с неизвестной ценой — отсеяны "
+            "потолком max_merc_coins (счётчик price_cap_excluded)")
     return out, meta
 
 

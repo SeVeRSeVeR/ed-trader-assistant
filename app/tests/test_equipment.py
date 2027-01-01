@@ -446,6 +446,179 @@ def run():
        and mm.get("old_mod") == ["преинженерный/CG"],
        "метка «за Merc Coins» добавляется только Merc-преинженерии; legacy-метки не тронуты")
 
+    # 7. W3-J1: новые необязательные фильтры filter_availability_rows.
+    # Дефолты НЕ меняют старое поведение; factories — та же схема плоских
+    # dict-строк, что у секции 4 (быстро, без реального профиля). Оружейные
+    # символы — фактические из ed.db (mount/damagedist проверены SELECT'ом).
+    def _mk_row(mid, name, sym, cls, price=None, ls=200, ts="2026-12-27T11:00:00Z", **extra):
+        row = {"market_id": mid, "name": name, "system_name": "Anchor",
+               "x": 0, "y": 0, "z": 0, "distance_ls": ls,
+               "large_pads": 1, "medium_pads": 1, "small_pads": 1,
+               "outfitting_updated_at": ts, "item_symbol": sym, "item_name": "Widget",
+               "item_cls": cls, "item_rating": "A", "item_price": price,
+               "ship_restriction": None}
+        row.update(extra)
+        return row
+
+    # 7a. Обратная совместимость: старый вызов -> тот же набор строк, все
+    # существующие ключи позиций и meta сохранены (старые тесты выше зелёные).
+    r_bc, m_bc = ee.filter_availability_rows(rows, kind="module", symbol="int_x_a",
+                                             anchor_name="Anchor", radius_ly=50,
+                                             jump_range_ly=14)
+    _pos_keys = {"kind", "market_id", "station_name", "system_name", "body_name",
+                 "station_type", "distance_ly", "distance_ls", "jumps", "item_label",
+                 "name", "symbol", "cls", "rating", "rarity_marks", "price",
+                 "station_price", "catalog_price", "price_kind", "merc_coins_price",
+                 "currency_note", "age_h", "age_text", "age_basis", "source_ts",
+                 "stale", "large_pads", "medium_pads", "small_pads", "max_pad",
+                 "is_planetary", "data_source", "synced_at"}
+    _meta_keys = {"count", "stations_count", "anchor_name", "anchor_xyz", "radius_ly",
+                  "only_system", "jump_range_ly", "error", "scope_excluded",
+                  "bulkhead_skipped", "ls_excluded", "unknown_ls_excluded",
+                  "pad_excluded", "jumps_excluded", "no_coords", "stats", "warnings"}
+    ok([r["station_name"] for r in r_bc] == ["Near L", "Target L"]
+       and all(_pos_keys <= set(r) for r in r_bc)
+       and (_meta_keys - {"stats"}) <= set(m_bc),
+       "W3-J1 обратная совместимость: старый вызов даёт тот же набор и все прежние "
+       "ключи позиций/meta (новые поля добавлены сверх старых)")
+
+    rows_wm = [
+        _mk_row(31, "TurretBeam", "Hpt_BeamLaser_Turret_Small", 1, price=1000),
+        _mk_row(32, "FixedBeam", "Hpt_BeamLaser_Fixed_Small", 1, price=1000),
+        _mk_row(33, "PAS", "Int_PlanetApproachSuite", 1, price=1000),
+    ]
+    # 7b. weapon_mount='T' — фактические коды mount ed.db ('F'/'G'/'T').
+    r_wm, m_wm = ee.filter_availability_rows(rows_wm, kind="module", name="widget",
+                                             anchor_name="Anchor", radius_ly=50,
+                                             weapon_mount="T")
+    ok(len(r_wm) == 1 and r_wm[0]["symbol"] == "Hpt_BeamLaser_Turret_Small"
+       and r_wm[0]["mount"] == "T" and r_wm[0]["mount_label_ru"] == "турельный"
+       and m_wm["mount_excluded"] == 2,
+       "W3-J1 weapon_mount='T': остаётся только турельный луч (mount ed.db='T'), "
+       "фиксированный луч и внутренний модуль без монтажа — mount_excluded=2")
+
+    # 7c. required_damage_types — семантика «И» по долям extra.damagedist ed.db
+    # (Beam Laser {'T':1}, Multi-Cannon {'K':1}).
+    rows_dd = [
+        _mk_row(41, "BeamT", "Hpt_BeamLaser_Fixed_Small", 1, price=100),
+        _mk_row(42, "MultiK", "Hpt_MultiCannon_Fixed_Small", 1, price=100),
+    ]
+    r_k, m_k = ee.filter_availability_rows(rows_dd, kind="module", name="widget",
+                                           anchor_name="Anchor", radius_ly=50,
+                                           required_damage_types={"K"})
+    ok(len(r_k) == 1 and r_k[0]["symbol"] == "Hpt_MultiCannon_Fixed_Small"
+       and m_k["damage_type_excluded"] == 1,
+       "W3-J1 required_damage_types={'K'}: чистый термический луч (dd={'T':1}) "
+       "исключён, кинетический мультикэннон (dd={'K':1}) остался")
+    r_kt, m_kt = ee.filter_availability_rows(rows_dd, kind="module", name="widget",
+                                             anchor_name="Anchor", radius_ly=50,
+                                             required_damage_types={"K", "T"})
+    ok(len(r_kt) == 0 and m_kt["damage_type_excluded"] == 2,
+       "W3-J1 {'K','T'} требует оба типа («И»): оба орудия исключены")
+
+    # 7d. Цены: max_price_cr — только CR; max_merc_coins — только Merc Coins.
+    rows_pc = [
+        _mk_row(51, "Cheap", "Int_A", 1, price=500),
+        _mk_row(52, "Pricey", "Int_B", 1, price=6000),
+        _mk_row(53, "Mercy", "Int_C", 1, price=None, item_merc_coins_price=450),
+    ]
+    r_pc, m_pc = ee.filter_availability_rows(rows_pc, kind="module", name="widget",
+                                             anchor_name="Anchor", radius_ly=50,
+                                             max_price_cr=1000)
+    ok({r["symbol"] for r in r_pc} == {"Int_A", "Int_C"} and m_pc["price_cap_excluded"] == 1,
+       "W3-J1 max_price_cr=1000: отсеян только кредитный 6000 CR; Merc-позиция "
+       "с CR-потолком НЕ сравнивается (450 Merc Coins не тронуты)")
+    r_mc, m_mc = ee.filter_availability_rows(rows_pc, kind="module", name="widget",
+                                             anchor_name="Anchor", radius_ly=50,
+                                             max_merc_coins=400)
+    ok(all(r["symbol"] != "Int_C" for r in r_mc) and m_mc["price_cap_excluded"] == 1,
+       "W3-J1 max_merc_coins=400: дорогая Merc-позиция (450) отсеяна по своей валюте")
+    r_mc2, m_mc2 = ee.filter_availability_rows(rows_pc, kind="module", name="widget",
+                                               anchor_name="Anchor", radius_ly=50,
+                                               max_merc_coins=500)
+    ok(any(r["symbol"] == "Int_C" for r in r_mc2) and m_mc2["price_cap_excluded"] == 0,
+       "W3-J1 max_merc_coins=500: Merc-позиция 450 проходит")
+
+    # 7e. only_cr: True — только обычные CR; False (дефолт) — Merc остаётся
+    # с price_kind='merc_coins' и ценой «N Merc Coins» (результат Волны 1).
+    r_ocr, m_ocr = ee.filter_availability_rows(rows_pc, kind="module", name="widget",
+                                               anchor_name="Anchor", radius_ly=50,
+                                               only_cr=True)
+    ok(len(r_ocr) == 2 and all(r["symbol"] != "Int_C" for r in r_ocr)
+       and m_ocr["merc_or_special_excluded"] == 1,
+       "W3-J1 only_cr=True: Merc-позиция исключена (merc_or_special_excluded=1)")
+    r_ocr0, m_ocr0 = ee.filter_availability_rows(rows_pc, kind="module", name="widget",
+                                                 anchor_name="Anchor", radius_ly=50)
+    merc_pos = [r for r in r_ocr0 if r["price_kind"] == "merc_coins"]
+    ok(len(r_ocr0) == 3 and len(merc_pos) == 1 and merc_pos[0]["merc_coins_price"] == 450
+       and merc_pos[0]["price"] is None and m_ocr0["merc_or_special_excluded"] == 0,
+       "W3-J1 only_cr=False (дефолт): Merc-позиция остаётся с price_kind="
+       "'merc_coins' и merc_coins_price=450 (не ARX)")
+
+    # 7f. max_age_hours: старый и неизвестный возраст отсекаются.
+    rows_age = [
+        _mk_row(61, "Fresh", "Int_A", 1, price=100, ts="2026-12-27T11:00:00Z"),
+        _mk_row(62, "Old", "Int_B", 1, price=100, ts="2026-12-01T00:00:00Z"),
+        _mk_row(63, "NoDate", "Int_C", 1, price=100, ts=None),
+    ]
+    r_age, m_age = ee.filter_availability_rows(rows_age, kind="module", name="widget",
+                                               anchor_name="Anchor", radius_ly=50,
+                                               max_age_hours=24, now=now_dt)
+    ok(len(r_age) == 1 and r_age[0]["symbol"] == "Int_A"
+       and m_age["age_excluded"] == 2 and m_age["age_unknown_excluded"] == 1,
+       "W3-J1 max_age_hours=24: старый позиция отсеян, неизвестный возраст — "
+       "age_excluded=2 (в т.ч. age_unknown_excluded=1)")
+
+    # 7g. max_ls + exclude_ls_unknown: две станции — известная 50000 LS и
+    # неизвестная (ls=None).
+    rows_ls = [
+        _mk_row(71, "KnownFar", "Int_A", 1, price=100, ls=50000),
+        _mk_row(72, "UnknownLS", "Int_B", 1, price=100, ls=None),
+    ]
+    r_ls1, m_ls1 = ee.filter_availability_rows(rows_ls, kind="module", name="widget",
+                                               anchor_name="Anchor", radius_ly=50,
+                                               max_ls=500)
+    ok(len(r_ls1) == 0 and m_ls1["ls_excluded"] == 1 and m_ls1["unknown_ls_excluded"] == 1,
+       "W3-J1 max_ls=500 дефолт: известная 50000 LS отсеяна (ls_excluded=1), "
+       "неизвестная — тоже (unknown_ls_excluded=1, старое поведение)")
+    r_ls2, m_ls2 = ee.filter_availability_rows(rows_ls, kind="module", name="widget",
+                                               anchor_name="Anchor", radius_ly=50,
+                                               max_ls=500, exclude_ls_unknown=False)
+    ok(len(r_ls2) == 1 and r_ls2[0]["symbol"] == "Int_B" and r_ls2[0]["ls_unknown"] is True
+       and m_ls2["ls_unknown_kept"] == 1 and m_ls2["ls_excluded"] == 1,
+       "W3-J1 exclude_ls_unknown=False: станция с неизвестным LS осталась "
+       "(ls_unknown=True, ls_unknown_kept=1), известное превышение — ls_excluded=1")
+
+    # 7h. installed_symbols: скрытие уже установленных модулей.
+    r_ins, m_ins = ee.filter_availability_rows(rows_wm, kind="module", name="widget",
+                                               anchor_name="Anchor", radius_ly=50,
+                                               installed_symbols=["hpt_beamlaser_turret_small"])
+    ok(all(r["symbol"] != "Hpt_BeamLaser_Turret_Small" for r in r_ins)
+       and m_ins["installed_excluded"] == 1,
+       "W3-J1 installed_symbols: позиция установленного символа скрыта "
+       "(installed_excluded=1, сравнение по symbol.lower())")
+
+    # 7i. slot_context через module_slot_fit: слишком большой модуль отсеян
+    # со счётчиком slot_excluded, помещающийся прошёл; slot_fit — отдельное
+    # поле позиции (не смешано со статусом площадки ship_pad/max_pad).
+    rows_slot = [
+        _mk_row(81, "HugeGun", "Hpt_MultiCannon_Fixed_Huge", 4, price=100),
+        _mk_row(82, "MedGun", "Hpt_MultiCannon_Fixed_Medium", 2, price=100),
+    ]
+    _ctx_mh2 = {"category": "hardpoints", "slot_name": "MediumHardpoint1",
+                "max_class": 2}
+    r_slot, m_slot = ee.filter_availability_rows(rows_slot, kind="module", name="widget",
+                                                 anchor_name="Anchor", radius_ly=50,
+                                                 slot_context=_ctx_mh2,
+                                                 ship_id_for_slot="adder")
+    ok(len(r_slot) == 1 and r_slot[0]["symbol"] == "Hpt_MultiCannon_Fixed_Medium"
+       and r_slot[0]["slot_fit"] and r_slot[0]["slot_fit"]["fits"] is True
+       and r_slot[0]["slot_fit"]["reason_ru"] and "max_pad" in r_slot[0]
+       and m_slot["slot_excluded"] == 1,
+       "W3-J1 slot_context (MediumHardpoint1, max_class=2): мультикэннон класса 4 "
+       "отсеян (slot_excluded=1), класс 2 прошёл; slot_fit — отдельное поле, "
+       "площадка станции (max_pad) не смешана")
+
     (jdir / "Journal.2026-12-27T150000.log").write_text(
         "\n".join([
             json.dumps({"timestamp": "2026-12-27T15:00:00Z", "event": "Loadout", "Ship": "adder",

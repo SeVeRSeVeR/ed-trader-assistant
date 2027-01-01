@@ -215,6 +215,10 @@ def compute_material_shortage(needed: dict, snapshot: dict) -> dict:
       под нераспознанным токеном, ложный дефицит запрещён;
     - иначе 'ok' (хватает) или 'shortage' с missing={имя: сколько_не_хватает}.
     """
+    if not isinstance(snapshot, dict):
+        return {"status": "unknown", "missing": None, "have": None,
+                "timestamp": None,
+                "label_ru": "неизвестно — снимок Materials недоступен"}
     result: dict = {
         "status": "unknown",
         "missing": None,
@@ -222,8 +226,6 @@ def compute_material_shortage(needed: dict, snapshot: dict) -> dict:
         "timestamp": snapshot.get("timestamp"),
         "label_ru": "неизвестно — снимок Materials недоступен",
     }
-    if not isinstance(snapshot, dict):
-        return result
     counts = snapshot.get("counts_by_canonical_name")
     if not snapshot.get("available") or counts is None:
         return result
