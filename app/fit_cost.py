@@ -28,10 +28,12 @@ symbol — варианты/преинженерия): cost > 0; если поз
 """
 from __future__ import annotations
 
+import json
 import sqlite3
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from app import module_access
 from app.paths import project_root
 
 DEFAULT_DB_PATH = project_root() / "knowledge" / "ed.db"
@@ -77,6 +79,15 @@ class FitCostResult:
     rebuy_cr: dict = field(default_factory=dict)   # уровень % -> CR (int) или None
     warnings: tuple = ()
     summary: str = ""
+    # W1-J2 (обратно совместимо: старые поля не переименовывались, их читает
+    # fit_compare.py:180 — total_fit_cr остаётся кредитной суммой):
+    merc_coins_total: int | None = None       # сумма известных цен Merc Coins;
+                                              # None, если нет Merc-позиций или
+                                              # точное число хотя бы по одной не
+                                              # известно (флаг — merc_coins_unknown_n)
+    merc_coins_positions_n: int = 0           # сколько позиций покупаются за Merc Coins
+    merc_coins_unknown_n: int = 0             # из них без точной цены в каталоге
+    non_cr_positions: tuple = ()              # позиции НЕ за CR: {name, symbol, reason}
 
 
 def _fmt_level(y: float) -> str:
@@ -122,28 +133,62 @@ def _ship_retail(con: sqlite3.Connection, ship_id: str):
             int(cost) if isinstance(cost, (int, float)) and cost >= 0 else None)
 
 
-def _module_cost(con: sqlite3.Connection, symbol: str, cls=None, rating=None):
-    """Каталожная цена модуля по symbol (lower) из ed.db modules.
+def _module_catalog_prices(con: sqlite3.Connection, symbol: str, cls=None, rating=None):
+    """Каталожная информация модуля по symbol (lower) из ed.db modules.
 
-    Фильтры: cost > 0; при заданных cls/rating — совпадение по ним. Из
-    оставшихся строк берётся цена с МАКСИМУМОМ (правило каталога DataLayer).
-    None — цена в каталоге не найдена (не выдумывается)."""
-    rows = con.execute(
-        "SELECT class, rating, cost FROM modules "
-        "WHERE symbol IS NOT NULL AND lower(symbol) = lower(?)",
-        (symbol,)).fetchall()
-    cand = []
-    for cls_v, rating_v, cost_v in rows:
-        if not isinstance(cost_v, (int, float)) or cost_v <= 0:
+    Возвращает (max_cost, merc_coin, is_cg):
+    - max_cost — максимальная кредитная цена среди строк cost > 0 (старое
+      правило DataLayer; при заданных cls/rating — фильтр по ним); None, если
+      кредитных цен нет (не выдумывается);
+    - merc_coin — каталожная цена в Merc Coins (extra_json.preEngineered
+      availability='MercCoin' / mercCoin > 0; признак уровня symbol, без
+      cls/rating-фильтра — преинженерия обычно отдельный символ), иначе None;
+    - is_cg — extra_json указывает CG-награду (в обычной витрине за CR нет).
+
+    Колонка extra_json читается только если она есть в схеме временной БД
+    (PRAGMA table_info) — старые fixture-схемы без extra_json работают как прежде."""
+    try:
+        cols = {r[1] for r in con.execute("PRAGMA table_info(modules)")}
+    except sqlite3.Error:
+        cols = set()
+    has_extra = "extra_json" in cols
+    sql = ("SELECT class, rating, cost" + (", extra_json" if has_extra else "") +
+           " FROM modules WHERE symbol IS NOT NULL AND lower(symbol) = lower(?)")
+    rows = con.execute(sql, (symbol,)).fetchall()
+    max_cost = None
+    merc_coin = None
+    is_cg = False
+    for row in rows:
+        cls_v, rating_v, cost_v = row[0], row[1], row[2]
+        ex = None
+        if has_extra and len(row) > 3:
+            raw = row[3]
+            if isinstance(raw, dict):
+                ex = raw
+            elif isinstance(raw, str):
+                try:
+                    parsed = json.loads(raw)
+                    ex = parsed if isinstance(parsed, dict) else None
+                except (ValueError, TypeError):
+                    ex = None
+        info = module_access.classify_module({"symbol": symbol, "cost": cost_v,
+                                              "extra": ex or {}})
+        if info["kind"] == module_access.KIND_MERCOIN:
+            if info["merc_coins"] is not None and (merc_coin is None
+                                                   or info["merc_coins"] > merc_coin):
+                merc_coin = info["merc_coins"]
+        elif info["kind"] == module_access.KIND_CG:
+            is_cg = True
+        if not isinstance(cost_v, (int, float)) or isinstance(cost_v, bool) \
+                or cost_v <= 0:
             continue
         if cls is not None and str(cls_v) != str(cls):
             continue
         if rating is not None and str(rating_v or "") != str(rating or ""):
             continue
-        cand.append(int(cost_v))
-    if not cand:
-        return None
-    return max(cand)
+        if max_cost is None or int(cost_v) > max_cost:
+            max_cost = int(cost_v)
+    return max_cost, merc_coin, is_cg
 
 
 def compute_fit_cost(ship, positions, db_path=None) -> FitCostResult:
@@ -188,6 +233,12 @@ def compute_fit_cost(ship, positions, db_path=None) -> FitCostResult:
     modules_cr = 0
     modules_n = 0
     modules_unknown_n = 0
+    # W1-J2: позиции НЕ за CR (Merc Coins / CG / особый доступ / плейсхолдер /
+    # cost=0 без причины) в кредитную сумму modules_cr НЕ входят
+    merc_positions_n = 0
+    merc_total_known = 0
+    merc_unknown_n = 0
+    non_cr: list[dict] = []
     con = _connect_ro(db)
     try:
         if con is not None and ship_id and ship_cost is None:
@@ -204,23 +255,101 @@ def compute_fit_cost(ship, positions, db_path=None) -> FitCostResult:
         elif con is None and ship_id:
             warnings.append("ed.db недоступна (%s) — цены из каталога не читаются" % db)
 
+        def _probe(p):
+            """Словарь-зонд для module_access.classify_module из позиции фита
+            (формат fit_engine.build_fit: позиция + вложенный module-dict
+            каталога с extra)."""
+            mod = p.get("module") if isinstance(p.get("module"), dict) else {}
+            return {
+                "symbol": p.get("symbol") or mod.get("symbol"),
+                "name": mod.get("name") or p.get("name"),
+                "rating": p.get("rating") or mod.get("rating"),
+                "cost": p.get("cost"),
+                "extra": p.get("extra") or mod.get("extra") or p.get("extra_json"),
+                "entitlement": p.get("entitlement") or mod.get("entitlement"),
+                "ship_restriction": p.get("ship_restriction") or mod.get("ship_restriction"),
+                "merc_coins_price": p.get("merc_coins_price") or mod.get("merc_coins_price"),
+            }
+
+        def _catalog(sym, p):
+            if con is None or not sym:
+                return (None, None, False)
+            return _module_catalog_prices(con, str(sym), p.get("cls"), p.get("rating"))
+
+        def _note_merc(val, name, sym):
+            nonlocal merc_positions_n, merc_total_known, merc_unknown_n
+            merc_positions_n += 1
+            if val:
+                merc_total_known += int(val)
+            else:
+                merc_unknown_n += 1
+            non_cr.append({"name": name, "symbol": sym, "reason": "за Merc Coins"})
+
         for p in fitted:
             sym = p.get("symbol")
+            mod = p.get("module") if isinstance(p.get("module"), dict) else {}
+            name = str(p.get("label") or mod.get("name") or sym or "?")
+            info = module_access.classify_module(_probe(p))
+            if info["is_placeholder"]:
+                # cost=0 плейсхолдера — НЕ валидная покупка: не «учтённая цена»
+                modules_unknown_n += 1
+                non_cr.append({"name": name, "symbol": sym,
+                               "reason": "плейсхолдер каталога"})
+                warnings.append("позиция '%s' — плейсхолдер каталога: цена не "
+                                "учтена — проверьте доступность позиции" % name)
+                continue
+            kind = info["kind"]
+            if kind == module_access.KIND_MERCOIN:
+                mc_val = info["merc_coins"]
+                if mc_val is None:
+                    _, mc_val, _cg = _catalog(sym, p)
+                _note_merc(mc_val, name, sym)
+                continue
+            if kind == module_access.KIND_CG:
+                non_cr.append({"name": name, "symbol": sym,
+                               "reason": "награда Community Goal (не за CR)"})
+                continue
+            if kind == module_access.KIND_REMOVED:
+                non_cr.append({"name": name, "symbol": sym,
+                               "reason": "снят с продажи (особый доступ)"})
+                continue
             cost = p.get("cost")
-            cost_ok = isinstance(cost, (int, float)) \
-                and not isinstance(cost, bool) and cost >= 0
-            if cost_ok:
+            cost_num = isinstance(cost, (int, float)) and not isinstance(cost, bool)
+            if cost_num and cost > 0:
                 # цена уже разрешена движком фита из того же каталога ed.db
                 modules_cr += int(cost)
                 modules_n += 1
+                continue
+            if cost_num and cost == 0:
+                # cost=0 без особой причины — не бесплатная валидная покупка
+                _mc, _mc_val, _cg = _catalog(sym, p)
+                if _mc_val:
+                    _note_merc(_mc_val, name, sym)
+                    continue
+                if _cg:
+                    non_cr.append({"name": name, "symbol": sym,
+                                   "reason": "награда Community Goal (не за CR)"})
+                    continue
+                modules_unknown_n += 1
+                non_cr.append({"name": name, "symbol": sym,
+                               "reason": "цена не указана (cost=0)"})
+                warnings.append("позиция '%s': цена не учтена — проверьте "
+                                "доступность позиции (cost=0 без каталожной "
+                                "цены)" % name)
                 continue
             if not sym:
                 modules_unknown_n += 1
                 warnings.append("позиция '%s' без symbol и без цены — цена "
                                 "не определена" % (p.get("label") or "?"))
                 continue
-            mc = _module_cost(con, str(sym), p.get("cls"), p.get("rating")) \
-                if con is not None else None
+            mc, mc_val, cg = _catalog(sym, p)
+            if mc_val:
+                _note_merc(mc_val, name, sym)
+                continue
+            if cg:
+                non_cr.append({"name": name, "symbol": sym,
+                               "reason": "награда Community Goal (не за CR)"})
+                continue
             if mc is None:
                 modules_unknown_n += 1
                 warnings.append("каталожная цена модуля '%s' в ed.db modules "
@@ -240,11 +369,18 @@ def compute_fit_cost(ship, positions, db_path=None) -> FitCostResult:
                         "корпуса; rebuy по уровням страховки не рассчитан")
 
     rebuy = rebuy_by_insurance(total)
+    merc_total = None
+    if merc_positions_n and merc_unknown_n == 0:
+        merc_total = int(merc_total_known)
     result = FitCostResult(
         ship_id=ship_id, ship_name=ship_name, ship_cost_cr=ship_cost,
         modules_cr=int(modules_cr), modules_n=modules_n,
         modules_unknown_n=modules_unknown_n, total_fit_cr=total,
-        rebuy_cr=rebuy, warnings=tuple(warnings))
+        rebuy_cr=rebuy, warnings=tuple(warnings),
+        merc_coins_total=merc_total,
+        merc_coins_positions_n=int(merc_positions_n),
+        merc_coins_unknown_n=int(merc_unknown_n),
+        non_cr_positions=tuple(non_cr))
     return replace(result, summary=format_fit_cost_summary(result))
 
 
@@ -276,6 +412,31 @@ def format_fit_cost_summary(result: FitCostResult) -> str:
     lines.append("Rebuy [ОЦЕНКА]: %s. Формула: доля от (корпус + модули) по "
                  "уровню страховки (дамп EDSY, AN2 п.8); расчётные величины — "
                  "[ОЦЕНКА], каталожные цены." % "; ".join(rebuy_parts))
+    # W1-J2: отдельная строка кредитной суммы и раздельный вывод Merc Coins —
+    # Y НИКОГДА не прибавляется к X; rebuy считается от кредитной части
+    has_special = bool(result.merc_coins_positions_n or result.non_cr_positions)
+    if has_special:
+        lines.append("Стоимость модулей за кредиты (CR): %s CR."
+                     % format_cr(result.modules_cr))
+    if result.merc_coins_positions_n:
+        if result.merc_coins_total is not None:
+            lines.append("Дополнительно за Merc Coins: %s Merc Coins (для %s) — "
+                         "не входит в сумму CR."
+                         % (format_cr(result.merc_coins_total),
+                            plural_positions(result.merc_coins_positions_n)))
+        if result.merc_coins_unknown_n:
+            lines.append("и ещё %s за Merc Coins (точная цена в Merc Coins в "
+                         "каталоге не указана)"
+                         % plural_positions(result.merc_coins_unknown_n))
+    if result.non_cr_positions:
+        detail = "; ".join("%s (%s)" % (d.get("name") or "?", d.get("reason"))
+                           for d in result.non_cr_positions)
+        lines.append("Не входят в сумму кредитов (покупка не за CR / особый "
+                     "доступ): %s — %s"
+                     % (plural_positions(len(result.non_cr_positions)), detail))
+    if has_special:
+        lines.append("rebuy [ОЦЕНКА] посчитан от кредитной части, не учитывает "
+                     "стоимость модулей за спецвалюту.")
     if result.warnings:
         lines.extend("Примечание: %s" % w for w in result.warnings)
     return "\n".join(lines)

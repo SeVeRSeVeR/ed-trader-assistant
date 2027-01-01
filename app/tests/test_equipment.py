@@ -365,15 +365,86 @@ def run():
        and ls[0]["shipyard_updated_at"] == "2026-12-27T11:22:50Z"
        and ls[0]["outfitting_updated_at"] is None,
        "Outfitting.json и Shipyard.json легли на СВОИ MarketID со своими timestamp и точными ценами (Hauler по ShipType)")
-    # ARX-цена из BuyMercCoinsPrice: не подменяется CR и не попадает в кредитный план закупки
+    # W1-J2 (замена старой ARX-проверки по DOD п.4.1-4.3): BuyMercCoinsPrice —
+    # цена в MERC COINS (схема EDDN outfitting-v3), НЕ ARX. Старое ожидание
+    # «item_arc_price=450, price_kind='arx', «450 ARX» в таблице» противоречит
+    # DOD и заменено на: merc_coins_price=450 при импорте, price_kind='merc_coins',
+    # «ARX» в выводе нет нигде; кредитный план закупки Merc-позицию не закрывает.
+    built_imp = ee.build_local_import_stations(journal_dir=jdir, catalog=cat)
+    st501 = next(s for s in built_imp["stations"] if s["market_id"] == 501)
+    rf_item = next(m for m in st501["modules"] if m["symbol"] == rf_mod["symbol"])
+    ok(rf_item.get("merc_coins_price") == 450 and rf_item.get("arc_price") is None
+       and rf_item.get("price") is None,
+       "импорт Outfitting.json: BuyMercCoinsPrice=450 -> merc_coins_price=450, "
+       "arc_price не пишется, кредитная цена не подставлена (BuyPrice=0)")
     rf_l = [r for r in cache_db.equip_fetch_joined(ldb, "module") if r["market_id"] == 501 and r["item_symbol"] == rf_mod["symbol"]]
-    arx_res, _ = ee.filter_availability_rows(rf_l, kind="module", symbol=rf_mod["symbol"], anchor_name="Outfit Sys", only_system=True)
+    merc_res, _ = ee.filter_availability_rows(
+        rf_l, kind="module", symbol=rf_mod["symbol"], anchor_name="Outfit Sys",
+        only_system=True, catalog_merc_by_symbol={rf_mod["symbol"].lower(): 450})
+    ok(rf_l and rf_l[0].get("item_arc_price") is None and merc_res
+       and merc_res[0]["price_kind"] == "merc_coins" and merc_res[0]["price"] is None
+       and merc_res[0].get("merc_coins_price") == 450,
+       "Merc-позиция в таблице: price_kind='merc_coins', цена CR не выдумывается, "
+       "merc_coins_price=450 (по каталогу Merc), «arx» больше не выставляется")
+    # Старый кэш: arc_price=450 у модуля с каталожным mercCoin=450 — хелпер
+    # совместимости распознаёт как Merc Coins; без доказанного источника ARX
+    # старая запись НЕ выводится как ARX (пометка «перепроверьте»)
+    legacy_row = {"market_id": 1, "name": "Hub", "system_name": "Outfit Sys",
+                  "x": 0, "y": 0, "z": 0, "outfitting_updated_at": "2026-12-27T10:00:00Z",
+                  "item_symbol": rf_mod["symbol"], "item_name": rf_mod["name"],
+                  "item_cls": rf_mod["cls"], "item_rating": rf_mod["rating"],
+                  "item_price": None, "item_arc_price": 450, "ship_restriction": None}
+    leg_res, _ = ee.filter_availability_rows(
+        [legacy_row], kind="module", symbol=rf_mod["symbol"], anchor_name="Outfit Sys",
+        only_system=True, catalog_merc_by_symbol={rf_mod["symbol"].lower(): 450})
+    leg2, _ = ee.filter_availability_rows(
+        [legacy_row], kind="module", symbol=rf_mod["symbol"], anchor_name="Outfit Sys",
+        only_system=True)
+    ok(leg_res and leg_res[0]["price_kind"] == "merc_coins"
+       and leg_res[0].get("merc_coins_price") == 450
+       and leg2 and leg2[0]["price_kind"] != "arx" and leg2[0].get("currency_note")
+       and "ARX" not in str(leg2[0].get("currency_note")),
+       "старый кэш arc_price=450 + каталог mercCoin=450 -> Merc Coins; неизвестная "
+       "legacy-запись без источника ARX не показывается как ARX (есть пометка)")
     arx_plan = ee.plan_shopping(
         [{"pos_key": "x1", "label": "RF", "symbol": rf_mod["symbol"], "cost": rf_mod["cost"]}],
-        ldb, anchor_name="Outfit Sys", anchor_xyz=(0.0, 0.0, 0.0), only_system=True)
-    ok(rf_l and rf_l[0].get("item_arc_price") == 450 and arx_res and arx_res[0]["price_kind"] == "arx"
-       and arx_res[0]["price"] == 450 and arx_plan["positions_covered"] == 0 and len(arx_plan["uncovered"]) == 1,
-       "ARX-only позиция: в таблице 450 ARX (price_kind='arx', не каталог CR), в кредитном плане закупки не закрывается")
+        ldb, anchor_name="Outfit Sys", anchor_xyz=(0.0, 0.0, 0.0), only_system=True,
+        catalog_merc_by_symbol={rf_mod["symbol"].lower(): 450})
+    ok(arx_plan["positions_covered"] == 0 and len(arx_plan["uncovered"]) == 1
+       and "ARX" not in ee.shopping_plan_text(arx_plan),
+       "Merc-позиция не закрывается кредитным планом закупки; «ARX» в тексте плана нет")
+    # Текстовый вывод позиции за Merc Coins: «N Merc Coins» явно, «ARX» нет
+    merc_txt = ee.shopping_plan_text({
+        "meta": {"anchor_name": "Outfit Sys"},
+        "stops": [{"station_name": "S", "system_name": "Outfit Sys", "distance_ly": 1.0,
+                   "distance_ls": 100, "age_text": "1 ч", "age_basis": "тест",
+                   "stale": False,
+                   "items": [{"label": "MercMod", "symbol": "M", "qty": 1,
+                              "unit_price": 450, "price_kind": "merc_coins",
+                              "line_cost": 0}],
+                   "stop_cost": 0}],
+        "uncovered": [], "positions_total": 1, "positions_covered": 1,
+        "total_cost": 0})
+    ok("Merc Coins" in merc_txt and "ARX" not in merc_txt,
+       "текст плана для Merc-позиции содержит «Merc Coins» и не содержит «ARX»")
+    # Метка «за Merc Coins» в rarity_marks — только для Merc-преинженерии
+    # (булево preEngineered-legacy метку не получает: старые ожидания не меняются)
+    import sqlite3 as _sq3
+    mdb = Path(_TMP.name) / "marks_merc.db"
+    _con = _sq3.connect(mdb)
+    _con.executescript(
+        "CREATE TABLE ships (id INTEGER PRIMARY KEY, name TEXT);"
+        "CREATE TABLE modules (id INTEGER PRIMARY KEY, symbol TEXT, extra_json TEXT);"
+        "CREATE TABLE fdev_outfitting (id INTEGER PRIMARY KEY, symbol TEXT, entitlement TEXT);"
+        "INSERT INTO modules VALUES (1,'Merc_Mod','{\"preEngineered\": "
+        "{\"availability\": \"MercCoin\", \"mercCoin\": 450}}');"
+        "INSERT INTO modules VALUES (2,'Old_Mod','{\"preEngineered\": true}');")
+    _con.commit()
+    _con.close()
+    mm = ee.rarity_marks_by_symbol(mdb)
+    ok(mm.get("merc_mod") == ["преинженерный/CG", "за Merc Coins"]
+       and mm.get("old_mod") == ["преинженерный/CG"],
+       "метка «за Merc Coins» добавляется только Merc-преинженерии; legacy-метки не тронуты")
 
     (jdir / "Journal.2026-12-27T150000.log").write_text(
         "\n".join([

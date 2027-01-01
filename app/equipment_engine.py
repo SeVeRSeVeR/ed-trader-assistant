@@ -14,7 +14,7 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
-from app import cache_db, journal_tracker
+from app import cache_db, journal_tracker, module_access
 
 EQUIP_CACHE_TTL_S = 24 * 3600.0
 STALE_AGE_DAYS = 30.0  # эвристика текстовой пометки возраста данных станции
@@ -124,6 +124,18 @@ def rarity_marks_by_symbol(db_path) -> dict:
                         lst.append("только корабль: " + " / ".join(names))
                 if ex.get("preEngineered"):
                     lst.append("преинженерный/CG")
+                # W1-J2: Merc-модули получают явную метку валюты (preEngineered —
+                # словарь с availability/mercCoin; булево preEngineered-legacy не
+                # затрагивается — существующие ожидаемые метки не меняются).
+                pre_v = ex.get("preEngineered")
+                if isinstance(pre_v, dict):
+                    _avail = str(pre_v.get("availability") or "").strip().lower()
+                    _mc = pre_v.get("mercCoin")
+                    if _mc is None:
+                        _mc = ex.get("mercCoin")
+                    if _avail == "merccoin" or (isinstance(_mc, (int, float))
+                                                and not isinstance(_mc, bool) and _mc > 0):
+                        lst.append("за Merc Coins")
             for sym, ent in cur.execute(
                     "SELECT symbol, entitlement FROM fdev_outfitting "
                     "WHERE entitlement IS NOT NULL AND entitlement != ''"):
@@ -297,7 +309,7 @@ def filter_availability_rows(rows, *, kind, symbol=None, name=None, cls=None,
                              max_jumps=None, max_ls=None, ship_pad=None,
                              jump_range_ly=15.0, catalog_cost_by_symbol=None,
                              catalog_cost_by_ship=None, now=None,
-                             rarity_by_symbol=None):
+                             rarity_by_symbol=None, catalog_merc_by_symbol=None):
     """Чистая фильтрация плоских строк equip_fetch_joined -> (список позиций, meta).
 
     meta['error'] заполняется, если невозможно определить координаты якоря и
@@ -305,6 +317,13 @@ def filter_availability_rows(rows, *, kind, symbol=None, name=None, cls=None,
     совпадению system_name)."""
     catalog_cost_by_symbol = {str(k).lower(): v for k, v in (catalog_cost_by_symbol or {}).items()}
     catalog_cost_by_ship = dict(catalog_cost_by_ship or {})
+    # W1-J2: каталожные цены в Merc Coins по symbol (mercCoin ed.db) — для
+    # распознавания Merc-позиций и совместимости со старым кэшем arc_price.
+    _merc_in = catalog_merc_by_symbol or {}
+    catalog_merc_by_symbol = {}
+    for k, v in _merc_in.items():
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+            catalog_merc_by_symbol[str(k).lower()] = int(v)
     a_norm = str(anchor_name or "").strip().lower()
     if anchor_xyz is None:
         pts = [(r["x"], r["y"], r["z"]) for r in rows
@@ -399,8 +418,14 @@ def filter_availability_rows(rows, *, kind, symbol=None, name=None, cls=None,
 
         sp = r.get("item_price")
         station_price = int(sp) if isinstance(sp, (int, float)) and sp > 0 else None
+        # W1-J2: BuyMercCoinsPrice — цена в MERC COINS (схема EDDN outfitting-v3),
+        # НЕ ARX. Новое поле записи — item_merc_coins_price; старое arc_price из
+        # legacy-кэша распознаётся хелпером совместимости module_access и НИКОГДА
+        # не показывается как «ARX».
         arc_v = r.get("item_arc_price")
-        is_arx_only = bool(station_price is None and isinstance(arc_v, (int, float)) and arc_v > 0)
+        merc_v = r.get("item_merc_coins_price")
+        merc_row_i = (int(round(merc_v)) if isinstance(merc_v, (int, float))
+                      and not isinstance(merc_v, bool) and merc_v > 0 else None)
         if kind == "module":
             cat_price = catalog_cost_by_symbol.get(str(r.get("item_symbol") or "").lower())
             disp_item = {"name": r.get("item_name"), "cls": r.get("item_cls"),
@@ -416,13 +441,45 @@ def filter_availability_rows(rows, *, kind, symbol=None, name=None, cls=None,
             label = str(r.get("item_ship_name") or "—")
             disp_name = label
             marks = []
-        if is_arx_only:
-            price = int(round(arc_v))
-            price_kind = "arx"
+        merc_ref = None
+        currency_note = None
+        if kind == "module" and station_price is None:
+            sym_low = str(r.get("item_symbol") or "").lower()
+            cat_merc_v = catalog_merc_by_symbol.get(sym_low)
+            if merc_row_i is not None:
+                # новая запись: цена станции прямо в Merc Coins
+                price, price_kind = None, "merc_coins"
+                merc_ref = merc_row_i
+            elif isinstance(arc_v, (int, float)) and not isinstance(arc_v, bool) and arc_v > 0:
+                # legacy-запись кэша (arc_price из старого разбора BuyMercCoinsPrice)
+                legacy = module_access.resolve_legacy_arx_price(
+                    arc_v, catalog_merc_coins=cat_merc_v,
+                    mod={"symbol": r.get("item_symbol"), "name": r.get("item_name"),
+                         "rating": r.get("item_rating"),
+                         "merc_coins_price": None})
+                if legacy is not None and legacy.get("display") == "merc_coins":
+                    price, price_kind = None, "merc_coins"
+                    merc_ref = legacy.get("merc_coins")
+                else:
+                    # нет доказанного источника ARX — ARX НЕ выводим: кредитная
+                    # цена каталога с пометкой «валюту перепроверьте»
+                    price = cat_price
+                    price_kind = "catalog" if cat_price is not None else "unknown"
+                    currency_note = (legacy or {}).get("note")
+            elif cat_merc_v is not None:
+                # каталог знает, что модуль продаётся за Merc Coins
+                price, price_kind = None, "merc_coins"
+                merc_ref = cat_merc_v
+            else:
+                price = cat_price
+                price_kind = "catalog" if cat_price is not None else "unknown"
         else:
             price = station_price if station_price is not None else cat_price
             price_kind = ("station" if station_price is not None
                           else ("catalog" if cat_price is not None else "unknown"))
+            if kind == "module":
+                # справочное поле (кредитная цена остаётся кредитной)
+                merc_ref = merc_row_i
 
         src_ts = r.get("outfitting_updated_at") if kind == "module" else r.get("shipyard_updated_at")
         age_basis = "подтверждение состава на станции"
@@ -441,6 +498,7 @@ def filter_availability_rows(rows, *, kind, symbol=None, name=None, cls=None,
             "rating": r.get("item_rating"), "rarity_marks": marks,
             "price": price, "station_price": station_price,
             "catalog_price": cat_price, "price_kind": price_kind,
+            "merc_coins_price": merc_ref, "currency_note": currency_note,
             "age_h": age_h, "age_text": format_age_ru(age_h), "age_basis": age_basis,
             "source_ts": src_ts,
             "stale": bool(age_h is not None and age_h > STALE_AGE_DAYS * 24.0),
@@ -557,11 +615,14 @@ def build_local_import_stations(journal_dir=None, catalog=None) -> dict:
                 price = it.get("BuyPrice")
                 price_i = int(price) if isinstance(price, (int, float)) and price > 0 else None
                 # Проверено на живом Outfitting.json 2026-12-27: бывает BuyPrice=0
-                # и BuyMercCoinsPrice=450 — предмет продаётся за ARX, а не за кредиты!
+                # и BuyMercCoinsPrice=450. По схеме EDDN outfitting-v3.0
+                # BuyMercCoinsPrice — цена в MERC COINS (не ARX!): W1-J2 — цена
+                # пишется в новое поле merc_coins_price, arc_price больше не
+                # используется под эту валюту. Если BuyPrice ненулевой — кредитная
+                # цена остаётся кредитной, Merc-цена хранится справочно.
                 arc = it.get("BuyMercCoinsPrice")
-                arc_i = None
-                if price_i is None and isinstance(arc, (int, float)) and arc > 0:
-                    arc_i = int(round(arc))
+                merc_i = (int(round(arc)) if isinstance(arc, (int, float))
+                          and not isinstance(arc, bool) and arc > 0 else None)
                 hit = None
                 try:
                     hit = edid_map.get(int(it.get("id")))
@@ -572,14 +633,15 @@ def build_local_import_stations(journal_dir=None, catalog=None) -> dict:
                 if hit is not None:
                     items.append({"symbol": hit["symbol"], "name": hit["name"],
                                   "cls": hit["cls"], "rating": hit["rating"],
-                                  "price": price_i, "arc_price": arc_i,
+                                  "price": price_i, "arc_price": None,
+                                  "merc_coins_price": merc_i,
                                   "category": hit["category"],
                                   "ship_restriction": None})
                 elif raw_name:
                     restr = "корпусная броня" if "_armour_" in raw_name.lower() else None
                     items.append({"symbol": raw_name, "name": raw_name,
                                   "cls": None, "rating": None, "price": price_i,
-                                  "arc_price": arc_i,
+                                  "arc_price": None, "merc_coins_price": merc_i,
                                   "category": None, "ship_restriction": restr})
             ts = out_raw.get("timestamp")
             stations.append({
@@ -642,7 +704,8 @@ def build_local_import_stations(journal_dir=None, catalog=None) -> dict:
 
 def plan_shopping(positions, db_path, *, anchor_name, anchor_xyz=None,
                   radius_ly=20.0, only_system=False, max_jumps=None, max_ls=None,
-                  ship_pad=None, jump_range_ly=15.0, catalog_cost_by_symbol=None):
+                  ship_pad=None, jump_range_ly=15.0, catalog_cost_by_symbol=None,
+                  catalog_merc_by_symbol=None):
     """Жадный план закупки позиций (минимум остановок по покрытию — эвристика,
     не точный TSP). positions: [{pos_key, label, symbol, cost}].
 
@@ -650,6 +713,10 @@ def plan_shopping(positions, db_path, *, anchor_name, anchor_xyz=None,
     каталога с пометкой price_kind='catalog' (не выдумывается цена станции)."""
     positions = [dict(p) for p in positions or [] if p.get("symbol")]
     catalog_cost_by_symbol = {str(k).lower(): int(v) for k, v in (catalog_cost_by_symbol or {}).items()}
+    # W1-J2: символы с каталожным признаком Merc Coins (mercCoin ed.db) —
+    # не включаются в кредитный план закупки
+    _cat_merc = {str(k).lower() for k, v in (catalog_merc_by_symbol or {}).items()
+                 if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0}
     if not positions:
         return {"stops": [], "uncovered": [], "positions_total": 0,
                 "positions_covered": 0, "total_cost": 0,
@@ -730,8 +797,15 @@ def plan_shopping(positions, db_path, *, anchor_name, anchor_xyz=None,
             continue
         sp = r.get("item_price")
         ap = r.get("item_arc_price")
-        if (not isinstance(sp, (int, float)) or sp <= 0) and isinstance(ap, (int, float)) and ap > 0:
-            continue  # позиция продаётся только за ARX — в план закупки за кредиты не включаем
+        mc = r.get("item_merc_coins_price")
+        if (not isinstance(sp, (int, float)) or sp <= 0) and (
+                (isinstance(ap, (int, float)) and not isinstance(ap, bool) and ap > 0)
+                or (isinstance(mc, (int, float)) and not isinstance(mc, bool) and mc > 0)
+                or sym_l in _cat_merc):
+            # позиция продаётся за спецвалюту (Merc Coins по BuyMercCoinsPrice;
+            # legacy arc_price и каталожный признак Merc тоже исключают) —
+            # в план закупки за КРЕДИТЫ не включаем
+            continue
         price = int(sp) if isinstance(sp, (int, float)) and sp > 0 else None
         stock.setdefault(mid, {})[sym_l] = price
 
@@ -806,6 +880,14 @@ def shopping_plan_text(plan: dict, title: str = "План закупки фит�
         lines.append("   Данные: %s (%s)%s" % (st.get("age_text") or "—", st.get("age_basis") or "",
                     " — старше 30 суток, возможно устарело" if st.get("stale") else ""))
         for it in st.get("items") or []:
+            if it.get("price_kind") == "merc_coins":
+                # W1-J2: валюта выводится явно «N Merc Coins», никогда «ARX»;
+                # в сумму кредитов (stop_cost/total_cost) она НЕ входит
+                mtxt = ("%s Merc Coins/шт." % "{:,}".format(it["unit_price"]).replace(",", " ")) \
+                    if it.get("unit_price") else "цена в Merc Coins неизвестна"
+                lines.append("   • %s — %d шт. × %s (не за CR — в сумму кредитов не входит)" % (
+                    it["label"], it["qty"], mtxt))
+                continue
             ptxt = ("%s CR/шт." % "{:,}".format(it["unit_price"]).replace(",", " ")) if it.get("unit_price") else "цена неизвестна"
             if it.get("price_kind") == "catalog":
                 ptxt += " (каталожная)"

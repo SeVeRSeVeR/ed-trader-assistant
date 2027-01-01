@@ -166,6 +166,147 @@ def test_real_edb_readonly_if_present():
     assert "[ОЦЕНКА]" in r.summary and "каталожные цены" in r.summary
 
 
+def _tmp_db_extra(ships_rows, modules_rows) -> Path:
+    """Временная БД со схемой modules + extra_json (W1-J2: Merc/CG-признаки
+    каталога). modules_rows: (symbol, name, class, rating, cost, extra_json)."""
+    fd, name = tempfile.mkstemp(suffix=".db")
+    os.close(fd)
+    path = Path(name)
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE ships (id TEXT, name TEXT, retail_cost_cr INTEGER)")
+    con.execute("CREATE TABLE modules (symbol TEXT, name TEXT, class INTEGER, "
+                "rating TEXT, cost INTEGER, extra_json TEXT)")
+    con.executemany("INSERT INTO ships VALUES (?,?,?)", ships_rows)
+    con.executemany("INSERT INTO modules VALUES (?,?,?,?,?,?)", modules_rows)
+    con.commit()
+    con.close()
+    return path
+
+
+def test_merc_module_separate_from_cr_sum():
+    # DOD п.4.4: фит из кредитного модуля и Merc-модуля (mercCoin=450):
+    # кредитная сумма — только кредитный модуль; 450 Merc Coins — отдельным
+    # полем и строкой сводки, НИКОГДА не прибавляются к CR
+    db = _tmp_db([("python", "Python", 10000000)],
+                 [("Hpt_MiningLaser_Fixed_Small", "Mining Laser", 1, "E", 1000000)])
+    try:
+        pos = _positions()[:1] + [
+            {"key": "m1", "label": "Преинж модуль", "symbol": "Hpt_PreEng_Merc",
+             "fitted": True, "cost": 0,
+             "extra": {"preEngineered": {"availability": "MercCoin",
+                                         "mercCoin": 450}}},
+        ]
+        r = compute_fit_cost("python", pos, db_path=db)
+        assert r.modules_cr == 1000000  # только кредитная позиция
+        assert r.modules_n == 1
+        assert r.merc_coins_total == 450
+        assert r.merc_coins_positions_n == 1
+        assert r.merc_coins_unknown_n == 0
+        # 450 Merc Coins НЕ прибавлены к общей цене
+        assert r.total_fit_cr == 11000000
+        s = r.summary
+        assert "Merc Coins" in s, s
+        assert "не входит в сумму CR" in s, s
+        assert "Стоимость модулей за кредиты (CR): 1 000 000" in s, s
+        assert "от кредитной части" in s, s  # пометка rebuy
+        assert any(d["reason"] == "за Merc Coins" for d in r.non_cr_positions)
+        # rebuy посчитан от кредитной части (11 000 000), не от 11 000 450
+        assert r.rebuy_cr[95.0] == int(round(11000000 * 0.95))
+    finally:
+        db.unlink(missing_ok=True)
+
+
+def test_merc_unknown_price_honest():
+    # Merc-позиция без числа mercCoin: merc_coins_total=None (явный флаг
+    # merc_coins_unknown_n), сводка честно «точная цена ... не указана»
+    db = _tmp_db([("python", "Python", 10000000)], [])
+    try:
+        pos = [{"key": "m1", "label": "Merc без числа", "symbol": "Hpt_PreEng_N",
+                "fitted": True, "cost": 0,
+                "extra": {"preEngineered": {"availability": "MercCoin"}}}]
+        r = compute_fit_cost("python", pos, db_path=db)
+        assert r.modules_cr == 0 and r.modules_n == 0
+        assert r.merc_coins_positions_n == 1
+        assert r.merc_coins_unknown_n == 1
+        assert r.merc_coins_total is None
+        assert "точная цена в Merc Coins в каталоге не указана" in r.summary
+        assert "Merc Coins" in r.summary
+    finally:
+        db.unlink(missing_ok=True)
+
+
+def test_placeholder_and_zero_cost_not_free_purchase():
+    # DOD п.4.5: cost=0 без особой причины и плейсхолдер Hpt_Missing_Utility —
+    # НЕ бесплатная валидная покупка: предупреждение «цена не учтена — проверьте
+    # доступность позиции», в суммы не включены
+    db = _tmp_db([("python", "Python", 10000000)], [])
+    try:
+        pos = [
+            {"key": "ph", "label": "Плейсхолдер", "symbol": "Hpt_Missing_Utility",
+             "fitted": True, "cost": 0},
+            {"key": "z0", "label": "Без цены", "symbol": "Hpt_NoPrice_At_All",
+             "fitted": True, "cost": 0},
+        ]
+        r = compute_fit_cost("python", pos, db_path=db)
+        assert r.modules_cr == 0 and r.modules_n == 0
+        assert r.modules_unknown_n == 2
+        assert r.merc_coins_positions_n == 0
+        assert any("плейсхолдер" in w and "проверьте доступность позиции" in w
+                   for w in r.warnings), r.warnings
+        assert any("проверьте доступность позиции" in w for w in r.warnings)
+        assert len(r.non_cr_positions) == 2
+        assert "бесплатн" not in r.summary  # «бесплатной» подача запрещена
+    finally:
+        db.unlink(missing_ok=True)
+
+
+def test_catalog_lookup_merc_via_extra_json():
+    # Merc-признак найден в каталоге ed.db (extra_json): позиция без cost и
+    # без extra распознаётся по строке modules (cost=0, MercCoin=450)
+    db = _tmp_db_extra(
+        [("python", "Python", 10000000)],
+        [("Hpt_PreEng_Cat", "PreEng Cat", 1, "E", 0,
+          '{"preEngineered": {"availability": "MercCoin", "mercCoin": 450}}'),
+         ("Hpt_CG_Cat", "CG Cat", 1, "E", 0,
+          '{"preEngineered": {"availability": "CG"}}')])
+    try:
+        pos = [
+            {"key": "m1", "label": "Merc из каталога", "symbol": "Hpt_PreEng_Cat",
+             "fitted": True},
+            {"key": "c1", "label": "CG из каталога", "symbol": "Hpt_CG_Cat",
+             "fitted": True},
+        ]
+        r = compute_fit_cost("python", pos, db_path=db)
+        assert r.modules_cr == 0 and r.modules_n == 0
+        assert r.merc_coins_total == 450 and r.merc_coins_positions_n == 1
+        reasons = [d["reason"] for d in r.non_cr_positions]
+        assert "за Merc Coins" in reasons and any("Community Goal" in x
+                                                  for x in reasons), reasons
+    finally:
+        db.unlink(missing_ok=True)
+
+
+def test_powerplay_removed_positions_not_cr_but_priced():
+    # Powerplay/removed: is_cr_only_eligible=False (классификация), в non_cr —
+    # только removed (снят с продажи); powerplay с ценой >0 остаётся в CR-сумме
+    # (DOD п.4.3: из CR исключаются только спецвалюты/плейсхолдер)
+    db = _tmp_db([("python", "Python", 10000000)], [])
+    try:
+        pos = [
+            {"key": "pp", "label": "PP модуль", "symbol": "Hpt_PP_X",
+             "fitted": True, "cost": 5000, "extra": {"powerplay": True}},
+            {"key": "rm", "label": "Снятый", "symbol": "Hpt_Rem_X",
+             "fitted": True, "cost": 7000, "entitlement": "removed"},
+        ]
+        r = compute_fit_cost("python", pos, db_path=db)
+        assert r.modules_cr == 5000 and r.modules_n == 1
+        assert any(d["reason"] == "снят с продажи (особый доступ)"
+                   for d in r.non_cr_positions)
+        assert "Стоимость модулей за кредиты (CR): 5 000" in r.summary
+    finally:
+        db.unlink(missing_ok=True)
+
+
 def main() -> int:
     tests = [v for k, v in sorted(globals().items())
              if k.startswith("test_") and callable(v)]

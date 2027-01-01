@@ -50,6 +50,7 @@ from app import (age_scale, autostart, cache_db, engineering_calc,
                  update_check)
 from app.version_info import (APP_VERSION, RELEASE_NOTES, read_build_info)
 from app.chain_engine import ChainConfig, build_chains
+from app.fit_damage_base import DAMAGE_TYPE_RU, aggregate_damage_base
 from app.session_planner import (BUDGET_LAST_OVER, BUDGET_NO_PLAN,
                                  TRANSITION_STYKOVKA, SessionPlanConfig,
                                  build_session_plan)
@@ -14505,11 +14506,16 @@ class MainWindow(QMainWindow):
         t = self.eq_table
         t.setRowCount(len(self._eq_results))
         for i, r in enumerate(self._eq_results):
-            if r.get("price_kind") == "arx" and r.get("price") is not None:
-                price_txt = fmt_cr(int(r["price"])) + " ARX"
+            if r.get("price_kind") == "merc_coins" and r.get("merc_coins_price") is not None:
+                # W1-J2/П0: BuyMercCoinsPrice — цена в MERC COINS, не ARX.
+                price_txt = "%d Merc Coins" % int(r["merc_coins_price"])
             else:
                 price_txt = self._fmt_cr(r.get("price")) if r.get("price") is not None else "—"
-            pk_txt = {"station": "станция", "catalog": "каталог*", "unknown": "неизв.", "arx": "за ARX"}.get(r.get("price_kind"), "—")
+            pk_txt = {"station": "станция", "catalog": "каталог*", "unknown": "неизв.",
+                      "merc_coins": "за Merc Coins",
+                      # legacy-запись старого кэша: BuyMercCoinsPrice НИКОГДА не ARX —
+                      # цену особого доступа перепроверить в игре.
+                      "arx": "особый доступ*"}.get(r.get("price_kind"), "—")
             ls_txt = "%.0f" % r["distance_ls"] if r.get("distance_ls") is not None else "—"
             age_txt = r.get("age_text") or "нет даты"
             if r.get("stale"):
@@ -14542,11 +14548,16 @@ class MainWindow(QMainWindow):
                         set_item_tooltip(
                             it, "Цена на станции в данных отсутствует — показана КАТАЛОЖНАЯ цена из каталога модулей (*). "
                                 "Реальная цена покупки в игре может отличаться.")
+                    elif r.get("price_kind") == "merc_coins":
+                        set_item_tooltip(
+                            it, "В Outfitting.json у позиции BuyPrice=0 и указана цена BuyMercCoinsPrice — "
+                                "это цена в MERC COINS (схема EDDN outfitting-v3), а НЕ ARX и не кредиты. "
+                                "Каталожные кредиты НЕ подставлены; в расчёт бюджета плана закупки за "
+                                "кредиты позиция не включается.")
                     elif r.get("price_kind") == "arx":
                         set_item_tooltip(
-                            it, "В Outfitting.json у позиции BuyPrice=0 и указана цена BuyMercCoinsPrice (ARX): "
-                                "модуль продаётся за ARX, а НЕ за кредиты! Каталожные кредиты НЕ подставлены; "
-                                "в расчёт бюджета плана закупки за кредиты позиция не включается.")
+                            it, "Старая запись кэша: BuyPrice=0 с BuyMercCoinsPrice — эта цена в MERC COINS, "
+                                "а НЕ ARX. Валюту и цену особого доступа перепроверьте в игре.")
                     elif r.get("price_kind") == "station":
                         set_item_tooltip(
                             it, "Цена покупки игроком на этой станции из отчёта станции (Spansh или BuyPrice/ShipPrice файла игры).")
@@ -14586,7 +14597,8 @@ class MainWindow(QMainWindow):
         price_l = {"station": "цена станции (подтверждённая отчётом/файлом)",
                    "catalog": "КАТАЛОЖНАЯ цена (цены станции в данных нет!)",
                    "unknown": "неизвестна",
-                   "arx": "ЦЕНА В ARX (BuyPrice=0, предмет продаётся за BuyMercCoinsPrice — в кредитный бюджет не входит)"}.get(r.get("price_kind"), str(r.get("price_kind")))
+                   "merc_coins": "ЦЕНА В MERC COINS (BuyPrice=0, BuyMercCoinsPrice — Merc Coins, НЕ ARX; в кредитный бюджет не входит)",
+                   "arx": "особый доступ (старая запись: BuyMercCoinsPrice — цена в Merc Coins, НЕ ARX; перепроверьте в игре)"}.get(r.get("price_kind"), str(r.get("price_kind")))
         lines = [
             "Позиция: %s" % r.get("item_label"),
         ]
@@ -17259,24 +17271,46 @@ class MainWindow(QMainWindow):
         else:
             lines.append("  • Ёмкость щита в каталоге (base_shield_mj) отсутствует — не оценивается.")
 
-        # 3. Оружие
-        role_ru = {"T": "термический", "K": "кинетический", "E": "эмпульсный"}
+        # 3. Оружие (П0/W1-J1: DPS по циклу через fit_damage_base; E = «взрывной»,
+        # X-компонента не удваивает базовый DPS)
+        role_ru = dict(DAMAGE_TYPE_RU)
         wpn = [p for p in fitted if p.get("kind") == "hardpoint"
                and isinstance(p["module"].get("damage"), (int, float))]
         if wpn:
-            lines += ["", "3. ВООРУЖЕНИЕ (DPS с нормализацией по fireint; роль урона из damagedist):"]
+            lines += ["", "3. ВООРУЖЕНИЕ (DPS по циклу обоймы/перезарядки [ОЦЕНКА]; "
+                          "роли урона из damagedist):"]
+            dmg_summary = aggregate_damage_base(fitted)
+            by_name = {str(w.get("name")): w for w in dmg_summary.per_weapon}
+            wpn_names = {str(p["module"].get("name") or p.get("label")) for p in wpn}
             for p in wpn:
                 m = p["module"]
                 dmg = float(m.get("damage") or 0)
-                fi = (m.get("extra") or {}).get("fireint")
                 dd = (m.get("extra") or {}).get("damagedist") or {}
-                roles = ", ".join(role_ru.get(str(k).upper(), str(k)) for k in dd) or "—"
-                if isinstance(fi, (int, float)) and fi > 0:
-                    dps_txt = "≈ %.1f DPS (damage %g / fireint %g с)" % (dmg / float(fi), dmg, float(fi))
+                roles = ", ".join(role_ru.get(str(k).upper(), str(k).upper()) for k in dd) or "—"
+                w = by_name.get(str(m.get("name") or p.get("label")))
+                if w and w.get("dps"):
+                    dps_txt = "≈ %.1f DPS по циклу (damage×clip/(clip×fireint+reload)) [ОЦЕНКА]" % float(w["dps"])
+                    if w.get("x_dps"):
+                        dps_txt += ("; анти-гoидная компонента ≈ %.1f DPS — отдельно, не складывается "
+                                    "с уроном по обычным кораблям" % float(w["x_dps"]))
                 else:
-                    dps_txt = ("%g (damage из каталога; fireint нет — для непрерывного огня это DPS, "
-                               "иначе урон за выстрел/ залп)" % dmg)
+                    fi = (m.get("extra") or {}).get("fireint")
+                    if isinstance(fi, (int, float)) and fi > 0:
+                        dps_txt = "≈ %.1f DPS (damage %g / fireint %g с; damagedist нет — цикл по fireint)" % (
+                            dmg / float(fi), dmg, float(fi))
+                    else:
+                        dps_txt = ("%g (damage из каталога; fireint нет — для непрерывного огня это DPS, "
+                                   "иначе урон за выстрел/ залп)" % dmg)
                 lines.append("  • %s [%s %s]: %s; тип урона: %s." % (p["label"], p["cls"], p["rating"], dps_txt, roles))
+            for s in dmg_summary.skipped:
+                if str(s.get("name")) in wpn_names:
+                    lines.append("  • %s — пропущен из боевого DPS: %s." % (s.get("name"), s.get("reason")))
+            if dmg_summary.total_base_dps > 0:
+                pt = ", ".join("%s %.1f" % (role_ru.get(t, t), v)
+                               for t, v in dmg_summary.per_type.items() if v)
+                lines.append("  • Итоговый базовый DPS по типам: %.1f (%s) — расчёт по циклу "
+                             "обоймы/перезарядки [ОЦЕНКА]; X-компонента в сумму не входит."
+                             % (dmg_summary.total_base_dps, pt))
             lines.append("  • Оговорка: значения урона несовместимы между типами (лучи — DPS; кинетика — "
                          "урон/выстрел; ракеты — альфа-попадание; «термический эффективнее по щиту, "
                          "кинетический — по корпусу» — Frontier Forums 634891, 2025).")
@@ -18670,7 +18704,7 @@ class MainWindow(QMainWindow):
             "пад >= паду вашего корабля). Колонка «Прыжки (оц.)» — оценка, «Тело / планета» — тело расположения станции.\n\n"
             "4) ЦЕНА И ВОЗРАСТ: «Тип цены» = «станция» (реальная цена из отчёта станции или файла игры) или «каталог*» "
             "(когда цена станции в источнике отсутствует — подставлена справочная цена из каталога модулей, она помечена * "
-            "и тултипом, это НЕ цена конкретного магазина) или «за ARX» (проверено на живом Outfitting.json 27.12.2026: бывает BuyPrice=0 и указан BuyMercCoinsPrice — например 450 ARX; такой предмет продаётся за ARX, а не кредиты, поэтому каталожная цена в кредитах ему НЕ подставляется, в таблице выводится «N ARX», а в расчёт бюджета кредитного плана закупки он не входит). «Возраст данных» — от даты подтверждения состава магазина"
+            "и тултипом, это НЕ цена конкретного магазина) или «за Merc Coins» (проверено на живом Outfitting.json: бывает BuyPrice=0 и указан BuyMercCoinsPrice — например 450; это цена в MERC COINS, а НЕ ARX и не кредиты, поэтому каталожная цена в кредитах ему НЕ подставляется, в таблице выводится «N Merc Coins», а в расчёт бюджета кредитного плана закупки он не входит; старую подписью «ARX» такая цена больше не помечается). «Возраст данных» — от даты подтверждения состава магазина"
             "источником (а если её нет — от времени скачивания в нашу БД, с подписью в тултипе). Старше 30 суток — фоновая "
             "подсветка и «[>30 дн.]» (эвристика). Помните: Spansh собирает отчёты от игроков, и старая дата означает "
             "прежде всего «станцию давно никто из загрузчиков не проверял». Двойной клик — все детали; кнопка "
