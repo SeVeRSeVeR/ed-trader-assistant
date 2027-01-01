@@ -84,6 +84,14 @@ from app.trade_engine import (CONTRABAND_PROHIBITED, CONTRABAND_UNKNOWN,
                               find_area_offers, find_interstellar_offers, find_trades,
                               is_anomalous_margin,
                               rank_interstellar_offers, rank_offers)
+# Аудит модальных окон (запрос 2027-01-01/02): штатные QMessageBox с длинным
+# текстом не имеют потолка по высоте и прокрутки — кнопка «OK» уходит за
+# экран. Подменяем имя В МОДУЛЕ подклассом с теми же методами и атрибутами:
+# все вызовы `QMessageBox.information/warning/question(...)` в этом файле
+# идут через защищённую версию, а `QMessageBox.StandardButton`/`Icon` и
+# экземплярные `QMessageBox(self)` работают как раньше (наследование).
+from app.message_dialogs import SafeMessageBox as _SafeMessageBox  # noqa: E402
+QMessageBox = _SafeMessageBox  # type: ignore[assignment]  # noqa: E402
 
 # Вердикт 05 §8.1: СТАТИЧЕСКИЙ импорт модуля диагностики (PyInstaller должен
 # включить его в сборку). Если модуль ещё не создан в текущем дереве — окно
@@ -1299,6 +1307,37 @@ def _estimate_visual_lines(text: str, per_line: int) -> int:
     if n >= 8:
         n += 2
     return n
+
+
+def _fit_form_dialog_to_screen(dlg) -> None:
+    """Адаптация модальной ФОРМЫ под рабочую область экрана (аудит 2027-01-02).
+
+    До правки формы не проверялись на вертикальном мониторе: живой замер
+    показал, что «План сессии» (SessionPlanDialog) с длинными названиями
+    станций открывается ШИРЕ экрана — 1150 px при экране 1080 px. Причина —
+    QComboBox в QFormLayout тянет ширину формы по самому длинному пункту.
+    Здесь:
+      - комбобоксам — политика размера AdjustToMinimumContentsLengthWithIcon
+        и минимальная ширина по содержимому 22 символа: закрытый список
+        компактный, полные названия видны при раскрытии;
+      - окну — потолок ширины `min(avail_w - 2·28, 1400)` (на узком экране —
+        отступы по 28 px от краёв, на большом — разумный максимум).
+    Высоту не ограничиваем — формы компактные (300–400 px), помещаются."""
+    from PySide6.QtWidgets import QComboBox
+    for cb in dlg.findChildren(QComboBox):
+        cb.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        cb.setMinimumContentsLength(22)
+    avail_w = QGuiApplication.primaryScreen().availableGeometry().width()
+    max_w = max(320, min(avail_w - 2 * _TEXT_DIALOG_EDGE_MARGIN, 1400))
+    dlg.setMaximumWidth(max_w)
+    lay = dlg.layout()
+    if lay is not None:
+        lay.invalidate()
+        lay.activate()
+    dlg.adjustSize()
+    if dlg.width() > max_w:
+        dlg.resize(max_w, dlg.height())
 
 
 def _apply_text_dialog_width(dlg, inner_w: int) -> None:
@@ -2889,7 +2928,13 @@ class ChainDialog(QDialog):
         self.closed_btn = QRadioButton("Вернуться в начальную точку")   # решение 2: дефолт
         self.open_btn = QRadioButton("Конечная остановка не важна")
         self.closed_btn.setChecked(True)
-        end_row = QHBoxLayout()
+        # Аудит модалок (2027-01-02): два радиоварианта в одну строку давали
+        # минимальную ширину строки 702 px — QRadioButton без wordWrap не
+        # переносит текст. Вместе с колонкой надписей (252 px) форма не
+        # сжималась уже 960 px и вылезала за ширину узких/вертикальных
+        # экранов. Вертикальная раскладка — обычная для радиогруппы, ширина
+        # строки теперь по длине одного варианта (~320 px).
+        end_row = QVBoxLayout()
         end_row.addWidget(self.closed_btn)
         end_row.addWidget(self.open_btn)
         form.addRow("Завершение", end_row)
@@ -2961,6 +3006,7 @@ class ChainDialog(QDialog):
         btns.addWidget(ok)
         btns.addWidget(cancel)
         layout.addLayout(btns)
+        _fit_form_dialog_to_screen(self)
 
     def _update_limit(self):
         n = self.n_legs_spin.value()
@@ -3130,6 +3176,7 @@ class SessionPlanDialog(QDialog):
         btns.addWidget(ok)
         btns.addWidget(cancel)
         layout.addLayout(btns)
+        _fit_form_dialog_to_screen(self)
 
     def plan_params(self) -> dict:
         """Параметры диалога -> dict для SessionPlanConfig/UI-слоя
@@ -15916,7 +15963,9 @@ class MainWindow(QMainWindow):
             return
         dlg = QDialog(self)
         dlg.setWindowTitle("Сравнить сборки (дельта B − A)")
-        dlg.resize(780, 540)
+        _cmp_avail = QGuiApplication.primaryScreen().availableGeometry()
+        dlg.resize(min(780, max(480, _cmp_avail.width() - 2 * _TEXT_DIALOG_EDGE_MARGIN)),
+                   min(540, max(360, _cmp_avail.height() - 160)))
         lay = QVBoxLayout(dlg)
         sel_lay = QGridLayout()
         combo_a_preset = QComboBox()
