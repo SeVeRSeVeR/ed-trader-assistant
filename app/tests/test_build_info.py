@@ -34,7 +34,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from app.version_info import (APP_VERSION, BUILD_SOURCES,  # noqa: E402
-                              compute_sources_sha256, read_build_info)
+                              RELEASE_NOTES, compute_sources_sha256,
+                              read_build_info)
 
 CHECKS = 0
 
@@ -81,6 +82,14 @@ def main():
     check(APP_VERSION == "1.5.5", 'APP_VERSION == "1.5.5" (синхронно с .iss)')
     check(BUILD_SOURCES == ("app/window.py", "app/trade_engine.py"),
           "BUILD_SOURCES: фиксированный порядок файлов по вердикту 03 §8.6 Б")
+
+    # -- инвариант RELEASE_NOTES: новые версии ПЕРВЫМИ, последняя == текущая
+    # (publish_update_meta берёт [-1] как новую; окно печатает reversed())
+    check(bool(RELEASE_NOTES) and RELEASE_NOTES[-1][0] == APP_VERSION,
+          "RELEASE_NOTES[-1] == APP_VERSION (новая версия последняя в списке)")
+    _ver_dates = [v for v, _d, _b in RELEASE_NOTES]
+    check(len(set(_ver_dates)) == len(_ver_dates),
+          "RELEASE_NOTES: версии не дублируются")
 
     # -- read_build_info: валидный/битый/отсутствующий/не-словарь/типы ------
     with tempfile.TemporaryDirectory() as td:
