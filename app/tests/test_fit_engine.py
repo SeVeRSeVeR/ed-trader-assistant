@@ -267,6 +267,142 @@ def run():
        "(сигнатура (p: dict, mw: float) сохранена)")
 
 
+    # === W1-J4 (DOD §4.4 п.1): preferred_mount, отмена двойного штрафа туретам ===
+    # Красный на старом коде: TypeError (нет параметра preferred_mount) + турель
+    # с рейтингом 'F' проигрывала Fixed дважды (буква F/G как «хуже E» + blanket-штраф mount=='T').
+    syn_wc = [
+        {"name": "Multi-Cannon", "cls": 2, "rating": "E", "mount": "F", "cost": 38000, "grp": "mc", "symbol": "SYN_MC_F"},
+        {"name": "Multi-Cannon", "cls": 2, "rating": "F", "mount": "G", "cost": 57000, "grp": "mc", "symbol": "SYN_MC_G"},
+        {"name": "Multi-Cannon", "cls": 2, "rating": "F", "mount": "T", "cost": 1292800, "grp": "mc", "symbol": "SYN_MC_T"},
+    ]
+    spec_c = {"kind": "hardpoint", "grp": "mc", "min_mod_cls": 1, "max_mod_cls": 2,
+              "pref_mod_cls": 2, "pref_slot_size": None, "rating_pref": "C", "pref_mount": None}
+    ok(fe._pick_module(syn_wc, spec_c, 2, preferred_mount="T")["symbol"] == "SYN_MC_T",
+       "W1-J4: preferred_mount='T' — при наличии варианта в каталоге выбран Turret (даже в 34x дороже)")
+    ok(fe._pick_module(syn_wc, spec_c, 2, preferred_mount="G")["symbol"] == "SYN_MC_G",
+       "W1-J4: preferred_mount='G' — выбран Gimbal")
+    ok(fe._pick_module(syn_wc, spec_c, 2, preferred_mount="F")["symbol"] == "SYN_MC_F",
+       "W1-J4: preferred_mount='F' — выбран Fixed")
+    # Факты ed.db (mode=ro): Multi-Cannon кл.2 Fixed 'E'/38000, Gimbal 'F'/57000, Turret 'F'/1292800
+    mc2_db = [(m["mount"], m["rating"], m["cost"]) for m in mods
+              if m["symbol"].lower() in ("hpt_multicannon_fixed_medium", "hpt_multicannon_gimbal_medium",
+                                         "hpt_multicannon_turret_medium")]
+    ok(sorted(mc2_db) == sorted([("F", "E", 38000), ("G", "F", 57000), ("T", "F", 1292800)]),
+       "W1-J4: ed.db — Multi-Cannon кл.2: Fixed E/38000, Gimbal F/57000, Turret F/1292800 (таблица в отчёте)")
+    # Двойной штраф снят: у турели рейтинг 'F' — вариант монтажа, не «хуже E»
+    syn_dp = [
+        {"name": "Multi-Cannon", "cls": 2, "rating": "E", "mount": "F", "cost": 200, "grp": "mc", "symbol": "SYN_DP_F"},
+        {"name": "Multi-Cannon", "cls": 2, "rating": "F", "mount": "T", "cost": 100, "grp": "mc", "symbol": "SYN_DP_T"},
+    ]
+    ok(fe._pick_module(syn_dp, spec_c, 2)["symbol"] == "SYN_DP_T",
+       "W1-J4: рейтинг 'F' у оружия с монтажом T не трактуется как «хуже E» (двойного штрафа нет) — "
+       "при равных допущениях решает цена")
+    # Шкала A–E внутренних модулей не сломана: без монтажа буква F остаётся ниже E
+    syn_int = [
+        {"name": "Power Distributor", "cls": 3, "rating": "E", "mount": "", "cost": 50, "grp": "pd", "symbol": "SYN_INT_E"},
+        {"name": "Power Distributor", "cls": 3, "rating": "F", "mount": "", "cost": 10, "grp": "pd", "symbol": "SYN_INT_F"},
+    ]
+    spec_int = {"kind": "internal", "grp": "pd", "min_mod_cls": 1, "max_mod_cls": 3,
+                "pref_mod_cls": 3, "pref_slot_size": None, "rating_pref": "D"}
+    ok(fe._pick_module(syn_int, spec_int, 3)["symbol"] == "SYN_INT_E",
+       "W1-J4: внутренний модуль без монтажа — буква F по-прежнему ниже E (шкала A–E не сломана)")
+    # Fallback: желаемый монтаж отсутствует — позиция не ломается, ставится лучший доступный
+    syn_nf = [c for c in syn_wc if c["mount"] != "T"]
+    ok(fe._pick_module(syn_nf, spec_c, 2, preferred_mount="T")["symbol"] == "SYN_MC_F",
+       "W1-J4: варианта T в наборе нет — честный fallback на доступный монтаж (Fixed дешевле)")
+
+    # === W1-J4 (DOD п.1): build_fit(preferred_mount=...) на реальных данных ed.db ===
+    res_t = fe.build_fit("combat_pve", ships["python"], mods, preferred_mount="T")
+    hp_t = [p for p in res_t["positions"] if p["kind"] == "hardpoint" and p["fitted"]]
+    ok(hp_t and all(str(p["module"].get("mount") or "") == "T" for p in hp_t),
+       "W1-J4: build_fit(combat_pve, Python, preferred_mount='T') — все %d орудий Turret (Python HP [3,3,3,2,2], "
+       "турельные варианты MC/BL есть для кл.1–3)" % len(hp_t))
+    res_g = fe.build_fit("combat_pve", ships["python"], mods, preferred_mount="G")
+    hp_g = [p for p in res_g["positions"] if p["kind"] == "hardpoint" and p["fitted"]]
+    ok(hp_g and all(str(p["module"].get("mount") or "") == "G" for p in hp_g),
+       "W1-J4: preferred_mount='G' — все орудия Gimbal")
+    res_any = fe.build_fit("combat_pve", ships["python"], mods, preferred_mount="any")
+    ok([p["symbol"] for p in res_any["positions"]] == [p["symbol"] for p in res_py2["positions"]],
+       "W1-J4: preferred_mount='any' эквивалентен по умолчанию (обратная совместимость)")
+    try:
+        fe.build_fit("combat_pve", ships["python"], mods, preferred_mount="X")
+        ok(False, "W1-J4: недопустимый preferred_mount='X' — ValueError")
+    except ValueError:
+        ok(True, "W1-J4: недопустимый preferred_mount='X' — ValueError")
+    # Cutter имеет HP размера 4, а у стандартного оружия турелей кл.4 нет — честный fallback + заметка
+    res_ct = fe.build_fit("combat_pve", ships["imperial_cutter"], mods, preferred_mount="T")
+    hp_ct = [p for p in res_ct["positions"] if p["kind"] == "hardpoint" and p["fitted"]]
+    ok(any(str(p["module"].get("mount") or "") != "T" for p in hp_ct)
+       and any("preferred_mount" in n or "Турель" in n or "турел" in n.lower() for n in res_ct["notes"]),
+       "W1-J4: Cutter preferred_mount='T' — слот кл.4 без турельного варианта занят честно + заметка-оговорка")
+
+    # === W1-J4 (DOD п.2): плейсхолдеры исключаются из кандидатов ===
+    syn_ph = [
+        {"name": "Unrecognised Weapon", "cls": 2, "rating": "A", "mount": "", "cost": 1, "grp": "mc", "symbol": "Hpt_Missing_Hardpoint"},
+        {"name": "Unrecognised Utility", "cls": 0, "rating": "I", "mount": "", "cost": 1, "grp": "mh", "symbol": "Hpt_Missing_Utility"},
+        {"name": "Z Placeholder", "cls": 2, "rating": "Z", "mount": "", "cost": 1, "grp": "mc", "symbol": "SYN_Z_RATING"},
+        {"name": "Multi-Cannon", "cls": 2, "rating": "E", "mount": "F", "cost": 38000, "grp": "mc", "symbol": "SYN_PH_F"},
+    ]
+    spec_ph = {**spec_c, "rating_pref": "A"}
+    ok(fe._pick_module(syn_ph, spec_ph, 2)["symbol"] == "SYN_PH_F",
+       "W1-J4: плейсхолдеры (Hpt_Missing_*/'Unrecognised%'/rating 'Z') исключены из кандидатов _pick_module "
+       "(даже при самом выигрышном рейтинге и цене)")
+    ok(all("_missing_" not in str(p["symbol"] or "").lower() and str(p["rating"] or "") != "Z"
+           for p in res_py2["positions"] if p["fitted"]),
+       "W1-J4: реальный фит Python — ни одной fitted-позиции с плейсхолдером/rating Z")
+
+    # === W1-J4 (DOD п.2): сводка типов урона и монотипность ===
+    ds_py = res_py2.get("damage_summary")
+    ok(ds_py is not None and ds_py["single_damage_type_warning"] is False
+       and float(ds_py["per_type"].get("T") or 0) > 0 and float(ds_py["per_type"].get("K") or 0) > 0,
+       "W1-J4: combat_pve (Multi-Cannon K + Beam Laser T) — смешанные типы, флаг монотипности False")
+    fe.PRESETS["_w1j4_mono"] = {
+        "title": "тест моно-типа (W1-J4)", "fill_cargo_default": False, "basis": "тест",
+        "items": [{"key": "w1", "label": "Multi-Cannon (тест)", "kind": "hardpoint", "grp": "mc",
+                   "min_mod_cls": 1, "max_mod_cls": 2, "pref_mod_cls": 2, "pref_slot_size": None,
+                   "rating_pref": "E", "default_on": True, "why": "тест"}],
+    }
+    try:
+        res_mono = fe.build_fit("_w1j4_mono", ships["python"], mods)
+        ds_mono = res_mono.get("damage_summary")
+        ok(ds_mono is not None and ds_mono["single_damage_type_warning"] is True
+           and ds_mono["single_damage_type"] == "K"
+           and any("Урон только одного типа" in w for w in res_mono.get("warnings", [])),
+           "W1-J4: однотипный набор (только K) — single_damage_type_warning=True + текст в warnings")
+    finally:
+        fe.PRESETS.pop("_w1j4_mono", None)
+    # Шахтёрский фит: добывающие группы не портят боевую сводку (fit_damage_base skipped)
+    res_mine = fe.build_fit("laser_mining", ships["python"], mods)
+    ds_mine = res_mine.get("damage_summary")
+    ok(ds_mine is not None and ds_mine["single_damage_type_warning"] is False
+       and ds_mine["weapons_count"] == 0,
+       "W1-J4: laser_mining — шахтёрские инструменты исключены из боевой сводки, флаг монотипности False")
+    # prefer_damage_diversity: параметр не ломает подбор по умолчанию и даёт предпочтение 2-му типу
+    res_div = fe.build_fit("combat_pve", ships["python"], mods, prefer_damage_diversity=True)
+    ok([p["symbol"] for p in res_div["positions"]] == [p["symbol"] for p in res_py2["positions"]],
+       "W1-J4: prefer_damage_diversity=True на combat_pve (уже K+T) — позиции те же, регрессии нет")
+    syn_div = [
+        {"name": "W-X", "cls": 1, "rating": "E", "mount": "F", "cost": 100, "grp": "wx", "symbol": "SYN_DIV_K1",
+         "extra": {"damagedist": {"K": 1}}},
+        {"name": "W-X", "cls": 1, "rating": "E", "mount": "F", "cost": 90, "grp": "wx", "symbol": "SYN_DIV_K2",
+         "extra": {"damagedist": {"K": 1}}},
+        {"name": "W-X", "cls": 1, "rating": "E", "mount": "F", "cost": 95, "grp": "wx", "symbol": "SYN_DIV_T",
+         "extra": {"damagedist": {"T": 1}}},
+    ]
+    spec_div = {"kind": "hardpoint", "grp": "wx", "min_mod_cls": 1, "max_mod_cls": 1,
+                "pref_mod_cls": 1, "pref_slot_size": None, "rating_pref": "E", "pref_mount": None}
+    ok(fe._pick_module(syn_div, spec_div, 1)["symbol"] == "SYN_DIV_K2",
+       "W1-J4: без предпочтения разнообразия — выбор по цене (самый дешёвый K)")
+    ok(fe._pick_module(syn_div, spec_div, 1, avoid_damage_types={"K"})["symbol"] == "SYN_DIV_T",
+       "W1-J4: при уже выбранном типе K отдаётся предпочтение каналу второго типа (T, чуть дороже)")
+    # Fallback монтажа по символу (mount пуст в БД у части hardpoint-записей — 38 из 229)
+    ok(fe._module_mount({"symbol": "Hpt_CausticSinkLauncher_Turret_Tiny", "mount": ""}) == "T"
+       and fe._module_mount({"symbol": "Hpt_ShieldBooster_Size0_Class1", "mount": ""}) is None
+       and fe._module_mount({"symbol": "Hpt_BeamLaser_Fixed_Small", "mount": "F"}) == "F",
+       "W1-J4: _module_mount — поле mount приоритетно, fallback по токенам символа (_Turret_/_Fixed_), "
+       "иначе None (заполненность mount в ed.db: 191 из 1019)")
+
+
 if __name__ == "__main__":
     try:
         run()

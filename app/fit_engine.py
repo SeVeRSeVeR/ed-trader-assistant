@@ -27,6 +27,8 @@ from __future__ import annotations
 
 from collections import Counter
 
+from app import fit_damage_base
+
 PRESETS: dict = {
     "laser_mining": {
         "title": "Лазерная добыча (руда, LTD в ледяных кольцах)",
@@ -224,8 +226,42 @@ PRESETS: dict = {
 # coriolis F/G, «H» — Guardian-рейтинг (напр. Guardian FSD Booster, реально есть
 # в ed.db), «Z» — явный last-resort плейсхолдеров; неизвестный рейтинг получает
 # тот же резервный ранг 9 (last-resort).
+# W1-J4 (DOD §4.4 п.1): у ОРУЖИЯ буквы 'F'/'G' в rating — вариант монтажа/корпуса
+# (Fixed/Gimbal/Turret), а НЕ «хуже E»: в _pick_module они трактуются нейтрально
+# (ранг E). Шкала для внутренних модулей A–E не изменена. Факты ed.db (mode=ro,
+# 2027-01-02): Multi-Cannon кл.2 — Fixed 'E'/38000, Gimbal 'F'/57000, Turret
+# 'F'/1292800; Beam Laser кл.1 — Fixed/Gimbal 'E', Turret 'F'.
 _RATING_ORDER = {"I": 0, "A": 1, "B": 2, "C": 3, "D": 4, "E": 5,
                  "F": 6, "G": 7, "H": 8, "Z": 9}
+
+# W1-J4: монтаж кандидата. Колонка modules.mount заполнена только у части
+# hardpoint-записей (191 из 1019 строк ed.db: F/G/T); у остальных оружейных
+# строк mount пуст — fallback по токенам символа (_Fixed_/_Gimbal_/_Turret_).
+_MOUNT_SYMBOL_TOKENS = {"Fixed": "F", "Gimbal": "G", "Turret": "T"}
+
+
+def _module_mount(m) -> str | None:
+    """Монтаж записи каталога: поле mount (приоритет), иначе токен символа, иначе None."""
+    mount = str((m or {}).get("mount") or "").strip().upper()
+    if mount in ("F", "G", "T"):
+        return mount
+    for token in str((m or {}).get("symbol") or "").split("_"):
+        if token in _MOUNT_SYMBOL_TOKENS:
+            return _MOUNT_SYMBOL_TOKENS[token]
+    return None
+
+
+def _is_placeholder(m) -> bool:
+    """Плейсхолдер исходного каталога — НЕ покупаемый модуль игры, в подбор не входит.
+
+    Факты ed.db (mode=ro, 2027-01-02): symbol '..._Missing_...' (Hpt_Missing_Utility
+    имеет rating 'I', а не 'Z'!), name 'Unrecognised%', rating 'Z'
+    (Hpt_Missing_Hardpoint и Int_Missing_*), служебная группа 'mh'."""
+    sym = str((m or {}).get("symbol") or "").lower()
+    name = str((m or {}).get("name") or "").strip().lower()
+    rating = str((m or {}).get("rating") or "").strip().upper()
+    return ("_missing_" in sym or name.startswith("unrecognised")
+            or rating == "Z" or str((m or {}).get("grp") or "") == "mh")
 
 
 def preset_choices_meta() -> list[tuple[str, str]]:
@@ -260,11 +296,25 @@ def _pick_slot(free_slots: list, pref_slot_size, min_sz: int):
     return min(cands, key=lambda s: s["size"])
 
 
-def _pick_module(cands: list, spec: dict, slot_size: int):
+def _pick_module(cands: list, spec: dict, slot_size: int,
+                 preferred_mount: str | None = None,
+                 avoid_damage_types: set | None = None):
+    """Выбор модуля позиции из кандидатов.
+
+    preferred_mount ('F'/'G'/'T', W1-J4) — явное предпочтение монтажа из публичного
+    параметра build_fit; при наличии варианта в наборе он выбирается ВСЕГДА
+    (элемент ранжирования первый), иначе честный fallback на доступный монтаж.
+    avoid_damage_types — типы урона, уже выбранные другим оружием фита
+    (prefer_damage_diversity): кандидат с каналом НОВОГО типа предпочтён
+    при близкой рейтинговой/ценовой эффективности.
+    Blanket-штраф «mount == 'T' в конец списка» УБРАН (W1-J4, DOD п.1): турель
+    больше не штрафуется дважды — ни за монтаж, ни за букву 'F'/'G' в rating
+    (у оружия это вариант монтажа, а не шкала качества «хуже E»)."""
     is_utility = spec["kind"] == "utility"
     min_c = 0 if is_utility else int(spec.get("min_mod_cls") or 1)
     max_c = 0 if is_utility else int(spec.get("max_mod_cls") or slot_size)
     cap = min(int(slot_size), max_c)
+    cands = [m for m in cands if not _is_placeholder(m)]
     avail_cls = sorted({int(m["cls"]) for m in cands if min_c <= int(m["cls"]) <= cap})
     if not avail_cls:
         return None
@@ -280,16 +330,38 @@ def _pick_module(cands: list, spec: dict, slot_size: int):
     rating_pref = spec.get("rating_pref")
     pref_mount = str(spec.get("pref_mount") or "")
 
+    def _r_rank(letter: str, is_weapon: bool) -> int:
+        # W1-J4: у оружия 'F'/'G' в rating — вариант монтажа, нейтральный ранг E;
+        # у модулей без монтажа (внутренние/утилитарные) шкала прежняя (F/G — ниже E).
+        if is_weapon and letter in ("F", "G"):
+            return _RATING_ORDER.get("E", 5)
+        return _RATING_ORDER.get(letter, 9)
+
+    def _diversity_rank(m) -> int:
+        if avoid_damage_types is None:
+            return 0
+        dd = (m.get("extra") or {}).get("damagedist") or {}
+        keys = {str(k) for k, v in dd.items() if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0}
+        return 0 if (keys - set(avoid_damage_types)) else 1
+
     def _rank(m):
         r = str(m.get("rating") or "")
-        # FIX-17 (D23): если позиция обещает конкретный монтаж (pref_mount, напр.
-        # «Fixed» в label) — несовпадение mount штрафуется ДО цены (иначе Gimbal
-        # мог побеждать по случайному порядку/цене); T-турель по-прежнему в конце.
-        rd = (0 if rating_pref and r == rating_pref else 1,
-              abs(_RATING_ORDER.get(r, 9) - _RATING_ORDER.get(rating_pref or r, 9)) if rating_pref else 0,
-              0 if (not pref_mount or str(m.get("mount") or "") == pref_mount) else 1,
-              0 if m.get("mount") != "T" else 1, int(m.get("cost") or 0))
-        return rd
+        mnt = _module_mount(m)
+        is_weap = mnt in ("F", "G", "T")
+        rd_rating = (abs(_r_rank(r, is_weap) - _r_rank(rating_pref or r, is_weap))
+                     if rating_pref else 0)
+        if preferred_mount:
+            # Явное предпочтение монтажа (параметр build_fit) — главный критерий.
+            return (0 if mnt == preferred_mount else 1,
+                    0 if rating_pref and r == rating_pref else 1,
+                    rd_rating, _diversity_rank(m), int(m.get("cost") or 0))
+        # FIX-17 (D23): позиция обещает конкретный монтаж (pref_mount, напр. «Fixed») —
+        # несовпадение mount штрафуется ДО цены (иначе Gimbal мог побеждать по цене/порядку).
+        return (0 if rating_pref and r == rating_pref else 1,
+                rd_rating,
+                0 if (not pref_mount or mnt == pref_mount) else 1,
+                _diversity_rank(m), int(m.get("cost") or 0))
+
     rows.sort(key=_rank)
     return rows[0]
 
@@ -475,15 +547,36 @@ def build_fit(preset_key: str, ship: dict, catalog_modules: list,
               include_keys: set[str] | None = None,
               fill_cargo: bool | None = None, pp_rating: str = "A",
               core_modules: list | None = None,
-              core_by_symbol: dict | None = None) -> dict:
+              core_by_symbol: dict | None = None,
+              preferred_mount: str | None = None,
+              prefer_damage_diversity: bool = False) -> dict:
     """Раскладка шаблона по реальным слотам корабля из БД.
 
     installed_items — мультимножество Item из Loadout текущего корабля игрока;
     совпадение сравнивается по LOWER(symbol) и расходуется (Counter), чтобы 2
-    одинаковых Cargo Rack в Loadout засчитывались за 2 позиции, а не за все."""
+    одинаковых Cargo Rack в Loadout засчитывались за 2 позиции, а не за все.
+
+    preferred_mount (W1-J4, DOD §4.4 п.1) — явное предпочтение монтажа оружия:
+    None/'any' (без принудительного выбора — старое поведение), 'F' (Fixed),
+    'G' (Gimbal), 'T' (Turret). При наличии варианта монтажа в каталоге для
+    класса позиции выбирается именно он; если варианта нет (напр. турели класса
+    4 у стандартного оружия не существует) — честный fallback на доступный
+    монтаж с заметкой в notes (молчаливой подмены нет). Значение перекрывает
+    pref_mount отдельных позиций пресета.
+
+    prefer_damage_diversity (W1-J4, DOD п.2) — при близкой рейтинговой/ценовой
+    эффективности отдавать предпочтение оружию, добавляющему НОВЫЙ тип урона к
+    уже выбранным. По умолчанию False — поведение подбора не меняется; пресет
+    combat_pve и так смешивает K (Multi-Cannon) и T (Beam Laser) группами."""
     spec_preset = PRESETS.get(preset_key)
     if spec_preset is None:
         raise ValueError("неизвестный пресет фита: %s" % preset_key)
+    pm = str(preferred_mount or "").strip().upper()
+    if pm in ("", "ANY"):
+        pm = None
+    if pm not in (None, "F", "G", "T"):
+        raise ValueError("preferred_mount: допустимы None/'any'/'F'/'G'/'T' (получено: %r)"
+                         % (preferred_mount,))
     ship_id = str(ship.get("id") or "")
     comparison_active = bool(installed_items is not None and player_ship_id
                              and player_ship_id.lower() == ship_id.lower())
@@ -537,6 +630,10 @@ def build_fit(preset_key: str, ship: dict, catalog_modules: list,
     main_names = _main_name_by_grp(catalog_modules)
     all_specs = list(spec_preset["items"])
     positions = []
+    # W1-J4: типы урона уже выбранного оружия (prefer_damage_diversity) и
+    # честные fallback-слоты при явном preferred_mount.
+    chosen_types: set = set()
+    mount_fallback_slots: list = []
 
     def _consume_installed(sym):
         if installed_counter is None or sym is None:
@@ -558,9 +655,18 @@ def build_fit(preset_key: str, ship: dict, catalog_modules: list,
         free = [s for s in pool if not s["used"]]
         free_elig = [s for s in free if _slot_ok(s, sp["grp"])]
         min_sz = 0 if kind == "utility" else int(sp.get("min_mod_cls") or 1)
-        cands_grp = [m for m in catalog_modules if m.get("grp") == sp["grp"] and m.get("name")]
+        # W1-J4: плейсхолдеры каталога (Hpt_Missing_*/'Unrecognised%'/rating Z/grp 'mh')
+        # исключаются из кандидатов подбора.
+        cands_grp = [m for m in catalog_modules if m.get("grp") == sp["grp"] and m.get("name")
+                     and not _is_placeholder(m)]
         main_nm = main_names.get(sp["grp"])
         cands_main = [m for m in cands_grp if m["name"] == main_nm] or cands_grp
+        pick_kwargs = {}
+        if kind == "hardpoint":
+            if pm:
+                pick_kwargs["preferred_mount"] = pm
+            if prefer_damage_diversity:
+                pick_kwargs["avoid_damage_types"] = set(chosen_types)
         restricted_note = ""
         if custom_slot is not None:
             chosen_slot = custom_slot if _slot_ok(custom_slot, sp["grp"]) else None
@@ -573,16 +679,24 @@ def build_fit(preset_key: str, ship: dict, catalog_modules: list,
                 restricted_note = ("Все свободные слоты размера >= %s ограничены для группы %s "
                                    "(restricted-слоты корабля)" % (min_sz, sp["grp"]))
         chosen_mod = _pick_module(cands_main, {**sp, "filler": is_filler or sp.get("filler", False)},
-                                  chosen_slot["size"]) if chosen_slot is not None else None
+                                  chosen_slot["size"], **pick_kwargs) if chosen_slot is not None else None
         # В случае если модели main-имени нет нужного класса — берём из полного пула grp
         if chosen_slot is not None and chosen_mod is None and cands_main is not cands_grp:
             chosen_mod = _pick_module(cands_grp, {**sp, "filler": is_filler or sp.get("filler", False)},
-                                      chosen_slot["size"])
+                                      chosen_slot["size"], **pick_kwargs)
         label = sp["label"]
         if chosen_slot is not None and chosen_mod is not None:
             chosen_slot["used"] = True
             sym = chosen_mod["symbol"]
             inst = _consume_installed(sym) if comparison_active else None
+            if kind == "hardpoint":
+                if prefer_damage_diversity:
+                    dd = (chosen_mod.get("extra") or {}).get("damagedist") or {}
+                    for k, v in dd.items():
+                        if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+                            chosen_types.add(str(k))
+                if pm and _module_mount(chosen_mod) != pm:
+                    mount_fallback_slots.append((chosen_slot["label"], int(chosen_mod["cls"])))
             positions.append({
                 "key": sp["key"], "label": label, "kind": kind, "grp": sp["grp"],
                 "fitted": True, "reason": "", "slot_label": chosen_slot["label"],
@@ -715,6 +829,24 @@ def build_fit(preset_key: str, ship: dict, catalog_modules: list,
                                  for p in oversized))
     if preset_key == "core_mining" and (not hp_sizes or max(hp_sizes) < 2):
         notes.append("Внимание: у этого корабля нет Hardpoint размера 2 — для ядерной добычи нужен корабль с хотя бы одним средним/крупным слотом (Adder, Cobra Mk III, Cobra Mk V, Asp Explorer, Python, Krait Mk II — имена из каталога кораблей).")
+    # W1-J4 (DOD п.1): честный fallback явного preferred_mount — без молчаливой подмены.
+    if pm and mount_fallback_slots:
+        _pm_ru = {"F": "Fixed (фиксированное)", "G": "Gimbal (подвесное наведение)", "T": "Turret (турель)"}
+        notes.append("preferred_mount='%s': в слотах %s каталог не содержит варианта монтажа %s "
+                     "нужного класса — установлен лучший доступный монтаж (честный fallback)."
+                     % (pm, ", ".join("%s (кл.%d)" % (lbl, c) for lbl, c in mount_fallback_slots),
+                        _pm_ru[pm]))
+
+    # W1-J4 (DOD п.2): сводка типов урона fitted-оружия (единый источник —
+    # fit_damage_base.aggregate_damage_base) и флаг монотипности боевого урона.
+    dmg = fit_damage_base.aggregate_damage_base(positions)
+    base_pos = [t for t in ("T", "K", "E") if float(dmg.per_type.get(t) or 0) > 0]
+    mono = bool(dmg.per_weapon) and len(base_pos) == 1
+    fit_warnings = list(dmg.warnings)
+    if mono:
+        fit_warnings.append("Урон только одного типа (%s): против некоторых броней/щитов "
+                            "будет просадка; рекомендуется разнообразие типов."
+                            % fit_damage_base.DAMAGE_TYPE_RU[base_pos[0]])
 
     power_stats = None
     if core_modules is not None and core_by_symbol is not None:
@@ -738,4 +870,15 @@ def build_fit(preset_key: str, ship: dict, catalog_modules: list,
         "mass_fit_modules_t": round(mass_fit_modules, 2),
         "cargo_added_t": cargo_added, "comparison_active": comparison_active,
         "comparison_note": comp_note, "notes": notes,
+        # W1-J4 (DOD п.2): сводка типов урона и предупреждения фита.
+        "damage_summary": {
+            "per_type": dmg.per_type,
+            "total_base_dps": dmg.total_base_dps,
+            "x_component_dps": dmg.x_component_dps,
+            "weapons_count": len(dmg.per_weapon),
+            "single_damage_type": base_pos[0] if mono else None,
+            "single_damage_type_warning": bool(mono),
+            "note": dmg.note,
+        },
+        "warnings": fit_warnings,
     }

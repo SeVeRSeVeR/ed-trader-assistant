@@ -41,7 +41,7 @@ from PySide6.QtWidgets import (
 )
 
 from app import (age_scale, autostart, cache_db, engineering_calc,
-                 engineering_lookup, equipment_engine, fit_engine,
+                 engineering_lookup, equipment_engine, fit_engine, fit_legend,
                  game_session, hull_armor, i18n,
                  journal_tracker, jump_range, loadout_fit, market_import,
                  mining_trade_bridge, missions_helper, profile_transfer,
@@ -15558,6 +15558,36 @@ class MainWindow(QMainWindow):
 
         self.ft_guide_only_rec_chk.toggled.connect(lambda *_a: self._apply_guide_filter())
         self.ft_guide_budget_spin.valueChanged.connect(lambda *_a: self._apply_guide_filter())
+        # Ночное задание W1-J4 §4.4.3: складной блок памятки обозначений —
+        # по умолчанию СВЁРНУТ (на вертикальном мониторе не съедает высоту
+        # таблицы); подробная памятка — в широком текстовом диалоге.
+        self.ft_legend_btn = QPushButton("▸ Памятка обозначений фита (монтажи, типы урона, метки модулей)")
+        self.ft_legend_btn.setCheckable(True)
+        self.ft_legend_btn.setChecked(False)
+        set_widget_tooltip(
+            self.ft_legend_btn,
+            "Свернуть/развернуть короткую памятку обозначений фита. "
+            "Кнопка «Подробная памятка…» открывает полный текст в диалоге.")
+        self.ft_legend_btn.toggled.connect(self._on_ft_legend_toggled)
+        root.addWidget(self.ft_legend_btn)
+        self.ft_legend_frame = QFrame()
+        self.ft_legend_frame.setVisible(False)
+        lf = QVBoxLayout(self.ft_legend_frame)
+        lf.setContentsMargins(GROUP_MARGIN, GROUP_MARGIN, GROUP_MARGIN, GROUP_MARGIN)
+        for _legend_line in fit_legend.compact_legend_lines():
+            _lb = QLabel(_legend_line)
+            _lb.setWordWrap(True)
+            lf.addWidget(_lb)
+        self.ft_legend_full_btn = QPushButton("Подробная памятка по обозначениям фита…")
+        set_widget_tooltip(
+            self.ft_legend_full_btn,
+            "Полная памятка: классы и рейтинги модулей, монтажи Fixed/Gimbal/Turret, "
+            "типы урона T/K/E/A/X, мощность и WEP, резисты и бронебойность, "
+            "сокращения имён модулей, пометки [ОЦЕНКА]/[МОДЕЛЬ].")
+        self.ft_legend_full_btn.clicked.connect(self._show_fit_legend_full)
+        lf.addWidget(self.ft_legend_full_btn)
+        root.addWidget(self.ft_legend_frame)
+
         root.addWidget(self.ft_subtabs, 1)
 
         self.ft_rebuild_btn = QPushButton("Пересобрать")
@@ -15579,6 +15609,16 @@ class MainWindow(QMainWindow):
         # N-10 (вердикт 08 §7.2): тултип вкладки дословно.
         self.tabs.setTabToolTip(_ti, "Сборка корабля: модули, броня, план "
                                      "закупки, инженерия (справка).")
+
+    def _on_ft_legend_toggled(self, checked):
+        self.ft_legend_btn.setText(
+            ("▾ " if checked else "▸ ")
+            + "Памятка обозначений фита (монтажи, типы урона, метки модулей)")
+        self.ft_legend_frame.setVisible(checked)
+
+    def _show_fit_legend_full(self):
+        _show_text_dialog(self, "Подробная памятка по обозначениям фита",
+                          fit_legend.legend_text())
 
     def ft_rebuild_fit(self, *_args):
         ship = self._ft_selected_ship()
