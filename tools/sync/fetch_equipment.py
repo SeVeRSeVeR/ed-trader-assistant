@@ -25,6 +25,16 @@
 
 Сеть — ТОЛЬКО в этом скрипте. Приложение вызывает его подпроцессом через
 sync_service.fetch_equipment_data и сохраняет срез в local_cache.db.
+
+Поле `services` станции (Material Trader, W3-J3, разведка 2027-01-02, 5
+запросов к spansh.co.uk из 6 разрешённых): в ответах POST /api/stations/search
+записи станций НЕ содержат поля services (зафиксированы ключи записи), а
+неизвестные ключи фильтров Spansh молча игнорируются (HTTP 200, count без
+изменений — контрольный запрос с заведомо ложным ключом). Серверный фильтр по
+услуге поэтому НЕ подтверждён и не используется: `services` нормализуется
+defensively (список строк -> строки; список словарей -> ключ name/service;
+иное/отсутствие -> []), фильтрация по услуге выполняется локально по полю
+`services` возвращённых станций (app/material_trader.py).
 """
 from __future__ import annotations
 
@@ -134,6 +144,23 @@ def _opt_int(v):
     return None
 
 
+def services_list(raw):
+    """Нормализация списка услуг станции Spansh -> список строк названий.
+    Список строк -> строки; список словарей -> значение ключа name/service,
+    если строка; иное/отсутствие (в т.ч. None) -> []. Не падает."""
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for item in raw:
+        if isinstance(item, str) and item.strip():
+            out.append(item.strip())
+        elif isinstance(item, dict):
+            v = item.get('name') or item.get('service')
+            if isinstance(v, str) and v.strip():
+                out.append(v.strip())
+    return out
+
+
 def _economy_str(row):
     pe = row.get("primary_economy")
     if isinstance(pe, str) and pe.strip():
@@ -216,6 +243,7 @@ def extract_stations(rows, only_system_name=None):
             "small_pads": _opt_int(r.get("small_pads")),
             "has_outfitting": has_o, "has_shipyard": has_s,
             "economy": _economy_str(r),
+            "services": services_list(r.get("services")),
             "outfitting_updated_at": r.get("outfitting_updated_at"),
             "shipyard_updated_at": r.get("shipyard_updated_at"),
             "replace_modules": True, "replace_ships": True,

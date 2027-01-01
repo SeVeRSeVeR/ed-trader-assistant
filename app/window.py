@@ -22,6 +22,7 @@ import inspect
 import logging
 import math
 import re
+import threading
 import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -42,15 +43,20 @@ from PySide6.QtWidgets import (
 
 from app import (age_scale, autostart, cache_db, engineering_calc,
                  engineering_lookup, equipment_engine, fit_engine, fit_legend,
-                 fit_power_priorities, fit_ship_stats, fit_target_damage,
-                 fit_tier_engineering, fit_tier_steps, fit_tiers, game_session,
-                 hull_armor, i18n, journal_materials, journal_tracker,
-                 jump_range, loadout_fit, market_import,
+                 fit_power_priorities, fit_ship_stats, fit_slot_notes,
+                 fit_target_damage, fit_tier_engineering, fit_tier_steps,
+                 fit_tiers, game_session, hull_armor, i18n, journal_materials,
+                 journal_tracker, jump_range, loadout_fit, market_import,
+                 material_trader, module_slot_fit,
                  mining_trade_bridge, missions_helper, profile_transfer,
                  quick_check,
                  refresh_service, risk, ship_guide, sync_service,
-                 update_check)
+                 synthesis_calc, update_check)
 from app.ui_fit_tiers import FitTiersWidget
+# Ночной заказ W3 (WAVE-3.md §4.1/§4.3): виджеты поиска модулей и синтеза.
+from app.ui_module_finder import (ModuleFinderWidget,
+                                  create_module_finder_dialog)
+from app.ui_synthesis_resources import SynthesisResourcesWidget
 from app.version_info import (APP_VERSION, RELEASE_NOTES, read_build_info)
 from app.chain_engine import ChainConfig, build_chains
 from app.fit_damage_base import DAMAGE_TYPE_RU, aggregate_damage_base
@@ -69,7 +75,8 @@ from app.settings import (AppSettings, apply_overlay_clean_start,
                           save_settings, to_trade_config)
 # Нормализация тултипов (этап 08, UXP-7, вердикт 08 §3.1): модуль волны 1 —
 # normalize_tooltip + обёртки для ячеек таблиц и виджетов.
-from app.tooltip_utils import set_item_tooltip, set_widget_tooltip
+from app.tooltip_utils import (normalize_tooltip, set_item_tooltip,
+                               set_widget_tooltip)
 # Оверлей поверх игры (вердикт 06-overlay-consensus §16): СТАТИЧЕСКИЙ
 # module-level импорт — видимость в графе модулей PyInstaller (hiddenimports
 # не требуются); модуль оверлея НЕ импортирует app/window (цикла нет).
@@ -1913,6 +1920,19 @@ def search_done_line(mode: str, source: str, anchor: str, radius: float,
     return line
 
 
+def _qt_alive(obj) -> bool:
+    """Защита от обращения к уже удалённому Qt-виджету (WAVE-3 §4.1/§4.3):
+    поздний ответ фоновой синхронизации не должен падать на закрытом диалоге
+    («RuntimeError: wrapped C/C++ object ... has been deleted»)."""
+    if obj is None:
+        return False
+    try:
+        import shiboken6
+        return bool(shiboken6.isValid(obj))
+    except (ImportError, RuntimeError, ValueError):
+        return False
+
+
 class SearchWorker(QRunnable, QObject):
     """Поиск контрактов в пуле потоков (UI не блокируется).
 
@@ -2762,6 +2782,35 @@ class EquipWorker(QRunnable, QObject):
         except Exception as exc:  # noqa: BLE001
             log.exception("EquipWorker: ошибка загрузки наличия станций")
             res = {"status": "error", "data": None, "detail": str(exc)}
+        self.finished.emit(res)
+
+
+class TraderOnlineWorker(QRunnable, QObject):
+    """Запуск material_trader.fetch_material_trader_stations_online в
+    QThreadPool (WAVE-3 §4.3): сеть только внутри модуля (пейсер Spansh,
+    stop_event отмены, запись в кэш без стирания модулей станций); UI не
+    блокируется."""
+
+    finished = Signal(object)
+
+    def __init__(self, anchor, radius_ly, trader_type, db_path, stop_event):
+        super().__init__()
+        QObject.__init__(self)
+        self.anchor = anchor
+        self.radius_ly = radius_ly
+        self.trader_type = trader_type
+        self.db_path = db_path
+        self.stop_event = stop_event
+
+    def run(self):
+        try:
+            res = material_trader.fetch_material_trader_stations_online(
+                self.anchor, radius_ly=self.radius_ly,
+                trader_type=self.trader_type, db_path=self.db_path,
+                stop_event=self.stop_event)
+        except Exception as exc:  # noqa: BLE001
+            log.exception("TraderOnlineWorker: ошибка онлайн-поиска Material Trader")
+            res = {"status": "error", "stations": 0, "error_ru": str(exc)}
         self.finished.emit(res)
 
 
@@ -15219,6 +15268,18 @@ class MainWindow(QMainWindow):
             "данные — без сети.")
         self.ft_compare_btn.clicked.connect(self._ft_compare_clicked)
         lo_row.addWidget(self.ft_compare_btn)
+        # Ночной заказ W3 (WAVE-3.md §4.1): «Найти модуль в слот…» — диалог
+        # ModuleFinderWidget (построение без exec(); показ через .show()).
+        self.ft_finder_btn = QPushButton("Найти модуль в слот…")
+        set_widget_tooltip(
+            self.ft_finder_btn,
+            "Поиск станции с нужным модулем: фильтры по слоту корабля, "
+            "монтажу, цене и возрасту данных из локального кэша; онлайн-"
+            "проверка — с учётом режима «Только сохранённые данные (без "
+            "сети)». Выбранный модуль можно поставить в позицию фита или "
+            "добавить в план закупки.")
+        self.ft_finder_btn.clicked.connect(lambda *_a: self._open_module_finder_dialog())
+        lo_row.addWidget(self.ft_finder_btn)
         lo_row.addStretch()
         v1.addLayout(lo_row)
         self.ft_loadout_label = QLabel("")
@@ -15256,6 +15317,12 @@ class MainWindow(QMainWindow):
         })
         self.ft_table.setToolTip("Двойной клик — полное пояснение позиции и ограничения раскладки. Ширина колонок тянется мышью.")
         self.ft_table.cellDoubleClicked.connect(lambda row, _c: self._open_ft_position_details(row))
+        # Ночной заказ W3 (WAVE-3.md §4.2): контекстное меню правого клика по
+        # строке фита (единое меню таблицы — второе меню не создаётся).
+        self.ft_table.setContextMenuPolicy(
+            Qt.ContextMenuPolicy.CustomContextMenu)
+        self.ft_table.customContextMenuRequested.connect(
+            self._on_ft_table_context_menu)
         v1.addWidget(self.ft_table)
         # N-6 (вердикт 08 §7.2): hint-метка под таблицей (образец :3184/:6763).
         self._ft_table_hint_label = QLabel(
@@ -15552,6 +15619,7 @@ class MainWindow(QMainWindow):
         self._eng_calc_dataset = None
         self._eng_calc_taxonomy = None
         self._refresh_eng_calc()
+        self._ft_eng_calc_widget = p5  # ссылка для перехода из сноски W3 §4.2
         _si = self.ft_subtabs.addTab(p5, "5. Инженерия-расчёт [ОЦЕНКА]")
         # N-10 (вердикт 08 §7.2): тултип подвкладки ≤ 80 симв.
         self.ft_subtabs.setTabToolTip(
@@ -15580,6 +15648,38 @@ class MainWindow(QMainWindow):
         self.ft_subtabs.setTabToolTip(
             _si6, "Тиры T0–T3b: цены перехода, докупка к моему кораблю, "
                   "сравнение с Loadout.")
+        # Ночной заказ W3 (WAVE-3.md §4.3): подвкладка «7. Синтез и ресурсы» —
+        # добавляется В КОНЕЦ (индексы 0–5 прежних подвкладок не сдвигаются).
+        self._synth_stop_event = None
+        self._synth_last_payload = {}
+        self._synthesis_resources_widget = SynthesisResourcesWidget()
+        self._populate_synthesis_recipes()
+        self._populate_synthesis_materials()
+        _sw = self._synthesis_resources_widget
+        try:
+            _xyz = (self._equip_catalog().get("systems_xyz") or {})
+        except Exception:  # noqa: BLE001 — каталог может быть недоступен
+            _xyz = {}
+        _anchor = ""
+        try:
+            _loc = journal_tracker.read_current_location()
+            _anchor = str((_loc or {}).get("system") or "").strip()
+        except Exception:  # noqa: BLE001 — журнал недоступен не роняет окно
+            _anchor = ""
+        _sw.set_anchor_options(
+            sorted(str(k) for k in _xyz.keys()), _anchor,
+            _xyz.get(_anchor.lower()) if _anchor else None)
+        _sw.set_radius(20.0)
+        self._sanitize_synthesis_tooltips(_sw)
+        _sw.synthesis_plan_requested.connect(self._on_synthesis_plan_requested)
+        _sw.trade_options_requested.connect(self._on_trade_options_requested)
+        _sw.trader_stations_requested.connect(self._on_trader_stations_requested)
+        _sw.trader_online_refresh_requested.connect(
+            self._on_trader_online_refresh_requested)
+        _sw.stop_requested.connect(self._on_synthesis_stop_requested)
+        _si7 = self.ft_subtabs.addTab(_sw, "7. Синтез и ресурсы")
+        self.ft_subtabs.setTabToolTip(
+            _si7, "Синтез рецептов, обмен Material Trader, станции торговцев.")
         self.ft_subtabs.currentChanged.connect(self._on_fit_subtab_changed)
 
         self.ft_guide_only_rec_chk.toggled.connect(lambda *_a: self._apply_guide_filter())
@@ -16005,6 +16105,662 @@ class MainWindow(QMainWindow):
                 lines.append("чек-лист приоритетов недоступен")
         return "\n".join(lines)
 
+    # --- Ночной заказ W3 (WAVE-3.md §4.1–4.3): поиск модулей, сноски, синтез ---
+
+    def _finder_widget(self):
+        """Виджет ModuleFinderWidget открытого диалога или None (закрытый/
+        удалённый Qt-объект отфильтровывается через _qt_alive)."""
+        w = getattr(self, "_module_finder_widget", None)
+        return w if _qt_alive(w) else None
+
+    def _ft_slot_context(self, pos, row_index=None):
+        """slot_context для позиции фита: ключи — ровно документированные
+        module_slot_fit.check_module_in_ship_slot (category/slot_name/
+        max_class/is_restricted/allowed_categories/is_core_slot) + ship_id
+        и ключ позиции фита для module_pick_for_slot (WAVE-3 §4.1)."""
+        if not isinstance(pos, dict):
+            return None
+        kind = str(pos.get("kind") or "")
+        ship = self._ft_selected_ship() or {}
+        slot_size = pos.get("slot_size")
+        try:
+            max_class = int(slot_size) if slot_size is not None else None
+        except (TypeError, ValueError):
+            max_class = None
+        return {
+            "category": kind or None,
+            "slot_name": str(pos.get("slot_name") or "") or None,
+            "max_class": max_class,
+            "is_restricted": False,
+            "allowed_categories": None,
+            "is_core_slot": False,
+            "ship_id": ship.get("id"),
+            "fit_pos_key": pos.get("key"),
+            "fit_pos_index": row_index,
+        }
+
+    def _build_module_finder_dialog(self, slot_context=None):
+        """Создаёт и настраивает диалог «Найти модуль для слота…» и ВОЗВРАЩАЕТ
+        его БЕЗ .exec() и .show() (WAVE-3 §4.1): UI-кнопка делает
+        dlg = self._build_module_finder_dialog(...); dlg.show(); интеграционный
+        тест вызывает метод напрямую и закрывает dlg.close()/deleteLater()."""
+        ship = self._ft_selected_ship() or {}
+        ship_label = str(ship.get("name") or "")
+        dlg = create_module_finder_dialog(self, slot_context,
+                                          ship_label=ship_label)
+        widget = dlg.findChild(ModuleFinderWidget)
+        self._module_finder_dialog = dlg
+        self._module_finder_widget = widget
+        self._finder_last_criteria = None
+        if widget is None:
+            return dlg
+        widget.apply_slot_context(slot_context, ship_label=ship_label)
+        widget.set_ship_pad(ship.get("pad_size"))
+        installed, loadout_note = [], ""
+        try:
+            ld = equipment_engine.read_player_installed_loadout()
+            installed = [str(s) for s in ((ld or {}).get("item_list") or []) if s]
+        except Exception:  # noqa: BLE001 — Loadout недоступен не роняет диалог
+            loadout_note = ("Loadout недоступен — фильтр скрытия установленных "
+                            "модулей работать не будет.")
+        widget.set_installed_symbols(installed)
+        try:
+            xyz = (self._equip_catalog().get("systems_xyz") or {})
+        except Exception:  # noqa: BLE001
+            xyz = {}
+        anchor_name = ""
+        try:
+            loc = journal_tracker.read_current_location()
+            anchor_name = str((loc or {}).get("system") or "").strip()
+        except Exception:  # noqa: BLE001
+            anchor_name = ""
+        if not anchor_name:
+            combo = getattr(self, "ft_anchor_combo", None)
+            if combo is not None:
+                anchor_name = str(combo.currentText() or "").strip()
+        anchor_xyz = xyz.get(anchor_name.lower()) if anchor_name else None
+        widget.set_anchor_options(sorted(str(k) for k in xyz.keys()),
+                                  anchor_name, anchor_xyz)
+        widget.search_requested.connect(self._on_finder_search_requested)
+        widget.online_search_requested.connect(self._on_finder_online_requested)
+        widget.module_pick_for_slot.connect(self._on_finder_pick_for_slot)
+        widget.add_to_shopping_requested.connect(self._on_finder_add_to_shopping)
+        if loadout_note:
+            widget.set_status(loadout_note, warning=True)
+        return dlg
+
+    def _open_module_finder_dialog(self, slot_context=None, row_index=None):
+        """UI-путь открытия: построение + .show() (неблокирующий показ)."""
+        dlg = self._build_module_finder_dialog(slot_context=slot_context)
+        dlg.show()
+        return dlg
+
+    def _on_finder_search_requested(self, criteria):
+        """Локальный поиск: служебный 'online' отделён, остальные ключи
+        отфильтрованы по сигнатуре filter_availability_rows (страховка от
+        TypeError), строки наличия — из ТОГО ЖЕ кэша, что штатный поиск окна."""
+        widget = self._finder_widget()
+        if widget is None:
+            return
+        kw = {k: v for k, v in dict(criteria or {}).items() if k != "online"}
+        allowed = set(inspect.signature(
+            equipment_engine.filter_availability_rows).parameters)
+        kw = {k: v for k, v in kw.items() if k in allowed}
+        kind = str(kw.pop("kind", "module") or "module")
+        try:
+            db_path = sync_service.local_cache_db_path()
+            rows = cache_db.equip_fetch_joined(Path(db_path), kind)
+            items, meta = equipment_engine.filter_availability_rows(
+                rows, kind=kind, **kw)
+        except Exception as exc:  # noqa: BLE001 — честный отказ в статусе
+            widget.set_status("Поиск по сохранённому кэшу не выполнен: %s" % exc,
+                              warning=True)
+            return
+        widget.set_results(items, meta)
+
+    def _on_finder_online_requested(self, criteria):
+        """Онлайн-поиск: строго через офлайн-гейт режима экономики окна
+        (_economy_mode() == 'offline' — ноль сетевых вызовов); при разрешённой
+        сети — фоновая синхронизация штатным EquipWorker."""
+        widget = self._finder_widget()
+        if widget is None:
+            return
+        self._finder_last_criteria = dict(criteria or {})
+        if self._economy_mode() == "offline":
+            widget.set_status(
+                "Онлайн-обновление недоступно: включён режим «Только "
+                "сохранённые данные (без сети)». Выполнен поиск только по "
+                "сохранённому кэшу.", warning=True)
+            self._on_finder_search_requested(criteria)
+            return
+        anchor, _xyz = widget.get_anchor()
+        if not anchor:
+            widget.set_status(
+                "Онлайн-обновление недоступно: не задана система-якорь.",
+                warning=True)
+            return
+        widget.set_status("Идёт синхронизация наличия модулей…")
+        radius = float((criteria or {}).get("radius_ly") or 20.0)
+        only_sys = bool((criteria or {}).get("only_system"))
+        from PySide6.QtCore import QThreadPool
+        worker = EquipWorker(anchor, radius, only_system=only_sys, refresh=True)
+        worker.finished.connect(self._on_finder_sync_finished)
+        QThreadPool.globalInstance().start(worker)
+
+    def _on_finder_sync_finished(self, res):
+        """Завершение фоновой синхронизации: защита от закрытого виджета
+        (_qt_alive), затем перечитывание кэша и локальный фильтр."""
+        widget = getattr(self, "_module_finder_widget", None)
+        if not _qt_alive(widget):
+            return
+        if isinstance(res, dict) and res.get("status") == "error":
+            widget.set_status(
+                "Синхронизация наличия модулей не удалась: %s"
+                % (str(res.get("detail") or "неизвестная ошибка")[-300:]),
+                warning=True)
+        criteria = getattr(self, "_finder_last_criteria", None) or {}
+        self._on_finder_search_requested(criteria)
+        if not _qt_alive(widget):
+            return
+        widget.set_status("Онлайн-проверка завершена в %s, показаны цены кэша."
+                          % datetime.now().strftime("%H:%M"))
+
+    def _on_finder_pick_for_slot(self, payload):
+        """Установка модуля в целевую позицию фита: проверка совместимости
+        через module_slot_fit.check_module_in_ship_slot и штатный конвейер
+        пересчёта окна (подмена позиций + ft_rebuild_fit — механизм, которым
+        пользуется применение тиров). Другие позиции НЕ затираются."""
+        widget = self._finder_widget()
+        payload = payload if isinstance(payload, dict) else {}
+        item = payload.get("module_item")
+        ctx = payload.get("slot_context")
+        if not isinstance(item, dict) or not isinstance(ctx, dict):
+            if widget is not None:
+                widget.set_status("Выберите строку модуля в таблице результатов.",
+                                  warning=True)
+            return
+        fit = getattr(self, "_fit_result", None) or {}
+        positions = list(fit.get("positions") or [])
+        pos = None
+        idx = ctx.get("fit_pos_index")
+        if isinstance(idx, int) and 0 <= idx < len(positions):
+            pos = positions[idx]
+        if pos is None:
+            key = ctx.get("fit_pos_key")
+            pos = next((p for p in positions if p.get("key") == key), None)
+        if pos is None:
+            if widget is not None:
+                widget.set_status(
+                    "Целевая позиция фита не найдена — позиции не изменены.",
+                    warning=True)
+            return
+        symbol = str(item.get("symbol") or pos.get("symbol") or "").lower()
+        catalog_mod = None
+        try:
+            modules = self._equip_catalog().get("modules") or []
+            catalog_mod = next(
+                (m for m in modules
+                 if str(m.get("symbol") or "").lower() == symbol
+                 and int(m.get("cls") or 0) == int(item.get("cls") or 0)
+                 and str(m.get("rating") or "") == str(item.get("rating") or "")),
+                None) or next(
+                (m for m in modules
+                 if str(m.get("symbol") or "").lower() == symbol), None)
+        except Exception:  # noqa: BLE001
+            catalog_mod = None
+        if catalog_mod is None:
+            if widget is not None:
+                widget.set_status(
+                    "Модуль не найден в локальном каталоге — позиция не изменена.",
+                    warning=True)
+            return
+        ship = self._ft_selected_ship() or {}
+        ship_id = ctx.get("ship_id") or ship.get("id")
+        check = module_slot_fit.check_module_in_ship_slot(catalog_mod, ship_id, ctx)
+        if not (isinstance(check, dict) and check.get("fits")):
+            if widget is not None:
+                reason = (check or {}).get("reason_ru") if isinstance(check, dict) \
+                    else "проверка не выполнена"
+                widget.set_status("Модуль не помещается в слот: %s" % reason,
+                                  warning=True)
+            return
+        new_positions = list(positions)
+        target_i = next((i for i, p in enumerate(new_positions) if p is pos
+                         or (pos.get("key") and p.get("key") == pos.get("key"))),
+                        None)
+        if target_i is None:
+            if widget is not None:
+                widget.set_status(
+                    "Целевая позиция фита не найдена — позиции не изменены.",
+                    warning=True)
+            return
+        new_pos = dict(pos)
+        new_pos.update({
+            "module": catalog_mod, "symbol": catalog_mod.get("symbol"),
+            "cls": catalog_mod.get("cls"), "rating": catalog_mod.get("rating"),
+            "cost": int(catalog_mod.get("cost") or 0),
+            "mass": float(catalog_mod.get("mass") or 0.0),
+            "fitted": True, "installed": None, "reason": "",
+            "cost_is_est": False,
+        })
+        new_positions[target_i] = new_pos
+        # Штатный конвейер пересчёта (энергия/масса/цена/таблица) — тот же
+        # механизм, что у «применения тира» (_on_tiers_apply).
+        self._ft_tier_override = {"positions": new_positions,
+                                  "ship_id": ship.get("id"), "tier": "finder"}
+        self.ft_rebuild_fit()
+        self._ft_tier_override = None
+        self.ft_subtabs.setCurrentIndex(0)
+        if widget is not None and _qt_alive(widget):
+            widget.set_status("Модуль «%s» установлен в позицию «%s» — фит "
+                              "пересчитан штатно." % (catalog_mod.get("name"),
+                                                      new_pos.get("label")))
+
+    def _on_finder_add_to_shopping(self, items):
+        """Выбранные модули — в существующий план закупки в формате позиций
+        {"pos_key","label","symbol","cost"} (build_fit_shopping_plan)."""
+        widget = self._finder_widget()
+        pos_list = []
+        for item in items or []:
+            if not isinstance(item, dict):
+                continue
+            symbol = str(item.get("symbol") or "")
+            if not symbol:
+                continue
+            cost = item.get("price")
+            if cost is None:
+                cost = item.get("station_price")
+            pos_list.append({
+                "pos_key": str(item.get("market_id")
+                               or item.get("station_name") or symbol),
+                "label": str(item.get("label") or item.get("name") or symbol),
+                "symbol": symbol,
+                "cost": cost,
+            })
+        if not pos_list:
+            if widget is not None:
+                widget.set_status("Нет выбранного модуля для плана закупки.",
+                                  warning=True)
+            return
+        self.build_fit_shopping_plan(pos_list=pos_list)
+        self.ft_subtabs.setCurrentIndex(1)
+
+    def _slot_notes_for(self, pos) -> list:
+        """Сноски инженерии/синтеза позиции для тултипа — кэш по symbol
+        (fit_slot_notes читает ed.db/чертежи; один раз на символ, WAVE-3 §4.2)."""
+        if not hasattr(self, "_slot_notes_cache"):
+            self._slot_notes_cache = {}
+        symbol = str((pos or {}).get("symbol") or "")
+        if not symbol:
+            return []
+        if symbol not in self._slot_notes_cache:
+            try:
+                lines = fit_slot_notes.combined_slot_tooltip_addendum(pos or {})
+                self._slot_notes_cache[symbol] = [
+                    normalize_tooltip(str(l)) for l in lines if str(l).strip()]
+            except Exception:  # noqa: BLE001 — сноска не роняет построение
+                self._slot_notes_cache[symbol] = []
+        return list(self._slot_notes_cache.get(symbol) or [])
+
+    def _ft_status_line(self, text: str):
+        """Короткая строка в существующем статус-баре окна (без модалок)."""
+        try:
+            self.statusBar().showMessage(str(text), 8000)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_ft_table_context_menu(self, pos):
+        """Контекстное меню правого клика строки «1. Состав фита» (WAVE-3
+        §4.2): инженерия-расчёт и синтез расходника по позиции строки."""
+        row = self.ft_table.rowAt(pos.y())
+        if row < 0:
+            return
+        menu = QMenu(self)
+        act_eng = menu.addAction("Прокачка модуля (Инженерия-расчёт)…")
+        act_syn = menu.addAction("Синтез расходника этого модуля…")
+        act = menu.exec(self.ft_table.viewport().mapToGlobal(pos))
+        if act is act_eng:
+            self._ft_eng_note_for_row(row)
+        elif act is act_syn:
+            self._ft_synthesis_note_for_row(row)
+
+    def _ft_eng_note_for_row(self, row: int):
+        """Пункт «Прокачка модуля…»: сноска slot_engineering_note + переход на
+        подвкладку «5. Инженерия-расчёт» с выбором позиции в комбо (ключ
+        комбо — "pos:<строка>", как в engineering_calc.build_selections)."""
+        positions = (getattr(self, "_fit_result", None) or {}).get("positions") or []
+        if not (0 <= row < len(positions)):
+            return
+        pos = positions[row]
+        try:
+            note = fit_slot_notes.slot_engineering_note(pos)
+        except Exception as exc:  # noqa: BLE001
+            self._ft_status_line("Сноска инженерии недоступна: %s" % exc)
+            return
+        if not note.get("can_engineer"):
+            self._ft_status_line("Для выбранного модуля в справочнике чертежей "
+                                 "нет подходящих модификаций")
+            return
+        widget = getattr(self, "_ft_eng_calc_widget", None)
+        if widget is None or not _qt_alive(widget):
+            return
+        self.ft_subtabs.setCurrentWidget(widget)
+        combo = self.ft_eng_calc_module_combo
+        idx = combo.findData("pos:%d" % row)
+        if idx < 0:
+            self._ft_status_line("Для этой позиции нет модификаций в списке "
+                                 "инженерии-расчёта (возможно, чертежи "
+                                 "недоступны в этой сборке).")
+            return
+        # currentIndexChanged -> _populate_eng_calc (модификации/ступень).
+        combo.setCurrentIndex(idx)
+        mod_combo = self.ft_eng_calc_mod_combo
+        target = 0
+        wanted = str(note.get("suggested_mod_name") or "")
+        if wanted:
+            for i in range(mod_combo.count()):
+                if wanted in mod_combo.itemText(i):
+                    target = i
+                    break
+        mod_combo.setCurrentIndex(target)
+
+    def _ft_synthesis_note_for_row(self, row: int):
+        """Пункт «Синтез расходника этого модуля…»: переход на подвкладку
+        синтеза + единый метод показа плана _update_synthesis_plan_view."""
+        positions = (getattr(self, "_fit_result", None) or {}).get("positions") or []
+        if not (0 <= row < len(positions)):
+            return
+        pos = positions[row]
+        try:
+            note = fit_slot_notes.slot_synthesis_note(pos)
+        except Exception as exc:  # noqa: BLE001
+            self._ft_status_line("Сноска синтеза недоступна: %s" % exc)
+            return
+        key = note.get("recipe_key")
+        widget = self._synth_widget()
+        if not key:
+            self._ft_status_line(str(note.get("short_label")
+                                     or "Для этого модуля рецепт синтеза не "
+                                        "предусмотрен"))
+            return
+        if widget is None:
+            return
+        self.ft_subtabs.setCurrentWidget(widget)
+        self._update_synthesis_plan_view(key, "Basic", 1)
+
+    # --- §4.3: подвкладка «7. Синтез и ресурсы» ---
+
+    def _synth_widget(self):
+        w = getattr(self, "_synthesis_resources_widget", None)
+        return w if _qt_alive(w) else None
+
+    # Технические подсказки виджета W3 (имена сигналов/методов) нарушают
+    # стандарт тултипов (§6(d) жаргон-скан test_tooltips_and_help); файл
+    # виджета вне этого заказа — замена только со стороны окна.
+    _SYNTH_TIP_FIXES = (
+        ("synthesis_plan_requested",
+         "Рассчитать синтез: список материалов на выбранный рецепт и вариант "
+         "с учётом снимка журнала игры. Сеть не используется."),
+        ("set_anchor_options",
+         "Система-якорь для поиска станций Material Trader (заполняется окном "
+         "из журнала игры и каталога систем)."),
+        ("trader_stations_requested",
+         "Найти станции Material Trader в локальном кэше станций (без сети)."),
+        ("exchange_conditions_note",
+         "Условия появления контакта Material Trader (справочно, по источнику; "
+         "в локальной БД не проверено)."),
+        ("trade_options_requested",
+         "Подобрать варианты обмена целевого материала у Material Trader: "
+         "справочный расчёт по матрицам обмена, без сети."),
+        ("only_from_owned",
+         "По умолчанию включено: искать обмены в пределах вашего запаса из "
+         "снимка журнала игры. Снять галочку — показать справочный курс без "
+         "сверки ваших остатков."),
+    )
+
+    def _sanitize_synthesis_tooltips(self, widget):
+        for w in ([widget] + list(widget.findChildren(QWidget))
+                  if widget is not None else []):
+            tip = w.toolTip()
+            if not tip:
+                continue
+            # Нормализатор тултипов может разбить токен жаргона ZWSP/пробелом
+            # («exchange_conditions_not e») — ищем по копии без пробелов.
+            flat = re.sub("[\u200b\u200c\u200d\ufeff]", "",
+                          " ".join(str(tip).split()))
+            if not re.search(r"\b[a-z]+_[a-z]+_[a-z]+\b", flat):
+                continue
+            compact = re.sub(r"\s+", "", flat)
+            for token, replacement in self._SYNTH_TIP_FIXES:
+                if token in compact:
+                    set_widget_tooltip(w, replacement)
+                    break
+
+    def _populate_synthesis_recipes(self):
+        w = self._synth_widget()
+        if w is None:
+            return
+        try:
+            data = synthesis_calc.load_synthesis_recipes()
+        except Exception as exc:  # noqa: BLE001
+            data = {"ok": False, "error": str(exc)}
+        if not data.get("ok"):
+            w.set_status("Справочник синтеза недоступен: %s"
+                         % (data.get("error") or "нет данных"), warning=True)
+            return
+        info = []
+        for rec in data.get("recipe_list") or []:
+            if not isinstance(rec, dict) or not rec.get("key"):
+                continue
+            target = str(rec.get("target") or "").lower()
+            if "for a single weapon" in target:
+                group = "Боеприпасы оружия"
+            elif "for a single module" in target:
+                group = "Расходники модулей"
+            else:
+                group = "Общие рецепты (борт/SRV)"
+            info.append({"key": rec.get("key"), "title": rec.get("title"),
+                         "group_label": group})
+        w.set_recipe_options(info)
+
+    def _populate_synthesis_materials(self):
+        """Список целей обмена — только торгуемые у Material Trader материалы
+        (material_trader.is_tradable_material; category=None исключается)."""
+        w = self._synth_widget()
+        if w is None:
+            return
+        items = []
+        try:
+            for p in material_trader._all_catalog_entries():
+                if isinstance(p, dict) and material_trader.is_tradable_material(p):
+                    items.append(p)
+        except Exception:  # noqa: BLE001 — каталог может быть недоступен
+            items = []
+        items.sort(key=lambda p: (str(p.get("type") or ""),
+                                  str(p.get("category") or ""),
+                                  str(p.get("name") or "")))
+        w.set_material_choices([(str(p["name"]), str(p["name"]))
+                                for p in items if p.get("name")])
+
+    def _update_synthesis_plan_view(self, recipe_key, variant="Basic",
+                                    repeats=1):
+        """Единый метод показа плана синтеза — им пользуются и кнопка виджета,
+        и переход из сноски «Синтез расходника…» (§4.2/§4.3, один путь)."""
+        w = self._synth_widget()
+        if w is None or not recipe_key:
+            return
+        if not w.select_recipe(str(recipe_key)):
+            w.set_status("Рецепт «%s» не найден в справочнике синтеза."
+                         % recipe_key, warning=True)
+            return
+        snapshot = None
+        try:
+            snapshot = journal_materials.read_journal_snapshot()
+        except Exception:  # noqa: BLE001 — журнал недоступен не роняет расчёт
+            snapshot = None
+        snap_label = ""
+        if isinstance(snapshot, dict):
+            if snapshot.get("available") and snapshot.get("timestamp"):
+                snap_label = "Снимок материалов: %s" % snapshot["timestamp"]
+            elif snapshot.get("unavailable_reason"):
+                snap_label = "Снимок материалов недоступен: %s" % snapshot[
+                    "unavailable_reason"]
+        try:
+            plan = synthesis_calc.synthesis_plan_for(
+                str(recipe_key), str(variant or "Basic"),
+                repeats=max(1, int(repeats or 1)),
+                materials_snapshot=snapshot)
+        except Exception as exc:  # noqa: BLE001
+            w.set_status("Расчёт синтеза не выполнен: %s" % exc, warning=True)
+            return
+        rule = ("правило: расход на один ствол/модуль; повторов — сколько "
+                "одинаковых стволов пополняете")
+        w.set_synthesis_plan(plan,
+                             shortage_label="; ".join(
+                                 x for x in (snap_label, rule) if x))
+
+    def _on_synthesis_plan_requested(self, criteria):
+        criteria = criteria if isinstance(criteria, dict) else {}
+        self._update_synthesis_plan_view(
+            criteria.get("recipe_key"), criteria.get("variant") or "Basic",
+            criteria.get("repeats") or 1)
+
+    def _on_trade_options_requested(self, criteria):
+        w = self._synth_widget()
+        if w is None:
+            return
+        criteria = criteria if isinstance(criteria, dict) else {}
+        target = str(criteria.get("target_name") or "").strip()
+        if not target:
+            w.set_status("Укажите целевой материал обмена.", warning=True)
+            return
+        snapshot = None
+        try:
+            snapshot = journal_materials.read_journal_snapshot()
+        except Exception:  # noqa: BLE001
+            snapshot = None
+        owned = None
+        if (isinstance(snapshot, dict) and snapshot.get("available")):
+            owned = snapshot.get("counts_by_canonical_name")
+        try:
+            result = material_trader.find_best_exchanges(
+                target, want_n=int(criteria.get("want_n") or 1),
+                owned_by_name=owned,
+                only_from_owned=bool(criteria.get("only_from_owned")))
+        except Exception as exc:  # noqa: BLE001
+            w.set_status("Расчёт обмена не выполнен: %s" % exc, warning=True)
+            return
+        result = dict(result or {})
+        extra = []
+        if (result.get("status") == "unknown"
+                and bool(criteria.get("only_from_owned"))):
+            extra.append("снимок журнала материалов недоступен — вариант "
+                         "справочный; снимите галочку «только из моих» для "
+                         "расчёта без учёта остатков")
+        if isinstance(snapshot, dict) and snapshot.get("unmatched"):
+            extra.append("в снимке журнала %d позиций не сопоставлены с "
+                         "реестром — варианты учитывают только сопоставленные "
+                         "материалы, часть ваших материалов может не "
+                         "учитываться" % len(snapshot["unmatched"]))
+        if extra:
+            note = str(result.get("note_ru") or "").strip()
+            result["note_ru"] = (note + "\n" if note else "") + "; ".join(extra)
+        w.set_trade_options(result)
+
+    def _find_trader_stations_offline(self, payload) -> dict:
+        """Чистая обёртка офлайн-поиска станций по локальному кэшу: НОЛЬ
+        сетевых вызовов (проверяется интеграционным тестом)."""
+        payload = payload if isinstance(payload, dict) else {}
+        only_sys = bool(payload.get("only_system"))
+        anchor_name = str(payload.get("anchor_name") or "").strip()
+        return material_trader.search_cached_material_trader_stations(
+            sync_service.local_cache_db_path(),
+            str(payload.get("trader_type") or "Raw"),
+            anchor_xyz=payload.get("anchor_xyz"),
+            radius_ly=None if only_sys else payload.get("radius_ly"),
+            only_system_name=anchor_name if (only_sys and anchor_name) else None)
+
+    def _on_trader_stations_requested(self, payload):
+        payload = payload if isinstance(payload, dict) else {}
+        if bool(payload.get("online")):
+            self._on_trader_online_refresh_requested(payload)
+            return
+        w = self._synth_widget()
+        try:
+            result = self._find_trader_stations_offline(payload)
+        except Exception as exc:  # noqa: BLE001
+            if w is not None:
+                w.set_status("Поиск станций по кэшу не выполнен: %s" % exc,
+                             warning=True)
+            return
+        stations = (result or {}).get("stations") or []
+        if w is not None:
+            w.set_trader_stations({
+                "stations": stations,
+                "note": "Данные из локального кэша станций (без сети).",
+            })
+
+    def _on_trader_online_refresh_requested(self, payload):
+        """Онлайн-обновление услуг станций: строго через офлайн-гейт режима
+        экономики; при разрешённой сети — фоновый TraderOnlineWorker с
+        stop_event и set_busy виджета."""
+        w = self._synth_widget()
+        if self._economy_mode() == "offline":
+            if w is not None:
+                w.set_status("Онлайн-обновление услуг станций недоступно: "
+                             "включён режим «Только сохранённые данные (без "
+                             "сети)»", warning=True)
+            return
+        payload = payload if isinstance(payload, dict) else {}
+        anchor = str(payload.get("anchor_name") or "").strip()
+        if not anchor:
+            if w is not None:
+                w.set_status("Онлайн-обновление недоступно: не задана "
+                             "система-якорь.", warning=True)
+            return
+        self._synth_last_payload = dict(payload)
+        stop_event = threading.Event()
+        self._synth_stop_event = stop_event
+        if w is not None:
+            w.set_busy(True)
+        from PySide6.QtCore import QThreadPool
+        worker = TraderOnlineWorker(
+            anchor, float(payload.get("radius_ly") or 20.0),
+            str(payload.get("trader_type") or "Raw"),
+            sync_service.local_cache_db_path(), stop_event)
+        worker.finished.connect(self._on_trader_online_finished)
+        QThreadPool.globalInstance().start(worker)
+
+    def _on_trader_online_finished(self, res):
+        """Завершение фонового онлайн-поиска: защита от удалённого виджета,
+        честный статус и повторная офлайн-выдача из свежего кэша."""
+        w = self._synth_widget()
+        if w is None:
+            return
+        w.set_busy(False)
+        status = str((res or {}).get("status") or "") if isinstance(res, dict) \
+            else ""
+        if status == "stopped":
+            w.set_status("Процесс остановлен пользователем.")
+            return
+        if status == "error":
+            w.set_status(str((res or {}).get("error_ru")
+                             or "Онлайн-поиск не удался"), warning=True)
+            return
+        w.set_status("Онлайн-поиск завершён — станции сохранены в кэш.")
+        payload = dict(getattr(self, "_synth_last_payload", None) or {})
+        payload["online"] = False
+        self._on_trader_stations_requested(payload)
+
+    def _on_synthesis_stop_requested(self):
+        ev = getattr(self, "_synth_stop_event", None)
+        if ev is not None:
+            ev.set()
+        w = self._synth_widget()
+        if w is not None:
+            w.set_status("Запрос остановки передан — фоновая задача "
+                         "завершается на ближайшем шаге…")
+
     def ft_rebuild_fit(self, *_args):
         ship = self._ft_selected_ship()
         if ship is None:
@@ -16123,6 +16879,15 @@ class MainWindow(QMainWindow):
                     set_item_tooltip(
                         it, (str(val) + "\n" if c == 3 else "")
                         + str(p.get("why") or ""))
+                # Ночной заказ W3 (WAVE-3.md §4.2): сноски инженерии/синтеза
+                # НИЖЕ существующих строк тултипа модуля; кэш по symbol.
+                if c == 1 and p.get("fitted") and p.get("symbol"):
+                    _w3_notes = self._slot_notes_for(p)
+                    if _w3_notes:
+                        _cur_tip = it.toolTip()
+                        set_item_tooltip(
+                            it, (_cur_tip + "\n" if _cur_tip else "")
+                            + "\n".join(_w3_notes))
                 t.setItem(i, c, it)
         warn_s = (" ВНИМАНИЕ: не поместилось позиций — %d (см. красные строки)." % res["unplaced_count"]
                   if res["unplaced_count"] else "")

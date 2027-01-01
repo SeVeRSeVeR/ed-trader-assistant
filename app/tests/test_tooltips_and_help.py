@@ -679,7 +679,9 @@ def test_tab_tooltips():
         # N6 (вечерний batch 2026-12-29): 5-я подвкладка «Инженерия-расчёт».
         # night-fit W2 (2027-01-02): добавлена 6-я подвкладка «6. Тиры по цели»
         # в конец (WAVE-2.md §4.1) — индексы 0–4 прежних подвкладок не сдвинуты.
-        check(win.ft_subtabs.count() == 6, "fit-подвкладок 6")
+        # night-fit W3 (2027-01-02): 7-я подвкладка «7. Синтез и ресурсы»
+        # в конец (WAVE-3.md §4.3) — прежние индексы по-прежнему не сдвинуты.
+        check(win.ft_subtabs.count() == 7, "fit-подвкладок 7")
         for i in range(win.ft_subtabs.count()):
             name = win.ft_subtabs.tabText(i)
             tip = win.ft_subtabs.tabToolTip(i)

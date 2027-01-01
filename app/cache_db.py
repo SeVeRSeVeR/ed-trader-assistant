@@ -488,6 +488,17 @@ def _ensure_schema(con: sqlite3.Connection) -> None:
     cols = {r[1] for r in con.execute("PRAGMA table_info(equip_modules)")}
     if "arc_price" not in cols:
         con.execute("ALTER TABLE equip_modules ADD COLUMN arc_price INTEGER")
+    # Идемпотентная миграция services_json (W3-J3, услуги станций Material
+    # Trader): колонка добавляется только если отсутствует; DROP/DELETE таблиц
+    # станций ЗАПРЕЩЕНЫ. try/except OperationalError — на случай, если
+    # параллельное подключение уже добавило колонку: перечитываем PRAGMA и
+    # продолжаем без потери соединения.
+    cols = {r[1] for r in con.execute("PRAGMA table_info(equip_stations)")}
+    if "services_json" not in cols:
+        try:
+            con.execute("ALTER TABLE equip_stations ADD COLUMN services_json TEXT")
+        except sqlite3.OperationalError:
+            cols = {r[1] for r in con.execute("PRAGMA table_info(equip_stations)")}
     # Версия схемы кэша (вердикт 03 §6.2, CACHE_SCHEMA_VERSION): только
     # повышение user_version; БД «из будущего» — один warning и продолжить.
     try:
@@ -745,6 +756,28 @@ def ship_compact_key(name: str) -> str:
     return "".join(ch for ch in str(name or "").lower() if ch.isalnum())
 
 
+def _station_services_json(s: dict) -> str | None:
+    """Нормализованный список услуг станции -> JSON-строка для services_json.
+
+    Ключ "services" отсутствует или список пуст/мусор — None: при UPDATE это
+    значит СОХРАНИТЬ прежнее значение колонки (COALESCE), пустой/старый снимок
+    не затирает ранее сохранённые непустые услуги станции."""
+    if not isinstance(s, dict) or "services" not in s:
+        return None
+    raw = s.get("services")
+    if not isinstance(raw, list):
+        return None
+    names = []
+    for item in raw:
+        if isinstance(item, str) and item.strip():
+            names.append(item.strip())
+        elif isinstance(item, dict):
+            v = item.get("name") or item.get("service")
+            if isinstance(v, str) and v.strip():
+                names.append(v.strip())
+    return json.dumps(names, ensure_ascii=False) if names else None
+
+
 def _mod_row_key(m: dict) -> str | None:
     sym = str(m.get("symbol") or "").strip()
     if sym:
@@ -765,7 +798,14 @@ def upsert_equipment_stations(db_path: Path, stations: list,
     COALESCE — частичный локальный импорт из Outfitting.json/Shipyard.json не
     затирает уже известные сведения Spansh. Списки модулей и кораблей заменяются
     только если во входной станции стоит replace_modules / replace_ships (по
-    умолчанию True)."""
+    умолчанию True).
+
+    Услуги станции (W3-J3): ключ "services" во входной записи — список строк;
+    непустой список пишется в services_json. Ключ ОТСУТСТВУЕТ или список пуст —
+    services_json остаётся NULL в insert и СОХРАНЯЕТСЯ старое значение через
+    COALESCE при конфликте (пустой/старый снимок не затирает ранее сохранённые
+    непустые услуги станции). Обновление только услуг передаёт на станцию
+    replace_modules=False / replace_ships=False — модули и корабли не стираются."""
     ts = fetched_at or _now_iso()
     st_rows = []
     repl_mod_ids = []
@@ -795,6 +835,7 @@ def upsert_equipment_stations(db_path: Path, stations: list,
             s.get("has_outfitting"), s.get("has_shipyard"),
             s.get("economy"), s.get("outfitting_updated_at"),
             s.get("shipyard_updated_at"), s.get("source") or source, ts,
+            _station_services_json(s),
         ))
         if s.get("replace_modules", True):
             repl_mod_ids.append((mid,))
@@ -832,8 +873,8 @@ def upsert_equipment_stations(db_path: Path, stations: list,
                     distance_ls, body_name, station_type, is_planetary,
                     large_pads, medium_pads, small_pads, has_outfitting,
                     has_shipyard, economy, outfitting_updated_at,
-                    shipyard_updated_at, source, source_synced_at
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    shipyard_updated_at, source, source_synced_at, services_json
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(market_id) DO UPDATE SET
                     name=excluded.name, system_name=excluded.system_name,
                     system_id64=COALESCE(excluded.system_id64, equip_stations.system_id64),
@@ -853,7 +894,8 @@ def upsert_equipment_stations(db_path: Path, stations: list,
                     outfitting_updated_at=COALESCE(excluded.outfitting_updated_at, equip_stations.outfitting_updated_at),
                     shipyard_updated_at=COALESCE(excluded.shipyard_updated_at, equip_stations.shipyard_updated_at),
                     source=excluded.source,
-                    source_synced_at=excluded.source_synced_at""", st_rows)
+                    source_synced_at=excluded.source_synced_at,
+                    services_json=COALESCE(excluded.services_json, equip_stations.services_json)""", st_rows)
             if repl_mod_ids:
                 con.executemany("DELETE FROM equip_modules WHERE market_id=?", repl_mod_ids)
             if mod_rows_all:
@@ -976,6 +1018,39 @@ def equip_station_coords_for_name(db_path: Path, system_name: str) -> tuple | No
         return None
     finally:
         con.close()
+
+
+def equip_stations_list(db_path: Path) -> list[dict]:
+    """Все кэшированные станции плоскими dict-ами с РАЗОБРАННЫЙМ services
+    (список строк; NULL/пусто/битый JSON в БД -> []). Для офлайн-поиска
+    Material Trader (app/material_trader.py) и других локальных выборок —
+    0 сетевых вызовов."""
+    con = _connect(db_path)
+    try:
+        _ensure_schema(con)
+        con.row_factory = sqlite3.Row
+        rows = con.execute(
+            "SELECT market_id, name, system_name, system_id64, x, y, z, "
+            "economy, station_type, outfitting_updated_at, source_synced_at, "
+            "services_json FROM equip_stations").fetchall()
+    finally:
+        con.close()
+    out = []
+    for r in rows:
+        d = dict(r)
+        raw = d.pop("services_json", None)
+        services = []
+        if raw:
+            try:
+                parsed = json.loads(raw)
+            except ValueError:
+                parsed = []
+            if isinstance(parsed, list):
+                services = [str(x).strip() for x in parsed
+                            if isinstance(x, str) and str(x).strip()]
+        d["services"] = services
+        out.append(d)
+    return out
 
 
 def equip_stats(db_path: Path) -> dict:

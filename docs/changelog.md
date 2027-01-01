@@ -1652,4 +1652,37 @@
   пересчёта ступеней: 0.30 с (порог 0.4 с — фоновый воркер не потребовался). Старые
   тесты с фиксацией числа подвкладок обновлены 5→6 в трёх файлах (`test_tooltips_and_help`,
   `test_engineering_calc_ui`, `test_engineering_ui_date`). Полный
-  `run_all.py` — 187 файлов (отчёты `_expert_reports/20270102-fit-night/W2-review.md`).
+  `run_all.py` — 187 файлов (отчёты `_expert_reports/20270102-fit-night/W2-review.md`).- 2027-01-02 (ночная сессия night-fit, Волна 3 — поиск модулей, синтез, Material Trader):
+  (1) Пачка 3A: `app/module_slot_fit.py` (过滤 «модуль в слот корабля» отделён от
+  «площадка станции»), `app/synthesis_calc.py` (справочник 28 рецептов синтеза из
+  `data/synthesis/synthesis_recipes.json`, источник Fandom Synthesis; исключения рецепта
+  {po, ntp, sdm}), `app/fit_slot_notes.py` (сноски «Инженерия»/«Синтез» к строкам фита),
+  расширение `equipment_engine.filter_availability_rows` 11 параметрами (slot_context,
+  weapon_mount, required_damage_types, потолок CR/Merc Coins, свежесть, скрытие
+  установленных и т.п.) + счётчики отсева в meta; guard `compute_material_shortage`
+  от snapshot=None в `journal_materials.py`.
+  (2) Пачка 3B: `app/material_trader.py` (обмен Raw/Manufactured/Encoded по матрицам
+  5×5 same/cross category, кратность пачек k=ceil, статусы ok/unknown/
+  no_feasible_exchange/not_tradable; данные — `data/synthesis/material_trader_tables.json`;
+  онлайн-поиск станций только через Spansh, ≤6 запросов, пауза ≥2 с, stop_event),
+  идемпотентная миграция колонки `services_json` в `app/cache_db.py` (DROP TABLE нет,
+  данные модулей станций сохраняются), `tools/sync/fetch_equipment.py` (услуги станций);
+  пассивный виджет `app/ui_module_finder.py` (диалог «Найти модуль для слота…», сигналы
+  search/online/pick/shopping без exec(), контракт criteria проверен inspect.signature).
+  (3) Пачка 3C: `app/ui_synthesis_resources.py` — подвкладка «7. Синтез и ресурсы»
+  (внутренние вкладки «Синтез расходников»/«Обмен и Material Trader», расчёт по рецепту
+  с остатками из снимка журнала, подбор обменов, станции из кэша, кнопка остановки
+  онлайн-поиска, копирование ссылки Inara из константы модуля).
+  (4) Интеграция `app/window.py`: фабрика диалога поиска без exec(), все обработчики
+  сигналов с офлайн-гейтом режима «Только сохранённые данные (без сети)» (0 сетевых
+  вызовов при запрещённой сети) и защитой от закрытых Qt-виджетов; сноски fit_slot_notes
+  в тултип строк фита (кэш по symbol); два пункта в контекстное меню строки фита
+  («Прокачка модуля…», «Синтез расходника…»); подвкладка 7 в конец ft_subtabs
+  (8 главных вкладок целы). Новые тесты: test_module_slot_fit, test_synthesis_calc,
+  test_fit_slot_notes, test_material_trader, test_station_services_cache,
+  test_ui_module_finder, test_ui_synthesis_resources, test_ui_wave3_integration (7
+  проверок §4.5). Старые тесты обновлены 6→7 подвкладок в трёх файлах. Новые данные
+  `data/synthesis/material_trader_tables.json` и `data/fdevids/material.csv` в git не
+  коммитятся (data/ игнорируется), резервные копии — `instructions/.../ref/` вне git.
+  Полный `run_all.py` — 195 файлов, RC=0 (отчёты
+  `_expert_reports/20270102-fit-night/W3-review.md`, APPROVED, blocker/major 0).
