@@ -128,8 +128,10 @@ def test_subtab_created():
     """(а) 5-я подвкладка: имя дословно, тултип непустой ≤ 80; 1-4 на месте."""
     win = _make_window()
     try:
-        check(win.ft_subtabs.count() == 5,
-              "ft_subtabs: 5 подвкладок (получено %d)"
+        # night-fit W2 (2027-01-02): 6-я подвкладка «6. Тиры по цели» добавлена
+        # в конец (WAVE-2.md §4.1) — индексы 0–4 прежних подвкладок не сдвинуты.
+        check(win.ft_subtabs.count() == 6,
+              "ft_subtabs: 6 подвкладок (получено %d)"
               % win.ft_subtabs.count())
         check(win.ft_subtabs.tabText(4) == "5. Инженерия-расчёт [ОЦЕНКА]",
               "имя 5-й подвкладки дословно: %r" % win.ft_subtabs.tabText(4))

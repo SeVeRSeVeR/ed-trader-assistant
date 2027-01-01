@@ -91,8 +91,10 @@ def test_subtab_created_and_topic36():
     try:
         # N6 (вечерний batch 2026-12-29): добавлена 5-я подвкладка
         # «5. Инженерия-расчёт [ОЦЕНКА]» — имена 1-4 НЕ сдвинуты.
-        check(win.ft_subtabs.count() == 5,
-              "ft_subtabs: 5 подвкладок (получено %d)" % win.ft_subtabs.count())
+        # night-fit W2 (2027-01-02): 6-я подвкладка «6. Тиры по цели» в конец
+        # (WAVE-2.md §4.1) — индексы 0–4 прежних подвкладок не сдвинуты.
+        check(win.ft_subtabs.count() == 6,
+              "ft_subtabs: 6 подвкладок (получено %d)" % win.ft_subtabs.count())
         check(win.ft_subtabs.tabText(3) == "4. Инженерия (справка)",
               "имя 4-й подвкладки дословно: %r" % win.ft_subtabs.tabText(3))
         check(win.ft_subtabs.tabText(4) == "5. Инженерия-расчёт [ОЦЕНКА]",

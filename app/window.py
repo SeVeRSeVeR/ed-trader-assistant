@@ -42,12 +42,15 @@ from PySide6.QtWidgets import (
 
 from app import (age_scale, autostart, cache_db, engineering_calc,
                  engineering_lookup, equipment_engine, fit_engine, fit_legend,
-                 game_session, hull_armor, i18n,
-                 journal_tracker, jump_range, loadout_fit, market_import,
+                 fit_power_priorities, fit_ship_stats, fit_target_damage,
+                 fit_tier_engineering, fit_tier_steps, fit_tiers, game_session,
+                 hull_armor, i18n, journal_materials, journal_tracker,
+                 jump_range, loadout_fit, market_import,
                  mining_trade_bridge, missions_helper, profile_transfer,
                  quick_check,
                  refresh_service, risk, ship_guide, sync_service,
                  update_check)
+from app.ui_fit_tiers import FitTiersWidget
 from app.version_info import (APP_VERSION, RELEASE_NOTES, read_build_info)
 from app.chain_engine import ChainConfig, build_chains
 from app.fit_damage_base import DAMAGE_TYPE_RU, aggregate_damage_base
@@ -15554,6 +15557,29 @@ class MainWindow(QMainWindow):
         self.ft_subtabs.setTabToolTip(
             _si, "Оценка «до/после» для одной инженерной модификации "
                  "в текущем фите.")
+        # Ночное задание W2 (WAVE-2.md §4.1): подвкладка «6. Тиры по цели» —
+        # виджет получает готовый payload и отдаёт действия сигналами;
+        # добавляется В КОНЕЦ (индексы 0–4 прежних подвкладок не сдвигаются).
+        self._ft_tier_override = None
+        self.ft_tiers_widget = FitTiersWidget()
+        self.ft_tiers_widget.set_presets(fit_engine.preset_choices_meta())
+        try:
+            _tier_ships = sorted(
+                ((str(s.get("id")), str(s.get("name")))
+                 for s in (self._equip_catalog().get("ships") or [])
+                 if s.get("id")),
+                key=lambda t: t[1])
+        except Exception:  # noqa: BLE001
+            _tier_ships = []
+        self.ft_tiers_widget.set_target_ships(_tier_ships)
+        self.ft_tiers_widget.recalc_requested.connect(self._on_tiers_recalc)
+        self.ft_tiers_widget.apply_tier_requested.connect(self._on_tiers_apply)
+        self.ft_tiers_widget.shopping_requested.connect(self._on_tiers_shopping)
+        self.ft_tiers_widget.compare_stats_requested.connect(self._on_tiers_compare)
+        _si6 = self.ft_subtabs.addTab(self.ft_tiers_widget, "6. Тиры по цели")
+        self.ft_subtabs.setTabToolTip(
+            _si6, "Тиры T0–T3b: цены перехода, докупка к моему кораблю, "
+                  "сравнение с Loadout.")
         self.ft_subtabs.currentChanged.connect(self._on_fit_subtab_changed)
 
         self.ft_guide_only_rec_chk.toggled.connect(lambda *_a: self._apply_guide_filter())
@@ -15620,6 +15646,365 @@ class MainWindow(QMainWindow):
         _show_text_dialog(self, "Подробная памятка по обозначениям фита",
                           fit_legend.legend_text())
 
+    # ---------------- Ночное задание W2: «6. Тиры по цели» (§4.1–§4.2) -------
+
+    def _ft_loadout_positions_from_journal(self, ld):
+        """Позиции из установленного Loadout журнала в минимальном формате
+        fit_engine (symbol + каталожная запись модуля) — для пересчёта
+        характеристик «Ваш корабль сейчас» (respect_on_off=True). Модуль,
+        которого нет в каталоге, пропускается честно (не выдумывается)."""
+        if not ld:
+            return []
+        cat_mods = {}
+        for m in self._equip_catalog().get("modules") or []:
+            sym = str(m.get("symbol") or "").strip().lower()
+            if sym:
+                cat_mods[sym] = m
+        details = ld.get("items_detail") or []
+        positions = []
+        for i, sym in enumerate(ld.get("item_list") or []):
+            m = cat_mods.get(str(sym).strip().lower())
+            if m is None:
+                continue
+            d = details[i] if i < len(details) and isinstance(details[i], dict) else {}
+            positions.append({
+                "key": "loadout_%d" % i,
+                "label": str(m.get("name") or sym),
+                "symbol": str(m.get("symbol") or sym),
+                "fitted": True,
+                "installed": True,
+                "on": bool(d.get("on", True)),
+                "module": {"name": m.get("name"),
+                           "symbol": m.get("symbol"),
+                           "cls": m.get("cls"),
+                           "rating": m.get("rating"),
+                           "grp": m.get("grp"),
+                           "mount": m.get("mount"),
+                           "mass": m.get("mass"),
+                           "power": m.get("power")},
+                "cost": m.get("cost"),
+            })
+        return positions
+
+    def _ft_tier_power_stats(self, ship, positions):
+        """power_stats ступени через штатный fit_engine.compute_power_stats
+        (масса брони — выбранная в фите, единая точка прибавки)."""
+        bh_sel = self._ft_selected_bulkhead()
+        pp_combo = getattr(self, "ft_pp_rating_combo", None)
+        return fit_engine.compute_power_stats(
+            ship, positions,
+            self._equip_catalog().get("core_modules"),
+            self._equip_catalog().get("core_by_symbol"),
+            pp_rating=((pp_combo.currentData() or "A") if pp_combo is not None else "A"),
+            bulkhead_mass_t=(float(bh_sel.get("mass") or 0.0)
+                             if bh_sel is not None else None))
+
+    @staticmethod
+    def _ft_money_cr(value):
+        return fmt_cr(value, dash="—")
+
+    def _on_tiers_recalc(self, params):
+        w = self.ft_tiers_widget
+        ship = self._ft_selected_ship()
+        if ship is None:
+            w.set_comparison_data({"rows": []})
+            w.status_label.setText(
+                "Каталог кораблей недоступен — тиры построить нельзя.")
+            return
+        preset_key = params.get("preset_key") or "laser_mining"
+        try:
+            stock = fit_tiers.build_stock_tiers(
+                ship["id"], preset_key=preset_key,
+                budget_cr=params.get("budget_cr"),
+                preferred_mount=params.get("preferred_mount"),
+                allow_special_currency=bool(params.get("allow_special_currency")))
+        except Exception as exc:  # noqa: BLE001
+            w.set_comparison_data({"rows": []})
+            w.status_label.setText(
+                "Стоковые тиры не построены: %s" % exc)
+            return
+        tiers = list(stock.get("tiers") or [])
+        snap = None
+        try:
+            snap = journal_materials.read_journal_snapshot()
+        except Exception:  # noqa: BLE001
+            snap = None
+        eng_notes = []
+        try:
+            base_positions = None
+            for t in tiers:
+                if t.get("tier") == "T1":
+                    base_positions = t.get("positions")
+                    break
+            eng = fit_tier_engineering.build_engineering_tiers(
+                ship["id"], preset_key=preset_key,
+                base_positions=base_positions,
+                materials_snapshot=snap,
+                engineer_progress=(snap.get("engineers")
+                                   if snap and snap.get("has_engineer_progress")
+                                   else None),
+                preferred_mount=params.get("preferred_mount"))
+            tiers.extend(eng.get("tiers") or [])
+            eng_notes.append(
+                "инженерные ступени T3a/T3b построены на базе стоковой ступени "
+                "T1 (рабочий сток)")
+        except Exception as exc:  # noqa: BLE001
+            eng_notes.append("инженерные ступени недоступны: %s" % exc)
+        ld = None
+        try:
+            ld = equipment_engine.read_player_installed_loadout()
+        except Exception:  # noqa: BLE001
+            ld = None
+        cur_pos = []
+        if ld and str(ld.get("ship_id") or "").strip().lower() == str(ship.get("id") or "").strip().lower():
+            cur_pos = self._ft_loadout_positions_from_journal(ld)
+        mode = params.get("price_mode") or "zero"
+        try:
+            steps = fit_tier_steps.build_tier_comparison_rows(
+                cur_pos, (ld or {}).get("item_list") or [], tiers,
+                mode=mode, ship=ship,
+                loadout_ship=(ld.get("ship_label") if ld else None))
+        except Exception as exc:  # noqa: BLE001
+            w.set_comparison_data({"rows": []})
+            w.status_label.setText("Строки сравнения не построены: %s" % exc)
+            return
+        rows_out = []
+        snap_age = ""
+        if snap and snap.get("timestamp"):
+            snap_age = "снимок материалов: %s" % snap.get("timestamp")
+        for row in steps.get("rows") or []:
+            is_cur = bool(row.get("is_current"))
+            notes = list(row.get("warnings") or [])
+            if is_cur:
+                notes.append("строка «Ваш корабль сейчас» — не тир; кнопки "
+                             "применения/докупки для неё недоступны")
+            for t in tiers:
+                if t.get("tier") == row.get("tier"):
+                    notes.extend(t.get("warnings") or [])
+                    if t.get("engineer_caveat_ui"):
+                        notes.append(str(t["engineer_caveat_ui"]))
+                    break
+            zero_txt = "%s CR (модули, без корпуса)" % self._ft_money_cr(row.get("cost_cr"))
+            if row.get("cost_partial"):
+                zero_txt += " — %s" % (row.get("cost_note") or "по известным ценам [ОЦЕНКА]")
+            if row.get("merc_coins_total"):
+                zero_txt += "; Merc Coins: %d (не складываются с CR)" % int(row["merc_coins_total"])
+            if row.get("topup_available"):
+                top_txt = "докупка к моему кораблю: %s CR" % self._ft_money_cr(row.get("topup_cr"))
+                if row.get("topup_merc_coins"):
+                    top_txt += "; Merc Coins: %d" % int(row["topup_merc_coins"])
+            else:
+                top_txt = row.get("topup_note") or "недоступно (нет Loadout)"
+            if row.get("delta_step_cost_cr") is not None:
+                notes.append("переход к предыдущей ступени: %s CR (%s)"
+                             % (self._ft_money_cr(row.get("delta_step_cost_cr")),
+                                row.get("delta_step_note")
+                                or "докупка модулей без учёта выкупа старых"))
+            metric = row.get("metric_value")
+            metric_txt = ("—" if metric is None else str(metric))
+            metric_delta = row.get("delta_metric")
+            metric_delta_txt = "—" if metric_delta is None else str(metric_delta)
+            if row.get("delta_metric_pct") is not None:
+                metric_delta_txt += " (%s%%)" % row.get("delta_metric_pct")
+            energy_txt = "—"
+            plan = None
+            tier_positions = row.get("positions") or []
+            if tier_positions:
+                try:
+                    stats = self._ft_tier_power_stats(ship, tier_positions)
+                    plan = fit_power_priorities.compute_priority_plan(
+                        tier_positions, stats)
+                    energy_txt = "энергия: %g МВт генератор (баланс %g МВт), %s" % (
+                        float(stats.get("pp_gen_mw") or 0),
+                        float(stats.get("balance_mw") or 0),
+                        "сходится" if stats.get("power_ok") else "НЕ сходится")
+                    if plan.get("requires_ingame_priorities"):
+                        notes.append("⚠ требует настройки приоритетов в игре — "
+                                     "см. чек-лист в диалоге «Характеристики и урон…»")
+                    if plan.get("priority_1_overflow") or not plan.get("flight_ok", True):
+                        notes.append("⚠ не хватает энергии даже на критическую "
+                                     "группу приоритета")
+                except Exception:  # noqa: BLE001
+                    energy_txt = "энергия: расчёт недоступен"
+            rows_out.append({
+                "is_current_loadout": is_cur,
+                "tier": row.get("tier"),
+                "title": row.get("title") or "",
+                "positions": tier_positions,
+                "cell_zero_cr": zero_txt,
+                "cell_topup_cr": top_txt,
+                "step_display": row.get("title") or "",
+                "metric_display": metric_txt,
+                "metric_delta_display": metric_delta_txt,
+                "energy_mass_display": energy_txt,
+                "notes": "; ".join(str(n) for n in notes) if notes else "",
+                "shopping_positions": self._ft_positions_to_shopping_format(tier_positions),
+                "topup_shopping_positions": (
+                    fit_tier_steps.collect_topup_shopping_positions(row)
+                    if row.get("topup_available") else []),
+                "priority_plan": plan,
+                "ship_id": ship.get("id"),
+            })
+        w.set_comparison_data({
+            "rows": rows_out,
+            "header_notes": ("; ".join(eng_notes + ([snap_age] if snap_age else []))),
+        })
+        w.status_label.setText(
+            "Построено строк: %d (стоковые T0–T2 + инженерные T3a/T3b). "
+            "Цены — по каталогу [ОЦЕНКА]; Merc Coins не складываются с CR."
+            % len(rows_out))
+
+    @staticmethod
+    def _ft_positions_to_shopping_format(positions):
+        """Список позиций ступени в формате плана закупки проекта
+        ({"pos_key","label","symbol","cost"}) — как _ft_positions_to_buy."""
+        out = []
+        for p in positions or []:
+            if not p.get("fitted", True) or not p.get("symbol"):
+                continue
+            out.append({"pos_key": p.get("key") or str(p.get("symbol")),
+                        "label": p.get("label") or str(p.get("symbol")),
+                        "symbol": p.get("symbol"),
+                        "cost": p.get("cost")})
+        return out
+
+    def _on_tiers_apply(self, tier_row):
+        if not tier_row or not tier_row.get("positions"):
+            self.ft_tiers_widget.status_label.setText(
+                "Выберите строку тира (не строку «Ваш корабль сейчас»).")
+            return
+        ship = self._ft_selected_ship()
+        if ship is not None and str(tier_row.get("ship_id") or "") not in ("", str(ship.get("id") or "")):
+            self.ft_tiers_widget.status_label.setText(
+                "Ступень построена для другого корабля — выберите её заново "
+                "для текущего корабля.")
+            return
+        # Одноразовое применение: позиции тира подменяются в ТОМ ЖЕ
+        # существующем конвейере ft_rebuild_fit (энергия/масса/цена/таблица
+        # пересчитываются штатно); «Пересобрать» возвращает пресет.
+        self._ft_tier_override = tier_row
+        self.ft_rebuild_fit()
+        self._ft_tier_override = None
+        self.ft_tiers_widget.status_label.setText(
+            "Тир %s применён в «1. Состав фита» (пересчитан штатно). "
+            "Кнопка «Пересобрать» вернёт пресет." % (tier_row.get("tier") or "?"))
+
+    def _on_tiers_shopping(self, pos_list):
+        if not pos_list:
+            self.ft_tiers_widget.status_label.setText(
+                "В выбранной ступени нет позиций для покупки.")
+            return
+        self.build_fit_shopping_plan(pos_list=list(pos_list))
+        self.ft_subtabs.setCurrentIndex(1)
+
+    def _on_tiers_compare(self, tier_row):
+        params = self.ft_tiers_widget.current_params()
+        content = self._build_tier_compare_content(
+            tier_row, params.get("target_ship_id"))
+        _show_text_dialog(self, "Характеристики корабля и урон против цели [ОЦЕНКА]",
+                          content)
+
+    def _build_tier_compare_content(self, tier_row, target_ship_id):
+        """Содержимое диалога «Мой Loadout ↔ ступень тира»: характеристики
+        (fit_ship_stats) + приведённый урон по щитам/корпусу цели
+        (fit_target_damage) + чек-лист приоритетов. Ничего не открывает —
+        только возвращает текст (DOD §4.2)."""
+        lines = []
+        ship = self._ft_selected_ship()
+        if ship is None:
+            return "Каталог кораблей недоступен — сравнение недоступно."
+        ld = None
+        try:
+            ld = equipment_engine.read_player_installed_loadout()
+        except Exception:  # noqa: BLE001
+            ld = None
+        a_positions = []
+        a_label = "Ваш корабль сейчас"
+        if ld and str(ld.get("ship_id") or "").strip().lower() == str(ship.get("id") or "").strip().lower():
+            a_positions = self._ft_loadout_positions_from_journal(ld)
+            if ld.get("timestamp"):
+                a_label += " (Loadout от %s)" % ld["timestamp"]
+        tier_positions = (tier_row or {}).get("positions") or []
+        b_label = "Ступень %s" % ((tier_row or {}).get("title") or "?")
+        bh = self._ft_selected_bulkhead()
+        bh_note = ("Броня в сравнении: %s (одна на обе стороны)"
+                   % (bh.get("name") if bh else "не выбрана (стоковая)"))
+        lines.append(bh_note)
+        lines.append("Корпус: %s. Цель урона: %s%s."
+                     % (ship.get("name"),
+                        (target_ship_id or "не выбрана"),
+                        " — стоковый профиль защиты [МОДЕЛЬ]" if target_ship_id else ""))
+        lines.append("Модель не учитывает промахи, манёвры и реальные бустеры "
+                     "цели; не обещает точное время боя [ОЦЕНКА].")
+        if not a_positions:
+            lines.append("Loadout текущего корабля не найден в журнале — "
+                         "сравнение с вашим кораблём недоступно; показан "
+                         "расчёт ступени отдельно.")
+        try:
+            stats_b = fit_ship_stats.compute_ship_fit_stats(
+                ship, tier_positions,
+                bulkhead_row=bh, respect_on_off=False)
+        except Exception as exc:  # noqa: BLE001
+            stats_b = None
+            lines.append("Характеристики ступени не посчитаны: %s" % exc)
+        if a_positions and stats_b is not None:
+            try:
+                stats_a = fit_ship_stats.compute_ship_fit_stats(
+                    ship, a_positions, bulkhead_row=bh, respect_on_off=True)
+                rows = fit_ship_stats.compare_two_fit_stats(
+                    stats_a, stats_b, a_label, b_label)
+                lines.append("")
+                lines.append("=== Характеристики: %s ↔ %s ===" % (a_label, b_label))
+                for row in rows:
+                    metric, va, vb, delta, dpct, note = row
+                    lines.append("%s: %s | %s | Δ %s%s"
+                                 % (metric, va, vb, delta,
+                                    (" (%s)" % dpct) if dpct not in (None, "") else ""))
+            except Exception as exc:  # noqa: BLE001
+                lines.append("Сравнение характеристик недоступно: %s" % exc)
+        elif stats_b is not None:
+            lines.append("")
+            lines.append("=== Характеристики: %s (отдельно, сравнение недоступно) ===" % b_label)
+            try:
+                wsec = stats_b.get("weapons") or {}
+                sh = stats_b.get("shield") or {}
+                hu = stats_b.get("hull") or {}
+                lines.append("Щит всего: %s МДж [МОДЕЛЬ]" % sh.get("total_mj"))
+                lines.append("Прочность корпуса: %s" % hu.get("total_armor"))
+                lines.append("Базовый DPS: %s" % wsec.get("base_dps"))
+            except Exception:  # noqa: BLE001
+                pass
+        if target_ship_id and tier_positions:
+            try:
+                dmg_b = fit_target_damage.compute_target_damage(
+                    tier_positions, target_ship_id=target_ship_id)
+                lines.append("")
+                lines.append("=== Урон против цели (%s) [МОДЕЛЬ] ===" % target_ship_id)
+                lines.append("DPS по щитам цели: %g; по корпусу цели: %g"
+                             % (dmg_b.get("effective_dps_vs_shields") or 0,
+                                dmg_b.get("effective_dps_vs_hull") or 0))
+                if a_positions:
+                    dmg_a = fit_target_damage.compute_target_damage(
+                        a_positions, target_ship_id=target_ship_id)
+                    for row in fit_target_damage.compare_target_damage(
+                            dmg_a, dmg_b, a_label, b_label):
+                        metric, va, vb, delta, dpct, note = row
+                        lines.append("%s: %s | %s | Δ %s" % (metric, va, vb, delta))
+                for wmsg in (dmg_b.get("warnings") or [])[:5]:
+                    lines.append("⚠ %s" % wmsg)
+            except Exception as exc:  # noqa: BLE001
+                lines.append("Расчёт урона по цели недоступен: %s" % exc)
+        plan = (tier_row or {}).get("priority_plan") or {}
+        if plan.get("requires_ingame_priorities") or plan.get("priority_1_overflow"):
+            lines.append("")
+            lines.append("=== Настройка приоритетов в игре (вручную в правой "
+                         "панели HUD → Modules) ===")
+            try:
+                lines.extend(fit_power_priorities.format_priority_checklist(plan))
+            except Exception:  # noqa: BLE001
+                lines.append("чек-лист приоритетов недоступен")
+        return "\n".join(lines)
+
     def ft_rebuild_fit(self, *_args):
         ship = self._ft_selected_ship()
         if ship is None:
@@ -15657,6 +16042,18 @@ class MainWindow(QMainWindow):
             pp_rating=((pp_combo.currentData() or "A") if pp_combo is not None else "A"),
             core_modules=self._equip_catalog().get("core_modules"),
             core_by_symbol=self._equip_catalog().get("core_by_symbol"))
+        # Ночное задание W2 (§4.1): одноразовое применение ступени «Тиры по
+        # цели» — позиции тира подменяют позиции пресета в ТОМ ЖЕ конвейере
+        # (энергия/масса/цена/таблица пересчитываются штатно ниже).
+        ovr = getattr(self, "_ft_tier_override", None)
+        if ovr and ovr.get("positions"):
+            cur_ovr = self._ft_selected_ship()
+            if cur_ovr is not None and str(ovr.get("ship_id") or "") == str(cur_ovr.get("id") or ""):
+                res = dict(res)
+                res["positions"] = list(ovr["positions"])
+                res["tier_override"] = ovr.get("tier")
+            else:
+                self._ft_tier_override = None
         # Волна 2 (вердикт §7.1): масса выбранной брони корпуса — ЕДИНАЯ точка
         # прибавки fit_engine.compute_power_stats(bulkhead_mass_t=...); сырое
         # значение из ed.db ship_bulkheads. «Не выбрана» (None) — стоковое
@@ -16159,17 +16556,22 @@ class MainWindow(QMainWindow):
                         "symbol": p["symbol"], "cost": p["cost"]})
         return out
 
-    def build_fit_shopping_plan(self, *_args):
+    def build_fit_shopping_plan(self, *_args, pos_list=None):
         if self._fit_result is None:
             self.ft_rebuild_fit()
         fit = self._fit_result
-        if fit is None:
+        if fit is None and pos_list is None:
             return None
+        if fit is None:
+            # Ночное задание W2 (§4.1): план закупки из позиций ступени
+            # «Тиры по цели» без собранного фита — заголовок обобщённый.
+            fit = {"preset_title": "ступень «Тиры по цели»", "ship_name": ""}
         anchor = self.ft_anchor_combo.currentText().strip()
         if not anchor:
             self.ft_plan_status_label.setText("Укажите систему «От системы» для поиска магазинов фита.")
             return None
-        pos_list = self._ft_positions_to_buy()
+        if pos_list is None:
+            pos_list = self._ft_positions_to_buy()
         cm_mod, _ = self._equip_cost_maps()
         cat = self._equip_catalog()
         only_sys = self.ft_only_system_chk.isChecked()
