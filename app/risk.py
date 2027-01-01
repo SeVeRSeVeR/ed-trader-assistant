@@ -204,7 +204,7 @@ def risk_label(category: str | None) -> str:
                 + _SMUGGLER_NOTE)
     if category == "unpoliced":
         return ("уровень закона: Un-Policed — уровень закона для "
-                "необитаемых систем (консенсусная заметка проекта). "
+                "необитаемых систем. "
                 + _SMUGGLER_NOTE)
     token = SECURITY_TOKENS.get(category)
     if token is None:

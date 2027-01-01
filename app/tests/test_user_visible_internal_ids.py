@@ -20,8 +20,10 @@
 Запрещённые паттерны (internal-ids): «GAPS ED-NN», «EXEC-XX», «meta.<ключ>»,
 known_discrepancies, fdname, MC_..., «id NN» (2-3 цифры), cross_check,
 fast_markets/fast_prices/price_ts, «ED-NN» (однопунктная ссылка на решение —
-WM-UX-C1 P1). Пути (local_cache.db, Market.json, Journal.*.log) НЕ запрещены
-— это допустимые видимые строки.
+WM-UX-C1 P1); W6-B T-4 (R3-1): «F-TR-NN», «DEF-NN», «GAPS», «GAP-N»,
+«FIX-N», «WM-*», «BD-N», «N#-анализ», «N#-N», «R#/P#-», «M#-», «QA-N»,
+«этап NN», «вердикт» (набор расширен — усиление). Пути (local_cache.db,
+Market.json, Journal.*.log) НЕ запрещены — это допустимые видимые строки.
 
 Запуск из корня проекта:
     QT_QPA_PLATFORM=offscreen python app/tests/test_user_visible_internal_ids.py
@@ -71,6 +73,24 @@ _PATTERNS = (
                             re.IGNORECASE)),
     # WM-UX-C1 P1: однопунктные ссылки на внутренние решения («ED-26» и т.п.)
     ("ED-NN", re.compile(r"\bED-\d+\b")),
+    # W6-B T-4 (R3-1): префиксы класса «F-TR-1» в видимом тултипе колонки
+    # прошли мимо набора — хит не ловился. Набор расширен (усиление, не
+    # ослабление): те же классы идентификаторов/жаргона, что и в статическом
+    # зонде _scratch/night30-lab/w6b_ids_sweep.py.
+    ("F-TR-NN", re.compile(r"\bF-TR-\d+")),
+    ("DEF-NN", re.compile(r"\bDEF-\d+")),
+    ("GAPS", re.compile(r"\bGAPS\b")),
+    ("GAP-N", re.compile(r"\bGAP-\d+\b")),
+    ("FIX-N", re.compile(r"\bFIX-\d+\b")),
+    ("WM-*", re.compile(r"\bWM-[A-Z0-9]")),
+    ("BD-N", re.compile(r"\bBD-\d+\b")),
+    ("N#-анализ", re.compile(r"\bN\d+-анализ\b")),
+    ("N#-N", re.compile(r"\bN\d+-\d+\b")),
+    ("R#/P#-", re.compile(r"\b[RP]\d+-[A-ZА-ЯЁ0-9]")),
+    ("M#-", re.compile(r"\bM\d-[A-ZА-ЯЁ0-9]")),
+    ("QA-N", re.compile(r"\bQA-\d+\b")),
+    ("этап NN", re.compile(r"\bэтап \d+\b", re.IGNORECASE)),
+    ("вердикт", re.compile(r"\bвердикт", re.IGNORECASE)),
 )
 
 # Кросс-волновой allowlist («почему хит не падает») — СТРОГИЙ: запись живёт

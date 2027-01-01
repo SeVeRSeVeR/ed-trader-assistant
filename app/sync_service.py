@@ -1127,7 +1127,14 @@ def region_cache_path(anchor: str, radius_ly: float,
 
 def region_cache_market_origin(cache) -> str:
     """Истинное происхождение рынков в кэше: `game_import` | `network` |
-    `unknown` (корень D-6, QA-раунд 2027-01-01).
+    `mixed` | `unknown` (корень D-6, QA-раунд 2027-01-01; полный набор
+    из четырёх значений — T-2, волна W6-A).
+
+    `mixed` возникает, когда в кэше ОДНОВРЕМЕННО есть станции с игровым
+    источником (`source` содержит "game") и сетевые (ненулевой `source`
+    без "game") — штатный сценарий: сетевой синк `--only-anchor`, затем
+    «Рынок из игры» для другой станции той же системы
+    (`app/market_import.py:186-191` сохраняет чужие станции).
 
     Почему НЕ `meta.source` и НЕ один маркер `fallback_source`: маркер
     `anchor_import` ставится на оба происхождения (импорт рынка из игры И
@@ -1160,6 +1167,33 @@ def region_cache_market_origin(cache) -> str:
     if game and network:
         return "mixed"
     return "unknown"
+
+
+def region_cache_origin_phrase(origin: str) -> str:
+    """ЕДИНЫЙ источник текста происхождения anchor-кэша (T-1, волна W6-A):
+    фразу-утверждение используют ОБА производителя видимого текста —
+    оконная строка «Источник:» (`app/window.py::_source_note_for_cache`)
+    и `detail` `fetch_region_data` (ветка cache_hit) — поэтому утверждение
+    о происхождении не может разойтись между ними.
+
+    Значения — из `region_cache_market_origin`: `game_import`, `network`,
+    `mixed`, `unknown`. Защита от fall-through: ЛЮБОЕ значение вне чётвёрки
+    (включая гипотетическое пятое) получает честное «происхождение рынков
+    в кэше не определено» — НИКОГДА «импорт рынка из игры» (принцип
+    подписанного решения D-6: печатать игровой импорт ТОЛЬКО когда
+    источник действительно игровой).
+    """
+    if origin == "game_import":
+        return "использован импорт рынка из игры (только система якоря)"
+    if origin == "network":
+        return ("использован сохранённый кэш системы-якоря "
+                "(синхронизация региона)")
+    if origin == "mixed":
+        return ("использован кэш системы-якоря со смешанным происхождением "
+                "рынков (часть станций — импорт из игры, часть — сетевая "
+                "синхронизация)")
+    return ("использован сохранённый кэш системы-якоря (происхождение "
+            "рынков в кэше не определено)")
 
 
 def region_cache_radii(anchor: str) -> list[float]:
@@ -2043,32 +2077,25 @@ def fetch_region_data(anchor: str, radius_ly: float,
             if (cached.get("meta") or {}).get("fallback_source") == "anchor_import":
                 anchor_key = region_cache_path(anchor, radius_ly,
                                                only_anchor=True).name
-                # Корень D-6 (QA-раунд 2027-01-01): detail тоже обязан
-                # называть ИСТИННОЕ происхождение — для anchor-кэша,
-                # созданного сетевым синком `--only-anchor`, формулировка
-                # «импорт рынка из игры» была бы ложью.
-                origin = region_cache_market_origin(cached)
-                if origin == "network":
-                    log.info("fetch_region_data: r-ключ региона '%s' r=%g "
-                             "отсутствует — источник сохранённый кэш системы-"
-                             "якоря (сетевая синхронизация), без сети",
-                             anchor, radius_ly)
-                    return {"status": "cache_hit", "cache": cached,
-                            "duration_s": 0.0,
-                            "detail": "использован сохранённый кэш системы-"
-                                      "якоря (синхронизация региона): ключ %s"
-                                      % anchor_key}
+                # Корень D-6 (QA-раунд 2027-01-01) + T-1 (волна W6-A):
+                # detail называет ИСТИННОЕ происхождение — ЕДИНЫЙ текст с
+                # оконной строкой «Источник:» через
+                # region_cache_origin_phrase; «импорт рынка из игры»
+                # печатается ТОЛЬКО для game_import (принцип D-6), а
+                # mixed/unknown/неизвестное значение — честная формулировка
+                # (защита от fall-through).
+                phrase = region_cache_origin_phrase(
+                    region_cache_market_origin(cached))
                 log.info("fetch_region_data: r-ключ региона '%s' r=%g "
-                         "отсутствует — источник импорт рынка из игры (%s), "
-                         "без сети", anchor, radius_ly, anchor_key)
+                         "отсутствует — источник %s, без сети",
+                         anchor, radius_ly, phrase)
                 return {"status": "cache_hit", "cache": cached,
                         "duration_s": 0.0,
-                        "detail": "использован импорт рынка из игры (только "
-                                  "система якоря): ключ %s" % anchor_key}
+                        "detail": "%s: ключ %s" % (phrase, anchor_key)}
             log.info("fetch_region_data: кэш региона '%s' r=%g свежий — без сети",
                      anchor, radius_ly)
             return {"status": "cache_hit", "cache": cached, "duration_s": 0.0,
-                    "detail": "кэш региона свежий (TTL 6 ч)"}
+                    "detail": "кэш региона свежий (срок жизни — 6 ч)"}
     script = SYNC_DIR / REGION_SCRIPT
     cmd = [python_executable(), str(script), "--anchor", anchor,
            "--radius-ly", "%g" % float(radius_ly)]

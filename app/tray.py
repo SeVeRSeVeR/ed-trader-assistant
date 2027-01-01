@@ -34,6 +34,13 @@ log = logging.getLogger("app.tray")
 
 GUIDE_RELPATH = "guide/beginner-guide.html"
 TRAY_TOOLTIP = "Помощник торговца — Elite Dangerous"
+# T-3 (волна W6-A, P2-3 ревью R2): честный текст offline-гейта трей-пути —
+# по образцу MainWindow._start_sync (window.py:11084-11087, вердикт 05
+# §4.3 п.2 «offline = 0 сети ВСЕГДА»).
+OFFLINE_TRAY_SYNC_TEXT = (
+    "Режим «Только сохранённые данные (без сети)»: синхронизация "
+    "недоступна — переключите режим экономики в «Настройки» → "
+    "«Поиск маршрутов (режим экономики)».")
 
 
 def make_tray_icon() -> QIcon:
@@ -203,6 +210,12 @@ class TrayController:
         quit_action.triggered.connect(self._quit)
 
     def _open_sync_dialog(self):
+        # T-3 (волна W6-A, P2-3 ревью R2): offline-гейт ДО диалога — в
+        # режиме «Только сохранённые данные (без сети)» синк невозможен,
+        # честный баллун вместо диалога-тупика (образец:
+        # MainWindow._start_sync, window.py:11083-11091).
+        if self._offline_gate():
+            return
         dlg = SyncDialog(self._window)
         if dlg.exec() == dlg.DialogCode.Accepted:
             self._launch_modules(dlg.selected())
@@ -210,8 +223,39 @@ class TrayController:
     def _sync_region(self):
         """Решение ГА 2026-12-27: синк региона «от текущей точки» — вся
         логика (якорь/радиус из UI, подтверждение >60 ly, QThreadPool-воркер,
-        статус-обновление) в MainWindow.sync_region()."""
+        статус-обновление) в MainWindow.sync_region(). Offline-гейт у этого
+        пути ЕСТЬ внутри sync_region (window.py:6851-6858) — замер
+        `_scratch/night30-lab/w6a_t3_offline_measure.py` подтвердил: в
+        offline 0 воркеров/спавнов, честное сообщение окна."""
         self._window.sync_region()
+
+    def _offline_gate(self) -> bool:
+        """T-3 (волна W6-A, P2-3 ревью R2): offline-гейт трей-синка по
+        образцу `MainWindow._start_sync` (window.py:11083-11091, вердикт
+        05 §4.3 п.2: «offline = 0 сети ВСЕГДА»). UI-путь был гейтнут, а
+        трей-путь («Синхронизировать…» → SyncDialog → _launch_modules →
+        bridge.sync → _SyncWorker/run_sync → подпроцесс tools/sync) — нет;
+        замер `_scratch/night30-lab/w6a_t3_offline_measure.py` подтвердил
+        достижимость bridge.sync в offline. Сбой провайдера режима →
+        offline (fail-safe, как SyncBridge._economy_offline, main.py:
+        122-134); провайдера нет (фейк-окно тестов) → гейт не срабатывает.
+        True — запуск запрещён (баллун показан), False — можно продолжать."""
+        mode_fn = getattr(self._window, "_economy_mode", None)
+        if not callable(mode_fn):
+            return False
+        try:
+            offline = str(mode_fn() or "hybrid") == "offline"
+        except Exception:  # noqa: BLE001 — клик не должен падать наружу
+            log.warning("Трей: режим экономики недоступен — синки "
+                        "пропущены (гейт offline)", exc_info=True)
+            offline = True
+        if not offline:
+            return False
+        log.info("Трей: синки пропущены — режим «Только сохранённые "
+                 "данные» (без сети)")
+        self.tray.showMessage("Синхронизация", OFFLINE_TRAY_SYNC_TEXT,
+                              QSystemTrayIcon.MessageIcon.Warning, 5000)
+        return True
 
     def _on_region_tray_message(self, title: str, text: str):
         """Баллун по сигналу MainWindow.region_tray_message: синк из скрытого
@@ -229,6 +273,13 @@ class TrayController:
         лог + баллун «синхронизация уже идёт» + ОДИН повтор через 30 с; если
         повтор тоже застал занятый bridge — только баллун (без зацикливания)."""
         if not modules:
+            return
+        # T-3 (волна W6-A, P2-3 ревью R2): offline-гейт — ЕДИНАЯ точка
+        # запуска модульных синков из трея (первичный запуск И повтор
+        # CR-8): в offline 0 вызовов bridge.sync → _SyncWorker/run_sync
+        # (сеть). Провайдер режима читается вживую — смена режима после
+        # диалога тоже отсекается этим гейтом.
+        if self._offline_gate():
             return
         module, rest = modules[0], modules[1:]
         if self._bridge is not None and hasattr(self._bridge, "sync"):

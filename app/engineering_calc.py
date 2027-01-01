@@ -59,7 +59,7 @@ ROLL_NOTE = (
 SEMANTICS_ASSUMPTION = (
     "Семантика фич — по таксономии coriolis-data (type/method применения); "
     "mass — процентная (разрешение противоречия «смешанные единицы» в "
-    "заголовке датасета, N6-анализ §2.3).")
+    "заголовке датасета).")
 
 # Фичи-сопротивления: масштаб от остатка базы (Module.js:90-94, затем additive).
 RESISTANCE_FEATURES = ("kinres", "thermres", "explres", "causres")

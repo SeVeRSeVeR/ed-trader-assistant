@@ -65,7 +65,10 @@ def test_tooltip_wording_per_source():
     assert "время обновления рынка станции" in age_tooltip(SOURCE_MARKET_PRICE)
     assert "скачивания" in age_tooltip(SOURCE_DOWNLOAD)
     assert "синхронизации региона" in age_tooltip(SOURCE_REGION_SYNC)
-    assert "fast-TTL" in age_tooltip(SOURCE_FAST_TTL)
+    # W6-B T-5 (R3-5): аббревиатура «TTL» заменена человеческим пояснением
+    # (заявка RELEASE_NOTES 1.5.4 п.5) — формулировка без аббревиатуры.
+    assert "быстрой проверки экономики" in age_tooltip(SOURCE_FAST_TTL)
+    assert "TTL" not in age_tooltip(SOURCE_FAST_TTL)
     # Вердикт 05 §3.2 п.1: явный якорь на новый вид SOURCE_DUMP_DATE
     # (строки из локальной базы — время снимка данных Spansh).
     assert SOURCE_DUMP_DATE in SOURCE_KINDS

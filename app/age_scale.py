@@ -47,7 +47,7 @@ SOURCE_TIME_DESC = {
     SOURCE_MARKET_PRICE: "время обновления рынка станции",
     SOURCE_DOWNLOAD: "время скачивания данных",
     SOURCE_REGION_SYNC: "время синхронизации региона (кэш region-данных)",
-    SOURCE_FAST_TTL: "время fast-TTL кэша (быстрая проверка экономики)",
+    SOURCE_FAST_TTL: "время кэша быстрой проверки экономики",
     SOURCE_DUMP_DATE: "время снимка данных Spansh (когда Spansh выгрузил цены)",
     SOURCE_OFFER_DATA_DATE: "время данных оффера экономики (econ_data_date)",
 }

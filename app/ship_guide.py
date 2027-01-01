@@ -140,16 +140,16 @@ RANK_LOCKS = {
 
 SOURCES_INFO = {
     "laser_mining": ("Вики Miner (список рекомендованных кораблей, 27.12.2026): https://elite-dangerous.fandom.com/wiki/Miner",
-                     "Гайд проекта §10 — лестница лазерной добычи: guide/beginner-guide.html (проверено 28.12.2026, редакция этапа 09)"),
+                     "Гайд проекта §10 — лестница лазерной добычи (проверено 28.12.2026)"),
     "core_mining": ("Вики Miner (общий список кораблей для добычи, 27.12.2026): https://elite-dangerous.fandom.com/wiki/Miner",
                     "Отдельного списка core-кораблей у гайда проекта нет — проверка идёт строго по слоту под сейсмозаряд класса 2"),
     "trade": ("Вики Trader (список рекомендованных кораблей, 27.12.2026): https://elite-dangerous.fandom.com/wiki/Trader",
-              "Гайд проекта §9–10 — торговые лестницы петель и галактической торговли: guide/beginner-guide.html"),
+              "Гайд проекта §9–10 — торговые лестницы петель и галактической торговли"),
     "combat_pve": ("Вики Combat (список кораблей, 27.12.2026): https://elite-dangerous.fandom.com/wiki/Combat",
-                   "Гайд проекта §9 — Vulture и Fer-de-Lance названы для боя/байнти: guide/beginner-guide.html"),
+                   "Гайд проекта §9 — Vulture и Fer-de-Lance названы для боя/байнти"),
     "exploration": ("Вики Explorer (список, 27.12.2026): https://elite-dangerous.fandom.com/wiki/Explorer "
                     "(вики включает также Nomad — SLV, которого нет среди 49 кораблей верфей в таблице ships)",
-                    "Гайд проекта §9 — Diamondback Explorer и Asp Explorer названы стандартами экспедиций: guide/beginner-guide.html"),
+                    "Гайд проекта §9 — Diamondback Explorer и Asp Explorer названы стандартами экспедиций"),
 }
 
 METHOD_NOTES = {

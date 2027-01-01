@@ -259,8 +259,8 @@ def compare_fits(spec_a, spec_b, db_path=None) -> FitComparison:
              "CR, КАТАЛОЖНЫЕ цены ed.db (корпус + модули); не станционные цены "
              "рынка (fit_cost.compute_fit_cost)"),
         _row("armor", armor_a, armor_b,
-             ("очки брони: base_armour + сумма hullreinforcement (аддитивно, правило "
-              "карточки живучести GAP-2); [ОЦЕНКА]. Бустеры щита в этих числах НЕ "
+             ("очки брони: base_armour + сумма hullreinforcement (аддитивно, как "
+              "в карточке живучести); [ОЦЕНКА]. Бустеры щита в этих числах НЕ "
               "участвуют: A — +%.0f%%, B — +%.0f%% (extra_json.shieldboost)"
               % (sb_a * 100, sb_b * 100))),
     ]
