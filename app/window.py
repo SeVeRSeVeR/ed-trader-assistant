@@ -1207,6 +1207,9 @@ def _styled_text_edit(parent, object_name: str) -> QTextEdit:
 # окна (замер: график 166 + кнопки ~24 + margins 44 + spacing 12 + ~30).
 _TEXT_DIALOG_CHROME_PX = 280
 _TEXT_SCROLL_MIN_H = 240
+# Ширина модалок просмотра текста (запрос пользователя 2027-01-01: «Карточка
+# корабля» и «Обоснование и ограничения фита» открывались узкими — 640 px).
+_TEXT_DIALOG_MIN_INNER_W = 820
 
 
 def _make_text_scroll(text_edit: QTextEdit, n_visual: int, fm) -> QScrollArea:
@@ -1220,9 +1223,51 @@ def _make_text_scroll(text_edit: QTextEdit, n_visual: int, fm) -> QScrollArea:
     scroll.setFrameShape(QScrollArea.Shape.NoFrame)
     avail = QGuiApplication.primaryScreen().availableGeometry().height()
     cap = max(_TEXT_SCROLL_MIN_H, avail - _TEXT_DIALOG_CHROME_PX)
-    text_h = n_visual * fm.height() + 20
+    # Запас 36 px (раньше 20): documentMargin(6) сверху и снизу (=12) + поля
+    # QSS и рамки. Раньше нехватка 4–8 px маскировалась лишними переносами на
+    # узком окне (640 px); на широком окне переносов нет, и без запаса внизу
+    # появлялась крошечная прокрутка «текст почти весь».
+    text_h = n_visual * fm.height() + 36
     scroll.setFixedHeight(min(text_h, cap))
     return scroll
+
+
+def _text_dialog_width_plan(text: str, fm) -> tuple[int, int]:
+    """План ширины для модалки просмотра текста (запрос 2027-01-01: модалки
+    «Карточка корабля» и «Обоснование и ограничения фита» открывались узкими).
+
+    Возвращает (inner_w, per_line_chars):
+      - inner_w — ширина области текста в px: не меньше
+        `_TEXT_DIALOG_MIN_INNER_W` и достаточная для самой длинной строки
+        (+40 px запаса), но НЕ больше ~85% ширины рабочей области экрана
+        (очень длинные строки/таблицы остаются с горизонтальной прокруткой,
+        окно за экран не уходит);
+      - per_line_chars — сколько символов примерно влезает в inner_w (для
+        расчёта высоты по визуальным строкам; при ширине 640 переносов было
+        больше, и высота вычислялась с запасом).
+    """
+    avail_w = QGuiApplication.primaryScreen().availableGeometry().width()
+    inner_cap = max(320, int(avail_w * 0.85) - 40)
+    longest_px = 0
+    for ln in text.split("\n"):
+        w_px = fm.horizontalAdvance(ln.expandtabs(4))
+        if w_px > longest_px:
+            longest_px = w_px
+    inner_w = int(min(max(_TEXT_DIALOG_MIN_INNER_W, longest_px + 40),
+                      inner_cap))
+    per_line = max(20, int(inner_w / max(1.0, fm.averageCharWidth())))
+    return inner_w, per_line
+
+
+def _apply_text_dialog_width(dlg, inner_w: int) -> None:
+    """Применить желаемую ширину текстовой модалке ПОСЛЕ adjustSize():
+    adjustSize оставляет ширину около minimumWidth (640), из-за чего окно
+    открывается узким. Высоту (её уже выбрал потолок прокрутки) не меняем,
+    ширину не даём уйти за рабочую область экрана."""
+    avail_w = QGuiApplication.primaryScreen().availableGeometry().width()
+    cap_w = max(400, int(avail_w * 0.92))
+    target_w = min(max(inner_w + 56, dlg.width()), cap_w)
+    dlg.resize(target_w, dlg.height())
 
 
 def _dialog_close_btn(parent) -> QPushButton:
@@ -1304,13 +1349,17 @@ def _show_text_dialog(parent, title: str, text: str, copy_route: bool = False,
     text_edit.setReadOnly(True)
     text_edit.setFont(QFont("Consolas"))
     text_edit.setPlainText(text)
-    text_edit.setMinimumWidth(640)
     text_edit.document().setDocumentMargin(6)
     fm = text_edit.fontMetrics()
-    per_line = max(20, int(620 / max(1, fm.averageCharWidth())))
+    inner_w, per_line = _text_dialog_width_plan(text, fm)
+    text_edit.setMinimumWidth(min(640, inner_w))
     n_visual = 0
     for ln in text.split("\n"):
         n_visual += max(1, -(-len(ln) // per_line))
+    # Запас 2 строк на переносы по словам при длинном тексте (перенос по
+    # словам рвёт строку раньше, чем счёт по длине символов).
+    if n_visual >= 8:
+        n_visual += 2
     # UX-A6 (вердикт 05 §2а): прокрутка + потолок по рабочей области
     # (фиксированная высота без прокрутки уводила кнопки за экран).
     layout.addWidget(_make_text_scroll(text_edit, n_visual, fm))
@@ -1342,6 +1391,7 @@ def _show_text_dialog(parent, title: str, text: str, copy_route: bool = False,
     else:
         layout.addWidget(close_btn, 0, Qt.AlignRight)
     dlg.adjustSize()
+    _apply_text_dialog_width(dlg, inner_w)
     dlg.exec()
 
 
@@ -8912,13 +8962,13 @@ class MainWindow(QMainWindow):
             d_extra["cargo_detail"] = (getattr(self, "_cargo_detail_map", None) or {}).get(key)
         detail_text = self._offer_details_text(o, d_extra)
         text.setPlainText(detail_text)
-        text.setMinimumWidth(640)
         # D10/D15/U15: высота — по содержимому С учётом переносов строк
         # (детерминированный расчёт по ширине блока; document().size() до
         # лейаута ненадёжен): последняя строка не обрезается
         text.document().setDocumentMargin(6)
         fm = text.fontMetrics()
-        per_line = max(20, int(620 / max(1, fm.averageCharWidth())))
+        inner_w, per_line = _text_dialog_width_plan(text.toPlainText(), fm)
+        text.setMinimumWidth(min(640, inner_w))
         n_visual = 0
         for ln in text.toPlainText().split("\n"):
             n_visual += max(1, -(-len(ln) // per_line))
@@ -8966,6 +9016,7 @@ class MainWindow(QMainWindow):
         bar.addWidget(close_btn)
         layout.addLayout(bar)
         dlg.adjustSize()
+        _apply_text_dialog_width(dlg, inner_w)
         dlg.exec()
 
     # ------------------------- фича F9: история цен (мини-график)
@@ -21237,8 +21288,16 @@ class MainWindow(QMainWindow):
         edit.setReadOnly(True)
         edit.setFont(QFont("Consolas"))
         edit.setPlainText(text)
-        edit.setMinimumWidth(640)
         edit.document().setDocumentMargin(6)
+        fm = edit.fontMetrics()
+        inner_w, per_line = _text_dialog_width_plan(text, fm)
+        edit.setMinimumWidth(min(640, inner_w))
+        n_visual = sum(max(1, -(-len(ln) // per_line))
+                       for ln in text.split("\n"))
+        avail_h = QGuiApplication.primaryScreen().availableGeometry().height()
+        edit_h = min(n_visual * fm.height() + 24,
+                     max(_TEXT_SCROLL_MIN_H, avail_h - _TEXT_DIALOG_CHROME_PX))
+        edit.setMinimumHeight(edit_h)
         layout.addWidget(edit)
         btns = QHBoxLayout()
         btns.addStretch()
@@ -21255,6 +21314,8 @@ class MainWindow(QMainWindow):
         close_btn.clicked.connect(dlg.accept)
         btns.addWidget(close_btn)
         layout.addLayout(btns)
+        dlg.adjustSize()
+        _apply_text_dialog_width(dlg, inner_w)
         dlg.exec()
 
     def _mine_sell_bridge(self, o, dlg):
