@@ -18,7 +18,7 @@ import json
 import sqlite3
 from pathlib import Path
 
-from app import engineering_calc, engineering_lookup, synthesis_calc
+from app import engineering_calc, engineering_lookup, fit_merc_compare, synthesis_calc
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DB_PATH = PROJECT_ROOT / "knowledge" / "ed.db"
@@ -311,15 +311,26 @@ def slot_synthesis_note(position: dict, *, recipes=None, db_path=None) -> dict:
     return result
 
 
+def slot_merc_note(position: dict, *, db_path=None) -> dict:
+    """Merc-сноска позиции фита (W5-J1): делегат fit_merc_compare.
+    merc_slot_note — для не-Merc позиции is_merc=False и note_text=None
+    (поведение старых вызовов не меняется)."""
+    return fit_merc_compare.merc_slot_note(position, db_path=db_path)
+
+
 def combined_slot_tooltip_addendum(position: dict) -> list:
     """2–4 короткие строки для тултипа модуля в «1. Состав фита» (ГЧ
     оборачивает через tooltip_utils.normalize_tooltip/set_item_tooltip):
-    1-я — инженерия, 2-я — синтез, при PreEng — строка про встроенный
-    профиль и experimentalEffects. Без путей к файлам репозитория и без
-    длинных абзацев."""
+    1-я — инженерия, для Merc-модуля — краткая Merc-строка (дельта +
+    CR-альтернатива, W5-J1), затем синтез, при PreEng — строка про
+    встроенный профиль и experimentalEffects. Без путей к файлам
+    репозитория и без длинных абзацев."""
     eng = slot_engineering_note(position)
     syn = slot_synthesis_note(position)
     lines = [eng.get("short_label") or "Инженерия: данных нет"]
+    merc = slot_merc_note(position)
+    if merc.get("is_merc") and merc.get("short_label"):
+        lines.append(merc["short_label"])
     if syn.get("short_label"):
         lines.append(syn["short_label"])
     if eng.get("is_preengineered"):

@@ -36,7 +36,11 @@ os.environ["ED_JOURNAL_DIR"] = str(JDIR)
 from PySide6.QtCore import Qt  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-from app.ui_fit_tiers import PRICE_COLUMN, FitTiersWidget  # noqa: E402
+from app.ui_fit_tiers import (  # noqa: E402
+    NOTES_COLUMN,
+    PRICE_COLUMN,
+    FitTiersWidget,
+)
 
 FAILURES = []
 CHECKS = 0
@@ -82,6 +86,24 @@ ROW_KEYS = {
     "step_display", "metric_display", "metric_delta_display",
     "energy_mass_display", "notes", "shopping_positions",
 }
+
+# W5-J1: позиция с Merc-модулем (Marker в dict — Merc-признак без ed.db;
+# CR-альтернатива ищется в ed.db по symbol, как в fit_merc_compare).
+MERC_POS = {
+    "key": "IntPD6", "label": "Power Distributor", "kind": "internal",
+    "fitted": True, "symbol": "Int_PowerDistributor_Size6_Class5",
+    "module": {
+        "name": "Support Focused",
+        "symbol": "Int_PowerDistributor_Size6_Class5",
+        "extra": {"mercCoin": 550,
+                  "preEngineered": {"availability": "MercCoin"}},
+    },
+}
+ROWS_MERC = [
+    _row("", is_current_loadout=True, shopping_positions=[]),
+    _row("T1", positions=[MERC_POS]),
+]
+ED_DB = ROOT / "knowledge" / "ed.db"
 
 
 def check(cond, msg):
@@ -253,7 +275,8 @@ def test_current_params_and_recalc():
 def test_tooltips_nonempty():
     w = new_widget()
     try:
-        for btn in (w.btn_apply, w.btn_shopping, w.btn_compare, w.btn_recalc):
+        for btn in (w.btn_apply, w.btn_shopping, w.btn_compare, w.btn_recalc,
+                    w.btn_merc_help):
             check(bool(btn.toolTip()),
                   f"тултип кнопки «{btn.text()}» непустой")
         for combo in (w.preset_combo, w.mount_combo, w.price_mode_combo,
@@ -262,6 +285,68 @@ def test_tooltips_nonempty():
                   "тултип комбобокса непустой")
         check("Merc Coins" in w.chk_special.toolTip(),
               "тултип чекбокса особого доступа содержит «Merc Coins»")
+    finally:
+        close(w)
+
+
+def test_merc_help_button():
+    """W5-J1 DOD п.3: кнопка «Справка… (Merc Coins)» рядом с галочкой
+    строит немодалый диалог справки БЕЗ сети (текст механики Operations
+    + сравнение по модулям фита)."""
+    w = new_widget()
+    try:
+        check(w.btn_merc_help.text() == "Справка… (Merc Coins)",
+              "кнопка «Справка… (Merc Coins)» создана")
+        emitted = []
+        w.recalc_requested.connect(emitted.append)
+        w.btn_merc_help.click()
+        dlg = w._merc_help_dialog
+        check(dlg is not None and dlg.isVisible(),
+              "клик открывает диалог справки (show, без exec)")
+        check(dlg is not None and not dlg.isModal(),
+              "диалог НЕ модальный (регламент виджета: без modal exec)")
+        text = w._merc_help_edit.toPlainText()
+        check("Operations" in text and "Merc Coin" in text,
+              "текст справки содержит механику Operations/Merc Coins")
+        check("четверг" in text,
+              "текст справки содержит сброс кана по четвергам")
+        first = dlg
+        w.btn_merc_help.click()
+        check(w._merc_help_dialog is first,
+              "повторный клик переиспользует тот же диалог")
+        check(emitted == [], "клик по Справке НЕ эмитит recalc_requested")
+    finally:
+        close(w)
+
+
+def test_merc_notes_toggle_special():
+    """W5-J1 DOD п.1/2/5: при включённой галочке Merc-позиция получает
+    примечание с дельтой и CR-альтернативой; при выключенной колонка
+    «Примечания» не меняется (старое поведение)."""
+    w = FitTiersWidget()
+    w.set_presets(PRESETS)
+    w.set_target_ships(TARGETS)
+    w.set_comparison_data({"rows": ROWS_MERC})
+    try:
+        emitted = []
+        w.recalc_requested.connect(emitted.append)
+        base = ROWS_MERC[1]["notes"]
+        check(w.table.item(1, NOTES_COLUMN).text() == base,
+              "галочка выключена: примечания без Merc-хвоста (DOD п.5)")
+        w.chk_special.setChecked(True)
+        text = w.table.item(1, NOTES_COLUMN).text()
+        check(text.startswith(base),
+              "галочка включена: базовое примечание сохранено")
+        check("Merc" in text and "CR-альтернатива" in text,
+              "Merc-примечание содержит дельту и CR-альтернативу (DOD п.1/2)")
+        if ED_DB.exists():
+            check("Power Distributor" in text and "550" in text,
+                  "CR-альтернатива из ed.db: Power Distributor, 550 Merc Coins")
+        w.chk_special.setChecked(False)
+        check(w.table.item(1, NOTES_COLUMN).text() == base,
+              "выключение галочки возвращает исходные примечания")
+        check(emitted == [],
+              "переключение галочки НЕ эмитит recalc_requested")
     finally:
         close(w)
 

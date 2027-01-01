@@ -16,9 +16,11 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDialog,
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QPlainTextEdit,
     QPushButton,
     QSpinBox,
     QTableWidget,
@@ -27,7 +29,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app import tooltip_utils
+from app import fit_merc_compare, tooltip_utils
 
 # Ключи текстовых ячеек строки и заголовки колонок таблицы (порядок фиксирован).
 COLUMNS: tuple[tuple[str, str], ...] = (
@@ -39,6 +41,7 @@ COLUMNS: tuple[tuple[str, str], ...] = (
     ("notes", "Примечания"),
 )
 PRICE_COLUMN = 4  # индекс колонки «Цена» в COLUMNS
+NOTES_COLUMN = 5  # индекс колонки «Примечания» в COLUMNS
 
 STATUS_NO_TIER = (
     'Выберите строку тира (не строку «Ваш корабль сейчас (Loadout)»).'
@@ -118,6 +121,20 @@ class FitTiersWidget(QWidget):
             "складываются с кредитами.",
         )
 
+        # W5-J1: справка Merc Coins — немодалый диалог со справкой
+        # (механика Operations + сравнение Merc-модулей фита с
+        # CR-альтернативами); строится локально, без сети.
+        self._merc_help_dialog = None
+        self._merc_help_edit = None
+        self.btn_merc_help = QPushButton("Справка… (Merc Coins)")
+        tooltip_utils.set_widget_tooltip(
+            self.btn_merc_help,
+            "Сравнение Merc-модулей текущего фита с CR-альтернативами и "
+            "механика Merc Coins (Operations). Открывается локально, без "
+            "сети.",
+        )
+        self.btn_merc_help.clicked.connect(self._on_merc_help_clicked)
+
         self.btn_recalc = QPushButton("Рассчитать ступени")
         tooltip_utils.set_widget_tooltip(
             self.btn_recalc,
@@ -136,7 +153,8 @@ class FitTiersWidget(QWidget):
         grid.addWidget(self.price_mode_combo, 1, 3)
         grid.addWidget(QLabel("Цель:"), 1, 4)
         grid.addWidget(self.target_combo, 1, 5)
-        grid.addWidget(self.chk_special, 2, 0, 1, 4)
+        grid.addWidget(self.chk_special, 2, 0, 1, 3)
+        grid.addWidget(self.btn_merc_help, 2, 3)
         grid.addWidget(self.btn_recalc, 2, 4, 1, 2)
         root.addLayout(grid)
 
@@ -158,6 +176,9 @@ class FitTiersWidget(QWidget):
         self.price_mode_combo.currentIndexChanged.connect(
             self._on_price_mode_changed
         )
+        # W5-J1: Merc-примечания в колонке «Примечания» появляются/исчезают
+        # только при переключении галочки особого доступа (без пересчёта).
+        self.chk_special.toggled.connect(self._refresh_notes_column)
         root.addWidget(self.table, stretch=1)
 
         # --- кнопки действий под таблицей ---
@@ -286,6 +307,31 @@ class FitTiersWidget(QWidget):
     def _cell_text(self, val) -> str:
         return "" if val is None else str(val)
 
+    def _merc_note_lines(self, row: dict) -> list:
+        """W5-J1: примечания Merc-позиций строки (до 3 строк + остаток).
+        Пустой список при выключенной галочке особого доступа — старое
+        поведение колонки «Примечания» не меняется (DOD п.5)."""
+        if not self.chk_special.isChecked():
+            return []
+        lines = []
+        for p in row.get("positions") or []:
+            if not isinstance(p, dict) or not p.get("fitted"):
+                continue
+            info = fit_merc_compare.merc_slot_note(p)
+            if info.get("is_merc") and info.get("note_text"):
+                lines.append(info["note_text"])
+        if len(lines) > 3:
+            lines = lines[:3] + ["…и ещё %d" % (len(lines) - 3)]
+        return lines
+
+    def _row_notes_text(self, row: dict) -> str:
+        base = self._cell_text(row.get("notes"))
+        merc = self._merc_note_lines(row)
+        if not merc:
+            return base
+        extra = "; ".join(merc)
+        return (base + "; " + extra) if base else extra
+
     def _fill_row(self, i: int, row: dict) -> None:
         values = [
             self._cell_text(row.get("step_display")),
@@ -293,7 +339,7 @@ class FitTiersWidget(QWidget):
             self._cell_text(row.get("metric_delta_display")),
             self._cell_text(row.get("energy_mass_display")),
             self._price_cell_text(row),
-            self._cell_text(row.get("notes")),
+            self._row_notes_text(row),
         ]
         for col, text in enumerate(values):
             item = QTableWidgetItem(text)
@@ -305,6 +351,14 @@ class FitTiersWidget(QWidget):
         for i, row in enumerate(self._rows):
             self.table.setItem(
                 i, PRICE_COLUMN, QTableWidgetItem(self._price_cell_text(row))
+            )
+
+    def _refresh_notes_column(self) -> None:
+        # W5-J1: переключение галочки обновляет ТОЛЬКО колонку
+        # «Примечания» локально — без пересчёта и recalc_requested.
+        for i, row in enumerate(self._rows):
+            self.table.setItem(
+                i, NOTES_COLUMN, QTableWidgetItem(self._row_notes_text(row))
             )
 
     def _on_price_mode_changed(self, _index: int) -> None:
@@ -356,3 +410,37 @@ class FitTiersWidget(QWidget):
             self._set_status(STATUS_NO_TIER)
             return
         self.compare_stats_requested.emit(tier)
+
+    def _on_merc_help_clicked(self) -> None:
+        """W5-J1 DOD п.3: немодалый диалог справки Merc Coins — текст
+        механики Operations + сравнение Merc-модулей фита с
+        CR-альтернативами (fit_merc_compare.merc_help_report, без сети).
+        Источники позиций: строка Loadout («Ваш корабль сейчас»), иначе —
+        позиции всех строк таблицы."""
+        positions = []
+        loadout = next((r for r in self._rows
+                        if isinstance(r, dict) and r.get("is_current_loadout")),
+                       None)
+        if loadout is not None:
+            positions = [p for p in (loadout.get("positions") or [])
+                         if isinstance(p, dict)]
+        else:
+            for r in self._rows:
+                if isinstance(r, dict):
+                    positions.extend(p for p in (r.get("positions") or [])
+                                     if isinstance(p, dict))
+        text = fit_merc_compare.merc_help_report(positions)
+        dlg = self._merc_help_dialog
+        if dlg is None:
+            dlg = QDialog(self)
+            dlg.setWindowTitle("Справка: Merc Coins / преинженерные модули")
+            lay = QVBoxLayout(dlg)
+            self._merc_help_edit = QPlainTextEdit(dlg)
+            self._merc_help_edit.setReadOnly(True)
+            lay.addWidget(self._merc_help_edit)
+            dlg.resize(680, 480)
+            self._merc_help_dialog = dlg
+        self._merc_help_edit.setPlainText(text)
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()

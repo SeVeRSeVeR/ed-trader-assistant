@@ -14044,6 +14044,45 @@ class MainWindow(QMainWindow):
                    for s in cat.get("ships") or [] if s.get("name")}
         return cm_mod, cm_ship
 
+    def _equip_merc_prices(self) -> dict:
+        """night-fit W5-J1: каталожные цены Merc Coins по symbol из ed.db
+        ({symbol.lower(): mercCoin}) — для plan_shopping, чтобы Merc-символы
+        без цены станции не попадали в кредитный план. Пустой словарь при
+        недоступной БД — план работает как прежде."""
+        cached = getattr(self, "_eq_merc_cache", None)
+        if cached is not None:
+            return cached
+        import json as _json
+        import sqlite3 as _sqlite3
+        prices: dict = {}
+        db_path = getattr(self._data, "db_path", None) if self._data is not None else None
+        if db_path is not None:
+            try:
+                con = _sqlite3.connect(
+                    Path(db_path).resolve().as_uri() + "?mode=ro", uri=True)
+                try:
+                    for sym, ex_j in con.execute(
+                            "SELECT symbol, extra_json FROM modules "
+                            "WHERE symbol IS NOT NULL AND extra_json IS NOT NULL"):
+                        try:
+                            ex = _json.loads(ex_j)
+                        except (ValueError, TypeError):
+                            continue
+                        if not isinstance(ex, dict):
+                            continue
+                        pre_v = ex.get("preEngineered")
+                        mc = pre_v.get("mercCoin") if isinstance(pre_v, dict) else None
+                        if mc is None:
+                            mc = ex.get("mercCoin")
+                        if isinstance(mc, (int, float)) and not isinstance(mc, bool) and mc > 0:
+                            prices[str(sym).lower()] = int(mc)
+                finally:
+                    con.close()
+            except Exception as exc:  # noqa: BLE001 — недоступная БД не роняет окно
+                log.warning("Каталожные цены Merc Coin не загружены: %s", exc)
+        self._eq_merc_cache = prices
+        return prices
+
     def _eq_make_table(self, headers: list[str], widths: list[int]) -> QTableWidget:
         tbl = QTableWidget()
         tbl.setColumnCount(len(headers))
@@ -17769,7 +17808,8 @@ class MainWindow(QMainWindow):
             max_jumps=self.ft_max_jumps_spin.value() or None,
             max_ls=float(self.ft_max_ls_spin.value() or 0) or None,
             ship_pad=ship_pad, jump_range_ly=effective_jump_range_ly(self._settings),
-            catalog_cost_by_symbol=cm_mod)
+            catalog_cost_by_symbol=cm_mod,
+            catalog_merc_by_symbol=self._equip_merc_prices())
         if plan.get("meta", {}).get("error"):
             self._fit_plan = None
             self._ft_plan_text = ""
