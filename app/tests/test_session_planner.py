@@ -768,10 +768,18 @@ def test_ui_session_plan(bridge):
             received = None
 
             def __init__(self, parent, anchor_system, stations, ship_label,
-                         capital_label, default_station=None):
+                         capital_label, default_station=None,
+                         fuel_cost_enabled=False,
+                         fuel_price_cr_per_t=None):
+                # E3-B: диалог «План сессии» получил новые kwarg-дефолты
+                # топлива из settings (персист E3-B пункт 2) — FakeDlg
+                # принимает их наравне с реальным SessionPlanDialog.
                 FakeDlg.received = {"anchor_system": anchor_system,
                                     "stations": stations,
-                                    "default_station": default_station}
+                                    "default_station": default_station,
+                                    "fuel_cost_enabled": fuel_cost_enabled,
+                                    "fuel_price_cr_per_t":
+                                        fuel_price_cr_per_t}
 
             def exec(self):
                 return QDialog.DialogCode.Accepted

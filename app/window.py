@@ -432,6 +432,24 @@ def _chain_fuel_cost_line(chain) -> str | None:
                 getattr(chain, "fuel_cost_source", None))))
 
 
+def _session_fuel_cfg_fields(params: dict) -> dict:
+    """E3-B (пункт 2): поля топлива SessionPlanConfig из параметров диалога
+    «План сессии». Чекбокс «Учитывать издержки топлива» ВЫКЛ — прежнее
+    поведение (None/False — fuel_cost_cr остаётся None). ВКЛ — разрешена
+    оценочная цена (~50 CR/т, fuel_cost_source='estimate'); явная цена
+    пользователя (> 0) имеет приоритет над оценкой; «0» = не задана."""
+    if not bool(params.get("use_fuel_estimate")):
+        return {"fuel_price_cr_per_t": None, "use_fuel_price_estimate": False}
+    price = params.get("fuel_price_cr_per_t")
+    try:
+        price = float(price) if price is not None else None
+    except (TypeError, ValueError):
+        price = None
+    if price is not None and price <= 0:
+        price = None
+    return {"fuel_price_cr_per_t": price, "use_fuel_price_estimate": True}
+
+
 def _contraband_mark(contraband) -> str:
     """R2-02 (ревью 05, вердикт §1.6 п.2): короткая пометка контрабанды для
     ячеек/тултипов. 'unknown' — список запрещёнок станции ПРОДАЖИ отсутствует
@@ -3287,10 +3305,15 @@ class SessionPlanDialog(QDialog):
     уровень закона, чёрный рынок). Образец ChainDialog; расчёт —
     SessionPlanWorker (UI-поток не блокируется). Дефолты: бюджет 120 мин,
     12 шагов, фильтр возраста 6 ч ВКЛ (контракт SessionPlanConfig), уровень
-    закона «Не важно», чёрный рынок ВЫКЛ."""
+    закона «Не важно», чёрный рынок ВЫКЛ. Топливо (E3-B): чекбокс «Учитывать
+    издержки топлива» ВЫКЛ по умолчанию (прежнее поведение); дефолты галочки
+    и явной цены передаёт вызывающая сторона из settings (персист между
+    сессиями — E3-B пункт 1)."""
 
     def __init__(self, parent, anchor_system: str, stations, ship_label: str,
-                 capital_label: str, default_station: str | None = None):
+                 capital_label: str, default_station: str | None = None,
+                 fuel_cost_enabled: bool = False,
+                 fuel_price_cr_per_t: float | None = None):
         super().__init__(parent)
         self.setWindowTitle("План сессии")
         layout = QVBoxLayout(self)
@@ -3366,13 +3389,53 @@ class SessionPlanDialog(QDialog):
             "Включение оставляет такие шаги с явной пометкой «контрабанда».")
         form.addRow(self.prohibited_check)
 
+        # E3-B (пункт 2): учёт CR-издержек топлива — чекбокс + опциональная
+        # явная цена (приоритет над оценкой). По умолчанию ВЫКЛ — прежнее
+        # поведение (fuel_cost_cr=None); дефолты — из settings (персист).
+        self.fuel_cost_chk = QCheckBox("Учитывать издержки топлива")
+        self.fuel_cost_chk.setToolTip(
+            "Добавить в план CR-стоимость топлива СПРАВОЧНО (в прибыль она "
+            "не вычитается).\n"
+            "Оценочная цена ~50 CR/т — средняя цена услуги «Refuel» портов "
+            "(elite-dangerous.fandom.com/wiki/Fuel),\n"
+            "варируется по станциям. Заправка от звезды fuel scoop'ом "
+            "бесплатна.")
+        self.fuel_cost_chk.setChecked(bool(fuel_cost_enabled))
+        self.fuel_price_spin = QSpinBox()
+        # Потолок 100 000 CR/т — заведомо выше любого реального цены
+        # (~50 CR/т оценка); политика Ignored по горизонтали — строка не
+        # расширяет диалог на узких экранах (аудит test_modal_dialogs_fit:
+        # 800 px; минимальная ширина спинбокса под «1 000 000» давала +14 px)
+        self.fuel_price_spin.setRange(0, 100_000)
+        self.fuel_price_spin.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.fuel_price_spin.setSpecialValueText("оценка")
+        self.fuel_price_spin.setSuffix(" CR/т")
+        self.fuel_price_spin.setToolTip(
+            "Явная цена топлива (CR/т) — ПРИОРИТЕТ над оценкой.\n"
+            "«оценка» (ноль) — цена не задана: используется оценочная "
+            "~50 CR/т (услуга «Refuel» портов, wiki/Fuel).\n"
+            "Ноль как цена не поддерживается.")
+        try:
+            _price = int(float(fuel_price_cr_per_t))
+        except (TypeError, ValueError):
+            _price = 0
+        self.fuel_price_spin.setValue(max(0, _price))
+        self.fuel_price_spin.setEnabled(self.fuel_cost_chk.isChecked())
+        self.fuel_cost_chk.toggled.connect(self.fuel_price_spin.setEnabled)
+        fuel_cost_row = QHBoxLayout()
+        fuel_cost_row.addWidget(self.fuel_cost_chk)
+        fuel_cost_row.addWidget(self.fuel_price_spin)
+        form.addRow("Издержки топлива", fuel_cost_row)
+
         form.addRow("Корабль/трюм", QLabel(ship_label))
         form.addRow("Капитал", QLabel(capital_label))
         layout.addLayout(form)
 
         fuel_note = QLabel(
-            "Топливо считается в тоннах [ОЦЕНКА]; стоимость в CR — только "
-            "по явно заданной цене. Справочно (research 2027-01-02): "
+            "Топливо считается в тоннах [ОЦЕНКА]; CR-стоимость — при "
+            "включённом учёте издержек (оценка ~50 CR/т по источнику или "
+            "явная цена — поля выше). Справочно (research 2027-01-02): "
             "станционное топливо — услуга «Refuel» портов, в среднем "
             "~50 CR/т, варируется по станциям; заправка от звезды fuel "
             "scoop'ом бесплатна (elite-dangerous.fandom.com/wiki/Fuel).")
@@ -3408,6 +3471,12 @@ class SessionPlanDialog(QDialog):
                       if self.age_check.isChecked() else None),
             "security_min": str(self.security_combo.currentData() or ""),
             "allow_prohibited": self.prohibited_check.isChecked(),
+            # E3-B (пункт 2): топливо — флаг учёта + явная цена (> 0);
+            # «оценка» (0) -> None (цену подставит движок).
+            "use_fuel_estimate": self.fuel_cost_chk.isChecked(),
+            "fuel_price_cr_per_t": (float(self.fuel_price_spin.value())
+                                    if self.fuel_price_spin.value() > 0
+                                    else None),
         }
 
 
@@ -3604,6 +3673,11 @@ class MainWindow(QMainWindow):
         self._coverage_running = False       # зонд покрытия радиуса идёт
         self._coverage_for_search = False    # зонд запущен из кнопки поиска
         self._loading_filters = False        # программная установка комбо
+        # E3-B (2027-01-02): персист пресетов поиска разрешён ТОЛЬКО после
+        # первого _load_filters (виджеты восстановлены из settings):
+        # программная установка/_загрузка заблокированы _loading_filters +
+        # blockSignals, вызовы построения UI — этим флагом.
+        self._persist_ui_ready = False
         # Этап 08 (U4-1, арбитраж 1): guard двунаправленного зеркалирования
         # «только система якоря» между вкладками поиска и синхронизации —
         # программные установки под флагом, зеркалятся ТОЛЬКО действия
@@ -3945,6 +4019,17 @@ class MainWindow(QMainWindow):
             "берёт радиус (ly) и лимит прыжков из панели «От текущей точки».")
         self.cargo_sell_btn.clicked.connect(self._on_cargo_sell_btn_clicked)
         self.capital_edit.textChanged.connect(self._schedule_recalc_if_ready)
+        # E3-B (2027-01-02): персист общих фильтров панели поиска — капитал
+        # (по editingFinished), мин. прибыль/маржа, возраст данных, схема
+        # поиска, класс палы. Handler'ы — у _persist_region_radius; guard
+        # _loading_filters/_persist_ui_ready отсекает программную установку.
+        self.capital_edit.editingFinished.connect(self._persist_capital)
+        self.min_profit_edit.valueChanged.connect(self._persist_min_profit)
+        self.min_margin_edit.valueChanged.connect(self._persist_min_margin)
+        self.age_check.toggled.connect(self._persist_age_filter)
+        self.age_edit.valueChanged.connect(self._persist_age_filter)
+        self.mode_combo.currentIndexChanged.connect(self._persist_mode)
+        self.pad_combo.currentIndexChanged.connect(self._persist_pad_filter)
 
         common_grp = QGroupBox("Ваш корабль и общие фильтры (действуют в любом режиме)")
         cg = QGridLayout(common_grp)
@@ -4268,6 +4353,10 @@ class MainWindow(QMainWindow):
         reg.addWidget(QLabel("Макс. прыжков до цели"), 4, 0)
         reg.addWidget(self.region_max_hops_spin, 4, 1)
         self.region_max_hops_spin.valueChanged.connect(self._schedule_recalc_if_ready)
+        # E3-B: «Макс. прыжков до цели» переживает перезапуск — хук персиса
+        # (аудит E3-B: восстановление в _load_filters уже было, записи из UI
+        # не было; программная установка заблокирована blockSignals)
+        self.region_max_hops_spin.valueChanged.connect(self._persist_max_hops)
         self.nav_dest_btn = QPushButton("Якорь = цель навигатора из игры")
         self.nav_dest_btn.setToolTip(
             "Читает файл Status.json → Destination: ставит систему-якорь равной "
@@ -4297,7 +4386,10 @@ class MainWindow(QMainWindow):
             "«Макс. прыжков до цели» (для него hops = прыжки между A и B).")
         self.area_jumps_spin = QSpinBox()
         self.area_jumps_spin.setRange(1, 50)
-        self.area_jumps_spin.setValue(3)
+        # E3-B: дефолт — из settings (персист между сессиями; SpinBox сам
+        # клампит в диапазон 1..50)
+        self.area_jumps_spin.setValue(
+            int(getattr(self._settings, "region_area_jumps", 3) or 3))
         self.area_jumps_spin.setSuffix(" пр.")
         self.area_jumps_spin.setToolTip(
             "Размер области охвата в прыжках от системы-якоря (считается по "
@@ -4306,6 +4398,10 @@ class MainWindow(QMainWindow):
             "(если N×дальность прыжка больше R — увеличьте поле «Радиус» и "
             "синхронизируйте регион).")
         self.area_mode_combo.currentIndexChanged.connect(self._on_area_mode_changed)
+        # E3-B: персист «охвата контрактов» — внутри _on_area_mode_changed
+        # (guard _loading_filters/_persist_ui_ready); прыжковый лимит —
+        # отдельный handler по образцу _persist_region_radius
+        self.area_jumps_spin.valueChanged.connect(self._persist_area_jumps)
         reg.addWidget(QLabel("Охват контрактов"), 5, 0)
         reg.addWidget(self.area_mode_combo, 5, 1, 1, 2)
         reg.addWidget(self.area_jumps_spin, 5, 3)
@@ -4706,8 +4802,10 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _reset_filters_to_settings(self):
-        """U9: поля фильтров вкладки поиска — к значениям из настроек."""
-        self.pad_combo.setCurrentIndex(0)
+        """U9: поля фильтров вкладки поиска — к значениям из настроек.
+        E3-B: явный сброс pad_combo в «любая» убран — класс палы теперь
+        персистится (settings.search_pad_size) и восстанавливается внутри
+        _load_filters; прежняя строка затирала бы персист при сбросе."""
         self._load_filters()
 
     # ------- Вердикт 03 §2.5: сброс быстрого фильтра товара по КОМАНДЕ
@@ -5208,6 +5306,119 @@ class MainWindow(QMainWindow):
             log.warning("region_radius_ly: настройки не сохранены: %s", exc)
         # Контекст авто-синка: радиус входит в отсчёт возраста кэша якоря
         self._push_region_planner_context()
+
+    # ------- E3-B (2027-01-02): персист пресетов поиска между сессиями.
+    # Образец — _persist_region_radius: в handler попадают ТОЛЬКО действия
+    # пользователя (программная установка в _load_filters заблокирована
+    # blockSignals/_loading_filters; вызовы построения UI — _persist_ui_ready).
+
+    def _persist_ui_guard(self) -> bool:
+        """True — персист ЗАПРЕЩЁН (программная установка / UI ещё не
+        восстановлен из settings после первого _load_filters)."""
+        return bool(getattr(self, "_loading_filters", False)
+                    or not getattr(self, "_persist_ui_ready", False))
+
+    def _save_settings_quiet(self, what: str):
+        try:
+            save_settings(self._settings)
+        except OSError as exc:
+            log.warning("%s: настройки не сохранены: %s", what, exc)
+
+    @Slot(int)
+    def _persist_max_hops(self, value: int):
+        """E3-B: «Макс. прыжков до цели» — UI -> settings.max_hops
+        (0 = «без лимита» -> None). Аудит E3-B: поле уже восстановлялось
+        в _load_filters, но записи из UI НЕ было — значение не переживало
+        перезапуск; хук добавлен."""
+        if self._persist_ui_guard():
+            return
+        self._settings.max_hops = int(value) if int(value) > 0 else None
+        self._save_settings_quiet("max_hops")
+
+    @Slot(int)
+    def _persist_min_profit(self, value: int):
+        """E3-B: «Мин. прибыль, CR» — UI -> settings.min_profit_cr."""
+        if self._persist_ui_guard():
+            return
+        self._settings.min_profit_cr = int(value)
+        self._save_settings_quiet("min_profit_cr")
+
+    @Slot(float)
+    def _persist_min_margin(self, value: float):
+        """E3-B: «Мин. маржа» — UI -> settings.min_margin_pct."""
+        if self._persist_ui_guard():
+            return
+        self._settings.min_margin_pct = float(value)
+        self._save_settings_quiet("min_margin_pct")
+
+    @Slot()
+    def _persist_age_filter(self, *_args):
+        """E3-B: фильтр возраста данных — чекбокс ВЫКЛ = None («без
+        фильтра», легальное значение U6/CR-4), ВКЛ = часы из спина."""
+        if self._persist_ui_guard():
+            return
+        self._settings.max_price_age_h = (
+            float(self.age_edit.value()) if self.age_check.isChecked()
+            else None)
+        self._save_settings_quiet("max_price_age_h")
+
+    @Slot(int)
+    def _persist_mode(self, _idx: int):
+        """E3-B: «Схема поиска» — UI -> settings.mode ('loops' |
+        'from_station'). Программная смена в _on_station_combo_changed
+        идёт под blockSignals — handler не срабатывает."""
+        if self._persist_ui_guard():
+            return
+        self._settings.mode = str(self.mode_combo.currentData() or "loops")
+        self._save_settings_quiet("mode")
+
+    @Slot()
+    def _persist_capital(self):
+        """E3-B: капитал из панели поиска — персист по editingFinished
+        (промежуточные значения набора текста не персируются)."""
+        if self._persist_ui_guard():
+            return
+        try:
+            value = int(self.capital_edit.text().strip())
+        except ValueError:
+            return
+        self._settings.capital_cr = value
+        self._save_settings_quiet("capital_cr")
+
+    @Slot(int)
+    def _persist_pad_filter(self, _idx: int):
+        """E3-B: класс палы станций v1-поиска — UI -> settings.
+        search_pad_size ("" = «любая»)."""
+        if self._persist_ui_guard():
+            return
+        self._settings.search_pad_size = str(
+            self.pad_combo.currentData() or "")
+        self._save_settings_quiet("search_pad_size")
+
+    @Slot(int)
+    def _persist_area_jumps(self, value: int):
+        """E3-B: «Охват контрактов» — размер области в прыжках — UI ->
+        settings.region_area_jumps."""
+        if self._persist_ui_guard():
+            return
+        self._settings.region_area_jumps = int(value)
+        self._save_settings_quiet("region_area_jumps")
+
+    def _persist_session_fuel_params(self, params: dict):
+        """E3-B (пункт 2, открытый пункт E3-A): флаг учёта топлива и
+        явная цена CR/т из диалога «План сессии» -> settings — значения
+        переживают перезапуск (восстановление — в _open_session_plan_dialog
+        при построении диалога)."""
+        s = self._settings
+        s.session_fuel_cost_enabled = bool(params.get("use_fuel_estimate"))
+        price = params.get("fuel_price_cr_per_t")
+        try:
+            price = float(price) if price is not None else None
+        except (TypeError, ValueError):
+            price = None
+        s.session_fuel_price_cr_per_t = price if (
+            price is not None and price > 0) else None
+        self._save_settings_quiet("топливо плана сессии")
 
     def _effective_cargo_for_current_ship(self) -> int:
         s = self._settings
@@ -8091,6 +8302,42 @@ class MainWindow(QMainWindow):
         # — программная установка под _loading_filters, handler не срабатывает)
         self.strict_landing_chk.setChecked(
             bool(getattr(self._settings, "ship_strict_landing", False)))
+        # E3-B (2027-01-02): «Только система якоря» из settings —
+        # программная установка под _loading_filters + blockSignals
+        # (handler персиста не срабатывает); зеркало на вкладку
+        # «Синхронизация» ставится напрямую тем же blockSignals.
+        only_anchor = bool(
+            getattr(self._settings, "region_only_anchor", False))
+        self.region_only_anchor_chk.blockSignals(True)
+        self.region_only_anchor_chk.setChecked(only_anchor)
+        self.region_only_anchor_chk.blockSignals(False)
+        sync_only_chk = getattr(self, "sync_region_only_anchor_chk", None)
+        if sync_only_chk is not None:
+            sync_only_chk.blockSignals(True)
+            sync_only_chk.setChecked(only_anchor)
+            sync_only_chk.blockSignals(False)
+        # E3-B: класс палы станций v1-поиска из settings ("" = «любая» —
+        # findData("") не находит item с data=None -> индекс 0)
+        pad_idx = self.pad_combo.findData(
+            str(getattr(self._settings, "search_pad_size", "") or ""))
+        self.pad_combo.setCurrentIndex(pad_idx if pad_idx >= 0 else 0)
+        # E3-B: охват контрактов и его прыжковый лимит из settings.
+        # setCurrentIndex охвата запускает _on_area_mode_changed (подсказки
+        # и активность спина «Радиус»); персист внутри него заблокирован
+        # _loading_filters. Спин прыжков — под blockSignals.
+        area_idx = self.area_mode_combo.findData(
+            str(getattr(self._settings, "region_area_mode", "anchor")
+                or "anchor"))
+        if area_idx >= 0:
+            self.area_mode_combo.setCurrentIndex(area_idx)
+        self.area_jumps_spin.blockSignals(True)
+        self.area_jumps_spin.setValue(
+            int(getattr(self._settings, "region_area_jumps", 3) or 3))
+        self.area_jumps_spin.blockSignals(False)
+        # Явный прогон handler'а охвата: подсказки и активность спина
+        # «Радиус» должны соответствовать ВОССТАНОВЛЕННЫМ only_anchor и
+        # охвату (пересчёт выдачи внутри заблокирован _loading_filters)
+        self._on_area_mode_changed(self.area_mode_combo.currentIndex())
         # EXEC-P2 (major batch 2026-12-29): фильтр «Уровень закона» из
         # настроек (программная установка — под _loading_filters, handler
         # персиста не срабатывает; getattr-дефолт для старых settings.json)
@@ -8109,6 +8356,8 @@ class MainWindow(QMainWindow):
         self.buy_point_combo.setCurrentIndex(bp_idx if bp_idx >= 0 else 0)
         if self._data is None:
             self._loading_filters = False
+            # E3-B: UI восстановлен — персист пресетов поиска разрешён
+            self._persist_ui_ready = True
             self._sync_cargo_spins_from_settings()
             self._update_active_filters_label()  # Этап 08 (U4-2)
             return
@@ -8208,6 +8457,8 @@ class MainWindow(QMainWindow):
         self.min_profit_edit.setValue(s.min_profit_cr)
         self.min_margin_edit.setValue(s.min_margin_pct)
         self._loading_filters = False
+        # E3-B: UI восстановлен — персист пресетов поиска разрешён
+        self._persist_ui_ready = True
         self._update_active_filters_label()  # Этап 08 (U4-2)
         self._update_region_cache_label()
 
@@ -8812,6 +9063,12 @@ class MainWindow(QMainWindow):
                      "определяет, какой кэш будет загружен при следующем поиске "
                      "или синхронизации.")
         self.area_hint_label.setText(hint)
+        # E3-B: охват контрактов — персист при ДЕЙСТВИИ пользователя
+        # (программная установка в _load_filters и вызов построения UI
+        # заблокированы _loading_filters/_persist_ui_ready)
+        if not self._persist_ui_guard():
+            self._settings.region_area_mode = str(mode)
+            self._save_settings_quiet("region_area_mode")
         # При смене охвата сразу пересчитываем уже показанную выдачу по
         # локальному кэшу — пользователь не остаётся со старым набором строк.
         page = (self.states.currentWidget() if hasattr(self, "states")
@@ -10151,11 +10408,24 @@ class MainWindow(QMainWindow):
         capital_label = fmt_cr(capital_cr) + " CR"
         default_station = self._plan_default_station(
             sysrec, frozenset(self._settings.forbidden_commodities))
+        # E3-B (пункт 2): дефолты учёта топлива — из settings (персист
+        # между сессиями; поля session_fuel_cost_enabled /
+        # session_fuel_price_cr_per_t, getattr-дефолты для старых файлов)
         dlg = SessionPlanDialog(self, anchor, stations, ship_label,
-                                capital_label, default_station)
+                                capital_label, default_station,
+                                fuel_cost_enabled=bool(
+                                    getattr(self._settings,
+                                            "session_fuel_cost_enabled",
+                                            False)),
+                                fuel_price_cr_per_t=getattr(
+                                    self._settings,
+                                    "session_fuel_price_cr_per_t", None))
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         params = dlg.plan_params()
+        # E3-B: флаг/цена топлива переживают перезапуск — персист сразу
+        # после «Построить план» (образец _persist_region_radius)
+        self._persist_session_fuel_params(params)
         params["anchor_system"] = anchor
         params["cargo_max_t"] = cargo_t
         params["capital_cr"] = capital_cr
@@ -10215,6 +10485,10 @@ class MainWindow(QMainWindow):
             strict_stock=self.strict_stock_chk.isChecked(),
             strict_demand=self.strict_demand_chk.isChecked(),
             top_n_steps=int(params.get("max_steps") or 12),
+            # E3-B (пункт 2): топливо — чекбокс «Учитывать издержки
+            # топлива» + явная цена (приоритет над оценкой ~50 CR/т);
+            # выключено — прежнее поведение (fuel_cost_cr=None)
+            **_session_fuel_cfg_fields(params),
         )
         smap = {str(k): getattr(v, "security", None)
                 for k, v in self._security_map().items()}
@@ -11216,6 +11490,13 @@ class MainWindow(QMainWindow):
             amode = self.area_mode_combo.currentData() or "anchor"
         self.region_radius_spin.setEnabled(
             _radius_spin_enabled(amode, checked))
+        # E3-B: «Только система якоря» — персист при действии пользователя
+        # (зеркало с вкладки «Синхронизация» вызывает этот же handler —
+        # персист срабатывает и для него; программная установка в
+        # _load_filters заблокирована blockSignals/_loading_filters)
+        if not self._persist_ui_guard():
+            self._settings.region_only_anchor = bool(checked)
+            self._save_settings_quiet("region_only_anchor")
         if self._anchor_mirroring:
             return
         self._anchor_mirroring = True

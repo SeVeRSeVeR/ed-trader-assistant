@@ -111,6 +111,29 @@ class AppSettings:
     # поиска, ly. None = авто 2×jump_range_ly (дефолт 30 ly при дальности 15);
     # целое — фиксированный радиус (спинбокс на вкладке поиска).
     region_radius_ly: int | None = None
+    # E3-B (2027-01-02, аудит пресета «радиус+фильтры»): пресеты панели
+    # поиска, которые раньше не переживали перезапуск. Дефолты = UI-дефолты
+    # виджетов. Валидация — _validate_values (вне набора -> дефолт +
+    # warning, не raise).
+    # «Только система якоря» (чекбокс region_only_anchor_chk, зеркалится
+    # на вкладку «Синхронизация»).
+    region_only_anchor: bool = False
+    # Охват контрактов (комбо area_mode_combo): 'anchor' | 'system' |
+    # 'radius' | 'jumps' (data-значения комбо window.py).
+    region_area_mode: str = "anchor"
+    # Размер области охвата в прыжках (спин area_jumps_spin, режим 'jumps'),
+    # диапазон 1..50.
+    region_area_jumps: int = 3
+    # Фильтр класса палы станций v1-поиска (комбо pad_combo): "" = «любая»
+    # (дефолт — фильтр выключен), иначе "S"/"M"/"L".
+    search_pad_size: str = ""
+    # E3-B пункт 2 (открытый пункт E3-A): учёт CR-издержек топлива в плане
+    # сессии (SessionPlanDialog). Выключено по умолчанию — прежнее поведение
+    # (fuel_cost_cr=None). Цена CR/т — ТОЛЬКО явный ввод пользователя
+    # (приоритет над оценкой ~50 CR/т); None/<=0 — цена не задана
+    # (ноль «по умолчанию» запрещён), в _NULLABLE_FIELDS зарегистрировано.
+    session_fuel_cost_enabled: bool = False
+    session_fuel_price_cr_per_t: float | None = None
     # Авто-слежение за позицией из журнала игры (каждые 15 с, только локальный
     # файл журнала; поля позиции обновляются при фактическом перелёте/посадке).
     journal_auto_follow: bool = True
@@ -208,6 +231,9 @@ _NULLABLE_FIELDS = {
     # сохранении/показе (вердикт 06 §11.3).
     "overlay_x": (int,),
     "overlay_y": (int,),
+    # E3-B (2027-01-02): цена топлива CR/т — None = «не задана» (оценка);
+    # без записи здесь _type_ok при default None отвергает ЛЮБОЕ значение.
+    "session_fuel_price_cr_per_t": (int, float),
 }
 
 
@@ -306,6 +332,11 @@ _REGION_AUTO_SYNC_RANGE_H = (1, 72)
 # и прозрачность 0–25 % (жёсткий диапазон, §9).
 _OVERLAY_FONT_SCALE_RANGE = (80, 150)
 _OVERLAY_TRANSPARENCY_RANGE = (0, 25)
+# E3-B (2027-01-02): охват контрактов (data-значения area_mode_combo),
+# диапазон спина «прыжков охвата» и классы пал pad_combo.
+_AREA_MODES = ("anchor", "system", "radius", "jumps")
+_AREA_JUMPS_RANGE = (1, 50)
+_PAD_SIZES = ("", "S", "M", "L")
 # Структура active_route (вердикт 03 §4.8).
 _ACTIVE_ROUTE_STATUSES = ("active", "done", "unmatched")
 _ACTIVE_ROUTE_STR_KEYS = ("started_ts", "symbol", "buy_station", "buy_system",
@@ -400,6 +431,50 @@ def _validate_values(s: AppSettings, warnings: list) -> None:
             "default ''" % (s.min_security_level,
                             "/".join(repr(v) for v in _MIN_SECURITY_LEVELS)))
         s.min_security_level = ""
+    # E3-B (2027-01-02): пресеты поиска и топливо плана сессии — вне
+    # набора/диапазона -> дефолт + warning (по образцу buy_point_mode;
+    # не raise). Типы уже проверены _type_ok/_NULLABLE_FIELDS.
+    if s.region_area_mode not in _AREA_MODES:
+        warnings.append(
+            "settings.json: region_area_mode=%r вне набора %s — взят "
+            "default 'anchor'" % (s.region_area_mode,
+                                  "/".join(_AREA_MODES)))
+        s.region_area_mode = "anchor"
+    lo, hi = _AREA_JUMPS_RANGE
+    v = s.region_area_jumps
+    if not isinstance(v, int) or isinstance(v, bool) \
+            or not (lo <= v <= hi):
+        warnings.append(
+            "settings.json: region_area_jumps=%r вне диапазона %d–%d — "
+            "взят default 3" % (v, lo, hi))
+        s.region_area_jumps = 3
+    if s.search_pad_size not in _PAD_SIZES:
+        warnings.append(
+            "settings.json: search_pad_size=%r вне набора %s — взят "
+            "default ''" % (s.search_pad_size,
+                            "/".join(repr(v) for v in _PAD_SIZES)))
+        s.search_pad_size = ""
+    if not isinstance(s.region_only_anchor, bool):
+        warnings.append(
+            "settings.json: region_only_anchor=%r не bool — взят default "
+            "False" % (s.region_only_anchor,))
+        s.region_only_anchor = False
+    if not isinstance(s.session_fuel_cost_enabled, bool):
+        warnings.append(
+            "settings.json: session_fuel_cost_enabled=%r не bool — взят "
+            "default False" % (s.session_fuel_cost_enabled,))
+        s.session_fuel_cost_enabled = False
+    # Цена топлива: допустимы только None («не задана») и число > 0 —
+    # ноль «по умолчанию» запрещён (конвенция E3-A/E3-B); <=0/не-число
+    # -> None + warning.
+    price = s.session_fuel_price_cr_per_t
+    if price is not None and (not isinstance(price, (int, float))
+                              or isinstance(price, bool)
+                              or float(price) <= 0):
+        warnings.append(
+            "settings.json: session_fuel_price_cr_per_t=%r — цена должна "
+            "быть > 0 или отсутствовать — взят default None" % (price,))
+        s.session_fuel_price_cr_per_t = None
 
 
 def _validate_active_route(route, warnings: list):
