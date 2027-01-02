@@ -46,6 +46,19 @@ class FakeClock:
 
 
 def test_get_status_real():
+    # Изоляция (ED_TRADER_USER_DATA задан — run_all, запуск сабагентами):
+    # get_status читает ТОЛЬКО профильный STATE_FILE, repo-fallback запрещён
+    # контрактом W1-B. До параллелизации run_all проверка «проходила» за счёт
+    # просачивания sync_state.json из общего профиля других тестов (связь с
+    # порядком выполнения); с отдельным профилем на тест это всплыло.
+    # Сеем профильный файл содержимым репозиторного датасета (репозиторий —
+    # только чтение как данные), проверка детерминирована при любом порядке.
+    if sync_service.ISOLATION_ACTIVE:
+        import json as _json
+        repo_state = sync_service._ORIG_ROOT / "data" / "sync_state.json"
+        seed = _json.loads(repo_state.read_text(encoding="utf-8"))
+        sync_service.STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        sync_service.STATE_FILE.write_text(_json.dumps(seed), encoding="utf-8")
     st = get_status()
     check(isinstance(st, dict) and st, "sync_state.json прочитан, непустой")
     for key in ("ed_commons_ships", "coriolis_modules", "fdevids_csv",
