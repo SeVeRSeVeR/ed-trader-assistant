@@ -1751,4 +1751,14 @@
   `test_material_sources`, `test_community_goals`, `test_followup_ui_integration`);
   полный run_all — 207 файлов RC=0. Приёмка: APPROVED (0 blocker/major).
   Отчёты: `_expert_reports/20270102-followup/`; план:
-  `instructions/2027-01-02-followup/PLAN.md`.
+  `instructions/2027-01-02-followup/PLAN.md`.- 2027-01-02 (релиз v1.7.0): подъём версии 1.6.0 → 1.7.0 — version_info.py
+  (APP_VERSION + RELEASE_NOTES 1.7.0: ссылка Coriolis/EDSY, профили целей,
+  трекер инженеров, источники дефицита, community goals, гайд 17.25),
+  .iss MyAppVersion, гайд (подраздел 17.25 + оглавление + diag-имя
+  v1.7.0.zip + исторические абзацы), синхронизация ассертов
+  test_build_info/test_guide_night29. Проверки: полный run_all 207 файлов
+  RC=0 (49 с); dist пересобран на коммите bump (BUILD_INFO git_head=b51edbb),
+  контрольный запуск exe с изолированным профилем пройден. Push main
+  b957f58..b51edbb, тег v1.7.0, GitHub-релиз
+  https://github.com/SeVeRSeVeR/ed-trader-assistant/releases/tag/v1.7.0
+  (без ассетов — сборщик Inno Setup отсутствует). Коммит b51edbb.
