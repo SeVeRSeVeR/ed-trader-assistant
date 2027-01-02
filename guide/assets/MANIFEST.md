@@ -31,6 +31,8 @@
 | `docking-request.png` | Меню стыковки: панель contacts с пунктом «REQUEST DOCKING» (Bauman Port, Coriolis Starport) | `Elite-Dangerous-Request-Docking.png` | https://elite-dangerous.fandom.com/wiki/File:Elite-Dangerous-Request-Docking.png (обнаружен на странице https://elite-dangerous.fandom.com/wiki/Docking) | 1280×720 |
 | `landing-pads.png` | Диаграмма размеров посадочных площадок станций (128×213 м / 90×150 м / 55×66 м) | `Landing_Pads.png` | https://elite-dangerous.fandom.com/wiki/File:Landing_Pads.png | 1280×628 |
 | `cargo.jpg` | Грузовые контейнеры и астероиды в пространствах (визуал темы «груз»; не прибор индикатора) | `Cargo.jpg` | https://elite-dangerous.fandom.com/wiki/File:Cargo.jpg | 1280×720 |
+| `flight-assist-off.jpg` | Индикатор «ASSIST OFF» на HUD при выключенном Flight Assist (красная надпись, кромка лобового стекла) | `FlightAssistOff.jpg` | https://elite-dangerous.fandom.com/wiki/Flight_Assist (страница файла FlightAssistOff.jpg) | 550×291 |
+| `zero-gravity-flight.png` | Схема манёвров корабля при выключенном Flight Assist («нулевая гравитация»): три панели с номерами позиций 1–4 и стрелками траекторий | `Elite-Dangerous-ship-zero-gravity-flight.png` | https://elite-dangerous.fandom.com/wiki/Flight_Assist | 1280×720 |
 
 Прямые URL скачивания (static.wikia.nocookie.net, revision/latest [+ scale-to-width-down]): см. отчёт
 `_expert_reports/night-08a-screenshots.md`.## Заметка редакции гайда от 28.12.2026 (этап 09)
@@ -45,3 +47,17 @@ elite-dangerous.fandom.com (указание источника и лиценз�
 текстом по актуальному `app/window.py`. При добавлении снимков программы в
 будущем — помечать их в этом манифесте как «авторские скриншоты проекта», отдельно
 от вики-лицензий.
+
+## Заметка редакции гайда от 02.01.2027 (ночная сессия night-fit, этапы 7.1+7.4)
+
+Пересборка `guide/beginner-guide.html` (редакция 02.01.2027) добавила ДВА новых
+вики-изображения: `flight-assist-off.jpg` и `zero-gravity-flight.png` (§3
+«Flight Assist Off/On, хоткеи и группы огня»). Скачивание — `curl` с браузерным
+User-Agent: прямой хост static.wikia.nocookie.net отдал 403 (Varnish), поэтому
+использован `https://elite-dangerous.fandom.com/wiki/Special:FilePath/<файл>`
+(отдаёт WebP); локально сконвертированы в честный формат по расширению
+(JPEG для `.jpg`, PNG для `.png`, Pillow 13.0) и визуально проверены
+(содержание соответствует описанию в таблице выше). Лицензия — та же
+**CC BY-SA** источника elite-dangerous.fandom.com (указание источника и
+лицензии сохранено в `figcaption` обоих снимков в HTML). Остальные 15 файлов
+редакции не изменены.

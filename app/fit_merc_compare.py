@@ -21,8 +21,10 @@ import sqlite3
 from pathlib import Path
 
 from app import combat_math, module_access
+from app.paths import project_root
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+# Frozen-safe корень (app/paths.project_root; паттерн замечания M1 UX-ревью 7.5).
+PROJECT_ROOT = project_root()
 DEFAULT_DB_PATH = PROJECT_ROOT / "knowledge" / "ed.db"
 
 # Текст механики Operations/Merc Coins — только проверенные факты анализа

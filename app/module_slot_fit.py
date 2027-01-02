@@ -22,7 +22,10 @@ import json
 import sqlite3
 from pathlib import Path
 
-DEFAULT_DB_PATH = Path(__file__).resolve().parents[1] / "knowledge" / "ed.db"
+from app.paths import project_root
+
+# Frozen-safe корень (app/paths.project_root; паттерн замечания M1 UX-ревью 7.5).
+DEFAULT_DB_PATH = project_root() / "knowledge" / "ed.db"
 
 # Фактические коды modules.mount из ed.db: 'F', 'G', 'T' (SELECT DISTINCT mount).
 MOUNT_LABELS_RU = {"F": "фиксированный", "G": "подвесное наведение", "T": "турельный"}

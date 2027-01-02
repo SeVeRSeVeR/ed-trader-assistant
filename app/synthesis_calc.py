@@ -76,8 +76,11 @@ import sqlite3
 from pathlib import Path
 
 from app.journal_materials import compute_material_shortage
+from app.paths import project_root
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+# Frozen-safe корень: в сборке PyInstaller onedir данные лежат рядом с exe,
+# а __file__ указывает внутрь _internal/ (UX-ревью 7.5, замечание M1).
+PROJECT_ROOT = project_root()
 RECIPES_RELPATH = Path("data") / "synthesis" / "synthesis_recipes.json"
 BACKUP_COPY_REL = "instructions/2027-01-02-fit-tiers/ref/synthesis_recipes.json"
 DEFAULT_RECIPES_PATH = PROJECT_ROOT / RECIPES_RELPATH

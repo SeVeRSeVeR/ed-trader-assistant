@@ -29,7 +29,10 @@ import json
 import re
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+from app.paths import project_root
+
+# Frozen-safe корень (app/paths.project_root; паттерн замечания M1 UX-ревью 7.5).
+ROOT = project_root()
 DEFAULT_CSV_PATH = ROOT / "data" / "fdevids" / "material.csv"
 DEFAULT_SYNTH_PATH = ROOT / "data" / "synthesis" / "synthesis_recipes.json"
 

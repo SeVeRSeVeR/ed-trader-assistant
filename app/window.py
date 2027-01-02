@@ -17821,16 +17821,14 @@ class MainWindow(QMainWindow):
                 pos_list, sync_service.local_cache_db_path(), anchor_name=anchor,
                 anchor_xyz=cat.get("systems_xyz", {}).get(anchor.lower()),
                 radius_ly=radius, fetch=None,
-                plan_kwargs={
-                    "only_system": self.ft_only_system_chk.isChecked(),
-                    "max_jumps": self.ft_max_jumps_spin.value() or None,
-                    "max_ls": float(self.ft_max_ls_spin.value() or 0) or None,
-                    "ship_pad": ((fit.get("pad_size") if fit else None)
-                                 if self.ft_pad_chk.isChecked() else None),
-                    "jump_range_ly": effective_jump_range_ly(self._settings),
-                    "catalog_cost_by_symbol": cm_mod,
-                    "catalog_merc_by_symbol": self._equip_merc_prices(),
-                })
+                only_system=self.ft_only_system_chk.isChecked(),
+                max_jumps=self.ft_max_jumps_spin.value() or None,
+                max_ls=float(self.ft_max_ls_spin.value() or 0) or None,
+                ship_pad=((fit.get("pad_size") if fit else None)
+                          if self.ft_pad_chk.isChecked() else None),
+                jump_range_ly=effective_jump_range_ly(self._settings),
+                catalog_cost_by_symbol=cm_mod,
+                catalog_merc_by_symbol=self._equip_merc_prices())
         except Exception as exc:  # noqa: BLE001 — ошибка планировщика не роняет окно
             self.ft_plan_status_label.setText(
                 "Ошибка подбора закупки — %s" % exc)
