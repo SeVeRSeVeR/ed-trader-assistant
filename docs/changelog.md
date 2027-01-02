@@ -1776,4 +1776,15 @@
   проверка тултипов при наведении зарегистрирована как C-52
   (CLIENT_CHECKS.md). Новые тесты: test_window_ux_minors.py (24 проверки),
   test_ux_minors_widgets.py (9 проверок); полный run_all — 209 файлов
-  RC=0. Коммит — см. git log («[ux-minors]»).
+  RC=0. Коммит — см. git log («[ux-minors]»).- 2027-01-02 (релиз v1.7.1): подъём версии 1.7.0 → 1.7.1 (волна U1: minor UX
+  m1/m2/m3/m6/m7 + бейдж «Merc») — version_info.py (APP_VERSION +
+  RELEASE_NOTES 1.7.1), .iss MyAppVersion, гайд (diag-имя v1.7.1.zip +
+  исторический абзац), ассерты test_build_info/test_guide_night29.
+  Проверки: run_all 209 файлов RC=0; dist пересобран (BUILD_INFO
+  git_head=96bcc2c), контрольный запуск exe пройден. Push main
+  a3a7131..96bcc2c, тег v1.7.1, GitHub-релиз
+  https://github.com/SeVeRSeVeR/ed-trader-assistant/releases/tag/v1.7.1.
+  Очистка по указанию пользователя: старые релизы и теги (v1.7.0, v1.6.0,
+  v1.5.5, v1.5.2, v1.5.1) удалены — на гите оставлен только актуальный
+  v1.7.1; политика на будущее зафиксирована в decision-log.
+  Коммит 96bcc2c.
