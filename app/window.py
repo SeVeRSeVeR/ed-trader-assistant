@@ -41,13 +41,14 @@ from PySide6.QtWidgets import (
     QTextEdit, QVBoxLayout, QWidget,
 )
 
-from app import (age_scale, autostart, cache_db, engineering_calc,
+from app import (age_scale, autostart, cache_db, community_goals,
+                 coriolis_link, engineering_calc, engineer_tracker,
                  engineering_lookup, equipment_engine, fit_engine, fit_legend,
                  fit_power_priorities, fit_ship_stats, fit_slot_notes,
                  fit_target_damage, fit_tier_engineering, fit_tier_steps,
                  fit_tiers, game_session, hull_armor, i18n, journal_materials,
                  journal_tracker, jump_range, loadout_fit, market_import,
-                 material_trader, module_slot_fit, module_watch,
+                 material_sources, material_trader, module_slot_fit, module_watch,
                  mining_trade_bridge, missions_helper, profile_transfer,
                  quick_check,
                  refresh_service, risk, ship_guide, sync_service,
@@ -636,6 +637,27 @@ DIAGNOSTICS_TIP = (
     "отправляется;<br>"
     "при обращении в поддержку перешлите этот файл.<br>"
     "Подробнее — вкладка «Помощь».")
+# Волна F4 (E2): короткий RU-тип места добычи для источников дефицитных
+# материалов (app/material_sources.py, kind — машинный ключ датасета).
+# Неизвестный kind показывается как есть («неизвестно» ≠ выдуман перевод).
+_SOURCE_KIND_RU = {
+    "surface_mining": "поверхность планет (SRV-скан)",
+    "asteroid_res": "астероидные RES",
+    "ring_mining": "кольца планет",
+    "npc_drop": "дроп с уничтоженных NPC",
+    "signal_source": "сигнальные источники (USS/аномалии)",
+    "base_data_scan": "базы данных (Data Links)",
+    "geological_poi": "геологические точки (POI)",
+    "guardian_site": "гвардианские руины",
+    "thargoid_site": "тергоидные области",
+    "biological_crystal_shard_site": "кристаллические шарды (биоточки)",
+    "biological_brain_tree_site": "деревья разума (биоточки)",
+    "fsd_wake_scan": "сканирование FSD-wake",
+    "scan_ships": "сканирование кораблей",
+    "poi_salvage": "обломки кораблей (POI)",
+    "mission_reward": "награда за миссию",
+    "material_trader_exchange": "обмен у Material Trader",
+}
 # Пояснение в «Детали» строки fast_economy при «нет данных» (вердикт 05
 # §4.1 дословно): чекбокса выбора у строки нет — объясняем, чем её заполнить.
 FAST_ECONOMY_DETAIL_HINT = (
@@ -2850,6 +2872,35 @@ class WatchCheckWorker(QRunnable, QObject):
         self.finished.emit(res)
 
 
+class CommunityGoalsWorker(QRunnable, QObject):
+    """Волна F4 (N4): фоновый запрос активных community goals
+    (community_goals.fetch_goals_online) в QThreadPool — образец
+    WatchCheckWorker, GUI-поток не ждёт HTTP. Сеть только внутри модуля;
+    fetch_goals_online не принимает stop_event, поэтому остановка
+    (_cg_stop_event, выставляется _stop_background_network_tasks при
+    закрытии/выходе) отрабатывает после завершения запроса: результат
+    помечается stopped=True и в UI НЕ применяется."""
+
+    finished = Signal(object)
+
+    def __init__(self, stop_event):
+        super().__init__()
+        QObject.__init__(self)
+        self.stop_event = stop_event
+
+    def run(self):
+        try:
+            res = community_goals.fetch_goals_online(offline=False)
+        except Exception as exc:  # noqa: BLE001
+            log.exception("CommunityGoalsWorker: ошибка запроса CG")
+            res = {"status": "error", "goals": None, "error": str(exc),
+                   "source": "online"}
+        if self.stop_event is not None and self.stop_event.is_set():
+            res = dict(res or {})
+            res["stopped"] = True
+        self.finished.emit(res)
+
+
 class ChainWorker(QRunnable, QObject):
     """Построение цепочек лег (chain_engine.build_chains) в пуле потоков.
 
@@ -4493,6 +4544,43 @@ class MainWindow(QMainWindow):
             "устаревать): https://inara.cz/elite/logbook/78774/")
         root.addWidget(self.disclaimer)
         self._update_disclaimer()
+        # Волна F4 (N4): блок community goals — БЕЗ новой главной вкладки
+        # (их 8 закреплено ассертом). Место: вкладка «Поиск контрактов» —
+        # цели сообщества «в игровые задачи» (как контракты, в которые
+        # можно вкладаться), а не справочные темы «Помощи». Сеть — только
+        # по кнопке «Обновить онлайн»; офлайн-часть — из журнала.
+        cg_row = QHBoxLayout()
+        self.cg_title_label = QLabel("Цели сообщества (community goals)")
+        _cg_bold = QFont()
+        _cg_bold.setBold(True)
+        self.cg_title_label.setFont(_cg_bold)
+        self.cg_title_label.setToolTip(
+            "Активные community goals: офлайн-часть — из журнала игры "
+            "(события CommunityGoal*), онлайн — по кнопке «Обновить "
+            "онлайн» с публичного эндпоинта сайта Frontier. Неизвестные "
+            "поля (фракция, тип) показываются как неизвестные, а не 0.")
+        cg_row.addWidget(self.cg_title_label)
+        self.cg_refresh_btn = QPushButton("Обновить онлайн")
+        self.cg_refresh_btn.setToolTip(
+            "Запросить список АКТИВНЫХ community goals с публичного "
+            "эндпоинта сайта Frontier (единственный сетевой вызов блока; "
+            "эндпоинт неофициальный — при сбое честная ошибка). Журнал "
+            "игры читается всегда и без сети.")
+        self.cg_refresh_btn.clicked.connect(self._on_cg_refresh_online)
+        cg_row.addWidget(self.cg_refresh_btn)
+        cg_row.addStretch()
+        root.addLayout(cg_row)
+        self.cg_status_label = QLabel("")
+        self.cg_status_label.setWordWrap(True)
+        self.cg_status_label.setStyleSheet(_muted_style())
+        self.cg_status_label.setToolTip(
+            "Сводка целей сообщества: что видно по журналу и (если "
+            "запрашивали) по онлайну. «Активных CG нет» и «нет данных» — "
+            "разные состояния.")
+        root.addWidget(self.cg_status_label)
+        self._cg_stop_event = None
+        self._cg_active = False
+        self._refresh_cg_offline()
         self.search_tab = page
         # Ctrl+F — фокус+выделение в поле быстрого фильтра (вердикт 03 §2.3):
         # WidgetWithChildrenShortcut с родителем = вкладка «Поиск контрактов»
@@ -15250,6 +15338,151 @@ class MainWindow(QMainWindow):
                 "Остановка запрошена — текущий HTTP-запрос/пауза "
                 "прерываются, итог будет показан частично…")
 
+    # --- Волна F4 (N4): community goals (community_goals.py), вкладка
+    # «Поиск контрактов». Сеть — только за явной кнопкой; офлайн-часть
+    # (журнал) — без сети; остановка при выходе — _cg_stop_event через
+    # _stop_background_network_tasks (MAJOR-1).
+
+    def _refresh_cg_offline(self, online_note: str | None = None):
+        """Сводка CG по журналу (без сети) + строка статуса онлайна.
+        Вызывается при построении вкладки и как финальная отрисовка после
+        онлайн-ответа (онлайн-результат передаётся готовой заметкой —
+        повторного сетевого вызова нет)."""
+        label = getattr(self, "cg_status_label", None)
+        if label is None or not _qt_alive(label):
+            return
+        try:
+            summary = community_goals.get_goal_summary(
+                online=False, offline=False, journal_dir=None)
+        except Exception as exc:  # noqa: BLE001 — сбой разбора журнала не роняет UI
+            summary = None
+            err_note = "Журнал CG прочитан не был: %s" % exc
+        lines = []
+        if summary is None:
+            lines.append(err_note)
+        else:
+            journal = summary.get("journal") or {}
+            goals = [g for g in (journal.get("goals") or [])
+                     if isinstance(g, dict)]
+            if goals:
+                lines.append("По журналу: CG в снимке — %d:" % len(goals))
+                for g in goals[:5]:
+                    lines.append(self._cg_goal_line(g))
+                if len(goals) > 5:
+                    lines.append("… и ещё %d (полный список — в журнале игры)"
+                                 % (len(goals) - 5))
+            elif journal.get("available"):
+                lines.append("По журналу: активных CG нет (событий "
+                             "CommunityGoal в журнале нет).")
+            else:
+                lines.append("Журнал: %s — цели из журнала недоступны."
+                             % (journal.get("unavailable_reason")
+                                or "недоступен"))
+            for w in (summary.get("warnings") or [])[:3]:
+                # «журнал недоступен» уже показан строкой выше — не дублировать
+                if str(w).startswith("журнал недоступен") and not journal.get("available"):
+                    continue
+                lines.append("⚠ %s" % w)
+        lines.append(online_note or "Онлайн: не запрашивался — кнопка "
+                                    "«Обновить онлайн».")
+        try:
+            label.setText("\n".join(lines))
+        except RuntimeError:  # noqa: BLE001 — окно закрывается
+            pass
+
+    @staticmethod
+    def _fmt_cg_deadline(raw) -> str:
+        """ISO-дедлайн CG → «ДД.ММ.ГГГГ ЧЧ:ММ» (часовой пояс источника
+        сохраняется); неразобранная строка — как есть, без выдумок."""
+        text = str(raw or "").strip()
+        if not text:
+            return ""
+        try:
+            return datetime.fromisoformat(
+                text.replace("Z", "+00:00")).strftime("%d.%m.%Y %H:%M")
+        except ValueError:
+            return text
+
+    def _cg_goal_line(self, g: dict) -> str:
+        name = str(g.get("name") or "CG (без названия)")
+        bits = []
+        if g.get("system"):
+            bits.append(str(g["system"]))
+        if g.get("faction"):
+            bits.append(str(g["faction"]))
+        if g.get("deadline"):
+            bits.append("до %s" % self._fmt_cg_deadline(g["deadline"]))
+        if g.get("is_complete"):
+            bits.append("достигнута (по снимку)")
+        elif g.get("joined"):
+            bits.append("участвовали")
+        if g.get("player_contribution") is not None:
+            bits.append("вклад: %s" % fmt_dec(g["player_contribution"], 0))
+        return "• %s%s" % (name, (" — " + ", ".join(bits)) if bits else "")
+
+    @Slot()
+    def _on_cg_refresh_online(self):
+        """Кнопка «Обновить онлайн»: единственный сетевой вызов блока CG —
+        фоновый воркер (GUI не ждёт); offline-режим экономики гейтит
+        вызов честно."""
+        if getattr(self, "_cg_active", False):
+            self.cg_status_label.setText(
+                "Запрос CG уже выполняется — дождитесь завершения.")
+            return
+        if self._economy_mode() == "offline":
+            self.cg_status_label.setText(
+                "Режим «Только сохранённые данные (без сети)»: онлайн-"
+                "обновление CG недоступно — переключите режим экономики в "
+                "«Настройки» → «Поиск маршрутов».")
+            return
+        self._cg_stop_event = threading.Event()
+        self._cg_active = True
+        self.cg_refresh_btn.setEnabled(False)
+        self.cg_status_label.setText(
+            "Запрос активных community goals… (онлайн, обычно секунды)")
+        from PySide6.QtCore import QThreadPool
+        worker = CommunityGoalsWorker(self._cg_stop_event)
+        worker.finished.connect(self._on_cg_refresh_finished)
+        self._active_workers.append(worker)
+        worker.finished.connect(
+            lambda *a: self._active_workers.remove(worker)
+            if worker in self._active_workers else None)
+        QThreadPool.globalInstance().start(worker)
+
+    def _on_cg_refresh_finished(self, result):
+        """Итог фонового запроса в GUI-потоке: остановка при выходе —
+        результат НЕ применяется; ошибка эндпоинта — честный текст;
+        успех — сводка онлайн-CG + журнал одной отрисовкой (без повторной
+        сети)."""
+        self._cg_active = False
+        btn = getattr(self, "cg_refresh_btn", None)
+        if btn is not None and _qt_alive(btn):
+            btn.setEnabled(True)
+        result = result if isinstance(result, dict) else {}
+        ev = getattr(self, "_cg_stop_event", None)
+        if result.get("stopped") or (ev is not None and ev.is_set()):
+            self._refresh_cg_offline(
+                online_note="Онлайн-запрос CG остановлен при закрытии/"
+                            "выходе — результат не применялся.")
+            return
+        status = str(result.get("status") or "")
+        if status != "ok":
+            self._refresh_cg_offline(
+                online_note="Онлайн (FDev-эндпоинт): запрос не выполнен — %s "
+                            "(«нет данных», а не «CG нет»)."
+                            % (result.get("error") or "неизвестная ошибка"))
+            return
+        goals = [g for g in (result.get("goals") or []) if isinstance(g, dict)]
+        if goals:
+            note = ["Онлайн (FDev-эндпоинт): активных CG — %d:" % len(goals)]
+            note += [self._cg_goal_line(g) for g in goals[:5]]
+            if len(goals) > 5:
+                note.append("… и ещё %d." % (len(goals) - 5))
+            self._refresh_cg_offline(online_note="\n".join(note))
+        else:
+            self._refresh_cg_offline(
+                online_note="Онлайн (FDev-эндпоинт): активных CG сейчас нет.")
+
     # ------------------------------------ вкладка «Оснащение (фит)»
 
     def _ft_selected_ship(self) -> dict | None:
@@ -15723,6 +15956,20 @@ class MainWindow(QMainWindow):
             "экспортируется — честное сообщение.")
         self.ft_export_fit_btn.clicked.connect(self._export_fit_clicked)
         lo_row.addWidget(self.ft_export_fit_btn)
+        # Волна F4 (N1): ссылка билда Coriolis/EDSY (app/coriolis_link.py) —
+        # в той же группе, что и «Экспорт фита…».
+        self.ft_coriolis_link_btn = QPushButton("Копировать ссылку Coriolis…")
+        set_widget_tooltip(
+            self.ft_coriolis_link_btn,
+            "Ссылка на текущий фит для coriolis.io (совместима с EDSY): "
+            "кодируется в буфер обмена и показывается в диалоге. Формат — "
+            "публичный формат кораблей coriolis.io; инженерные модификации "
+            "в ссылку НЕ кодируются (ссылка — стоковая раскладка слотов). "
+            "Пустой/непостроенный фит или неизвестный корабль — честная "
+            "причина вместо ссылки. Только локальный каталог — без сети.")
+        self.ft_coriolis_link_btn.clicked.connect(
+            self._copy_coriolis_link_clicked)
+        lo_row.addWidget(self.ft_coriolis_link_btn)
         # Пункт 16 (волна 6): «Сравнить сборки» (app/fit_compare.py)
         self.ft_compare_btn = QPushButton("Сравнить сборки")
         self.ft_compare_btn.setToolTip(
@@ -15968,6 +16215,19 @@ class MainWindow(QMainWindow):
             "таблицы, а не пересчёт фита.")
         self.ft_eng_apply_chk.toggled.connect(self._on_ft_eng_apply_toggled)
         fe_row.addWidget(self.ft_eng_apply_chk)
+        # Волна F4 (N2): трекер разблокировки инженеров (app/engineer_tracker.py)
+        # — БЕЗ новой подвкладки: кнопка в справочной строке, диалог со
+        # сводкой build_tracker(). На итоги фита не влияет.
+        self.ft_eng_tracker_btn = QPushButton("Трекер разблокировки инженеров…")
+        set_widget_tooltip(
+            self.ft_eng_tracker_btn,
+            "Сводка по всем инженерам: открыт/закрыт, следующий шаг "
+            "разблокировки или ранга, нужные материалы (есть/дефицит/"
+            "«неизвестно» — по снимку журнала). Прогресс — только из журнала "
+            "игры; без журнала показывается честный статус и "
+            "статические требования. Только локальные данные — без сети.")
+        self.ft_eng_tracker_btn.clicked.connect(self._show_engineer_tracker)
+        fe_row.addWidget(self.ft_eng_tracker_btn)
         v4.addLayout(fe_row)
         # Колонки и ширины — дословно из вердикта 07 §4.1 (P4 r2).
         self.ft_eng_table = self._eq_make_table(
@@ -16112,6 +16372,49 @@ class MainWindow(QMainWindow):
         self.ft_tiers_widget.apply_tier_requested.connect(self._on_tiers_apply)
         self.ft_tiers_widget.shopping_requested.connect(self._on_tiers_shopping)
         self.ft_tiers_widget.compare_stats_requested.connect(self._on_tiers_compare)
+        # Волна F4 (E1): выбор профиля цели для расчёта урона
+        # (app/fit_target_damage.py) — строка НАД виджетом тиров; сам
+        # FitTiersWidget не менялся, подвкладка остаётся на индексе 5.
+        self._ft_target_profiles = []
+        try:
+            self._ft_target_profiles = fit_target_damage.list_target_profiles()
+        except Exception as exc:  # noqa: BLE001 — датасет может отсутствовать
+            self._ft_target_profiles = []
+            self._ft_target_profiles_error = str(exc)
+        prof_row = QHBoxLayout()
+        prof_row.addWidget(QLabel("Профиль цели:"))
+        self.ft_target_profile_combo = QComboBox()
+        self.ft_target_profile_combo.addItem(
+            "Стоковая модель цели (по выбранному кораблю)", "stock_hull")
+        set_widget_tooltip(
+            self.ft_target_profile_combo,
+            "Профиль защиты цели для расчёта «Урон против цели» в сравнении "
+            "ступеней: стоковая модель корпуса (по кораблю-цели из таблицы "
+            "тиров) или пресет цели из локального датасета. Пресеты — "
+            "модельные оценки [ОЦЕНКА]: реальные резисты NPC офлайн "
+            "неподтверждены. Пользовательский профиль через UI не "
+            "задаётся.")
+        for p in self._ft_target_profiles:
+            pid = str(p.get("id") or "")
+            if not pid:
+                continue
+            label = str(p.get("label_ru") or pid)
+            if p.get("estimate"):
+                label += " [ОЦЕНКА]"
+            self.ft_target_profile_combo.addItem(label, pid)
+        self.ft_target_profile_combo.currentIndexChanged.connect(
+            self._on_ft_target_profile_changed)
+        prof_row.addWidget(self.ft_target_profile_combo, 1)
+        self.ft_target_profile_note = QLabel("")
+        self.ft_target_profile_note.setWordWrap(True)
+        self.ft_target_profile_note.setStyleSheet(_muted_style())
+        prof_row.addWidget(self.ft_target_profile_note, 2)
+        # Строка вставляется В НАЧАЛО layout'а самого FitTiersWidget
+        # (файл модуля НЕ меняется; страница подвкладки остаётся виджетом —
+        # ft.widget(5) is ft_tiers_widget, как закреплено тестом W3).
+        self.ft_tiers_widget.layout().insertLayout(0, prof_row)
+        self._on_ft_target_profile_changed(
+            self.ft_target_profile_combo.currentIndex())
         _si6 = self.ft_subtabs.addTab(self.ft_tiers_widget, "6. Тиры по цели")
         self.ft_subtabs.setTabToolTip(
             _si6, "Тиры T0–T3b: цены перехода, докупка к моему кораблю, "
@@ -16465,6 +16768,62 @@ class MainWindow(QMainWindow):
         self.build_fit_shopping_plan(pos_list=list(pos_list))
         self.ft_subtabs.setCurrentIndex(1)
 
+    # --- Волна F4 (E1): профиль цели для расчёта урона (fit_target_damage) ---
+
+    def _ft_target_profile_choice(self) -> str:
+        """Выбранный профиль цели: 'stock_hull' (стоковая модель по
+        кораблю-цели) или id пресета из data/target_profiles.json."""
+        combo = getattr(self, "ft_target_profile_combo", None)
+        if combo is None:
+            return "stock_hull"
+        data = combo.currentData()
+        return str(data) if data else "stock_hull"
+
+    def _ft_target_profile_info(self, profile_id: str) -> dict:
+        for p in getattr(self, "_ft_target_profiles", None) or []:
+            if str(p.get("id") or "") == profile_id:
+                return p
+        return {}
+
+    def _ft_target_profile_label(self, profile_id: str) -> str:
+        combo = getattr(self, "ft_target_profile_combo", None)
+        if combo is not None:
+            for i in range(combo.count()):
+                if str(combo.itemData(i) or "") == profile_id:
+                    return combo.itemText(i)
+        info = self._ft_target_profile_info(profile_id)
+        return str(info.get("label_ru") or profile_id)
+
+    def _on_ft_target_profile_changed(self, _index=None):
+        """Метка источника/оценки выбранного профиля цели под комбобоксом."""
+        note = getattr(self, "ft_target_profile_note", None)
+        if note is None or not _qt_alive(note):
+            return
+        profile = self._ft_target_profile_choice()
+        if profile == "stock_hull":
+            text = ("Стоковая модель: броня/щит цели — стоковое "
+                    "оснащение корпуса [МОДЕЛЬ].")
+            err = getattr(self, "_ft_target_profiles_error", None)
+            if err:
+                text += " Пресеты целей недоступны: %s" % err
+            note.setText(text)
+            return
+        info = self._ft_target_profile_info(profile)
+        if not info:
+            note.setText("Пресет цели «%s» не найден в датасете — расчёт "
+                         "честно сообщит об ошибке." % profile)
+            return
+        bits = []
+        if info.get("estimate"):
+            bits.append("[ОЦЕНКА]: модельная стоковая модель оснащения — "
+                        "резисты NPC офлайн не подтверждены")
+        if info.get("source"):
+            bits.append("источник: %s" % info["source"])
+        if info.get("verified_at"):
+            bits.append("сверено: %s" % info["verified_at"])
+        note.setText("; ".join(bits) if bits else "Данных о происхождении "
+                    "профиля нет.")
+
     def _on_tiers_compare(self, tier_row):
         params = self.ft_tiers_widget.current_params()
         content = self._build_tier_compare_content(
@@ -16498,10 +16857,20 @@ class MainWindow(QMainWindow):
         bh_note = ("Броня в сравнении: %s (одна на обе стороны)"
                    % (bh.get("name") if bh else "не выбрана (стоковая)"))
         lines.append(bh_note)
-        lines.append("Корпус: %s. Цель урона: %s%s."
-                     % (ship.get("name"),
-                        (target_ship_id or "не выбрана"),
-                        " — стоковый профиль защиты [МОДЕЛЬ]" if target_ship_id else ""))
+        # Волна F4 (E1): профиль цели — комбобокс на подвкладке «6. Тиры по
+        # цели»; 'stock_hull' сохраняет прежнее поведение (корабль-цель из
+        # таблицы тиров), пресет задаёт цель сам.
+        _profile = self._ft_target_profile_choice()
+        _use_preset = _profile != "stock_hull"
+        if _use_preset:
+            lines.append("Корпус: %s. Цель урона: профиль «%s»."
+                         % (ship.get("name"),
+                            self._ft_target_profile_label(_profile)))
+        else:
+            lines.append("Корпус: %s. Цель урона: %s%s."
+                         % (ship.get("name"),
+                            (target_ship_id or "не выбрана"),
+                            " — стоковый профиль защиты [МОДЕЛЬ]" if target_ship_id else ""))
         lines.append("Модель не учитывает промахи, манёвры и реальные бустеры "
                      "цели; не обещает точное время боя [ОЦЕНКА].")
         if not a_positions:
@@ -16542,26 +16911,49 @@ class MainWindow(QMainWindow):
                 lines.append("Базовый DPS: %s" % wsec.get("base_dps"))
             except Exception:  # noqa: BLE001
                 pass
-        if target_ship_id and tier_positions:
+        if (_use_preset or target_ship_id) and tier_positions:
             try:
-                dmg_b = fit_target_damage.compute_target_damage(
-                    tier_positions, target_ship_id=target_ship_id)
+                if _use_preset:
+                    dmg_b = fit_target_damage.compute_target_damage(
+                        tier_positions, profile=_profile)
+                    dmg_a = (fit_target_damage.compute_target_damage(
+                        a_positions, profile=_profile)
+                        if a_positions else None)
+                    head = "=== Урон против цели (%s) ===" % self._ft_target_profile_label(_profile)
+                else:
+                    dmg_b = fit_target_damage.compute_target_damage(
+                        tier_positions, target_ship_id=target_ship_id)
+                    dmg_a = (fit_target_damage.compute_target_damage(
+                        a_positions, target_ship_id=target_ship_id)
+                        if a_positions else None)
+                    head = "=== Урон против цели (%s) [МОДЕЛЬ] ===" % target_ship_id
                 lines.append("")
-                lines.append("=== Урон против цели (%s) [МОДЕЛЬ] ===" % target_ship_id)
+                lines.append(head)
                 lines.append("DPS по щитам цели: %g; по корпусу цели: %g"
                              % (dmg_b.get("effective_dps_vs_shields") or 0,
                                 dmg_b.get("effective_dps_vs_hull") or 0))
-                if a_positions:
-                    dmg_a = fit_target_damage.compute_target_damage(
-                        a_positions, target_ship_id=target_ship_id)
+                if dmg_a is not None:
                     for row in fit_target_damage.compare_target_damage(
                             dmg_a, dmg_b, a_label, b_label):
                         metric, va, vb, delta, dpct, note = row
                         lines.append("%s: %s | %s | Δ %s" % (metric, va, vb, delta))
                 for wmsg in (dmg_b.get("warnings") or [])[:5]:
                     lines.append("⚠ %s" % wmsg)
+                # Волна F4 (E1): assumptions профиля — [ОЦЕНКА]-метка
+                # estimate-пресетов видна в диалоге явно.
+                for amsg in (dmg_b.get("assumptions") or [])[:6]:
+                    lines.append("• %s" % amsg)
             except Exception as exc:  # noqa: BLE001
                 lines.append("Расчёт урона по цели недоступен: %s" % exc)
+        # Волна F4 (E2): «Откуда взять» дефицита материалов ступени
+        # (shortage_info fit_tier_engineering → material_sources.py).
+        _short_info = (tier_row or {}).get("shortage_info")
+        if isinstance(_short_info, dict) and _short_info.get("status") == "shortage":
+            _src_lines = self._deficit_sources_text(_short_info.get("missing"))
+            if _src_lines:
+                lines.append("")
+                lines.append("=== Откуда взять дефицит материалов ступени ===")
+                lines.extend(_src_lines)
         plan = (tier_row or {}).get("priority_plan") or {}
         if plan.get("requires_ingame_priorities") or plan.get("priority_1_overflow"):
             lines.append("")
@@ -16571,6 +16963,82 @@ class MainWindow(QMainWindow):
                 lines.extend(fit_power_priorities.format_priority_checklist(plan))
             except Exception:  # noqa: BLE001
                 lines.append("чек-лист приоритетов недоступен")
+        return "\n".join(lines)
+
+    # --- Волна F4 (N2): трекер разблокировки инженеров (engineer_tracker) ---
+
+    def _show_engineer_tracker(self):
+        """Кнопка в подвкладке «4. Инженерия (справка)»: диалог со сводкой
+        build_tracker(). Новая подвкладка НЕ создаётся (индексы закреплены
+        тестами)."""
+        _show_text_dialog(self, "Трекер разблокировки инженеров",
+                          self._build_engineer_tracker_text())
+
+    def _build_engineer_tracker_text(self) -> str:
+        """Текст сводки: журнал недоступен — честный статус + статические
+        требования; по каждому инженеру — состояние, следующий шаг,
+        материалы (есть/дефицит/«неизвестно» ≠ 0)."""
+        try:
+            data = engineer_tracker.build_tracker()
+        except Exception as exc:  # noqa: BLE001 — датасет может быть битый
+            return "Трекер недоступен: %s" % exc
+        data = data if isinstance(data, dict) else {}
+        lines = []
+        if not data.get("journal_available"):
+            lines.append(
+                "Журнал недоступен: %s — прогресс инженеров неизвестен; "
+                "ниже статические требования (условия приглашения/"
+                "разблокировки), а не ваш прогресс."
+                % (data.get("journal_unavailable_reason")
+                   or "причина неизвестна"))
+        else:
+            ts = data.get("materials_timestamp")
+            lines.append("Журнал доступен%s."
+                         % (" (снимок материалов: %s)" % ts if ts else ""))
+        sbs = data.get("summary_by_state") or {}
+        if isinstance(sbs, dict) and sbs:
+            lines.append("Состояния: " + ", ".join(
+                "%s — %d" % (k, v) for k, v in sorted(sbs.items())))
+        if data.get("dataset_verified_at"):
+            lines.append("Датасет требований сверен: %s."
+                         % data["dataset_verified_at"])
+        for e in data.get("engineers") or []:
+            if not isinstance(e, dict):
+                continue
+            name = str(e.get("name") or "?")
+            kind = "пеший" if e.get("kind") == "onfoot" else "корабельный"
+            prog = e.get("progress") or {}
+            state_ru = str(prog.get("state_ru") or prog.get("state")
+                           or "неизвестно")
+            loc = (e.get("location") or {}).get("system")
+            head = "• %s (%s): %s" % (name, kind, state_ru)
+            if loc:
+                head += ", система: %s" % loc
+            if prog.get("rank"):
+                head += ", ранг: %s" % prog["rank"]
+            lines.append(head)
+            if prog.get("rank_note_ru"):
+                lines.append("  %s" % prog["rank_note_ru"])
+            if e.get("next_step_ru"):
+                lines.append("  Следующий шаг: %s" % e["next_step_ru"])
+            if e.get("disputed_ru"):
+                lines.append("  Спорные данные: %s" % e["disputed_ru"])
+            mats = [m for m in (e.get("unlock_materials") or [])
+                    if isinstance(m, dict)]
+            if mats:
+                parts = []
+                for m in mats:
+                    have = m.get("have")
+                    parts.append("%s: есть %s / нужно %s — %s"
+                                 % (m.get("name") or "?",
+                                    "неизвестно" if have is None else have,
+                                    m.get("count"),
+                                    m.get("status_ru") or m.get("status")
+                                    or "статус неизвестен"))
+                lines.append("  Материалы: " + "; ".join(parts))
+            elif (e.get("unlock_materials_overall") or {}).get("label_ru"):
+                lines.append("  Материалы: %s"
+                             % e["unlock_materials_overall"]["label_ru"])
         return "\n".join(lines)
 
     # --- Ночной заказ W3 (WAVE-3.md §4.1–4.3): поиск модулей, сноски, синтез ---
@@ -17083,9 +17551,58 @@ class MainWindow(QMainWindow):
             return
         rule = ("правило: расход на один ствол/модуль; повторов — сколько "
                 "одинаковых стволов пополняете")
+        # Волна F4 (E2): к дефицитным материалам — источники (тип места
+        # добычи + признак обмена у Material Trader); дефицит НЕ
+        # пересчитывается — берётся готовый shortage['missing'] плана.
+        _extra = ""
+        _short = plan.get("shortage") if isinstance(plan, dict) else None
+        if isinstance(_short, dict) and _short.get("status") == "shortage":
+            _src_lines = self._deficit_sources_text(_short.get("missing"))
+            if _src_lines:
+                _extra = "Откуда взять дефицит: " + " | ".join(_src_lines)
         w.set_synthesis_plan(plan,
                              shortage_label="; ".join(
-                                 x for x in (snap_label, rule) if x))
+                                 x for x in (snap_label, rule, _extra) if x))
+
+    def _deficit_sources_text(self, missing) -> list:
+        """Волна F4 (E2): на каждый дефицитный материал — тип(ы) мест добычи
+        и признак обмена у Material Trader (app/material_sources.py).
+        Вход — ГОТОВЫЙ {имя: сколько_нужно} (shortage['missing']); дефицит
+        не пересчитывается. Неизвестный материал — «источники неизвестны»
+        (не «негде взять», не 0)."""
+        if not isinstance(missing, dict) or not missing:
+            return []
+        try:
+            summ = material_sources.summary_for_deficit(missing)
+        except Exception as exc:  # noqa: BLE001
+            return ["Источники дефицитных материалов недоступны: %s" % exc]
+        if not isinstance(summ, dict) or summ.get("status") == "invalid_input":
+            return []
+        out = []
+        for item in summ.get("items") or []:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or item.get("input") or "?")
+            need_s = ""
+            if item.get("needed_ok"):
+                need_s = "нужно ещё %s" % item.get("needed")
+            kinds = []
+            for s in item.get("sources") or []:
+                kind = str((s or {}).get("kind") or "")
+                if kind and kind not in kinds:
+                    kinds.append(kind)
+            where = ", ".join(_SOURCE_KIND_RU.get(k, k) for k in kinds)
+            seg = "%s%s: %s" % (
+                name, (" (%s)" % need_s) if need_s else "",
+                where if where else "источники неизвестны")
+            if (item.get("exchange") or {}).get("tradable"):
+                seg += "; обмениваем у Material Trader"
+            out.append(seg)
+        if summ.get("note_ru"):
+            out.append(str(summ["note_ru"]))
+        if summ.get("conditions_note"):
+            out.append("условия Material Trader: %s" % summ["conditions_note"])
+        return out
 
     def _on_synthesis_plan_requested(self, criteria):
         criteria = criteria if isinstance(criteria, dict) else {}
@@ -17547,6 +18064,43 @@ class MainWindow(QMainWindow):
             self.region_tray_message.emit("Экспорт фита", msg)
         else:
             QMessageBox.warning(self, "Экспорт фита", msg)
+
+    def _copy_coriolis_link_clicked(self):
+        """Волна F4 (N1): «Копировать ссылку Coriolis…» — ссылка текущего
+        фита (app/coriolis_link.py) в буфер обмена + диалог; при None —
+        честная причина из verbose."""
+        res = getattr(self, "_fit_result", None)
+        if res is None:
+            res = self.ft_rebuild_fit()
+        if res is None:
+            QMessageBox.warning(
+                self, "Ссылка Coriolis",
+                "Фит не построен — ссылку генерировать не из чего. "
+                "Выберите корабль и пресет и нажмите «Пересобрать».")
+            return
+        ship = str(res.get("ship_id") or "").strip()
+        positions = res.get("positions") or []
+        fit_items = [{"symbol": str(p.get("symbol"))}
+                     for p in positions
+                     if isinstance(p, dict) and p.get("fitted") and p.get("symbol")]
+        if not ship or not fit_items:
+            QMessageBox.warning(
+                self, "Ссылка Coriolis",
+                "В фите нет установленного корабля/модулей — ссылку "
+                "сгенерировать нельзя.")
+            return
+        url, reason = coriolis_link.build_coriolis_url_verbose(ship, fit_items)
+        if not url:
+            QMessageBox.warning(
+                self, "Ссылка Coriolis",
+                "Ссылка не построена: %s" % (reason or "неизвестная причина"))
+            return
+        QGuiApplication.clipboard().setText(url)
+        _show_text_dialog(
+            self, "Ссылка Coriolis",
+            "Ссылка скопирована в буфер обмена (coriolis.io, открывается "
+            "и в EDSY):\n\n%s\n\nВнимание: инженерные модификации в ссылку "
+            "НЕ кодируются — это стоковая раскладка слотов фита." % url)
 
     def _export_plan_clicked(self):
         """Пункт 8 (волна 4): «Экспорт плана…» — текст плана закупки
@@ -21531,7 +22085,11 @@ class MainWindow(QMainWindow):
         чтобы воркеры не продолжали HTTP-запросы после уничтожения окна.
         Вызывается из closeEvent И из aboutToQuit (выход через трей
         минует closeEvent)."""
-        for attr in ("_watch_stop_event", "_synth_stop_event"):
+        # Волна F4 (N4): _cg_stop_event — онлайн-запрос community goals
+        # (единственный HTTP в воркере; сам fetch_goals_online stop_event
+        # не принимает — остановка отрабатывает после завершения запроса).
+        for attr in ("_watch_stop_event", "_synth_stop_event",
+                     "_cg_stop_event"):
             ev = getattr(self, attr, None)
             if ev is not None:
                 try:

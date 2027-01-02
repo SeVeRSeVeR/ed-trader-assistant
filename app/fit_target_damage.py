@@ -65,6 +65,24 @@ Slot01_Size5 класса 5 — подтверждено defaults coriolis-data:
 исключаются по набору fit_damage_base.MINING_NONCOMBAT_GROUPS (импорт, не
 дублирование). Базовый цикличный DPS — готовая combat_math._sustained_dps
 (app/combat_math.py:113), формула цикла не дублируется.
+
+Слой выбора профиля цели (заказ F1-B,
+instructions/2027-01-02-followup/PLAN.md §F1-B, 2027-01-02):
+- 'stock_hull' — стоковая модель цели из ed.db; поведение и числа БЕЗ изменений
+  (регрессионный контракт формул Coriolis);
+- пресеты PvE — id из датасета data/target_profiles.json ('npc_<ship_id>' и т.п.),
+  сборка: tools/knowledge/build_target_profiles.py (идемпотентная, офлайн); каждая
+  запись несёт provenance (source, verified_at) по правилам docs/db-rules.md;
+  модельные/непроверенные значения несут метку [ОЦЕНКА] в assumptions;
+- пользовательский профиль — словарь
+  {id?, label?, hardness, shield_res {T,K,E}, hull_res {T,K,E}} с валидацией:
+  битый профиль → ValueError с честным перечнем нарушений (числа выдумывать
+  запрещено). Резисты — доли [-1.0 .. 1.0] (отрицательный = уязвимость);
+  ключи 'A'/'X' в резистах недопустимы: тип A процентных резистов не получает
+  (Calculations.js:988–989), X — ксено-канал.
+Формулы и множители едины для всех профилей: меняются только вход цели
+(резисты/твёрдость) и текст assumptions. API: list_target_profiles() — список
+пресетов для UI; load_target_profiles() — загрузка/валидация датасета.
 """
 from __future__ import annotations
 
@@ -84,6 +102,20 @@ DEFAULT_TARGET_SHIP_ID = "vulture"
 PROFILE_STOCK_HULL = "stock_hull"
 PROFILE_LABEL_RU = ("цель в стоковом оснащении защиты без учёта бустеров "
                     "игрока-противника")
+
+# Слой профилей цели (F1-B): датасет пресетов PvE и ключи резистов.
+TARGET_PROFILES_PATH = project_root() / "data" / "target_profiles.json"
+
+# Ключи резистов профиля: тип A процентных резистов не получает
+# (Calculations.js:988–989), X — ксено-канал (в суммы по обычной цели не входит).
+_RES_KEYS = ("T", "K", "E")
+
+# Ключи пользовательского профиля цели (валидация строгая: неизвестный ключ — ошибка).
+_CUSTOM_PROFILE_KEYS = ("id", "label", "hardness", "shield_res", "hull_res")
+
+_ASSUMPTION_CUSTOM_ESTIMATE = (
+    "[ОЦЕНКА] Пользовательский профиль цели: hardness/резисты заданы "
+    "пользователем и не сверены с источником — расчёт модельный.")
 
 # Типы урона по обычной цели (Calculations.js:974–1012): T/K/E + абсолютный A.
 DAMAGE_TYPES = ("T", "K", "E", "A")
@@ -221,6 +253,169 @@ def _stock_mults(target: dict, sys_pips) -> tuple[dict, dict]:
     return shield, hull
 
 
+def target_profiles_path() -> Path:
+    """Путь датасета профилей цели (data/target_profiles.json)."""
+    return TARGET_PROFILES_PATH
+
+
+def load_target_profiles(path=None) -> dict:
+    """Датасет профилей цели: {id: запись}. Fail-fast: файл отсутствует —
+    FileNotFoundError с подсказкой сборки; битый JSON/записи — ValueError
+    (правило целостности docs/db-rules.md: молча не чиним)."""
+    p = Path(path) if path else target_profiles_path()
+    if not p.is_file():
+        raise FileNotFoundError(
+            "датасет профилей целей %s не найден — соберите: "
+            "python tools/knowledge/build_target_profiles.py" % p)
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise ValueError("датасет профилей целей %s повреждён (невалидный JSON): %s"
+                         % (p, exc))
+    profiles = data.get("profiles") if isinstance(data, dict) else None
+    if not isinstance(profiles, dict) or not profiles:
+        raise ValueError("датасет %s: нет непустого словаря profiles" % p)
+    for pid, entry in profiles.items():
+        if (not isinstance(entry, dict) or not str(entry.get("id") or "")
+                or not _num(entry.get("hardness"))):
+            raise ValueError("датасет %s: запись «%s» битая (нужны id и hardness)"
+                             % (p, pid))
+    return profiles
+
+
+def list_target_profiles(path=None) -> list:
+    """Список пресетов для UI: [{id, label_ru, kind, ship_id, hardness,
+    estimate, source, verified_at}] — отсортирован по id."""
+    profiles = load_target_profiles(path)
+    out = []
+    for pid in sorted(profiles):
+        e = profiles[pid]
+        out.append({"id": e["id"], "label_ru": e.get("label_ru"),
+                    "kind": e.get("kind"), "ship_id": e.get("ship_id"),
+                    "hardness": e.get("hardness"),
+                    "estimate": bool(e.get("estimate")),
+                    "source": e.get("source"),
+                    "verified_at": e.get("verified_at")})
+    return out
+
+
+def _validate_custom_profile(profile) -> dict:
+    """Валидация словаря пользовательского профиля цели. Битый профиль —
+    ValueError с честным перечнем всех нарушений (одна проверка на все поля).
+    Возвращает нормализованный словарь с ключами hardness/shield_res/hull_res
+    (T/K/E, доли [-1.0 .. 1.0])."""
+    errs: list = []
+    unknown = sorted(str(k) for k in profile if k not in _CUSTOM_PROFILE_KEYS)
+    if unknown:
+        errs.append("неизвестные ключи %s (допустимы: %s)"
+                    % (", ".join(unknown), ", ".join(_CUSTOM_PROFILE_KEYS)))
+    hardness = profile.get("hardness")
+    if not _num(hardness) or float(hardness) <= 0:
+        errs.append("hardness — обязательное положительное число (твёрдость "
+                    "корпуса цели), получено %r" % (hardness,))
+    for key in ("shield_res", "hull_res"):
+        res = profile.get(key)
+        if res is None:
+            errs.append("%s — обязательный словарь резистов {'T':..,'K':..,"
+                        "'E':..} (нет данных ≠ 0: задайте резисты явно, 0 = "
+                        "без резиста)" % key)
+            continue
+        if not isinstance(res, dict):
+            errs.append("%s — словарь резистов {'T':..,'K':..,'E':..}, "
+                        "получено %s" % (key, type(res).__name__))
+            continue
+        bad_keys = sorted(str(k) for k in res if k not in _RES_KEYS)
+        if bad_keys:
+            errs.append("%s: недопустимые ключи резистов %s — задаются только "
+                        "T/K/E (тип A процентных резистов не получает, "
+                        "Calculations.js:988–989; X — ксено-канал)"
+                        % (key, ", ".join(bad_keys)))
+        for t in _RES_KEYS:
+            v = res.get(t)
+            if v is None:
+                errs.append("%s: не задан резист типа %s (явно 0 = без резиста)"
+                            % (key, t))
+            elif not _num(v) or not -1.0 <= float(v) <= 1.0:
+                errs.append("%s[%s]=%r — число в диапазоне [-1.0 .. 1.0] "
+                            "(доля резиста; отрицательный = уязвимость)"
+                            % (key, t, v))
+    if errs:
+        raise ValueError("битый пользовательский профиль цели: " + "; ".join(errs))
+    return {"id": str(profile.get("id") or "custom_user"),
+            "label": str(profile.get("label") or "пользовательский профиль цели"),
+            "hardness": float(hardness),
+            "shield_res": {t: float(profile["shield_res"].get(t, 0.0))
+                           for t in _RES_KEYS},
+            "hull_res": {t: float(profile["hull_res"].get(t, 0.0))
+                         for t in _RES_KEYS}}
+
+
+def _profile_target_from_mapping(entry: dict) -> dict:
+    """Цель в формате _fetch_target_profile из записи пресета/валидированного
+    пользовательского профиля (ключи shield_res/hull_res T/K/E → sg_extra/
+    bulkhead; формулы и множители едины со стоковой моделью)."""
+    shield = entry.get("shield_res") or {}
+    hull = entry.get("hull_res") or {}
+    return {
+        "id": entry.get("id") or "custom",
+        "name": entry.get("name") or entry.get("label_ru") or entry.get("label") or "цель",
+        "hardness": entry["hardness"],
+        "base_shield_mj": entry.get("base_shield_mj"),
+        "bulkhead": {"name": entry.get("bulkhead_name"), "mass": None,
+                     "hullboost": None, "kinres": hull.get("K"),
+                     "thermres": hull.get("T"), "explres": hull.get("E")},
+        "sg_class": None, "sg_slot_name": None,
+        "sg_label": entry.get("shield_module_label"),
+        "sg_extra": {"thermres": shield.get("T"), "kinres": shield.get("K"),
+                     "explres": shield.get("E")},
+        "sg_fallback_rating": False,
+        "ship_id": entry.get("ship_id"),
+    }
+
+
+def _resolve_profile_target(profile, ship_id: str, db_path=None):
+    """Разрешение профиля цели в (target, meta). meta: kind ('stock'|'preset'|
+    'custom'), id, label, estimate, estimate_note, source, verified_at.
+    'stock_hull' — прежнее поведение (ed.db); строка — пресет из датасета
+    (неизвестный id — ValueError со списком поддерживаемых); словарь —
+    пользовательский профиль (валидация _validate_custom_profile)."""
+    if profile == PROFILE_STOCK_HULL:
+        target = _fetch_target_profile(ship_id, db_path)
+        return target, {"kind": "stock", "id": PROFILE_STOCK_HULL,
+                        "label": PROFILE_LABEL_RU, "estimate": False,
+                        "estimate_note": None, "source": "ed.db (стоковая модель)",
+                        "verified_at": None}
+    if isinstance(profile, dict):
+        norm = _validate_custom_profile(profile)
+        entry = dict(norm)
+        entry["label_ru"] = norm["label"]
+        target = _profile_target_from_mapping(entry)
+        return target, {"kind": "custom", "id": norm["id"], "label": norm["label"],
+                        "estimate": True,
+                        "estimate_note": _ASSUMPTION_CUSTOM_ESTIMATE,
+                        "source": "пользовательский профиль (не сверен с источником)",
+                        "verified_at": None}
+    if isinstance(profile, str):
+        presets = load_target_profiles()
+        entry = presets.get(profile)
+        if not isinstance(entry, dict):
+            raise ValueError(
+                "неизвестный профиль цели «%s» (поддерживается '%s', пресеты: %s, "
+                "либо словарь пользовательского профиля)"
+                % (profile, PROFILE_STOCK_HULL,
+                   ", ".join(sorted(presets)) or "датасет пуст"))
+        target = _profile_target_from_mapping(entry)
+        return target, {"kind": "preset", "id": entry["id"],
+                        "label": entry.get("label_ru") or str(entry["id"]),
+                        "estimate": bool(entry.get("estimate")),
+                        "estimate_note": entry.get("estimate_note"),
+                        "source": entry.get("source"),
+                        "verified_at": entry.get("verified_at")}
+    raise ValueError("профиль цели должен быть строкой ('%s' или id пресета) или "
+                     "словарем пользовательского профиля, получен %s"
+                     % (PROFILE_STOCK_HULL, type(profile).__name__))
+
+
 def _full_ammo_fire_seconds(ammo: int, extra: dict):
     """Время огня ОДНОГО ствола всем боекомплектом с перезарядками, без
     синтеза и станции (DOD п.3): ammo*fireint + max(0, mags-1)*reload,
@@ -247,30 +442,53 @@ def compute_target_damage(positions, *, target_ship_id=None, target_sys_pips=0,
     fitted=True с damagedist, шахтёрские группы (fit_damage_base.
     MINING_NONCOMBAT_GROUPS) исключаются с предупреждением. sDps — через
     combat_math._sustained_dps. target_ship_id — корпус-цель (по умолчанию
-    'vulture'); профиль цели по умолчанию 'stock_hull'. engagement_m=None —
-    расчёт без спада урона от дистанции (пометка в assumptions).
+    'vulture'); профиль цели по умолчанию 'stock_hull' (стоковая модель из ed.db);
+    также принимается id пресета из data/target_profiles.json (строка) или
+    словарь пользовательского профиля (валидация — _validate_custom_profile,
+    битый профиль — ValueError). engagement_m=None — расчёт без спада урона от
+    дистанции (пометка в assumptions). непроверенные/модельные значения цели —
+    метка [ОЦЕНКА] в assumptions.
     Возвращает словарь: target, effective_dps_vs_shields, effective_dps_vs_hull,
     shield_by_type, hull_by_type, per_weapon, total_ammo_units, x_info,
     warnings, assumptions. Никакого «TTK/времени убийства» — только DPS."""
-    if profile != PROFILE_STOCK_HULL:
-        raise ValueError("неизвестный профиль цели «%s» (поддерживается '%s')"
-                         % (profile, PROFILE_STOCK_HULL))
     ship_id = str(target_ship_id or DEFAULT_TARGET_SHIP_ID)
-    target = _fetch_target_profile(ship_id, db_path)
+    target, pmeta = _resolve_profile_target(profile, ship_id, db_path)
+    if pmeta["kind"] != "stock" and target_ship_id:
+        warnings_pre = ("профиль цели «%s» задаёт цель сам — аргумент "
+                        "target_ship_id «%s» проигнорирован"
+                        % (pmeta["id"], target_ship_id))
+    else:
+        warnings_pre = None
     hardness = float(target["hardness"]) if _num(target["hardness"]) else 0.0
     shield_m, hull_m = _stock_mults(target, target_sys_pips)
 
     warnings: list = []
+    if warnings_pre:
+        warnings.append(warnings_pre)
+    if pmeta["kind"] == "stock":
+        first_assumption = (
+            "[МОДЕЛЬ] %s: стоковая броня «%s», стоковый генератор щита «%s» "
+            "(слот SG: %s, класс %s) — данные ed.db, не игровым замером."
+            % (pmeta["label"],
+               (target["bulkhead"] or {}).get("name") or "?",
+               target["sg_label"] or "не найден в ed.db",
+               target["sg_slot_name"] or "?", target["sg_class"]))
+    else:
+        first_assumption = (
+            "[МОДЕЛЬ] %s: профиль цели «%s» (щит: %s; корпус: %s; источник: %s%s) "
+            "— модельные данные, не игровым замером."
+            % (pmeta["label"], pmeta["id"],
+               target["sg_label"] or "резисты из профиля",
+               (target["bulkhead"] or {}).get("name") or "резисты из профиля",
+               pmeta["source"] or "?",
+               "; сверка %s" % pmeta["verified_at"] if pmeta["verified_at"] else ""))
     assumptions: list = [
-        "[МОДЕЛЬ] %s: стоковая броня «%s», стоковый генератор щита «%s» "
-        "(слот SG: %s, класс %s) — данные ed.db, не игровым замером."
-        % (PROFILE_LABEL_RU,
-           (target["bulkhead"] or {}).get("name") or "?",
-           target["sg_label"] or "не найден в ed.db",
-           target["sg_slot_name"] or "?", target["sg_class"]),
+        first_assumption,
         _ASSUMPTION_BOOSTERS,
         _ASSUMPTION_MANEUVERS,
     ]
+    if pmeta["estimate"] and pmeta["estimate_note"]:
+        assumptions.append(pmeta["estimate_note"])
     if target["sg_fallback_rating"]:
         assumptions.append(
             "Модуля рейтинга 'E' класса %s в каталоге нет — взят минимальный "
@@ -396,7 +614,11 @@ def compute_target_damage(positions, *, target_ship_id=None, target_sys_pips=0,
             "base_shield_mj": target["base_shield_mj"],
             "bulkhead_name": (target["bulkhead"] or {}).get("name"),
             "shield_module_label": target["sg_label"],
-            "sys_pips": target_sys_pips, "profile": profile,
+            "sys_pips": target_sys_pips, "profile": pmeta["id"],
+            "profile_kind": pmeta["kind"], "profile_label": pmeta["label"],
+            "profile_estimate": pmeta["estimate"],
+            "profile_source": pmeta["source"],
+            "profile_verified_at": pmeta["verified_at"],
         },
         "effective_dps_vs_shields": round(sum(shield_acc.values()), 2),
         "effective_dps_vs_hull": round(sum(hull_acc.values()), 2),
@@ -414,15 +636,20 @@ def compare_target_damage(dmg_a: dict, dmg_b: dict, label_a: str, label_b: str) 
     """Строки сравнения двух результатов compute_target_damage: кортежи
     (показатель_ru, значение_a, значение_b, дельта, дельта_pct, примечание);
     дельта = значение_b − значение дельта_pct = дельта/значение_a*100 (None,
-    если значение_a = 0). Примечания содержат общую пометку [МОДЕЛЬ] и
-    предупреждения сравнения."""
+    если значение_a = 0). Примечания содержат общую пометку [МОДЕЛЬ] (метка
+    профиля — из target.profile_label результата; для 'stock_hull' — прежний
+    PROFILE_LABEL_RU) и предупреждения сравнения."""
     def _delta(va, vb):
         d = round(vb - va, 2)
         pct = round((vb - va) / va * 100.0, 1) if va else None
         return d, pct
 
+    def _plabel(dmg):
+        t = dmg.get("target") or {}
+        return t.get("profile_label") or PROFILE_LABEL_RU
+
     note_base = ("[МОДЕЛЬ] %s; сравнение «%s» vs «%s»"
-                 % (PROFILE_LABEL_RU, label_a, label_b))
+                 % (_plabel(dmg_a), label_a, label_b))
     rows = []
     for key, ru in (("effective_dps_vs_shields", "DPS по щитам цели"),
                     ("effective_dps_vs_hull", "DPS по корпусу цели"),
