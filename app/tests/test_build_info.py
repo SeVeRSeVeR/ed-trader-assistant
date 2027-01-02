@@ -10,7 +10,7 @@
 - make_dist.py: choose_eddb (кандидат больше / корень больше / ничья по дате),
   read_eddb_stats, process_alive (мок tasklist), отказ ДО rmtree и запись
   BUILD_INFO.json после ed.db (порядок в main), _write_build_info;
-- APP_VERSION == "1.7.1" — синхронно с .iss (подъёмы 02.01.2027: 1.7.0 — follow-up сессия, ссылка Coriolis/EDSY, профили целей, трекер инженеров, источники дефицита, community goals; 1.7.1 — волна U1, minor UX + бейдж «Merc»; предыдущий подъём 1.6.0 — ночная сессия night-fit).
+- APP_VERSION == "1.7.2" — синхронно с .iss (подъёмы 02.01.2027: 1.7.0 — follow-up сессия, ссылка Coriolis/EDSY, профили целей, трекер инженеров, источники дефицита, community goals; 1.7.1 — волна U1, minor UX + бейдж «Merc»; 1.7.2 — E3, издержки топлива + пресеты фильтров; предыдущий подъём 1.6.0 — ночная сессия night-fit).
 
 Запуск: `python app/tests/test_build_info.py` (из корня проекта).
 """
@@ -79,7 +79,7 @@ def main():
     md = _load_make_dist()
 
     # -- APP_VERSION / BUILD_SOURCES ---------------------------------------
-    check(APP_VERSION == "1.7.1", 'APP_VERSION == "1.7.1" (синхронно с .iss)')
+    check(APP_VERSION == "1.7.2", 'APP_VERSION == "1.7.2" (синхронно с .iss)')
     check(BUILD_SOURCES == ("app/window.py", "app/trade_engine.py"),
           "BUILD_SOURCES: фиксированный порядок файлов по вердикту 03 §8.6 Б")
 
