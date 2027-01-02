@@ -1728,4 +1728,27 @@
   полный прогон 201 файл RC=0 за ~49 с вместо ~180 с. Исправлен
   `test_sync_service.test_get_status_real`: под изоляцией сеем профильный
   STATE_FILE содержимым репозиторного датасета (раньше проходил за счёт связи с
-  порядком выполнения в общем профиле). Коммит fff6edb.
+  порядком выполнения в общем профиле). Коммит fff6edb.- 2027-01-02 (follow-up: топ-5 нововведений, после ночной сессии): (1) N1 —
+  кнопка «Копировать ссылку Coriolis…» рядом с «Экспорт фита…»: генерация
+  билда-ссылки coriolis.io/EDSY (`?code=`+`bn=<имя>`, LZString v3, формат
+  верифицирован по боевому бандлу coriolis.io) — новый модуль
+  `app/coriolis_link.py`. (2) E1 — «Профиль цели» в расчёте урона по цели:
+  стоковая модель + 6 PvE-пресетов с меткой [ОЦЕНКА] + строгая валидация
+  пользовательских профилей (`app/fit_target_damage.py`,
+  `data/target_profiles.json`, скрипт `tools/knowledge/build_target_profiles.py`).
+  (3) N2 — трекер разблокировки инженеров: кнопка в подвкладке «4. Инженерия
+  (справка)», диалог со статусами 38 инженеров, следующим шагом и материалами
+  (есть/дефицит/unknown) по журналу (`app/engineer_tracker.py`,
+  `data/engineer_requirements.json`). (4) E2 — «Откуда взять дефицит»: к
+  дефицитам синтеза и инженерных смет добавлены источники добычи/покупки и
+  признак обмена у Material Trader (`app/material_sources.py`,
+  `data/material_sources.json`, 139 материалов). (5) N4 — блок «Цели сообщества»
+  во вкладке «Поиск контрактов»: офлайн из журнала (CommunityGoal/Join/Discard/
+  Reward) + «Обновить онлайн» (api.orerve.net initiatives, фоновый воркер,
+  offline-гейт, остановка при выходе) (`app/community_goals.py`). Интеграция —
+  `app/window.py` (+561/−15 и minor-фиксы). Тесты: 6 новых файлов
+  (`test_coriolis_link`, `test_fit_target_damage_profiles`, `test_engineer_tracker`,
+  `test_material_sources`, `test_community_goals`, `test_followup_ui_integration`);
+  полный run_all — 207 файлов RC=0. Приёмка: APPROVED (0 blocker/major).
+  Отчёты: `_expert_reports/20270102-followup/`; план:
+  `instructions/2027-01-02-followup/PLAN.md`.
