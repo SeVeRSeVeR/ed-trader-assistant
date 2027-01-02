@@ -1828,4 +1828,12 @@
   светился старый аккаунт sEver (gmail из локального конфига) и служебная
   идентичность ночных сессий night30@local. Repo-level git config выставлен
   для будущих коммитов; бэкап _scratch/repo-before-identity.bundle; force-push
-  main и тега v1.7.2, релиз v1.7.2 цел.
+  main и тега v1.7.2, релиз v1.7.2 цел.- 2027-01-02 (установщик v1.7.2): собран инсталлятор Inno Setup
+  `dist/installer/EDTraderAssistant-Setup-1.7.2.exe` (44 234 542 байт) через
+  `tools/build/make_installer.py` — ISCC найден в `%LOCALAPPDATA%\Programs\
+  Inno Setup 6\ISCC.exe` (ранее ошибочно считался отсутствующим). dist
+  пересобран (BUILD_INFO git_head=7251ce0), контрольный запуск exe пройден.
+  Инсталлятор прикреплён к релизу v1.7.2 (теперь два ассета: Setup.exe и
+  win64.zip), заметки релиза обновлены, README — раздел «Установка»
+  (установщик + переносной архив). Запись decision-log заменяет ошибочную
+  «ISCC отсутствует» от релиза v1.6.0.
