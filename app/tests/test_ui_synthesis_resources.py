@@ -290,7 +290,7 @@ def main():
     w.set_trader_stations({'stations': [STATION], 'note': 'кэш regions'})
     ok(w.stations_table.rowCount() == 1
        and cell(w.stations_table, 0, 0) == 'Test Depot (Test System)'
-       and cell(w.stations_table, 0, 1) == '12.3'
+       and cell(w.stations_table, 0, 1) == '12,3'  # fmt_sig: запятая (minor-2 ревью сессии)
        and 'услуга Material Trader есть' in cell(w.stations_table, 0, 4)
        and 'кэш regions' in w.stations_status_label.text(),
        'словари payload: строка станции, distance_ly, note_ru в примечании')

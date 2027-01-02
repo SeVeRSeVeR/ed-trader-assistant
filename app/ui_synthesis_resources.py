@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (
 )
 
 from app import tooltip_utils
+from app.ui_format import fmt_sig
 from app.material_trader import (
     INARA_NEAREST_URL,
     TRADER_TYPES,
@@ -586,7 +587,7 @@ class SynthesisResourcesWidget(QWidget):
                 service_status = '—'
             cells = (
                 '%s (%s)' % (st.get('name', '?'), st.get('system_name', '?')),
-                '—' if dist is None else ('%g' % dist),
+                fmt_sig(dist),
                 str(st.get('economy') or '—'),
                 service_status,
                 str(st.get('note_ru') or ''),

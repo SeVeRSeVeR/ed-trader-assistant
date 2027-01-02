@@ -21525,6 +21525,20 @@ class MainWindow(QMainWindow):
         except Exception as exc:  # noqa: BLE001
             log.warning("Не удалось сохранить размеры таблиц/окна: %s", exc)
 
+    def _stop_background_network_tasks(self):
+        """Ревью кода сессии MAJOR-1: выставляет события остановки фоновых
+        сетевых задач (проверка Watchlist и онлайн-поиск Material Trader),
+        чтобы воркеры не продолжали HTTP-запросы после уничтожения окна.
+        Вызывается из closeEvent И из aboutToQuit (выход через трей
+        минует closeEvent)."""
+        for attr in ("_watch_stop_event", "_synth_stop_event"):
+            ev = getattr(self, attr, None)
+            if ev is not None:
+                try:
+                    ev.set()
+                except Exception:  # noqa: BLE001 — остановка не должна бросать
+                    pass
+
     @Slot()
     def _stop_timers_on_quit(self):
         """§1.7 (aboutToQuit): СНАЧАЛА terminate активных sync-подпроцессов
@@ -21550,6 +21564,9 @@ class MainWindow(QMainWindow):
         except Exception:  # noqa: BLE001 — контракт: не бросает; страховка
             log.exception("terminate_active: непредвиденная ошибка при "
                           "закрытии окна")
+        # Ревью кода сессии MAJOR-1: выход через трей минует closeEvent —
+        # события остановки фоновых сетевых задач выставляются и здесь.
+        self._stop_background_network_tasks()
         # Финальный flush состояния активного маршрута при выходе
         # (вердикт 03 §4.8: триггер (4) — aboutToQuit).
         try:
@@ -23276,8 +23293,7 @@ class MainWindow(QMainWindow):
             except RuntimeError:
                 pass
         self._bg_timer.stop()
-        if getattr(self, "_watch_stop_event", None) is not None:
-            self._watch_stop_event.set()  # WAVE-4 §3.3: стоп фоновой проверки Watchlist
+        self._stop_background_network_tasks()
         if hasattr(self, "_journal_timer"):
             self._journal_timer.stop()
         self._save_layout_silent()
