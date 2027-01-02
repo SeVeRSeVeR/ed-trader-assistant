@@ -23,7 +23,8 @@ SessionPlan, build_session_plan(region, cfg, now, security_map).
 Механики (решение ГЧ 2026-12-29: дублирование ~строк edge-логики chain_engine
 допустимо под тестами; приватные API chain_engine НЕ вскрываются и НЕ
 импортируются):
-- leg_fuel_t — ПУБЛИЧНАЯ функция chain_engine (переиспользуется как есть);
+- leg_fuel_t/resolve_fuel_cost_cr/FUEL_PRICE_* — ПУБЛИЧНЫЕ API chain_engine
+  (переиспользуются как есть; E3-A 2027-01-02);
 - дублируются здесь под тестовым покрытием: _volume (min(трюм, capital//buy,
   supply|∞, demand|∞), v1: 0 = «неизвестно/∞»), laden-guard (масса пустого +
   объём лега; jump_range.jump_range_from_fsd), _pair_age_h (парный возраст по
@@ -40,10 +41,15 @@ SessionPlan, build_session_plan(region, cfg, now, security_map).
 Честность (Железное правило 5; анализ major-p1-analysis §2.2/§2.4):
 - топливо — ТОЧНО В ТОННАХ, [ОЦЕНКА] (масса без internal-модулей — GAPS
   ED-22(б): расход занижен; суперкруз и внутрисистемный полёт топливо НЕ
-  моделируют). CR-стоимость топлива по умолчанию НЕ вычисляется: в проекте
-  источика цены топлива нет (GAPS-P1-1); fuel_price_cr_per_t — только если
-  цену ЯВНО задал пользователь (тогда в дислеймерах пометка «пользовательская
-  оценка»); ноль «по умолчанию» запрещён;
+  моделируют). CR-стоимость топлива по умолчанию НЕ вычисляется (GAPS-P1-1;
+  research E3-A 2027-01-02: в данных проекта цены топлива нет — ed.db
+  Hydrogen Fuel есть, но это торговый commodity, НЕ топливо корабля).
+  Учёт CR — только опционный: fuel_price_cr_per_t (ЯВНАЯ цена
+  пользователя, ПРИОРИТЕТ, пометка «пользовательская оценка») либо
+  use_fuel_price_estimate=True (ОЦЕНКА ~50 CR/т — средняя цена услуги
+  «Refuel» портов, varies по станциям; заправка от звезды fuel scoop'ом
+  бесплатна; источник — chain_engine.FUEL_PRICE_SOURCE); ни того, ни
+  другого — fuel_cost_cr=None («неизвестно», НЕ ноль);
 - время — [ОЦЕНКА]: модель t_intra/t_jump/t_dock/SCO — те же константы, что
   в chain_engine/trade_engine; в дислеймерах явно;
 - прыжки — прямое расстояние / дальность прыжка; реальная цепочка систем
@@ -72,7 +78,9 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from app import risk
-from app.chain_engine import leg_fuel_t
+from app.chain_engine import (FUEL_PRICE_ESTIMATE_CR_PER_T,
+                              FUEL_PRICE_SOURCE, leg_fuel_t,
+                              resolve_fuel_cost_cr)
 from app.data_layer import _parse_ts
 from app.trade_engine import (_age_flag, _prohibited_set, _v2_station_info,
                               CONTRABAND_OK, CONTRABAND_PROHIBITED,
@@ -129,9 +137,22 @@ class SessionPlanConfig:
                                           # хардкодится — контракт risk.py)
     fuel_price_cr_per_t: float | None = None
                                           # цена топлива CR/т — ТОЛЬКО явный
-                                          # ввод пользователя (GAPS-P1-1:
-                                          # источника цены в проекте нет);
-                                          # None — CR-стоимость не считается
+                                          # ввод пользователя (ПРИОРИТЕТ над
+                                          # оценкой); в данных проекта цены
+                                          # топлива нет (GAPS-P1-1);
+                                          # None — цена не задана
+    use_fuel_price_estimate: bool = False
+                                          # E3-A (2027-01-02): включить
+                                          # ОЦЕНОЧНУЮ цену топлива
+                                          # (chain_engine.FUEL_PRICE_ESTIMATE_
+                                          # CR_PER_T ~50 CR/т — средняя цена
+                                          # услуги «Refuel» портов, varies по
+                                          # станциям; заправка от звезды
+                                          # бесплатна). По умолчанию ВЫКЛ
+                                          # (обратная совместимость);
+                                          # приоритет — явная цена
+                                          # пользователя; дислеймеры —
+                                          # [ОЦЕНКА] + provenance
     # Движок/время (дефолты как ChainConfig/TradeConfig [ОЦЕНКА])
     jump_range_ly: float = 15.0
     t_jump_min: float = 4.0
@@ -184,14 +205,17 @@ class PlanStep:
 @dataclass(frozen=True)
 class SessionPlan:
     """Итог планирования (контракт §2.2). budget_status: 'fits' |
-    'last_step_over_budget' | 'no_plan'. total_fuel_t/fuel_cost_cr —
-    [ОЦЕНКА]; fuel_cost_cr — только при явной цене топлива пользователя."""
+    'last_step_over_budget' | 'no_plan'. total_fuel_t — [ОЦЕНКА], тонны;
+    fuel_cost_cr/fuel_cost_source — E3-A: CR-стоимость топлива только при
+    явной цене пользователя ('user', приоритет) либо включённой оценке
+    ('estimate'); иначе None (честно «неизвестно», не ноль)."""
     steps: tuple = ()
     total_profit_cr: int = 0
     total_time_min: float = 0.0      # [ОЦЕНКА]
     total_jumps: int = 0
     total_fuel_t: float | None = None  # [ОЦЕНКА]; None — нет данных корабля
-    fuel_cost_cr: float | None = None  # только при cfg.fuel_price_cr_per_t
+    fuel_cost_cr: float | None = None  # E3-A: цена пользователя > оценка
+    fuel_cost_source: str | None = None  # 'user' | 'estimate' | None
     cr_per_h: float = 0.0              # [ОЦЕНКА]
     budget_status: str = BUDGET_NO_PLAN
     budget_note: str | None = None
@@ -689,6 +713,9 @@ def _validate(cfg: SessionPlanConfig) -> None:
                 or cfg.fuel_price_cr_per_t < 0:
             raise ValueError("fuel_price_cr_per_t должен быть >= 0 или None "
                              "(получено %r)" % (cfg.fuel_price_cr_per_t,))
+    if not isinstance(cfg.use_fuel_price_estimate, bool):
+        raise ValueError("use_fuel_price_estimate должен быть bool "
+                         "(получено %r)" % (cfg.use_fuel_price_estimate,))
     if not isinstance(cfg.anchor_system, str) or not cfg.anchor_system.strip():
         raise ValueError("anchor_system должен быть непустой строкой "
                          "(получено %r)" % (cfg.anchor_system,))
@@ -715,8 +742,13 @@ def _disclaimers(cfg: SessionPlanConfig, has_fuel_data: bool) -> tuple:
                "оптимальный маршрут.")
     if cfg.fuel_price_cr_per_t is not None:
         out.append("Цена топлива (%g CR/т) — пользовательская оценка: "
-                   "источника цены топлива в данных проекта нет."
-                   % (cfg.fuel_price_cr_per_t,))
+                   "источник цены задан пользователем, в данных проекта "
+                   "цены топлива нет." % (cfg.fuel_price_cr_per_t,))
+    if cfg.fuel_price_cr_per_t is None and cfg.use_fuel_price_estimate:
+        out.append("CR-стоимость топлива — [ОЦЕНКА]: ~%g CR/т — средняя "
+                   "цена услуги «Refuel» портов, варируется по станциям; "
+                   "заправка от звезды fuel scoop'ом бесплатна. Источник: "
+                   "%s." % (FUEL_PRICE_ESTIMATE_CR_PER_T, FUEL_PRICE_SOURCE))
     return tuple(out)
 
 
@@ -769,9 +801,8 @@ def build_session_plan(region: dict, cfg: SessionPlanConfig,
     total_fuel = None
     if fuel is not None:
         total_fuel = sum((s.fuel_t or 0.0) for s in steps)
-    fuel_cost = None
-    if cfg.fuel_price_cr_per_t is not None and total_fuel is not None:
-        fuel_cost = total_fuel * float(cfg.fuel_price_cr_per_t)
+    fuel_cost, fuel_cost_source = resolve_fuel_cost_cr(
+        total_fuel, cfg.fuel_price_cr_per_t, cfg.use_fuel_price_estimate)
     budget_note = None
     if over_info is not None:
         budget_note = ("%s: шаг %d занимает %g мин при остатке %g мин"
@@ -784,6 +815,7 @@ def build_session_plan(region: dict, cfg: SessionPlanConfig,
         total_jumps=sum(s.hops for s in steps),
         total_fuel_t=total_fuel,
         fuel_cost_cr=fuel_cost,
+        fuel_cost_source=fuel_cost_source,
         cr_per_h=total_profit / total_time * 60.0 if total_time > 0 else 0.0,
         budget_status=(BUDGET_LAST_OVER if over_info is not None
                        else BUDGET_FITS),

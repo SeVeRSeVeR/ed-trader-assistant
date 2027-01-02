@@ -60,7 +60,8 @@ from app.ui_module_finder import (ModuleFinderWidget,
 from app.ui_synthesis_resources import SynthesisResourcesWidget
 from app.ui_system_overview import SystemOverviewWidget
 from app.version_info import (APP_VERSION, RELEASE_NOTES, read_build_info)
-from app.chain_engine import ChainConfig, build_chains
+from app.chain_engine import (ChainConfig, FUEL_PRICE_ESTIMATE_CR_PER_T,
+                              FUEL_PRICE_SOURCE, build_chains)
 from app.fit_damage_base import DAMAGE_TYPE_RU, aggregate_damage_base
 from app.session_planner import (BUDGET_LAST_OVER, BUDGET_NO_PLAN,
                                  TRANSITION_STYKOVKA, SessionPlanConfig,
@@ -351,6 +352,9 @@ def _chain_clipboard_text(chain) -> str:
     else:
         lines.append("Топливо всего: %.2f т [ОЦЕНКА] (масса internal-модулей "
                      "не учитывается — расход занижен)." % total_fuel)
+    chain_fuel_line = _chain_fuel_cost_line(chain)
+    if chain_fuel_line:
+        lines.append(chain_fuel_line)
     return "\n".join(lines)
 
 
@@ -374,6 +378,9 @@ def _plan_clipboard_text(plan) -> str:
         lines.append("Топливо: н/д (данные корабля недоступны).")
     else:
         lines.append("Топливо: %.2f т [ОЦЕНКА]." % plan.total_fuel_t)
+    plan_fuel_line = _plan_fuel_cost_line(plan)
+    if plan_fuel_line:
+        lines.append(plan_fuel_line)
     return "\n".join(lines)
 
 
@@ -390,6 +397,39 @@ def _chain_leg_fuel_text(leg) -> str:
     return ("%.2f\u00A0т [ОЦЕНКА] — инверсия формулы дальности прыжка "
             "(coriolis); масса без internal-модулей, расход занижен"
             % fuel_t)
+
+
+def _fuel_cost_source_note(source) -> str:
+    """E3-A: пометка источника CR-цены топлива: 'estimate' — [ОЦЕНКА]
+    с provenance; иначе — цена пользователя."""
+    if source == "estimate":
+        return ("[ОЦЕНКА] ~%g CR/т — средняя цена услуги «Refuel» портов, "
+                "варируется по станциям; заправка от звезды fuel scoop'ом "
+                "бесплатна (%s)"
+                % (FUEL_PRICE_ESTIMATE_CR_PER_T, FUEL_PRICE_SOURCE))
+    return "цена пользователя"
+
+
+def _plan_fuel_cost_line(plan) -> str | None:
+    """E3-A: строка CR-стоимости топлива плана сессии (None — не
+    считалась: цены нет и оценка выключена)."""
+    cost = getattr(plan, "fuel_cost_cr", None)
+    if cost is None:
+        return None
+    return ("Стоимость топлива: %s CR — %s."
+            % (_fmt_cr(cost), _fuel_cost_source_note(
+                getattr(plan, "fuel_cost_source", None))))
+
+
+def _chain_fuel_cost_line(chain) -> str | None:
+    """E3-A: строка суммарной CR-стоимости топлива цепочки (None — не
+    считалась)."""
+    cost = getattr(chain, "fuel_cost_cr", None)
+    if cost is None:
+        return None
+    return ("Стоимость топлива всего: %s CR — %s."
+            % (_fmt_cr(cost), _fuel_cost_source_note(
+                getattr(chain, "fuel_cost_source", None))))
 
 
 def _contraband_mark(contraband) -> str:
@@ -3331,8 +3371,11 @@ class SessionPlanDialog(QDialog):
         layout.addLayout(form)
 
         fuel_note = QLabel(
-            "Топливо считается в тоннах [ОЦЕНКА]; стоимость в CR — только по "
-            "явно заданной цене (источника цены топлива в данных проекта нет).")
+            "Топливо считается в тоннах [ОЦЕНКА]; стоимость в CR — только "
+            "по явно заданной цене. Справочно (research 2027-01-02): "
+            "станционное топливо — услуга «Refuel» портов, в среднем "
+            "~50 CR/т, варируется по станциям; заправка от звезды fuel "
+            "scoop'ом бесплатна (elite-dangerous.fandom.com/wiki/Fuel).")
         fuel_note.setWordWrap(True)
         fuel_note.setStyleSheet(_muted_style())
         layout.addWidget(fuel_note)
@@ -10237,10 +10280,9 @@ class MainWindow(QMainWindow):
                          "формулы дальности прыжка; массы internal-модулей "
                          "не учитываются (расход занижен)."
                          % plan.total_fuel_t)
-        if plan.fuel_cost_cr is not None:
-            lines.append("Стоимость топлива: %s CR — цена топлива "
-                         "пользовательская оценка."
-                         % _fmt_cr(plan.fuel_cost_cr))
+        fuel_line = _plan_fuel_cost_line(plan)
+        if fuel_line:
+            lines.append(fuel_line)
         self.plan_summary.setText("\n".join(lines))
         if plan.budget_status == BUDGET_LAST_OVER and plan.budget_note:
             self.plan_budget_label.setText(plan.budget_note)
@@ -10521,6 +10563,9 @@ class MainWindow(QMainWindow):
             lines.append("Топливо всего: %.2f т [ОЦЕНКА] — инверсия "
                          "формулы дальности прыжка; массы internal-модулей "
                          "не учитываются (расход занижен)." % total_fuel)
+        chain_fuel_line = _chain_fuel_cost_line(best)
+        if chain_fuel_line:
+            lines.append(chain_fuel_line)
         if is_closed:
             lines.append("Петля: последняя лега возвращает в «%s»%s."
                          % (anchor_station,

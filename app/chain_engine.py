@@ -125,6 +125,14 @@ class ChainConfig:
     mass_empty_t: float | None = None  # масса пустого корабля (т): фит
     # (fit_engine.power_stats.mass_total_t); None — оценка coriolis
     # (hullMass + 7 стандартных модулей, internal-модули НЕ учтены)
+    # E3-A (2027-01-02): СПРАВОЧНАЯ CR-стоимость топлива (не входит в
+    # ранжирование/прибыль/бюджет): fuel_price_cr_per_t — ТОЛЬКО явный
+    # ввод пользователя (приоритет); use_fuel_price_estimate — опционная
+    # оценка FUEL_PRICE_ESTIMATE_CR_PER_T (~50 CR/т, услуга «Refuel»
+    # портов, varies по станциям; заправка от звезды бесплатна). Ни того,
+    # ни другого — ChainOffer.fuel_cost_cr=None (честно, НЕ ноль).
+    fuel_price_cr_per_t: float | None = None
+    use_fuel_price_estimate: bool = False
 
 
 @dataclass(frozen=True)
@@ -174,6 +182,13 @@ class ChainOffer:
     # N5: суммарное топливо всех лег (т) — сумма ChainLeg.fuel_t (intra-леги
     # дают 0); None — данные корабля недоступны (топливо не оценивается)
     total_fuel_t: float | None = None
+    # E3-A (2027-01-02): СПРАВОЧНАЯ CR-стоимость топлива (total_fuel_t ×
+    # цена): только при явной цене пользователя ('user', приоритет) либо
+    # включённой оценке ('estimate'); None — цена не задана (честно
+    # «неизвестно», не ноль). С прибылью товара и ранжированием НЕ
+    # смешивается.
+    fuel_cost_cr: float | None = None
+    fuel_cost_source: str | None = None  # 'user' | 'estimate' | None
 
 
 # ------------------------------------------------------------------ граф
@@ -457,6 +472,43 @@ def leg_fuel_t(dist_ly, hops, mass_t, fsd_params) -> float | None:
     return n * fm * (r * mass / om) ** fp
 
 
+# ------------------------------------------------------------------ E3-A:
+# цена топлива (2027-01-02, research заказа)
+
+# Оценочная цена станционного топлива — СПРАВОЧНЫЙ учёт CR-издержек
+# перелётов (заказ E3-A). ФАКТ (research 2027-01-02): в Elite Dangerous
+# топливо на докупку продаётся службой «Refuel» портов (есть не у всех);
+# средняя цена ~50 CR/тонну, ВАРИРУЕТСЯ по станциям (местное предложение/
+# спрос водорода); заправка от звезды fuel scoop'ом БЕСПЛАТНА.
+# Источник: https://elite-dangerous.fandom.com/wiki/Fuel (доступ
+# 2027-01-02): «The average price of fuel is roughly 50 CR per metric ton.
+# Prices vary based on location as well as the supply and demand of
+# hydrogen fuel at that location.» В данных проекта цены топлива НЕТ
+# (ed.db: Hydrogen Fuel — торговый commodity, не топливо корабля).
+FUEL_PRICE_ESTIMATE_CR_PER_T = 50.0
+FUEL_PRICE_SOURCE = ("https://elite-dangerous.fandom.com/wiki/Fuel "
+                     "(доступ 2027-01-02)")
+
+
+def resolve_fuel_cost_cr(total_fuel_t, fuel_price_cr_per_t=None,
+                         use_estimate=False):
+    """(fuel_cost_cr, fuel_cost_source) — СПРАВОЧНАЯ CR-стоимость топлива
+    total_fuel_t тонн (в прибыль/ранжирование НЕ входит).
+
+    Приоритет: ЯВНАЯ цена пользователя ('user') > включённая оценка
+    FUEL_PRICE_ESTIMATE_CR_PER_T ('estimate', opt-in) > ничего. Ноль по
+    умолчанию ЗАПРЕЩЁН: нет цены и нет флага либо нет данных о топливе —
+    (None, None): честное «неизвестно», не ноль."""
+    if total_fuel_t is None:
+        return None, None
+    if fuel_price_cr_per_t is not None:
+        return float(total_fuel_t) * float(fuel_price_cr_per_t), "user"
+    if use_estimate:
+        return (float(total_fuel_t) * FUEL_PRICE_ESTIMATE_CR_PER_T,
+                "estimate")
+    return None, None
+
+
 def _resolve_fuel_data(cfg: ChainConfig):
     """N5: данные корабля для топлива и laden-дальности лег —
     (fsd_entry, mass_empty_t, fuel_available_t) или None (корабль не задан /
@@ -663,6 +715,11 @@ def _finish(ctx: _Context, legs, truncated: bool,
     total_fuel = None
     if ctx.fuel is not None:
         total_fuel = sum((l.fuel_t or 0.0) for l in legs)
+    # E3-A: справочная CR-стоимость топлива (опция; в ранжирование и
+    # прибыль НЕ входит — сравнение цепочек не искажается)
+    fuel_cost, fuel_cost_source = resolve_fuel_cost_cr(
+        total_fuel, ctx.cfg.fuel_price_cr_per_t,
+        ctx.cfg.use_fuel_price_estimate)
     return ChainOffer(
         legs=tuple(legs), total_profit_cr=total_profit,
         total_time_min=total_time,
@@ -671,7 +728,8 @@ def _finish(ctx: _Context, legs, truncated: bool,
         systems_count=len(systems),
         chain_age_h=max((l.data_age_h for l in legs), default=0.0),
         finished_at_anchor=finished, truncated=truncated,
-        truncation_note=truncation_note, total_fuel_t=total_fuel)
+        truncation_note=truncation_note, total_fuel_t=total_fuel,
+        fuel_cost_cr=fuel_cost, fuel_cost_source=fuel_cost_source)
 
 
 def _close(ctx: _Context, st: _State):
@@ -807,6 +865,17 @@ def _validate(cfg: ChainConfig) -> None:
                          "top_n=%r capital=%r)"
                          % (cfg.jump_range_ly, cfg.cargo_max_t, cfg.top_n,
                             cfg.capital_cr))
+    # E3-A: валидация опционного CR-учёта топлива (ноль по умолчанию
+    # запрещён; невалидные значения — fail-fast как у остальных полей)
+    if cfg.fuel_price_cr_per_t is not None:
+        if not isinstance(cfg.fuel_price_cr_per_t, (int, float)) \
+                or isinstance(cfg.fuel_price_cr_per_t, bool) \
+                or cfg.fuel_price_cr_per_t < 0:
+            raise ValueError("fuel_price_cr_per_t должен быть >= 0 или None "
+                             "(получено %r)" % (cfg.fuel_price_cr_per_t,))
+    if not isinstance(cfg.use_fuel_price_estimate, bool):
+        raise ValueError("use_fuel_price_estimate должен быть bool "
+                         "(получено %r)" % (cfg.use_fuel_price_estimate,))
 
 
 def _time_adapter(cfg: ChainConfig) -> TradeConfig:
