@@ -4,7 +4,7 @@
 ; Источник файлов — готовая переносная папка dist\EDTraderAssistant\ (после make_dist.py).
 
 #define MyAppName "EDTraderAssistant"
-#define MyAppVersion "1.5.5"
+#define MyAppVersion "1.6.0"
 #define MyAppPublisher "EliteDangerous project"
 #define MyAppURL "https://elitedangerous.com/"
 

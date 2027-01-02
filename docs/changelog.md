@@ -1653,7 +1653,7 @@
   тесты с фиксацией числа подвкладок обновлены 5→6 в трёх файлах (`test_tooltips_and_help`,
   `test_engineering_calc_ui`, `test_engineering_ui_date`). Полный
   `run_all.py` — 187 файлов (отчёты `_expert_reports/20270102-fit-night/W2-review.md`).- 2027-01-02 (ночная сессия night-fit, Волна 3 — поиск модулей, синтез, Material Trader):
-  (1) Пачка 3A: `app/module_slot_fit.py` (过滤 «модуль в слот корабля» отделён от
+  (1) Пачка 3A: `app/module_slot_fit.py` (фильтр «модуль в слот корабля» отделён от
   «площадка станции»), `app/synthesis_calc.py` (справочник 28 рецептов синтеза из
   `data/synthesis/synthesis_recipes.json`, источник Fandom Synthesis; исключения рецепта
   {po, ntp, sdm}), `app/fit_slot_notes.py` (сноски «Инженерия»/«Синтез» к строкам фита),
@@ -1720,4 +1720,4 @@
   `test_system_scan.py`, `test_module_watch.py` (95 проверок, 0 реальной сети),
   `test_ui_system_overview.py`, `test_ui_system_overview_integration.py` (24 проверки
   §3.4). Полный `run_all.py` — 199 файлов, RC=0 (отчёты
-  `_expert_reports/20270102-fit-night/W4-review.md`, APPROVED, blocker/major 0).
+  `_expert_reports/20270102-fit-night/W4-review.md`, APPROVED, blocker/major 0).- 2027-01-02 (ночная сессия night-fit, финальные этапы 7.1–7.7): (1) Гайд пересобран (7.1/7.4): редакционная шапка 02.01.2027, новые подразделы §17.19–17.24 (Тиры по цели, Merc Coins, авто-радиус, Синтез+Material Trader, Текущая система+Watchlist, памятка обозначений), два подраздела управления (§3: KBM vs геймпад/Xbox, FA Off/On, хоткеи), «Тактика боя» (§7.3), инлайновый JS без CDN (фильтр TOC + «↑ Наверх», <script src=> отсутствует), 2 новых изображения с wiki (FlightAssistOff.jpg, zero-gravity-flight.png, лицензии в MANIFEST.md). (2) UX/UI-прогон всех нововведений (7.5, skill kimi-cu, изолированный профиль): первый прогон REWORK (0 blocker, 2 major) → фиксы ГЧ (frozen-пути data/ed.db через paths.project_root в synthesis_calc/fit_slot_notes/module_slot_fit/fit_merc_compare/material_catalog; kwargs планировщика в кнопке авто-радиуса) → перепроверка PASS (0 открытых major, 6 minor в Предложениях). (3) Ревью кода сессии (7.5): CHANGES_REQUIRED → 1 major исправлен (остановка обоих сетевых воркеров при выходе через трей — хелпер _stop_background_network_tasks в closeEvent И aboutToQuit), minor-2 fmt_sig, дельта-ревью CLEAN. (4) Анализ тестов (7.7): набор «lean» — 0 безопасных оптимизаций (доказательства в отчёте), run_all 3м00с / 201 файл зелёный; предложен smoke-набор из 17 файлов (~6,4 с) и параллелизация run_all (оценка 180→45–60 с) — отложено как предложение. (5) CLIENT_CHECKS дополнены C-47…C-51 (игровые сверки нововведений). Отчёты: _expert_reports/20270102-fit-night/ (final-ux-review.md, session-code-review.md, final-tests-optimization.md, final-novelty-analysis.md, final-guide-analysis.md, w-guide-rebuild-report.md).
