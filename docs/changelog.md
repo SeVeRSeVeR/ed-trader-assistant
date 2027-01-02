@@ -1800,4 +1800,19 @@
   охвата (радиус/прыжки), число прыжков, размер панели поиска.
   Новые тесты: test_e3_jump_costs.py (51 check), test_e3b_presets_fuel_ui.py
   (74 check); полный run_all — 211 файлов RC=0. Коммиты: bae5dd0 (E3-A),
-  следующий (E3-B).
+  следующий (E3-B).- 2027-01-02 (релиз v1.7.2 + README): подъём версии 1.7.1 → 1.7.2 (E3: учёт
+  издержек топлива в «Плане сессии» + персист фильтров поиска) синхронно по
+  test_version_sync (version_info + RELEASE_NOTES, .iss, гайд diag-имя
+  v1.7.2.zip + исторический абзац, ассерты test_build_info/test_guide_night29);
+  исправлен test_tooltips_and_help (цитата «Учитывать издержки топлива» в
+  _QUOTE_WHITELIST — чекбокс SessionPlanDialog создаётся по требованию);
+  полный run_all 211 файлов RC=0; dist пересобран (BUILD_INFO git_head=610eae1),
+  контрольный запуск exe пройден. README.md приведён в соответствие
+  действительности: возможности до 1.7.2, установка из win64-архива (инсталлятора
+  в релизах нет), smoke-гейт + параллельный run_all, новые датасеты в разделе
+  развёртывания (build_target_profiles/build_engineer_requirements/
+  build_material_sources), tools/build|tests|publish в структуре. Push main,
+  тег v1.7.2, GitHub-релиз с полным описанием и ассетом
+  EDTraderAssistant-1.7.2-win64.zip; релиз/тег v1.7.1 удалён по указанию
+  пользователя; новая политика: предыдущие релизы более не удаляются.
+  Коммиты: 84ed62b, 610eae1, следующий — README + журналы.
