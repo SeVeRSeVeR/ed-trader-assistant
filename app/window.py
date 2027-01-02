@@ -116,6 +116,40 @@ except ImportError:
     _diagnostics_module = None
 
 
+# m6 (UX-ревью 7.5-final, 2027-01-02): колесо мыши над комбобоксом меняет
+# значение только когда комбобокс В ФОКУСЕ — прокрутка интерфейса не ломает
+# выбор случайно. Классический паттерн: eventFilter на комбобокс +
+# StrongFocus (политика фокуса QComboBox по умолчанию уже StrongFocus —
+# сверено); при прокрутке в фокусе — обычное поведение Qt. Фильтр ставится
+# на ВСЕ комбобоксы, создаваемые в window.py (фабрика _new_combo); комбобоксы
+# в ui_*.py-виджетах вне этого заказа — отдельная волна (follow-up).
+class _ComboWheelGuard(QObject):
+    """Игнорирует Wheel-события комбобокса без фокуса (m6)."""
+
+    def eventFilter(self, obj, event):
+        if (event.type() == QEvent.Type.Wheel
+                and isinstance(obj, QComboBox)
+                and not obj.hasFocus()):
+            return True
+        return super().eventFilter(obj, event)
+
+
+_COMBO_WHEEL_GUARD = None
+
+
+def _new_combo(*args, **kwargs) -> QComboBox:
+    """Фабрика QComboBox для window.py: создание + фильтр колеса m6.
+
+    Один экземпляр фильтра на все комбобоксы (живёт время приложения;
+    installEventFilter не перероджает комбобокс)."""
+    global _COMBO_WHEEL_GUARD
+    combo = QComboBox(*args, **kwargs)
+    if _COMBO_WHEEL_GUARD is None:
+        _COMBO_WHEEL_GUARD = _ComboWheelGuard()
+    combo.installEventFilter(_COMBO_WHEEL_GUARD)
+    return combo
+
+
 # Волна 2 (вердикт 2026-12-29 §7.2-7.3): обязательные метки брони/теплоёмкости.
 # Источник формулы — EDCD/coriolis Calculations.js (fetch 2026-12-29); игровая
 # сверка не выполнена (CLIENT_CHECKS), поэтому слово «точно» в метках брони
@@ -3079,7 +3113,7 @@ class ChainDialog(QDialog):
         end_row.addWidget(self.open_btn)
         form.addRow("Завершение", end_row)
 
-        self.criterion_combo = QComboBox()        # решение 4: выбор в программе
+        self.criterion_combo = _new_combo()        # решение 4: выбор в программе
         self.criterion_combo.addItem("CR/час", "cr_per_h")   # дефолт
         self.criterion_combo.addItem("Прибыль", "profit")
         self.criterion_combo.addItem("Бюджет времени", "time_budget")
@@ -3099,7 +3133,7 @@ class ChainDialog(QDialog):
         form.addRow("Корабль/трюм", QLabel(ship_label))
         form.addRow("Капитал", QLabel(capital_label))
 
-        self.pad_combo = QComboBox()
+        self.pad_combo = _new_combo()
         self.pad_combo.addItem("любая", None)
         self.pad_combo.addItem("Small (S)", "S")
         self.pad_combo.addItem("Medium (M)", "M")
@@ -3229,7 +3263,7 @@ class SessionPlanDialog(QDialog):
         layout.addWidget(start)
 
         form = QFormLayout()
-        self.station_combo = QComboBox()
+        self.station_combo = _new_combo()
         for name, sid in stations:
             self.station_combo.addItem(str(name), sid)
         if default_station:
@@ -3257,7 +3291,7 @@ class SessionPlanDialog(QDialog):
             "выгодных продолжений нет или бюджет времени исчерпан.")
         form.addRow("Число шагов (максимум)", self.steps_spin)
 
-        self.pad_combo = QComboBox()
+        self.pad_combo = _new_combo()
         self.pad_combo.addItem("любая", None)
         self.pad_combo.addItem("Small (S)", "S")
         self.pad_combo.addItem("Medium (M)", "M")
@@ -3275,7 +3309,7 @@ class SessionPlanDialog(QDialog):
         age_row.addWidget(self.age_spin)
         form.addRow("Макс. возраст данных", age_row)
 
-        self.security_combo = QComboBox()
+        self.security_combo = _new_combo()
         for _label, _data in risk.SECURITY_FILTER_OPTIONS:
             self.security_combo.addItem(_label, _data)
         self.security_combo.setToolTip(
@@ -3677,11 +3711,11 @@ class MainWindow(QMainWindow):
 
         filters = QGroupBox("Фильтры")
         grid = QGridLayout(filters)
-        self.system_combo = QComboBox()
-        self.station_combo = QComboBox()
+        self.system_combo = _new_combo()
+        self.station_combo = _new_combo()
         self.system_combo.currentIndexChanged.connect(self._on_search_system_changed)
         self.station_combo.currentIndexChanged.connect(self._on_station_combo_changed)
-        self.ship_combo = QComboBox()
+        self.ship_combo = _new_combo()
         self.ship_combo.currentIndexChanged.connect(self._on_search_ship_changed)
         self.search_cargo_spin = QSpinBox()
         self.search_cargo_spin.setRange(1, 20000)
@@ -3699,7 +3733,7 @@ class MainWindow(QMainWindow):
         # CR-16/и: капитал — только цифры (иначе «-500000» дал бы пустую
         # выдачу без объяснения, «1 000 000» — «настройки некорректны»)
         self.capital_edit.setValidator(QIntValidator(0, 2_000_000_000))
-        self.mode_combo = QComboBox()
+        self.mode_combo = _new_combo()
         self.mode_combo.addItem("петли A→B→A", "loops")
         self.mode_combo.addItem("от станции", "from_station")
         # U12: шаг 1 ч, 0 знаков после запятой — «6 ч» вместо «6,00 ч»
@@ -3737,7 +3771,7 @@ class MainWindow(QMainWindow):
         # строгая пала корабля. Категории наполняются ИЗ ДАННЫХ каталога
         # (DataLayer.get_commodity_categories — fdev_commodity, не выдуманы);
         # чекбокс по умолчанию ВЫКЛ (прежняя семантика «любая» палы).
-        self.search_category_combo = QComboBox()
+        self.search_category_combo = _new_combo()
         self.search_category_combo.addItem("Любая", None)
         # DEF-008: первичная заселка комбо берёт desired из settings.
         # search_categories (восстановление после перезапуска).
@@ -3771,7 +3805,7 @@ class MainWindow(QMainWindow):
         # данных о законе (н/д) фильтром НЕ исключаются (решение ГЧ п.1:
         # иначе выдача обнулилась бы — 324 из 325 систем ed.db без security).
         # Применяется в UI-слое (движки trade_engine/chain_engine НЕ тронуты).
-        self.security_combo = QComboBox()
+        self.security_combo = _new_combo()
         for _label, _data in risk.SECURITY_FILTER_OPTIONS:
             self.security_combo.addItem(_label, _data)
         self.security_combo.setToolTip(
@@ -3791,7 +3825,7 @@ class MainWindow(QMainWindow):
         self.min_margin_edit.setRange(0.0, 1000.0)
         self.min_margin_edit.setSingleStep(0.5)
         self.min_margin_edit.setSuffix(" %")
-        self.pad_combo = QComboBox()
+        self.pad_combo = _new_combo()
         self.pad_combo.addItem("любая", None)
         self.pad_combo.addItem("Small (S)", "S")
         self.pad_combo.addItem("Medium (M)", "M")
@@ -3987,7 +4021,7 @@ class MainWindow(QMainWindow):
         # остаётся доступным параллельно.
         grp_region = QGroupBox("От текущей точки")
         reg = QGridLayout(grp_region)
-        self.region_anchor_combo = QComboBox()
+        self.region_anchor_combo = _new_combo()
         self.region_anchor_combo.setEditable(True)
         self.region_anchor_combo.setToolTip(
             "Система-якорь: синхронизированная или ввод вручную")
@@ -4199,7 +4233,7 @@ class MainWindow(QMainWindow):
             "система неизвестна локально, честно покажет id64, ничего не выдумывая.")
         self.nav_dest_btn.clicked.connect(self._anchor_from_nav_dest)
         reg.addWidget(self.nav_dest_btn, 4, 2, 1, 4, Qt.AlignmentFlag.AlignLeft)
-        self.area_mode_combo = QComboBox()
+        self.area_mode_combo = _new_combo()
         self.area_mode_combo.addItem(
             "Покупка в системе-якоре (от текущей точки)", "anchor")
         self.area_mode_combo.addItem(
@@ -4235,7 +4269,7 @@ class MainWindow(QMainWindow):
         # Контракт точки закупки (вердикт 03 §8.2 Б, ГЧ п.3): ЕДИНСТВЕННЫЙ
         # QComboBox «Точка закупки:» в новом ряду под «Охват контрактов»;
         # дубль в «Настройках» НЕ делаем (требование единственности)
-        self.buy_point_combo = QComboBox()
+        self.buy_point_combo = _new_combo()
         self.buy_point_combo.addItem("Любая станция охвата", "any")
         self.buy_point_combo.addItem("Моя текущая станция (из журнала)",
                                      "my_station")
@@ -4257,7 +4291,7 @@ class MainWindow(QMainWindow):
         # Пункт 14 (волна 4): «Куда продать товар» — сбыт выбранного товара
         # в охвате панели (общая machinery с «Продать груз из трюма»)
         reg.addWidget(QLabel("Продать товар"), 8, 0)
-        self.sell_commodity_combo = QComboBox()
+        self.sell_commodity_combo = _new_combo()
         self.sell_commodity_combo.setToolTip(
             "Товар для сбыта: груз из трюма (Cargo.json — реальные тонны), "
             "рынок текущей станции (Market.json), рынок системы-якоря "
@@ -4528,12 +4562,25 @@ class MainWindow(QMainWindow):
 
         # U7: постоянная подсказка, как открыть детали расчёта
         # (вердикт 03 §2.6: дописана фраза про быстрый фильтр — основной
-        # канал описания — «Помощь», тема 6)
-        hint = QLabel("Двойной клик или Enter по строке — формула расчёта; "
-                      "правый клик — контекстное меню; Ctrl+F — быстрый "
-                      "фильтр по товару.")
-        hint.setStyleSheet(_muted_style())
-        root.addWidget(hint)
+        # канал описания — «Помощь», тема 6). m3 (UX-ревью 7.5-final):
+        # подсказка про действия по строке видна ТОЛЬКО когда у таблицы
+        # выдачи есть строки — при пустой таблице «двойной клик по
+        # строке» вводил в заблуждение. Синхронизация — _sync_results_hint
+        # (сигналы моделей обеих таблиц + смена страниц стека).
+        self.results_hint_label = QLabel(
+            "Двойной клик или Enter по строке — формула расчёта; "
+            "правый клик — контекстное меню; Ctrl+F — быстрый "
+            "фильтр по товару.")
+        self.results_hint_label.setStyleSheet(_muted_style())
+        root.addWidget(self.results_hint_label)
+        for _tbl in (self.results_table, self.region_table):
+            _mdl = _tbl.model()
+            if _mdl is not None:
+                _mdl.rowsInserted.connect(self._sync_results_hint)
+                _mdl.rowsRemoved.connect(self._sync_results_hint)
+        self.states.currentChanged.connect(self._sync_results_hint)
+        # Начальное состояние честное: таблицы пустые — подсказка скрыта.
+        self._sync_results_hint()
         self.disclaimer = QLabel("")
         self.disclaimer.setWordWrap(True)
         self.disclaimer.setStyleSheet(_muted_style())  # читаемый серый на светлом фоне
@@ -4594,6 +4641,25 @@ class MainWindow(QMainWindow):
         # N-10 (вердикт 08 §7.2): тултип вкладки дословно.
         self.tabs.setTabToolTip(_ti, "Поиск контрактов и маршрутов: фильтры, "
                                      "регион, текущая позиция.")
+
+    def _sync_results_hint(self, *_args):
+        """m3 (UX-ревью 7.5-final): подсказка «Двойной клик или Enter по
+        строке…» в «Поиске контрактов» видна только когда у ТЕКУЩЕЙ
+        отображаемой страницы выдачи (v1 или региональная) есть строки.
+        Пустая таблица/страница — подсказка скрыта («двойной клик по
+        строке» при нулевом количестве маршрутов вводил в заблуждение).
+        Точки вызова — сигналы моделей обеих таблиц (rowsInserted/
+        rowsRemoved) и смена страниц стека состояний."""
+        hint = getattr(self, "results_hint_label", None)
+        if hint is None:
+            return
+        page = self.states.currentWidget()
+        table = None
+        if page is self._results_page:
+            table = self.results_table
+        elif page is self._region_results_page:
+            table = self.region_table
+        hint.setVisible(table is not None and table.rowCount() > 0)
 
     @Slot()
     def _reset_filters_to_settings(self):
@@ -9333,7 +9399,7 @@ class MainWindow(QMainWindow):
         title.setStyleSheet(_muted_style())
         vbox.addWidget(title)
         row = QHBoxLayout()
-        combo = QComboBox()
+        combo = _new_combo()
         # UX-29 N4 (UX-1 §4 №9 / UX-2 Р-4.4): роль станции в метке —
         # иначе покупка и сбыт на ОДНОЙ станции дают два одинаковых пункта.
         roles = ("покупка", "сбыт")
@@ -9519,7 +9585,7 @@ class MainWindow(QMainWindow):
         # Решение 8: сохраняется только ШАБЛОН (якорь+N+тип+критерий)
         tpl_row = QHBoxLayout()
         tpl_row.addWidget(QLabel("Шаблоны:"))
-        self.chain_template_combo = QComboBox()
+        self.chain_template_combo = _new_combo()
         self.chain_template_combo.setMinimumWidth(320)
         tpl_row.addWidget(self.chain_template_combo)
         apply_btn = QPushButton("Применить")
@@ -10932,7 +10998,7 @@ class MainWindow(QMainWindow):
             "точки», охватов по области и сложных маршрутов)")
         form_reg = QFormLayout(grp_region)
         row_reg = QHBoxLayout()
-        self.sync_region_anchor_combo = QComboBox()
+        self.sync_region_anchor_combo = _new_combo()
         self.sync_region_anchor_combo.setEditable(True)
         # Этап 08 (U5-9): однострочные поля синка — не на всю ширину
         self.sync_region_anchor_combo.setMaximumWidth(480)
@@ -11986,7 +12052,7 @@ class MainWindow(QMainWindow):
             lambda _t: self._refresh_station_combo(None))
         # U5: станция игрока — дропдаун станций синхронизированной системы
         # (раньше — ручной ввод внутреннего ID, которого у игрока нет)
-        self.set_station_combo = QComboBox()
+        self.set_station_combo = _new_combo()
         self.set_station_hint = QLabel("")
         self.set_station_hint.setWordWrap(True)
         self.set_station_hint.setStyleSheet(_muted_style())
@@ -12031,7 +12097,7 @@ class MainWindow(QMainWindow):
 
         grp_ship = QGroupBox("Корабль и капитал")
         form_ship = QFormLayout(grp_ship)
-        self.set_ship_combo = QComboBox()
+        self.set_ship_combo = _new_combo()
         self.set_ship_combo.setEditable(True)
         # F7 (пакет фич 2026-12-29): «ed.db» -> пользовательский язык; длина
         # ≤85 симв. сохранена (короткий тултип остаётся одной строкой).
@@ -12063,7 +12129,7 @@ class MainWindow(QMainWindow):
         # и тултипы — ДОСЛОВНО из таблицы вердикта
         grp_economy = QGroupBox("Поиск маршрутов (режим экономики)")
         form_economy = QFormLayout(grp_economy)
-        self.set_economy_combo = QComboBox()
+        self.set_economy_combo = _new_combo()
         # N-13 (вердикт 08 §7.2): хвост «Подробнее» у сложного контрола
         # (БЕЗ номеров тем — хрупко).
         self.set_economy_combo.setToolTip(
@@ -12118,7 +12184,7 @@ class MainWindow(QMainWindow):
             "времени, берётся минимальное число станций и в результатах "
             "честно помечается «проверено N из K систем».")
         form_economy.addRow("Станций онлайн-проверки", self.set_quick_count_spin)
-        self.set_quick_ttl_combo = QComboBox()
+        self.set_quick_ttl_combo = _new_combo()
         for _m in (15, 30, 60):
             self.set_quick_ttl_combo.addItem("%d мин" % _m, _m)
         self.set_quick_ttl_combo.setToolTip(
@@ -12130,7 +12196,7 @@ class MainWindow(QMainWindow):
         # Авто-синхронизация региона (вердикт 03 §3.5): ЕДИНСТВенный контрол
         # интервала; тик — SyncBridge.check_background, запуск — окно
         # (_auto_sync_region). Дефолт «Выключено» (0).
-        self.set_region_auto_sync_combo = QComboBox()
+        self.set_region_auto_sync_combo = _new_combo()
         self.set_region_auto_sync_combo.addItem("Выключено", 0)
         for _h in (2, 4, 6, 12):
             self.set_region_auto_sync_combo.addItem("Каждые %d ч" % _h, _h)
@@ -14396,14 +14462,14 @@ class MainWindow(QMainWindow):
 
         r1 = QHBoxLayout()
         r1.addWidget(QLabel("Искать:"))
-        self.eq_kind_combo = QComboBox()
+        self.eq_kind_combo = _new_combo()
         self.eq_kind_combo.addItem("Модуль (Outfitting)", "module")
         self.eq_kind_combo.addItem("Корабль (Shipyard)", "ship")
         self.eq_kind_combo.setToolTip("Что ищем: конкретный модуль на рынке оснащения станции или корабль в верфи.")
         r1.addWidget(self.eq_kind_combo)
         self.eq_module_lbl = QLabel("Модуль:")
         r1.addWidget(self.eq_module_lbl)
-        self.eq_module_combo = QComboBox()
+        self.eq_module_combo = _new_combo()
         self.eq_module_combo.setEditable(True)
         self.eq_module_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self.eq_module_combo.setMinimumWidth(300)
@@ -14438,7 +14504,7 @@ class MainWindow(QMainWindow):
         r1.addWidget(self.eq_any_variant_chk)
         self.eq_ship_lbl = QLabel("Корабль:")
         r1.addWidget(self.eq_ship_lbl)
-        self.eq_ship_combo = QComboBox()
+        self.eq_ship_combo = _new_combo()
         self.eq_ship_combo.setMinimumWidth(210)
         self.eq_ship_combo.setToolTip(
             "Модель корабля для поиска в верфях (Shipyard). Совпадение строгое: «Python» не найдёт «Python Mk II» "
@@ -14456,7 +14522,7 @@ class MainWindow(QMainWindow):
             "Система-якорь — точка отсчёта поиска: система игрока из журнала "
             "или выбранная вручную")
         r2.addWidget(_eq_anchor_lbl)
-        self.eq_anchor_combo = QComboBox()
+        self.eq_anchor_combo = _new_combo()
         self.eq_anchor_combo.setEditable(True)
         self.eq_anchor_combo.setToolTip(
             "Система-якорь — точка отсчёта расстояний до станций. Выберите из "
@@ -15647,7 +15713,7 @@ class MainWindow(QMainWindow):
         g.setSpacing(GROUP_SPACING)  # Этап 08 (U5-8)
         r1 = QHBoxLayout()
         r1.addWidget(QLabel("Механика:"))
-        self.ft_preset_combo = QComboBox()
+        self.ft_preset_combo = _new_combo()
         for k, title in fit_engine.preset_choices_meta():
             self.ft_preset_combo.addItem(title, k)
         self.ft_preset_combo.setToolTip("Готовый базовый шаблон модулей под задачу. Это стартовая рекомендация, а не единственная «мета».")
@@ -15656,7 +15722,7 @@ class MainWindow(QMainWindow):
         self.ft_preset_combo.setMinimumWidth(240)
         r1.addWidget(self.ft_preset_combo, 1)
         r1.addWidget(QLabel("Корабль:"))
-        self.ft_ship_combo = QComboBox()
+        self.ft_ship_combo = _new_combo()
         self.ft_ship_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.ft_ship_combo.setMinimumContentsLength(12)
         self.ft_ship_combo.setMinimumWidth(160)
@@ -15690,7 +15756,7 @@ class MainWindow(QMainWindow):
         # голый корпус (броня = base_armour, прибавка массы 0.0).
         bh_row = QHBoxLayout()
         bh_row.addWidget(QLabel("Тип брони корпуса:"))
-        self.ft_bulkhead_combo = QComboBox()
+        self.ft_bulkhead_combo = _new_combo()
         self.ft_bulkhead_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.ft_bulkhead_combo.setMinimumContentsLength(20)
         self.ft_bulkhead_combo.setToolTip(
@@ -15754,7 +15820,7 @@ class MainWindow(QMainWindow):
         root.addWidget(self.ft_power_label)
         pp_bar = QHBoxLayout()
         pp_bar.addWidget(QLabel("Рейтинг энергоблока:"))
-        self.ft_pp_rating_combo = QComboBox()
+        self.ft_pp_rating_combo = _new_combo()
         for r in ("A", "B", "C", "D", "E"):
             self.ft_pp_rating_combo.addItem(r, r)
         self.ft_pp_rating_combo.setCurrentIndex(0)
@@ -15812,7 +15878,7 @@ class MainWindow(QMainWindow):
         s.setSpacing(GROUP_SPACING)  # Этап 08 (U5-8)
         sr1 = QHBoxLayout()
         sr1.addWidget(QLabel("От системы:"))
-        self.ft_anchor_combo = QComboBox()
+        self.ft_anchor_combo = _new_combo()
         self.ft_anchor_combo.setEditable(True)
         self.ft_anchor_combo.setToolTip("Система-точка отсчёта для поиска станций, продающих модули фита.")
         sr1.addWidget(self.ft_anchor_combo, 1)
@@ -16194,7 +16260,7 @@ class MainWindow(QMainWindow):
             lambda *_a: self._apply_eng_filter())
         fe_row.addWidget(self.ft_eng_search_edit, 1)
         fe_row.addWidget(QLabel("Группа модулей:"))
-        self.ft_eng_group_combo = QComboBox()
+        self.ft_eng_group_combo = _new_combo()
         self.ft_eng_group_combo.setToolTip(
             "Фильтр справочной таблицы по нормализованной категории модулей "
             "(по именам модулей из локального каталога; «Все группы» — без "
@@ -16282,7 +16348,7 @@ class MainWindow(QMainWindow):
         v5.addWidget(self.ft_eng_calc_source_label)
         ec_row = QHBoxLayout()
         ec_row.addWidget(QLabel("Модуль:"))
-        self.ft_eng_calc_module_combo = QComboBox()
+        self.ft_eng_calc_module_combo = _new_combo()
         self.ft_eng_calc_module_combo.setMinimumContentsLength(24)
         set_widget_tooltip(
             self.ft_eng_calc_module_combo,
@@ -16293,7 +16359,7 @@ class MainWindow(QMainWindow):
             self._on_eng_calc_module_changed)
         ec_row.addWidget(self.ft_eng_calc_module_combo, 1)
         ec_row.addWidget(QLabel("Модификация:"))
-        self.ft_eng_calc_mod_combo = QComboBox()
+        self.ft_eng_calc_mod_combo = _new_combo()
         self.ft_eng_calc_mod_combo.setMinimumContentsLength(20)
         set_widget_tooltip(
             self.ft_eng_calc_mod_combo,
@@ -16304,7 +16370,7 @@ class MainWindow(QMainWindow):
             self._on_eng_calc_mod_changed)
         ec_row.addWidget(self.ft_eng_calc_mod_combo, 1)
         ec_row.addWidget(QLabel("Ступень:"))
-        self.ft_eng_calc_grade_combo = QComboBox()
+        self.ft_eng_calc_grade_combo = _new_combo()
         set_widget_tooltip(
             self.ft_eng_calc_grade_combo,
             "Ступень Improvement (G1–G5). Значения — диапазон: quality-ролл "
@@ -16383,7 +16449,7 @@ class MainWindow(QMainWindow):
             self._ft_target_profiles_error = str(exc)
         prof_row = QHBoxLayout()
         prof_row.addWidget(QLabel("Профиль цели:"))
-        self.ft_target_profile_combo = QComboBox()
+        self.ft_target_profile_combo = _new_combo()
         self.ft_target_profile_combo.addItem(
             "Стоковая модель цели (по выбранному кораблю)", "stock_hull")
         set_widget_tooltip(
@@ -17379,17 +17445,30 @@ class MainWindow(QMainWindow):
             return
         widget = getattr(self, "_ft_eng_calc_widget", None)
         if widget is None or not _qt_alive(widget):
+            self._ft_status_line("Подвкладка «Инженерия-расчёт» недоступна — "
+                                 "перестройте окно фита.")
             return
-        self.ft_subtabs.setCurrentWidget(widget)
         combo = self.ft_eng_calc_module_combo
         idx = combo.findData("pos:%d" % row)
         if idx < 0:
+            # m7: подвкладку НЕ переключаем, если расчёт нечем заполнить
+            # (чертежи в справочнике есть, но в списке расчёта позиции нет —
+            # например, без ступеней Improvement): честный статус вместо
+            # пустой подвкладки.
             self._ft_status_line("Для этой позиции нет модификаций в списке "
                                  "инженерии-расчёта (возможно, чертежи "
                                  "недоступны в этой сборке).")
             return
-        # currentIndexChanged -> _populate_eng_calc (модификации/ступень).
-        combo.setCurrentIndex(idx)
+        # m7 (UX-ревью 7.5-final): позитивный сценарий — переход на
+        # подвкладку «5. Инженерия-расчёт [ОЦЕНКА]», выбор позиции и
+        # ЗАПОЛНЕННЫЙ расчёт «до/после» для этого модуля (фокус — на
+        # комбобокс модулей подвкладки), а не только статус-строка.
+        self.ft_subtabs.setCurrentWidget(widget)
+        if combo.currentIndex() != idx:
+            # currentIndexChanged -> _populate_eng_calc (модификации/ступень).
+            combo.setCurrentIndex(idx)
+        else:
+            self._populate_eng_calc()
         mod_combo = self.ft_eng_calc_mod_combo
         target = 0
         wanted = str(note.get("suggested_mod_name") or "")
@@ -17398,11 +17477,18 @@ class MainWindow(QMainWindow):
                 if wanted in mod_combo.itemText(i):
                     target = i
                     break
-        mod_combo.setCurrentIndex(target)
+        if mod_combo.currentIndex() != target:
+            mod_combo.setCurrentIndex(target)
+        else:
+            # Выбор не менялся (сигнал не пришёл) — расчёт всё равно показан.
+            self._populate_eng_calc()
+        combo.setFocus()
 
     def _ft_synthesis_note_for_row(self, row: int):
-        """Пункт «Синтез расходника этого модуля…»: переход на подвкладку
-        синтеза + единый метод показа плана _update_synthesis_plan_view."""
+        """Пункт «Синтез расходника этого модуля…»: единый метод показа
+        плана _update_synthesis_plan_view + переход на подвкладку синтеза
+        (m7: подвкладка переключается только при реально показанном плане;
+        для модулей без рецепта — прежний честный статус-строка)."""
         positions = (getattr(self, "_fit_result", None) or {}).get("positions") or []
         if not (0 <= row < len(positions)):
             return
@@ -17420,9 +17506,18 @@ class MainWindow(QMainWindow):
                                         "предусмотрен"))
             return
         if widget is None:
+            self._ft_status_line("Подвкладка «Синтез и ресурсы» недоступна — "
+                                 "перестройте окно фита.")
+            return
+        # m7 (UX-ревью 7.5-final): позитивный сценарий — план синтеза
+        # строится ПЕРВЫМ (единый метод показа), и только при успехе
+        # переход на подвкладку «7. Синтез и ресурсы» с фокусом на
+        # комбобокс рецептов; при честном отказе подвкладка не
+        # переключается (статус уже показал единый метод).
+        if not self._update_synthesis_plan_view(key, "Basic", 1):
             return
         self.ft_subtabs.setCurrentWidget(widget)
-        self._update_synthesis_plan_view(key, "Basic", 1)
+        widget.recipe_combo.setFocus()
 
     # --- §4.3: подвкладка «7. Синтез и ресурсы» ---
 
@@ -17521,14 +17616,19 @@ class MainWindow(QMainWindow):
     def _update_synthesis_plan_view(self, recipe_key, variant="Basic",
                                     repeats=1):
         """Единый метод показа плана синтеза — им пользуются и кнопка виджета,
-        и переход из сноски «Синтез расходника…» (§4.2/§4.3, один путь)."""
+        и переход из сноски «Синтез расходника…» (§4.2/§4.3, один путь).
+
+        m7 (UX-ревью 7.5-final): возвращает True, когда план реально
+        показан, и False при любом честном отказе (виджета/рецепта нет,
+        расчёт не выполнен) — переход из контекстного меню по False
+        подвкладку НЕ переключает."""
         w = self._synth_widget()
         if w is None or not recipe_key:
-            return
+            return False
         if not w.select_recipe(str(recipe_key)):
             w.set_status("Рецепт «%s» не найден в справочнике синтеза."
                          % recipe_key, warning=True)
-            return
+            return False
         snapshot = None
         try:
             snapshot = journal_materials.read_journal_snapshot()
@@ -17548,7 +17648,7 @@ class MainWindow(QMainWindow):
                 materials_snapshot=snapshot)
         except Exception as exc:  # noqa: BLE001
             w.set_status("Расчёт синтеза не выполнен: %s" % exc, warning=True)
-            return
+            return False
         rule = ("правило: расход на один ствол/модуль; повторов — сколько "
                 "одинаковых стволов пополняете")
         # Волна F4 (E2): к дефицитным материалам — источники (тип места
@@ -17563,6 +17663,7 @@ class MainWindow(QMainWindow):
         w.set_synthesis_plan(plan,
                              shortage_label="; ".join(
                                  x for x in (snap_label, rule, _extra) if x))
+        return True
 
     def _deficit_sources_text(self, missing) -> list:
         """Волна F4 (E2): на каждый дефицитный материал — тип(ы) мест добычи
@@ -18204,10 +18305,10 @@ class MainWindow(QMainWindow):
                    min(540, max(360, _cmp_avail.height() - 160)))
         lay = QVBoxLayout(dlg)
         sel_lay = QGridLayout()
-        combo_a_preset = QComboBox()
-        combo_b_preset = QComboBox()
-        combo_a_ship = QComboBox()
-        combo_b_ship = QComboBox()
+        combo_a_preset = _new_combo()
+        combo_b_preset = _new_combo()
+        combo_a_ship = _new_combo()
+        combo_b_ship = _new_combo()
         for combo in (combo_a_preset, combo_b_preset):
             for k, title in fit_engine.preset_choices_meta():
                 combo.addItem(title, k)
@@ -20082,7 +20183,7 @@ class MainWindow(QMainWindow):
 
         d_row = QHBoxLayout()
         d_row.addWidget(QLabel("Система назначения"))
-        self.missions_target_combo = QComboBox()
+        self.missions_target_combo = _new_combo()
         self.missions_target_combo.setEditable(True)
         self.missions_target_combo.setToolTip(
             "Система назначения из уже синхронизированных систем, без сети.\n"
@@ -23029,7 +23130,7 @@ class MainWindow(QMainWindow):
         grp_scan = QGroupBox("Поиск мест добычи — сканы колец (данные Spansh)")
         f = QFormLayout(grp_scan)
         row_a = QHBoxLayout()
-        self.mining_anchor_combo = QComboBox()
+        self.mining_anchor_combo = _new_combo()
         self.mining_anchor_combo.setEditable(True)
         self.mining_anchor_combo.setToolTip(
             "Система-точка отсчёта расстояний до колец: выберите из списка, "
@@ -23094,7 +23195,7 @@ class MainWindow(QMainWindow):
         f.addRow(self.mining_include_res_chk)
 
         row_b = QHBoxLayout()
-        self.mining_mineral_combo = QComboBox()
+        self.mining_mineral_combo = _new_combo()
         self.mining_mineral_combo.setEditable(True)
         self.mining_mineral_combo.setToolTip(
             "Минерал хотспота: список проверенных названий или ручной ввод "
@@ -23104,11 +23205,11 @@ class MainWindow(QMainWindow):
             self.mining_mineral_combo.addItem(label, val)
         idx_def = self.mining_mineral_combo.findData("Low Temperature Diamonds")
         self.mining_mineral_combo.setCurrentIndex(idx_def if idx_def >= 0 else 0)
-        self.mining_ring_type_combo = QComboBox()
+        self.mining_ring_type_combo = _new_combo()
         self.mining_ring_type_combo.addItem("Любой тип кольца", None)
         self.mining_ring_type_combo.addItem("Ледяное (Icy)", "Icy")
         self.mining_ring_type_combo.addItem("Металлическое (Metal Rich)", "Metal Rich")
-        self.mining_reserves_combo = QComboBox()
+        self.mining_reserves_combo = _new_combo()
         self.mining_reserves_combo.setToolTip(
             "Фильтр уровня запасов кольца по базе Spansh. «без Depleted» включает "
             "Pristine, Major, Common и Low — раньше уровень Major ошибочно "
@@ -23179,7 +23280,7 @@ class MainWindow(QMainWindow):
         fe.addRow(row_j)
         row_scope = QHBoxLayout()
         row_scope.addWidget(QLabel("Система рынка сбыта"))
-        self.mining_sell_scope_combo = QComboBox()
+        self.mining_sell_scope_combo = _new_combo()
         self.mining_sell_scope_combo.addItem(
             "Любая система в пределах дистанции / прыжков", None)
         self.mining_sell_scope_combo.addItem(

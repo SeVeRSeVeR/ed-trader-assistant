@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QGridLayout,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -73,9 +74,41 @@ NO_STATIONS_PASSED = "данные списка станций не переда
 NO_MISSIONS_PASSED = "список заданий недоступен/не передан"
 STOP_PREFIX = "Проверка остановлена пользователем: "
 
+# m1-UX (2027-01-02): таблица результатов Watchlist — заголовки целиком
+# помещаются в usual-width окна «Текущей системы»: ширины колонок
+# подбираются ПОД ТЕКУЩИЙ ШРИФТ в рантайме (fontMetrics + запас), режим
+# Interactive + тултипы заголовков (образец проекта — window.py
+# _set_left_headers/COL_WIDTHS). При узком окне Qt сам обрезает заголовок
+# многоточием, полный текст даёт тултип.
+WATCH_HEADERS = ("Модуль", "Станция / система", "Цена", "Данные репорта",
+                 "Новое")
+WATCH_COL_MIN_WIDTH = 64
+WATCH_COL_EXTRA = 16
+WATCH_HEADER_HINTS = (
+    "Модуль: название из репорта EDDN (или symbol; пометка «название из "
+    "репорта» — названия нет в каталоге).",
+    "Станция и система, где найден репорт наличия.",
+    "Цена в своей валюте (Merc Coins или CR) — дословно из модели, виджет "
+    "её не пересчитывает.",
+    "Возраст репорта EDDN (данные подтверждения наличия); точное время — в "
+    "тултипе ячейки.",
+    "«новое» — хит ещё не подтверждён (ключ позиции не в наборе "
+    "подтверждённых); без набора подтверждений все хиты «новое».",
+)
+
 
 def _status_style(warning: bool) -> str:
     return "color: #c62828;" if warning else ""
+
+
+def _fit_columns_to_headers(table, headers, *, minimum, extra) -> None:
+    """Ширины колонок под полный текст заголовков ПО ТЕКУЩЕМУ шрифту
+    (m1-UX, 2027-01-02). При узком окне Qt обрезает заголовок многоточием,
+    полный текст даёт тултип заголовка (деградация честная, с намёком)."""
+    fm = table.horizontalHeader().fontMetrics()
+    for col, text in enumerate(headers):
+        table.setColumnWidth(
+            col, max(minimum, fm.horizontalAdvance(text) + extra))
 
 
 class SystemOverviewWidget(QWidget):
@@ -308,9 +341,19 @@ class SystemOverviewWidget(QWidget):
         root.addLayout(params_row)
 
         self.results_table = QTableWidget(0, 5)
-        self.results_table.setHorizontalHeaderLabels(
-            ("Модуль", "Станция / система", "Цена", "Данные репорта",
-             "Новое"))
+        self.results_table.setHorizontalHeaderLabels(list(WATCH_HEADERS))
+        # m1-UX (2027-01-02): явные ширины под полные заголовки + тултипы
+        # (см. WATCH_HEADERS/WATCH_COL_WIDTHS/WATCH_HEADER_HINTS).
+        whdr = self.results_table.horizontalHeader()
+        whdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        whdr.setStretchLastSection(False)
+        for col in range(len(WATCH_HEADERS)):
+            tooltip_utils.set_item_tooltip(
+                self.results_table.horizontalHeaderItem(col),
+                WATCH_HEADER_HINTS[col])
+        _fit_columns_to_headers(self.results_table, WATCH_HEADERS,
+                                minimum=WATCH_COL_MIN_WIDTH,
+                                extra=WATCH_COL_EXTRA)
         self.results_table.setSortingEnabled(False)
         self.results_table.verticalHeader().setVisible(False)
         tooltip_utils.set_widget_tooltip(

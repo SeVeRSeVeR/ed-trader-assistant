@@ -30,22 +30,37 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app import fit_merc_compare, fit_shopping_planner, tooltip_utils
+from app import fit_merc_compare, fit_shopping_planner, module_access, tooltip_utils
 
 # W5-J2: фон подсветки «выгодной» ступени (минимум CR за Δметрики).
 BEST_TIER_BG = QColor(255, 246, 196)
 
-# Ключи текстовых ячеек строки и заголовки колонок таблицы (порядок фиксирован).
+# Ключи текстовых ячеек строки и заголовки колонок таблицы (порядок
+# фиксирован). m1-UX бейдж (2027-01-02): колонка «Merc» вставлена между
+# «Цена» и «Примечания» — бейдж валюты стоит рядом с ценой.
 COLUMNS: tuple[tuple[str, str], ...] = (
     ("step_display", "Ступень"),
     ("metric_display", "Характеристики"),
     ("metric_delta_display", "Δ к текущему"),
     ("energy_mass_display", "Энергия / масса"),
     ("price", "Цена"),
+    ("merc_badge", "Merc"),
     ("notes", "Примечания"),
 )
 PRICE_COLUMN = 4  # индекс колонки «Цена» в COLUMNS
-NOTES_COLUMN = 5  # индекс колонки «Примечания» в COLUMNS
+MERC_COLUMN = 5   # индекс колонки «Merc» (бейдж преинж-модулей) в COLUMNS
+NOTES_COLUMN = 6  # индекс колонки «Примечания» в COLUMNS
+
+# Бейдж Merc/Pre-Engineered (2027-01-02, UX-followup U1-B): признак берётся
+# ТОЛЬКО из фактических данных позиции — module_access.classify_module по
+# каталожному dict модуля (extra.preEngineered.availability=MercCoin /
+# mercCoin из ed.db, тот же источник, что fit_merc_compare.merc_slot_note).
+MERC_BADGE_TEXT = "Merc"
+MERC_BADGE_TOOLTIP = (
+    "Merc Coin — валюта Operations, не ARX; см. справку «Merc Coins…» "
+    "(кнопка «Справка… (Merc Coins)» на панели параметров). В этой ступени "
+    "Merc-модули: "
+)
 
 STATUS_NO_TIER = (
     'Выберите строку тира (не строку «Ваш корабль сейчас (Loadout)»).'
@@ -173,6 +188,12 @@ class FitTiersWidget(QWidget):
         self.table.setHorizontalHeaderLabels(
             [title for _key, title in COLUMNS]
         )
+        # m1-UX бейдж (2027-01-02): тултип заголовка колонки «Merc».
+        tooltip_utils.set_item_tooltip(
+            self.table.horizontalHeaderItem(MERC_COLUMN),
+            "Merc — модули, покупаемые за Merc Coins (Pre-Engineered; валюта "
+            "Operations, не ARX). Бейдж ставится только при фактическом "
+            "признаке Merc в данных модуля (каталог ed.db).")
         self.table.setSortingEnabled(False)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setSelectionMode(QTableWidget.SingleSelection)
@@ -246,6 +267,10 @@ class FitTiersWidget(QWidget):
           `is_current_loadout` (bool, только у строки Loadout),
           `topup_shopping_positions` (list, необязательный — отдельный план
           докупки для режима цены 'topup').
+
+        Колонка «Merc» (бейдж преинж-модулей) вычисляется виджетом сама из
+        `positions` через module_access.classify_module — строка этот ключ
+        не передаёт (m1-UX, 2027-01-02).
 
         Правило списка покупок (`shopping_requested`): в режиме цены
         'topup', если в строке передан непустой `topup_shopping_positions`,
@@ -358,19 +383,56 @@ class FitTiersWidget(QWidget):
         extra = "; ".join(merc)
         return (base + "; " + extra) if base else extra
 
+    @staticmethod
+    def _merc_badge_names(row: dict) -> list:
+        """Имена Merc-модулей, установленных в строке тира (m1-UX бейдж,
+        2027-01-02). Признак — ТОЛЬКО фактические данные позиции:
+        module_access.classify_module по каталожному dict модуля позиции
+        (extra.preEngineered.availability=MercCoin / mercCoin из ed.db —
+        тот же источник истины, что у fit_merc_compare.merc_slot_note).
+        Без выдумок: нет признака в данных — бейджа нет."""
+        out = []
+        for p in row.get("positions") or []:
+            if not isinstance(p, dict) or not p.get("fitted"):
+                continue
+            mod = p.get("module")
+            if not isinstance(mod, dict) or not mod:
+                mod = {"name": p.get("name"), "grp": p.get("grp"),
+                       "symbol": p.get("symbol")}
+            try:
+                cls = module_access.classify_module(mod)
+            except Exception:  # noqa: BLE001 — бейдж не должен ронять таблицу
+                continue
+            if cls.get("kind") == module_access.KIND_MERCOIN:
+                out.append(str(mod.get("name") or p.get("symbol") or "модуль"))
+        return out
+
+    @staticmethod
+    def _merc_badge_text(names: list) -> str:
+        if not names:
+            return ""
+        if len(names) == 1:
+            return MERC_BADGE_TEXT
+        return "%s ×%d" % (MERC_BADGE_TEXT, len(names))
+
     def _fill_row(self, i: int, row: dict) -> None:
+        merc_names = self._merc_badge_names(row)
         values = [
             self._cell_text(row.get("step_display")),
             self._cell_text(row.get("metric_display")),
             self._cell_text(row.get("metric_delta_display")),
             self._cell_text(row.get("energy_mass_display")),
             self._price_cell_text(row),
+            self._merc_badge_text(merc_names),
             self._row_notes_text(row),
         ]
         for col, text in enumerate(values):
             item = QTableWidgetItem(text)
             if col == 0:
                 item.setData(Qt.ItemDataRole.UserRole, row)
+            if col == MERC_COLUMN and merc_names:
+                tooltip_utils.set_item_tooltip(
+                    item, MERC_BADGE_TOOLTIP + ", ".join(merc_names) + ".")
             self.table.setItem(i, col, item)
 
     def _refresh_price_column(self) -> None:

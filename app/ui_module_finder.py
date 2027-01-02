@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QGridLayout,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QPushButton,
@@ -52,11 +53,17 @@ from app import tooltip_utils
 # app/equipment_engine.py (W1/W3-J1). Неизвестные технические ключи
 # на игрока не вываливаются (осознанный выбор: только понятные подписи).
 STATS_LABELS: tuple[tuple[str, str], ...] = (
+    # m1-UX (2027-01-02): счётчики охвата/данных движка тоже подписываются —
+    # пустой результат из-за радиуса/системы/координат объясняется честно,
+    # а не молчит (см. NO_CACHE_HINT в _refresh_meta).
+    ("scope_excluded", "вне охвата поиска (радиус/система)"),
+    ("bulkhead_skipped", "ограничение по кораблю (ship_restriction)"),
     ("mount_excluded", "не подходит монтаж"),
     ("damage_type_excluded", "нет нужного типа урона"),
     ("slot_excluded", "не помещается в слот корабля"),
     ("pad_excluded", "не подходит площадка станции"),
     ("jumps_excluded", "больше лимита прыжков"),
+    ("no_coords", "нет координат станции в кэше"),
     ("ls_excluded", "дальше лимита от звезды (LS)"),
     ("unknown_ls_excluded", "неизвестная дистанция от звезды"),
     ("installed_excluded", "скрыты как уже установленные у вас"),
@@ -73,6 +80,40 @@ MOUNT_VALUES = (("любой", None), ("Фиксированный (F)", "F"),
                 ("Гиробласт (G)", "G"), ("Турель (T)", "T"))
 AGE_OPTIONS = (("Любой возраст", None), ("До 6 ч", 6), ("До 12 ч", 12), ("До 24 ч", 24))
 
+# Заголовки колонок таблицы результатов (порядок фиксирован — set_results).
+FINDER_HEADERS = ("Модуль", "Монтаж", "Станция / система", "Цена",
+                  "Площадка станции / слот", "Возраст данных",
+                  "Метки / ограничения")
+# m1-UX (2027-01-02): ширины колонок подбираются ПОД ТЕКУЩИЙ ШРИФТ в
+# рантайме (fontMetrics заголовка + запас), режим Interactive + явные
+# ширины — образец проекта (window.py COL_WIDTHS). При узком окне Qt сам
+# обрезает заголовок многоточием, а полный текст даёт тултип заголовка
+# (FINDER_HEADER_HINTS) — деградация честная, с намёком.
+FINDER_COL_MIN_WIDTH = 64
+FINDER_COL_EXTRA = 16
+FINDER_HEADER_HINTS = (
+    "Модуль: название, класс и рейтинг найденной позиции.",
+    "Монтаж оружия: фиксированный (F), гиробласт (G) или турель (T).",
+    "Станция и система, где найдено наличие модуля.",
+    "Цена позиции: в кредитах (CR) или в Merc Coins (Merc Coins в CR не "
+    "переводятся).",
+    "Площадка станции (Large/Medium/Small) и пригодность слота вашего "
+    "корабля.",
+    "Возраст подтверждения состава станции (данные репорта); «устарело» — "
+    "данные старше порога свежести.",
+    "Метки редкости (Powerplay/preEng и др.) и ограничения: «дистанция от "
+    "звезды неизвестна» и другие.",
+)
+# Пояснение пустого результата БЕЗ отсева по фильтрам: все счётчики движка
+# нулевые — вероятно, источник (кэш наличия) пуст. Формулировка по образцу
+# главной вкладки («Кэш региона …: нет данных — поиск выполнит загрузку»,
+# app/window.py) с указанием кнопки синхронизации этого виджета.
+NO_CACHE_HINT = (
+    "Нет данных кэша: локальный кэш наличия пуст или ещё не синхронизирован "
+    "— нажмите «Обновить наличие онлайн» (синхронизация наличия по репортам), "
+    "затем повторите «Найти по сохранённым данным»."
+)
+
 
 def _fmt_int_cr(v) -> str:
     """Целое CR с пробелами тысяч; None/мусор → «—» (никогда «0 CR»)."""
@@ -83,6 +124,17 @@ def _fmt_int_cr(v) -> str:
     except (TypeError, ValueError):
         return "—"
     return f"{n:,}".replace(",", " ") + " CR"
+
+
+def _fit_columns_to_headers(table, headers, *, minimum, extra) -> None:
+    """Ширины колонок под полный текст заголовков ПО ТЕКУЩЕМУ шрифту
+    (m1-UX, 2027-01-02). Замер — fontMetrics горизонтального заголовка;
+    при узком окне Qt обрезает заголовок многоточием, полный текст даёт
+    тултип заголовка (деградация честная, с намёком)."""
+    fm = table.horizontalHeader().fontMetrics()
+    for col, text in enumerate(headers):
+        table.setColumnWidth(
+            col, max(minimum, fm.horizontalAdvance(text) + extra))
 
 
 class ModuleFinderWidget(QWidget):
@@ -136,9 +188,18 @@ class ModuleFinderWidget(QWidget):
         self.table.setSelectionMode(QTableWidget.SingleSelection)
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.table.verticalHeader().setVisible(False)
-        self.table.setHorizontalHeaderLabels(
-            ["Модуль", "Монтаж", "Станция / система", "Цена",
-             "Площадка станции / слот", "Возраст данных", "Метки / ограничения"])
+        self.table.setHorizontalHeaderLabels(list(FINDER_HEADERS))
+        # m1-UX (2027-01-02): явные ширины под полные заголовки + тултипы на
+        # заголовках (образец проекта: window.py _set_left_headers/COL_WIDTHS).
+        hdr = self.table.horizontalHeader()
+        hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        hdr.setStretchLastSection(False)
+        for col in range(len(FINDER_HEADERS)):
+            tooltip_utils.set_item_tooltip(
+                self.table.horizontalHeaderItem(col), FINDER_HEADER_HINTS[col])
+        _fit_columns_to_headers(self.table, FINDER_HEADERS,
+                                minimum=FINDER_COL_MIN_WIDTH,
+                                extra=FINDER_COL_EXTRA)
         tooltip_utils.set_widget_tooltip(
             self.table,
             "Результаты поиска наличия модуля. Словарь позиции хранится в "
@@ -705,6 +766,31 @@ class ModuleFinderWidget(QWidget):
                 labels.append(f"{label} — {n}")
         if labels:
             parts.append("Отфильтровано по условиям: " + "; ".join(labels) + ".")
+        if not self._rows:
+            # m2-UX (2027-01-02): пустой результат — причины различаются
+            # честно. Любой засчитанный отсев (включая scope/no_coords/
+            # bulkhead) => причина в фильтрах/охвате, пояснение про кэш НЕ
+            # добавляется. Все счётчики нулевые => вероятно, источник (кэш
+            # наличия) пуст — формулировка по образцу главной вкладки.
+            excluded_any = False
+            for v in (stats.values() if isinstance(stats, dict) else []):
+                try:
+                    if int(v) > 0:
+                        excluded_any = True
+                        break
+                except (TypeError, ValueError):
+                    continue
+            if not excluded_any:
+                if str(self.name_edit.text() or "").strip():
+                    # фильтр по названию движком не считается в счётчики —
+                    # обе причины называем честно, без выдумки «кэш пуст».
+                    parts.append(
+                        "Ни один счётчик отсева не сработал: возможно, фильтр "
+                        "по названию слишком узок, либо в кэше наличия нет "
+                        "данных — синхронизируйте наличие («Обновить наличие "
+                        "онлайн») и повторите поиск.")
+                else:
+                    parts.append(NO_CACHE_HINT)
         for w in (meta.get("warnings") or []):
             parts.append(f"Предупреждение: {w}")
         self.stats_label.setText(" ".join(parts))
